@@ -1,12 +1,13 @@
 # Raft snapshots and log compaction (ODB-RAFT-09)
 
-Date: 2026-12-16 (revision r5b, 2026-12-18, see the [r5b disposition](#r5b-disposition))
-Status: Lots 09a-09e are merged. Revisions r5 and r5b specify 09f/09g.
+Date: 2026-12-16 (revision r5c, 2026-12-18, see [Part r5c](#part-r5c))
+Status: Lots 09a-09e and ODB-RAFT-15 are merged. ODB-RAFT-16 precedes 09f-1, 09f-2 and 09g.
 This branch changes documentation only.
 Base: r1-r4 used `e13d4f1`. The r5 as-built record covers 09a-09e at
 `41cfd3c` on `docs/raft-snapshots-design-r5`. Revision r5b checks the
 review of `586d7c0` against that base and the ODB-RAFT-15 follow-ups
-now on `origin/main` (`fe4281a`). The §12 prerequisites still apply.
+on `origin/main` (`fe4281a`). Revision r5c checks the review of `57b3ca1`
+against that merged code and updates the §12 implementation record.
 Pinned consensus library: `openraft 0.10.2` plus `openraft-legacy 0.10.2`
 (`Cargo.toml` requires `0.10`; `Cargo.lock` resolves both crates to `0.10.2`).
 Revision r2 folds in a cross-family design review (7 P0 / 5 P1 / 4 P2) and a code
@@ -595,7 +596,7 @@ The master switch arms the first two triggers. All three use the same
 build admission check (§9.2).
 
 1. **openraft entry-count policy.** `SnapshotPolicy::LogsSinceLast(N)` with
-   `N` from configuration (§10). From 09f the operator arm configures
+   `N` from configuration (§10). From 09f-2 the operator arm configures
    this policy and byte accounting even while builds await confirmation.
    Openraft measures committed entries since the later of the selected
    snapshot and the last queued policy attempt (`snapshot_tried_at`).
@@ -606,7 +607,7 @@ build admission check (§9.2).
    WAL suffix bytes since `L_s` (both already known to the store: the
    persisted document size class and `applied_wal_len - wal_unrotated`,
    §7.1). Crossing a configured byte threshold asks for a snapshot —
-   legal even under `SnapshotPolicy::Never`, which is why lots before 09f
+   legal even under `SnapshotPolicy::Never`, which is why lots before 09f-2
    can exercise the whole pipeline while the automatic policy stays off.
    The check runs inside `apply()` after publish, never inside the
    proposal lane, but `apply()` cannot call `raft.trigger().snapshot()`
@@ -650,9 +651,9 @@ triggers are suppressed before they start a build, with the
 incapable-voter suppression kept as the damage limiter after finalization.
 (As built at 09e, neither suppression exists yet: `SnapshotPolicy` is still
 `Never`, `snapshot_byte_threshold` rests at `0` so the watchdog flag is
-never actionable, and builds start only from the manual trigger when the
-runtime gates allow it. The flag plumbing in §6.3 is merged; the arming
-accounting, the policy wiring and both suppressions land in 09f.)
+never actionable, and manual builds require the runtime gates or a
+one-shot fixture permit (DEV-5). Both suppressions land in 09f-1.
+Policy and byte accounting follow in 09f-2.)
 
 ### 6.2 Consistent view
 
@@ -728,11 +729,12 @@ store's build slot:
    re-triggers openraft, so the deferral costs no extra `LogsSinceLast`
    window. Both pending requests (§9.2) survive cases 1 and 2.
 3. **Idle** — check `snapshot_build_enabled()` first for ordinary
-   triggers. When inactive record the reason in `lastError` and return
+   triggers. Under the store mutex compare the latch membership log ID
+   with `*state.last_membership.log_id()` (§10.1). On mismatch or inactivity
+   report `buildInactiveReason`, leave `lastError` unchanged and return
    `None`. Preserve `watchdog_pending`, `activation_pending` and the
    existing byte threshold. B6 ignores these requests while inactive.
-   The 09e disabled branch clears the byte flag. Remove that clear in
-   09f. The one-shot test permit is separate from ordinary admission.
+   The one-shot test permit is separate from ordinary admission.
    When active, require a healthy store, `last_applied` ahead of the
    selection, the §10 free-space floor and staged-size budget. On failure
    record `lastError`, consume both requests with the §6.1 failure re-arm
@@ -1306,14 +1308,10 @@ cannot starve AppendEntries handling beyond one file writer. Election
 timers are unaffected *by transfer streaming*: chunk transfer does not
 block heartbeats, which use their own connections and the same listener
 accept loop (`serve_peer_rpc_with_listener` spawns per connection today).
-As built in 09e there is one bounded exception r4 did not contain: the
-receiver holds an exclusive AppendEntries/install gate across the
-`with_raft_state`-to-`install_full_snapshot` window (§8.2), so peer
-AppendEntries (heartbeats included) to the installing follower wait for
-that window. ODB-RAFT-15 tracks bounding that hold so a large install
-cannot starve heartbeats past the election timeout, and ODB-RAFT-16
-hardens its tests (§12 09f prerequisites); 09f must not enable the
-automatic policy until both are green.
+During install ODB-RAFT-15 bounds AppendEntries waiters (including
+heartbeats) at 32, waits at 2 s and gate prechecks at 5 s by default.
+Overflow and timeout close the connection. Elections pause only at
+core submission, leaving prechecks exposed until ODB-RAFT-16 (§12).
 
 ### 8.2 Receiver (peer RPC handler)
 
@@ -1378,7 +1376,7 @@ the same vote discipline:
   attempts (two leaders after a partition) serialize on the one receiver
   slot; the vote check ensures only the current leader's transfer can
   reach `install_full_snapshot`.
-- (r5, as built in 09e) Precondition-2 serialization: r4 read
+- Precondition-2 serialization (09e with ODB-RAFT-15). r4 read
   `local_committed()` through `with_raft_state` and then called
   `install_full_snapshot`, which left a window where a concurrent peer
   AppendEntries could advance `local_committed()` between the check and
@@ -1386,15 +1384,12 @@ the same vote discipline:
   merged receiver closes it with `append_entries_install_gate` (an
   `RwLock` on the harness): peer AppendEntries forwarding takes the read
   side, the receiver takes the write side (bounded by the transfer
-  deadline) before `with_raft_state` and holds it until
-  `install_full_snapshot` returns, and `snapshot_install_epoch` makes any
-  AppendEntries that waited across an install drop its connection instead
-  of forwarding stale pre-install entries. The receiver also re-checks
-  `snapshots_permitted()` and `apply_failed` under that gate immediately
-  before the core call, so a mid-transfer gate flip refuses
-  connection-side instead of reaching the defense-in-depth `Err` inside
-  `install_snapshot` (§8.3 I1). These are part of the §8.2 contract from
-  r5 on; their hold-time bounds and test hardening are ODB-RAFT-15/16.
+  deadline) before `with_raft_state`. It checks `apply_failed` and
+  `snapshots_permitted()` under the gate. On admission `SnapshotFile`
+  carries `install_permitted` and the guard through the core checks.
+  `InstallGateRelease` bumps `snapshot_install_epoch` and unlocks on
+  entry to `install_snapshot` before I1, or on drop if skipped. Delayed
+  AppendEntries close on an epoch change.
 
 Authentication gap, stated plainly: the Raft peer RPC has no peer
 authentication today (any TCP peer can send AppendEntries/Vote frames; the
@@ -1849,10 +1844,9 @@ check precedes truncate, persist or publish.
   intents cleared) — with file + directory sync
   before publishing, `install_recovered_projection` with snapshot+suffix
   replay under the persisted watermark `(wal_generation, W)`, publish, then
-  reclaim orphans (`.tmp` files, unselected generations whose loans are
-  necessarily zero in a fresh process) — only now, after the selected state
-  validated, and only files matching the exact snapshot/staging name shapes
-  in the root-range directory: `snapshot-` + exactly 20 ASCII digits +
+  reclaim `commit.wal.rotate.tmp`, staged snapshots and unselected
+  generations (no outstanding loans on restart). Snapshot files must match
+  `snapshot-` + exactly 20 ASCII digits +
   `.odsn` (or `.odsn.tmp`), so a stray `snapshot-+5.odsn` is never parsed as
   generation 5 (the built 09c accepted any `u64`-parseable infix; §12 fixes
   it). After R3', attempt any due rotation (§7.3) as normal maintenance.
@@ -1994,7 +1988,9 @@ five parts, all in 09f:
   for self. A stale reply, `0` or silence cannot establish confirmation.
   Recheck membership and freshness before writing. There is no override.
   Persist `snapshot-cluster-version.json` beside `raft-state.json` via
-  temporary file, `sync_all`, rename and directory sync. Record
+  `snapshot-cluster-version.json.tmp`, `sync_all`, rename and directory
+  sync. Startup and `reclaim_snapshot_orphans` ignore the temp file. The
+  prober truncates and reuses it on retry, removing it by rename. Record
   `{finalized: true, receive_version: 1, membership_log_id, confirmed_voters, revoked_voters}`
   with the full membership log ID, all current voters and initially no
   revocations. This separate file preserves lazy v3 and phase-1 rollback
@@ -2007,7 +2003,7 @@ five parts, all in 09f:
   `revoked_voters ⊆ confirmed_voters`. Any unreadable or invalid file
   aborts startup before WAL truncation, state writes, publication, orphan
   cleanup, rotation or serving. Only absence means unfinalized (§9.3).
-- *Activation.* The arm configures `LogsSinceLast(N)` and the byte
+- *Activation (09f-2).* The arm configures `LogsSinceLast(N)` and the byte
   watchdog (§6.1). The §10.1 effective predicate gates Case 3 (`None`),
   `full_snapshot` (`Unreachable`) and `has_watchdog_pending()` (inactive).
   Recovery, the §6.4 force path, `get_current_snapshot`, install and
@@ -2027,13 +2023,18 @@ five parts, all in 09f:
   while `BuildSnapshotDone(None)` is queued. At B5 keep a pending log
   request only if the new selection still leaves `N` entries. Install
   clears both requests when it publishes a new selection.
-- *Membership changes (09g).* Recheck effective membership at every
+- *Membership changes (09f-1, live in 09g).* Recheck effective membership at every
   decision. Prune removed IDs from `confirmed_voters` and `revoked_voters`
-  and discard cached replies on removal. Bind probes to the membership
+  and invalidate probe evidence on change. Bind probes to the membership
   log ID and ignore late replies. Carry confirmation forward only if
-  the intervening membership entries prove uninterrupted participation.
-  A gap (e.g. compaction or a missed removal across restart) requires
-  fresh evidence. A different membership log ID makes the old record
+  the ID was a voter in both configurations and this process's prober
+  directly observed the latch's `membership_log_id` and its single-step successor.
+  Match these consecutive distinct observations to the last
+  pair of full membership log IDs (previous, new) recorded by `apply()`
+  under the store mutex for each membership entry. Restart and snapshot
+  install clear the pair. Without an exact match (coalesced watch, restart,
+  compaction gap or unknown ancestry), require a fresh `1` within the window
+  from **every current voter**. A different membership log ID makes the old record
   ineligible even when the voter IDs match. If no confirmed IDs survive,
   keep the old record inactive until a non-empty replacement is possible.
   A fresh `1` adds a new or returning voter to `confirmed_voters` or
@@ -2111,7 +2112,7 @@ So a policy `Err` from `purge()` still stops the leader and an
 D-9 introduces no new core error path. The handler reports connection
 errors outside `RaftCore`. The prober holds no store lock across network
 or latch I/O. Validation at the start of `open_with_policy` can fail
-startup. Runtime write failures record `lastError` and keep builds
+startup. Latch write failures set `snapshotCluster.latchError` and keep builds
 inactive. No latch error reaches `build_snapshot()`, `install_snapshot()`,
 `get_current_snapshot()` or `purge()`. Lot 09f must grep-prove the negative space
 (no finalized/capability read inside `purge` or `install_snapshot`) in
@@ -2197,8 +2198,9 @@ ODB-RAFT-11. This deliberately diverges from forwarding, whose
 unconditionally: forwarding has one capability, snapshots have two (§9.2),
 so the test switch can grant install permission alone. In 09e
 `SnapshotRuntimePolicy::snapshot_build_enabled()` combines two gate
-booleans. In 09f use one coherent view of the effective membership,
-durable latch and pending updates at all three §9.2 call sites.
+booleans. In 09f-1 the prober publishes `build_eligible` and the latch log ID
+together, initially false with empty metrics. `snapshot_build_enabled()`
+stays false until 09f-2 activates the final line.
 
 ```
 snapshots_permitted() = fixture_build && OPENDB_TEST_RAFT_SNAPSHOTS == on
@@ -2206,10 +2208,11 @@ snapshot_build_configured() = snapshots_permitted() && OPENDB_RAFT_SNAPSHOTS == 
 V = set(effective_membership.voter_ids())
 C = latch.confirmed_voters ∖ latch.revoked_voters
 snapshot_finalized() = latch.finalized && !V.is_empty()
-                       && latch.membership_log_id == effective_membership.log_id()
+                       && Some(latch.membership_log_id) == *effective_membership.log_id()
                        && !update_pending && V ⊆ C
-snapshot_build_enabled() = snapshot_build_configured() && snapshot_finalized()
-                           && !snapshot_build_suppressed()
+build_eligible = snapshot_build_configured() && snapshot_finalized()
+                 && !snapshot_build_suppressed()
+snapshot_build_enabled() = build_eligible && Some(latch.membership_log_id) == applied_membership_id
 ```
 
 An absent latch gives `finalized = false` and empty sets. Set
@@ -2217,11 +2220,18 @@ An absent latch gives `finalized = false` and empty sets. Set
 change and keep it set through retries until durable publication.
 Refreshing an unchanged response requires no rewrite. The next usable
 set is `(continuously_confirmed ∪ freshly_confirmed_voters) ∖ explicit_zeros`
-within `V` (§9.2). A restart or timeout alone requires no new probe of
+within `V` (§9.2). For the same log ID, restart or timeout needs no new probe of
 a confirmed voter. `snapshot_build_suppressed()` means a current voter
 has the D-3 flag. Configuration arms policy and byte accounting. Build
 admission governs spawning, forwarding and sending. Purge and install
 are independent of build admission.
+
+One short `SnapshotRuntimePolicy` lock serializes reads, publication and
+immediate invalidation on D-3 or pending updates. Mirror `applied_membership_id`
+at load, apply and install for B6, `full_snapshot` and status. Install only
+publishes the ID. Case 3 reads `last_membership` directly (§6.3). On mismatch
+only one already admitted build may finish. Recheck activation on agreement.
+Take the store mutex first and release both locks before probes or latch I/O.
 
 The fixture node with the test switch on can receive with the master
 switch off. With both switches on it can build and send once finalized
@@ -2265,25 +2275,28 @@ reports `snapshots_permitted()` beside `forwardTestMode`.
   and per-node transfer state (`sendingTo`/`receivingFrom` with bytes
   done/total). From 09f (D-9) `/status` also carries
   `snapshotCluster: { receiveVersion, binaryVersion, finalized,
-  confirmedVoters, buildActive, buildInactiveReason, peers: [{ nodeId,
+  confirmedVoters, buildActive, buildInactiveReason, latchError, peers: [{ nodeId,
   receiveVersion, binaryVersion, state, observedAgeMs }] }`.
   Top-level versions describe self. `peers` lists other effective voters
   sorted by `nodeId`, excluding self and learners (`[]` for an empty or
   self-only set). A fresh `1` gives `confirmed`, a fresh `0` gives
   `not-capable`, and an absent, failed or stale observation gives
-  `unknown`. With no fresh response all three keys `receiveVersion`,
-  `binaryVersion` and `observedAgeMs` are present and `null`. Otherwise
-  report the response values and its age in milliseconds. D-3 overrides
+  `unknown`. Emit `null` for `receiveVersion`, `binaryVersion` and `observedAgeMs`
+  only if this process has never received a valid reply from that peer.
+  Otherwise retain both last versions and the actual age in milliseconds,
+  even after timeout or expiry. History cannot confirm re-entry. D-3 overrides
   the displayed state with `incapable-flagged` under the same field rules.
   `confirmedVoters` lists `V ∩ C` in ID order for a matching durable
   record, excluding pending revocations. Otherwise it is `[]`. Thus a
   voter can remain confirmed and show `unknown` after a timeout.
+  `latchError` is `null` initially. It holds the latest latch write error
+  string until the next durable rewrite, independently of `snapshot.lastError`.
   `finalized` reports the durable latch and
   `buildActive` the §10.1 effective predicate. `buildInactiveReason` is
   `null` when active. Otherwise report the first applicable reason in order
   — `gate-not-permitted`, `build-switch-off`, `awaiting-voter-confirmation`
   (no latch), `membership-unconfirmed` (latched but `snapshot_finalized()`
-  false, including an empty set or pending rewrite), `incapable-voter-detected`
+  false or applied ID mismatch), `incapable-voter-detected`
   (D-3). As of 09e `RecoveryStatus` carries only `forwardTestMode` beside
   recovery fields. These additions leave `/ready` unchanged. Readiness
   still waits for R3'/I5 publication.
@@ -2319,7 +2332,7 @@ reports `snapshots_permitted()` beside `forwardTestMode`.
 | F-13 | Slow background build superseded by a newer leader snapshot install before B5 | B5 supersede check aborts the build silently (new file unlinked unless it is the selected path), selection never moves backwards (§6.3) | Next trigger builds from the installed state |
 | F-14 | Second snapshot selects before the first one's WAL rotation ran; first generation already unlinked | `wal_base` still names the first boundary; startup validates the unrotated middle by count + tail + CRCs (§8.6 R1'(b)); next rotation jumps `wal_base` to the newest selection | Automatic; rotation retried at startup/B5/P2 |
 | F-15 | Peer marked snapshot-incapable (explicit pre-lot refusal only) | Builds suppressed + watchdog paused on this node (D-3 damage limiter behind D-9 finalization, §9.2); purge never errors for policy; already-scheduled purge from the pre-flag snapshot still runs and the peer stalls until upgraded. Before finalization this state is unreachable as damage (no build has run); it matters only post-finalization | Upgrade the peer; restart clears the per-process flag (the D-9 latch itself is durable and unaffected) |
-| F-16 | Empty membership, missing confirmation or latch failure (09f, D-9) | Builds and sends pause. See `snapshotCluster.buildInactiveReason`, `peers` and `lastError`. Install and purge remain independent. An invalid latch aborts startup before recovery (§8.6) | Confirm the voter or fix the write failure. Repair or explicitly delete a corrupt latch while stopped so the prober can finalize again |
+| F-16 | Empty or mismatched membership, missing confirmation or latch failure (09f, D-9) | Builds and sends pause. See `snapshotCluster.buildInactiveReason`, `peers` and `snapshotCluster.latchError`. Install and purge remain independent. An invalid latch aborts startup before recovery (§8.6) | Confirm the voter or fix the write failure. Repair or explicitly delete a corrupt latch while stopped so the prober can finalize again |
 
 ## 12. Build plan (ODB-RAFT-09a..09g)
 
@@ -2347,7 +2360,7 @@ that keeps the previous lot's behavior intact.
 09b/09c built on r1 with the **Rework (r2)** lists below (extended in r3)
 blocking 09d.
 
-**Status at r5 (2026-12-18):** 09a, 09b (including the r2/r3 rework), 09c
+**Status at r5c (2026-12-18).** 09a, 09b (including the r2/r3 rework), 09c
 (including the r2-r4 rework), 09d and 09e are built and merged on
 `origin/main`; the 09a pre-09e decoder hardening landed as ODB-RAFT-14.
 The lot texts for 09a-09e below are kept as the build record (future tense
@@ -2355,22 +2368,17 @@ and rework lists included); this status block plus "As-built deviations
 (r5)" immediately below are the authoritative delta between that record
 and the merged code in `crates/opendb-consensus/src/raft.rs`,
 `raft/snapshot.rs`, `root_range.rs` and `crates/opendb-node/src/config.rs`
-(read for r5; §15). Remaining work is 09f (rewritten at r5 for D-9/D-10),
-09g, and the two tracked prerequisites ODB-RAFT-15 (merging in PR #123 as
-r5 was written) and ODB-RAFT-16 (§12 09f). Shipping builds still rest
+at `fe4281a` (§15). ODB-RAFT-15 merged in PR #123. ODB-RAFT-16 items
+1-4 remain open before 09f-1, 09f-2 and 09g. Shipping builds still rest
 disabled: nothing in 09a-09e threads `NodeConfig` snapshot knobs, and the
 runtime gates rest at their build-time default until 09f.
 
-**As-built deviations (r5)** — each item names where the merged code
-differs from the r4 text; "spec stands" means r5 keeps the r4 rule and
-the code already satisfies it, "spec updated" means r5 amended the rule
-to the as-built shape:
+**As-built deviations (r5)** — r5c checks DEV-1 through DEV-8 at `fe4281a`.
 
 - DEV-1 (09b/09f boundary; spec stands, clarified in §6.1/§10.1).
   `SnapshotGates`/`SnapshotRuntimePolicy` exist with the §10.1 predicate
   *names* and r4 formulas, but only as a build-time default plus
-  test/fixture setters (`set_snapshot_gates_fixture`,
-  `trigger_snapshot_fixture`). No `SnapshotConfig`, no `NodeConfig`
+  test/fixture setters (`set_snapshot_gates_fixture`). No `SnapshotConfig`, no `NodeConfig`
   fields, no `validate_snapshot_gates()`, no `/status` snapshot fields.
   `root_range_raft_config()` still hard-codes `SnapshotPolicy::Never`
   with openraft defaults otherwise, and `snapshot_byte_threshold` rests
@@ -2381,20 +2389,13 @@ to the as-built shape:
   serializes peer AppendEntries against the check-to-install window with
   `append_entries_install_gate` + `snapshot_install_epoch` and re-checks
   the gate under it. r4 specified neither; without them the
-  precondition-2 check races `local_committed()`. The gate's hold spans
-  `install_full_snapshot` (the receiver's §8.2 strict decode runs before
-  acquisition; the state machine's I1 re-decode and I2-I5 persist run
-  inside the hold), which is the ODB-RAFT-15 heartbeat-starvation concern.
-- DEV-3 (09e state machine; spec stands, hazard pinned). The merged
-  `install_snapshot` opens with `Err(snapshots_disabled_error())` when
-  `snapshots_permitted()` is false. That `Err` would be `Fatal` if ever
-  reached through openraft; it is unreachable by construction (binary
-  dispatch unserved when unpermitted, receiver re-check under the DEV-2
-  gate, startup never calls it) except for the fixture-only residual
-  where a gate flip lands between the re-check and state-machine
-  execution (ODB-RAFT-15 item 3; shipping builds cannot flip gates at
-  runtime). r5 keeps Rule S-8 as written and forbids 09f from adding any
-  finalized/capability `Err` of the same kind.
+  precondition-2 check races `local_committed()`. ODB-RAFT-15 bounds
+  waits and prechecks and releases the gate before I1. Elections pause
+  from core submission through lease refresh on successful install.
+- DEV-3 (09e state machine). ODB-RAFT-15 carries `install_permitted`
+  into `install_snapshot`. A later gate flip cannot revoke admission.
+  Only callers without that token face the live gate's
+  `Err(snapshots_disabled_error())`. S-8 forbids D-9 checks here.
 - DEV-4 (09e sender + JSON arm; spec updated in §9.2). (a) The merged
   `full_snapshot` local gate-off `Unreachable` embeds the pre-lot
   "disabled in milestone 1" substring; §9.2 now pins that only the
@@ -2404,12 +2405,10 @@ to the as-built shape:
   first); r4's §8.2 fallback-mode wording assumed the D-2 fallback might
   still carry chunks. D-2 binary is the only transfer; JSON chunks are
   refused on every build, with the pre-lot string only when unpermitted.
-- DEV-5 (09b fixture surface; tracked, not spec'd away).
-  `RootRangePeerServer::trigger_snapshot_fixture` permanently flips the
-  peer to `SnapshotGates::enabled()` despite its "temporarily" comment
-  (ODB-RAFT-15 item 4). Tests that need builds-off after a trigger must
-  reset gates explicitly until 09f removes the auto-enable with real
-  config threading; §12 09f acceptance includes its removal.
+- DEV-5 (ODB-RAFT-15). The peer-server wrapper calls
+  `RootRangeRaftHarness::trigger_snapshot_fixture_one_shot`, granting
+  one permit when disabled without changing gates. Trigger errors clear
+  it. Case 3 takes it before preflight refusals (ODB-RAFT-16 item 4).
 - DEV-6 (09a/09c format pins; spec stands). The ODS1 header pins
   `raft_store_version = RAFT_STORE_VERSION (2)` while the *document*
   version moves lazily to v3 on first selection
@@ -2844,39 +2843,31 @@ to the as-built shape:
 - **Gates.** `make lint`, `make test`, `make test-test-forward`,
   `make scope-check`.
 
-### 09f — Enablement: policy, watchdog, config, observability, finalized cluster (D-9/D-10)
+### 09f — Finalization and enablement (D-9/D-10)
 
-- **Prerequisites (all green before the policy flips on).**
-  (a) ODB-RAFT-15 merged (09e install-gate P2s: bounded gate hold/wait so
-  heartbeats cannot starve past the election timeout, fixture gate-flip
-  residual closed or proven fixture-only, `trigger_snapshot_fixture`
-  auto-enable addressed — DEV-5). 09f's first commit re-verifies each
-  item against the merged PR #123 code and records any remainder as a
-  lot task; it does not assume them. (b) **ODB-RAFT-16 — install-gate test
-  hardening**, landed as this lot's first test-only step (or its own
-  stacked lot merged first): the election pause in the gate tests starts
-  at gate *acquisition* (not before it, so the measured starvation window
-  is the real hold); the P2-2 phase-A overflow test distinguishes
-  timeout-driven connection drops from true task-accumulation overflow
-  (counting only the latter); the P2-1 test arms its install pauses
-  *before* `restart_node` spawns the peer server (arming after spawn
-  races the first transfer); and the one-shot fixture permit used by the
-  build-gate fixtures is not consumed by §6.3 case-3 preflight refusals
-  (a refused spawn must leave the permit for the build the test meant to
-  park). Each item lands with the test that fails without it.
-- **Change.** Thread `SnapshotConfig` from `NodeConfig` via
+- **Prerequisites.** ODB-RAFT-15 merged in PR #123 (`fe4281a`, DEV-2/3/5).
+  **ODB-RAFT-16 items 1-4 remain open.** Land each with its regression
+  before 09f-1. (1) Start the election pause at gate acquisition.
+  (2) Count only overflow in P2-2 phase A, distinguishing wait timeouts.
+  (3) Arm P2-1 pauses before `restart_node` spawns the server.
+  (4) Preserve the one-shot permit across all Case 3 preflight refusals.
+- **09f-1 — Configuration and finalization.** Keep `SnapshotPolicy::Never`,
+  the byte threshold at zero and ordinary builds and sends off, even
+  after latching. Thread `SnapshotConfig` from `NodeConfig` via
   `new_raft_backed_with_commit_delay`. Preserve `new_raft_backed` with
   `SnapshotConfig::default_for_build()` (§10.1). Validate gates and chunk
-  bounds before binding (D-6/D-10). Arm `LogsSinceLast` and the §6.1
-  byte watchdog from configuration. Preserve requests on disabled Case 3
-  and wake the B6 retry loop for due work on activation (§9.2).
+  bounds before binding (D-6/D-10).
   Answer `SnapshotCapability` in every build. Probe the non-empty
   effective voter set and reconcile the durable latch on membership
   and capability changes (§9.2). Validate `snapshot-cluster-version.json`
   at the top of `open_with_policy` before `RootRangeRaftStoreState::load`.
   Apply §10.1 at the three existing call sites. Set D-3 suppression
   only on the receiver's explicit JSON `Fatal` refusal (§9.2).
-  Expose `snapshot_build_failures`, `lastError`, build/rotation state,
+- **09f-2 — Arming and observability.** Arm `LogsSinceLast` and the §6.1
+  byte watchdog from configuration. Preserve requests on disabled Case 3
+  and wake the B6 retry loop for due work on activation (§9.2).
+  Expose `snapshot_build_failures`, `snapshot.lastError`,
+  `snapshotCluster.latchError`, build/rotation state,
   both `/status` blocks, perf counters and tracing events, including
   finalization, suppression and resumption (§10.3). Document both
   upgrade phases, status checks, the no-force rule for unreachable
@@ -2891,6 +2882,9 @@ to the as-built shape:
   (capability RPC, prober, latch, predicates, policy/watchdog),
   `root_range.rs` (config threading, status/fixture accessors and the
   direct commit-delay constructor test).
+- **Acceptance by PR.** Test config, probes, latch and predicate in 09f-1.
+  Even after finalization assert `Never`, zero watchdog and no ordinary
+  build or send. Run the activation, suppression and status cases in 09f-2.
 - **Acceptance (unit + behavior).** Check both constructor paths, default
   gates and nonzero commit-delay rejection. Test config parsing and the
   **gate matrix** over both switches
@@ -2923,7 +2917,9 @@ to the as-built shape:
 - **D-9 acceptance.** Round-trip capability frames (`1` permitted, `0`
   gated). Reject unknown fields and refuse oversized frames before
   allocation. Treat decode-close, EOF and timeout as `unknown` with
-  backoff. Verify atomic persistence and strict latch validation at the
+  backoff. Inject the monotonic clock, probe interval and freshness window
+  for expiry, retry and re-addition tests without wall-clock sleeps.
+  Verify atomic persistence and strict latch validation at the
   top of `open_with_policy` before `RootRangeRaftStoreState::load`. Reject
   unreadable or malformed latches, unknown fields, false finalization,
   wrong version, empty `confirmed_voters` and invalid membership or
@@ -2931,7 +2927,18 @@ to the as-built shape:
   a migration or pending intent and reclaimable orphans. Require
   byte-identical `raft-state.json`, `commit.wal`, snapshot and orphan
   files, no publication and no serving. Test absence separately.
-  Exercise configured × latch × current-voter confirmation × D-3 flag
+- **Latch crash matrix (09f-1).** Crash on first write and replacement.
+  Recover only complete records at the final path. Old means absent on first write.
+
+  | Point | Crash after | Allowed recovery |
+  |---|---|---|
+  | L1 | Temp write, before rename (repeat after file sync) | Old |
+  | L2 | Rename, before directory sync | Old or new |
+  | L3 | Directory sync, before in-memory publication | New |
+
+  With or without a valid latch, startup succeeds and ignores a partial or complete
+  `snapshot-cluster-version.json.tmp`. The prober's next successful rewrite removes it.
+- **Admission.** Exercise configured × latch × current-voter confirmation × D-3 flag
   at all three call sites (case-3 `None`, `full_snapshot` `Unreachable`,
   watchdog non-actionable). Check by grep that `purge()` and
   `install_snapshot` read no finalization or capability state (§9.2).
@@ -2946,11 +2953,18 @@ to the as-built shape:
   one stopped voter's file and require re-finalization before it builds.
   Add an unknown voter to synthetic membership. Require
   `membership-unconfirmed` until its confirmation is durable.
-- **r5b acceptance.** Before initialization, genesis receipt or a join
+  Delay the watch past apply and vice versa. On either mismatch Case 3
+  defers, B6 idles and sends back off. At most one prior build finishes.
+- **Membership and activation.** Before initialization, genesis receipt or a join
   snapshot, run the armed prober with no voters. Assert no latch, build
   or send and `awaiting-voter-confirmation`. With an existing latch,
   assert `membership-unconfirmed` and preserve the file. Recheck after
   membership arrives, including the self-only case.
+  Test self as a learner and again after removal. Exclude self from
+  `confirmed_voters` and finalization. Block on one unconfirmed voter.
+  Carry a silent continuing voter across one verified step. Coalesce
+  `{0,1,2} → {0,1} → {0,1,2}` into one watch update. Require a fresh
+  `1` from every voter here and after the same gap across restart.
   Prune a removed ID and re-add it within the freshness window. Test
   late replies and a missed removal across restart. Require a new `1`
   before resuming. An explicit `0` on a continuing voter must pause
@@ -2965,18 +2979,23 @@ to the as-built shape:
   For a pending byte request verify that inactive Case 3 preserves it
   without spinning. Race activation with a queued `BuildSnapshotDone(None)`.
   Require one due build without new writes or a manual trigger. Repeat on
-  resumption, with apply lag and with a prior selection. Below both
+  resumption, with apply lag and with a prior selection. Restart a finalized
+  node with writes stopped and membership unchanged. For count-only and
+  byte-only work require exactly one build without new writes. Below both
   thresholds expect no extra build.
 - **Suppression acceptance.** Inject an explicit JSON refusal after
   finalization. Require no new spawns or sends. Scheduled purge succeeds
   and the leader stays alive. Test four negatives separately (§9.2/DEV-4).
   EOF, capability `0`, missing probe replies and the sender's local
-  `Unreachable` must never set D-3. `trigger_snapshot_fixture` preserves
-  the gates.
+  `Unreachable` must never set D-3. `trigger_snapshot_fixture_one_shot`
+  preserves both gates. Observe deferral directly without polling `lastError`.
 - **Status acceptance.** Check golden `/status` JSON for both snapshot
   blocks, reason precedence, `finalized: true` with `buildActive: false`,
   sorted peers excluding self, learners and removed IDs, and three
-  explicit nulls for never-seen and stale replies. With no voters both
+  explicit nulls only for never-seen peers. After expiry require `unknown`,
+  both last versions and the exact increasing age. Seed an F-1 error,
+  fail a latch rewrite and defer Case 3 repeatedly. Both errors survive
+  until durable retry clears only `latchError`. With no voters both
   arrays are empty. A finalized single voter reports `peers: []` and
   `confirmedVoters: [self]`. Invalid knobs, including chunk sizes outside
   the allowed range, fail before bind.
@@ -3035,17 +3054,7 @@ to the as-built shape:
 - **Gates.** `make lint`, `make test`, `make check` (full pipeline for the
   closing lot), k3s smoke under the fleet lock.
 
-Dependency order is strict: 09a -> 09b -> 09c -> 09d -> 09e -> 09f -> 09g,
-with the 09a follow-up (ODB-RAFT-14, merged) due before 09e, the 09b/09c
-rework items (merged) due before 09d, and ODB-RAFT-15 + ODB-RAFT-16 due
-before 09f enables the automatic policy (§12 09f prerequisites). At r5
-09a-09e are merged, so the remaining chain is
-ODB-RAFT-15/16 -> 09f -> 09g. 09d is the riskiest lot (watermark-aware `W`, floors); if it
-outgrows 400 lines it splits into 09d1 (purge + floors + watermark,
-rotation off) and 09d2 (rotation), keeping purge-only as a mergeable
-intermediate — the Raft log is bounded after 09d1, the WAL after 09d2. The
-owner sees that split request as a `BRANCH.md` feedback-loop entry, not a
-silent scope change.
+The remaining order is **ODB-RAFT-16 → 09f-1 → 09f-2 → 09g**, one PR per lot.
 
 Explicitly deferred (resolved by deferral, with the reason on record):
 
@@ -3139,7 +3148,7 @@ Explicitly deferred (resolved by deferral, with the reason on record):
   stays green. A future openraft upgrade that changes this contract must
   re-verify §2.5 before any of it is relaxed.
 
-## Revision r2 — review disposition (with parts r3, r4, r5 and r5b)
+## Revision r2 — review disposition (with parts r3, r4, r5, r5b and r5c)
 
 r2 responds to the cross-family design review of r1 (VERDICT: CHANGES, 7 P0 /
 5 P1 / 4 P2), the code review of built lots 09a (APPROVE) / 09b (CHANGES) /
@@ -3290,7 +3299,7 @@ closed-questions section below) and reconciles the text with the merged
 | OQ-1 → option 2 (operator-asserted all-voters-current) | Decided as D-9 "cluster version finalized", implemented as operator arm **and** automatic advertisement/confirmation (stronger than assertion alone: the switch arms, positive per-voter advertisements finalize) | §9.2 finalized-cluster mechanism, §10.1 effective predicate, §10.3 `snapshotCluster`, F-16, §12 09f Change/Acceptance + 09g interplay, §14 D-9. Build suppression on detection kept as damage limiter (F-15). Purge-`Fatal` claim re-verified; no new `Fatal` path (§9.2) |
 | OQ-2 → option 1 (refused in shipping builds) | Decided as D-10; current 09e behavior retained | §10.1 (option-2 predicate parenthetical removed), §9.2 gated mode unchanged, R-6, §12 09f gate matrix (no warn cell), §14 D-10 |
 | As-built 09a-09e vs r4 text | Eight deviations marked explicitly; no ODS1 or v3 format change results | §12 "As-built deviations (r5)" DEV-1..DEV-8; text updates in §8.1/§8.2 (install gate), §6.1/§10.1 (09f boundary), §9.2 (DEV-4) |
-| ODB-RAFT-15 (PR #123 merging at r5) + ODB-RAFT-16 (new) | Both made 09f prerequisites; 09f re-verifies PR #123 instead of assuming it | §8.1, §12 09f Prerequisites (ODB-RAFT-16's four test-hardening items spelled out), dependency order |
+| ODB-RAFT-15 and ODB-RAFT-16 | PR #123 merged at `fe4281a`. ODB-RAFT-16 items 1-4 remain open. | §§8.1-8.2, 12 DEV-2/3/5 and 09f prerequisites |
 | Open questions section | Closed; questions, options and safety paragraphs kept as the decision record | Section retitled below; §14 D-9/D-10 are the operative decisions |
 
 Rejected r5 alternatives: a replicated Raft-log finalization record (no
@@ -3320,6 +3329,21 @@ The ODB-RAFT-15 changes on `fe4281a` add a one-shot fixture permit.
 Without a permit, Case 3 still clears the flag (`raft.rs:4935-4957`).
 Store open still calls load first (`2606-2620`). Neither change resolves
 the corresponding P1.
+
+### Part r5c
+
+The review of `57b3ca1` found no P0 or new P1. Earlier P1s stay closed.
+All seven P2s are accepted against `fe4281a` and openraft 0.10.2.
+
+| Finding | Disposition | Evidence |
+|---|---|---|
+| N-1 · Membership continuity | Require a directly observed step or fresh confirmation from every voter (§§9.2, 12). | `raft/mod.rs:2145` returns a watch. `openraft-rt/src/watch/mod.rs:53-55` drops intermediate values. `raft.rs:4821-4825` sees each applied membership. |
+| N-2 · Merged behavior | Update §§8, 12 and 15 for PR #123. The public wrapper delegates to the one-shot harness method. | `raft.rs:938-948,1177-1212,1831-1869,5055-5065`, `root_range.rs:1776-1787`. Permit consumption precedes refusals at `raft.rs:4941-4995`. |
+| N-3 · Error collision | Separate `latchError` and preserve `lastError` on deferral (§§6.3, 9.2, 10.3, F-16, 12). | `raft.rs:4951-4957` overwrites the error. The fixture polls it at `14581-14603`. |
+| N-4 · Stale peers | Keep successful replies and ages for diagnostics (§§10.3, 12). | `health.rs:23-37,157-174` defines the existing status envelope. The new peer fields can distinguish expired from unseen. |
+| N-5 · Acceptance (a-e) | Cover L1-L3, stopped writes across restart, non-voting self, injected time and stray temp files (§§8.6, 9.2, 12). | `raft.rs:6238-6249,7048-7108` defines reclaim and atomic replacement. `membership/membership.rs:243-246` excludes learners. `config/config.rs:134-141` uses next indices. |
+| N-6 · Watch lag | Publish eligibility and guard Case 3 synchronously with applied membership (§§6.3, 10.1, 12). | `metrics/raft_metrics.rs:352` starts empty. `core/raft_core.rs:935-936` reports effective and committed membership separately. See `raft.rs:4787,4822,4894,5414` for applied state and the store lock. |
+| N-7 · Lot size | Split 09f after ODB-RAFT-16. Keep policy off through 09f-1 (§12). | §12 targets one PR per lot. `raft.rs:1992,2979,3052` already defaults to `Never` and zero bytes. |
 
 ## Open questions for the owner (r2) — closed in r5 (2026-12-18)
 
@@ -3506,8 +3530,8 @@ on a decision's surface before the owner answers.
   control-record type; §9.2) and any force-finalize override. No part of
   D-9 gates `purge` or `install_snapshot`; §9.2 re-verifies that refusing
   purge is `Fatal` in 0.10.2 and that this mechanism adds no `Fatal`
-  path. Build surface: lot 09f (mechanism + tests), lot 09g (learner/
-  promotion interplay).
+  path. Lot 09f-1 implements finalization, 09f-2 arms the policy and
+  exposes status, and 09g exercises learner promotion.
 - **D-10 D-6 sub-option (OQ-2): refused in shipping builds — decided
   2026-12-18, option 1.** Until ODB-RAFT-11, shipping builds refuse
   `OPENDB_RAFT_SNAPSHOTS=on` and serve no snapshot receiver (binary
@@ -3684,13 +3708,10 @@ cargo build or test run, per brief):
   `raft/snapshot.rs` (ODS1 v1, `SNAPSHOT_FORMAT_VERSION = 1`, header
   pinning `RAFT_STORE_VERSION (2)`, `legacy_json_keys` required field),
   `root_range.rs` (`new_raft_backed_with_commit_delay` self-in-peers
-  requirement, fixture gate/trigger surface including the permanent
-  `trigger_snapshot_fixture` enable), `config.rs` (no snapshot knobs, no
+  requirement and fixture surface), `config.rs` (no snapshot knobs, no
   `validate_snapshot_gates()`; forwarding gate as the template),
   `health.rs` (`/status` = `walHealthy` + `RecoveryStatus` with
-  `forwardTestMode` only), and `.track/events.jsonl` (ODB-RAFT-15 body:
-  gate hold/wait bounds, fixture gate-flip residual,
-  `trigger_snapshot_fixture`).
+  `forwardTestMode` only) and the ODB-RAFT-15 scope.
 - openraft 0.10.2 re-verification for D-9: `engine/handler/log_handler/mod.rs`
   (`purge_log` accepts the purge in engine state before queueing
   `Command::PurgeLog`; `calc_purge_upto` bounds), `core/raft_core.rs`
@@ -3702,6 +3723,10 @@ cargo build or test run, per brief):
   `Fatal`, and the D-9 surfaces (capability RPC, prober, latch file,
   effective predicate) add no `Err` to `build_snapshot()` /
   `install_snapshot()` / `get_current_snapshot()` / `purge()`.
+
+- r5b checked startup, triggers, membership and status at `41cfd3c` and `fe4281a`.
+- r5c rechecked `fe4281a` (including `trigger_snapshot_fixture_one_shot`)
+  and openraft 0.10.2 by source inspection. See [Part r5c](#part-r5c).
 
 
 
