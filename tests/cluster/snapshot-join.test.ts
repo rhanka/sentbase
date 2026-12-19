@@ -5,6 +5,7 @@ import os from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { Client } from "pg";
 import { afterEach, describe, expect, it } from "vitest";
 
 import {
@@ -28,13 +29,6 @@ import { preparePgwireRun } from "../../tools/pgwire-run.js";
 const execFileAsync = promisify(execFile);
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const nodeBinary = join(repoRoot, "target", "debug", "opendb-node");
-const tsxBin = join(
-  repoRoot,
-  "node_modules",
-  ".bin",
-  process.platform === "win32" ? "tsx.cmd" : "tsx"
-);
-const pgwireExecPath = join(repoRoot, "tools", "pgwire-exec.ts");
 
 const spawnedChildren: ChildProcess[] = [];
 const tempDirs: string[] = [];
@@ -296,38 +290,61 @@ describe("09g opendb-node join mode and multi-node cluster validation", () => {
         spawnedChildren.push(child);
       }
 
-      // Wait until one of the 3 genesis voters becomes Ready (leader).
-      const leaderNode = await pollUntil("genesis cluster leader ready", 20_000, async () => {
+      // Helper: find the current Ready leader among the 3 genesis voters and
+      // run a SQL statement list against it, tolerating leader changes under load.
+      const findLeader = async () => {
         for (const n of nodes.slice(0, 3)) {
-          const res = await fetch(`http://127.0.0.1:${n.healthPort}/ready`);
-          if (res.status === 200) {
-            return n;
+          try {
+            const res = await fetch(`http://127.0.0.1:${n.healthPort}/ready`);
+            if (res.status === 200) {
+              return n;
+            }
+          } catch {
+            // node starting up
           }
         }
         throw new Error("no genesis leader ready yet");
-      });
+      };
 
-      // Execute SQL writes and read through the leader's pgwire port.
-      await pollUntil("genesis leader bootstrapped and serves SQL", 20_000, async () => {
-        await execFileAsync(
-          tsxBin,
-          [
-            pgwireExecPath,
-            "CREATE TABLE join_ts_check (id INT PRIMARY KEY, label TEXT)",
-            "INSERT INTO join_ts_check VALUES (1, 'genesis-ok')"
-          ],
-          {
-            cwd: repoRoot,
-            env: {
-              ...process.env,
-              OPENDB_PGWIRE_HOST: "127.0.0.1",
-              OPENDB_PGWIRE_PORT: String(leaderNode.pgwirePort),
-              OPENDB_PGWIRE_USER: pgRun.user,
-              OPENDB_PGWIRE_PASSWORD: pgRun.password
-            },
-            timeout: 15_000
+      const runOnCurrentLeader = async (statements: string[]) => {
+        const leader = await findLeader();
+        const client = new Client({
+          host: "127.0.0.1",
+          port: leader.pgwirePort,
+          user: pgRun.user,
+          password: pgRun.password,
+          database: "postgres",
+          connectionTimeoutMillis: 5_000,
+          query_timeout: 10_000
+        });
+        await client.connect();
+        try {
+          const outputs: Array<{ rows: Record<string, unknown>[] }> = [];
+          for (const sql of statements) {
+            try {
+              const res = await client.query(sql);
+              outputs.push({ rows: res.rows as Record<string, unknown>[] });
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              if (msg.includes("already exists") || msg.includes("duplicate key")) {
+                outputs.push({ rows: [] });
+              } else {
+                throw err;
+              }
+            }
           }
-        );
+          return outputs;
+        } finally {
+          await client.end().catch(() => {});
+        }
+      };
+
+      // Execute SQL writes through whichever genesis voter is currently leader.
+      await pollUntil("genesis leader bootstrapped and serves SQL", 20_000, async () => {
+        await runOnCurrentLeader([
+          "CREATE TABLE join_ts_check (id INT PRIMARY KEY, label TEXT)",
+          "INSERT INTO join_ts_check VALUES (1, 'genesis-ok')"
+        ]);
       });
 
       // Spawn the 4th node with `--join` and the existing 3-peer genesis list
@@ -386,22 +403,12 @@ describe("09g opendb-node join mode and multi-node cluster validation", () => {
       expect(existsSync(join(joiner.dataDir, "root-range", "raft-state.json"))).toBe(false);
 
       // Verify the 3-node genesis cluster still serves SQL cleanly.
-      const { stdout: selectOut } = await execFileAsync(
-        tsxBin,
-        [pgwireExecPath, "SELECT label FROM join_ts_check WHERE id = 1"],
-        {
-          cwd: repoRoot,
-          env: {
-            ...process.env,
-            OPENDB_PGWIRE_HOST: "127.0.0.1",
-            OPENDB_PGWIRE_PORT: String(leaderNode.pgwirePort),
-            OPENDB_PGWIRE_USER: pgRun.user,
-            OPENDB_PGWIRE_PASSWORD: pgRun.password
-          },
-          timeout: 15_000
-        }
-      );
-      expect(selectOut).toContain("genesis-ok");
+      const selectRes = await pollUntil("genesis cluster serves SELECT", 15_000, async () => {
+        return await runOnCurrentLeader([
+          "SELECT label FROM join_ts_check WHERE id = 1"
+        ]);
+      });
+      expect(JSON.stringify(selectRes[0]?.rows ?? [])).toContain("genesis-ok");
     } finally {
       pgRun.cleanup();
     }
