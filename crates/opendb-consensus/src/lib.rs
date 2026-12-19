@@ -4,6 +4,7 @@ compile_error!("a release build cannot enable test-forward-auth");
 #[cfg(feature = "test-forward-auth")]
 pub mod forward;
 pub mod not_leader_retry;
+pub mod peer_tls;
 mod raft;
 pub mod root_range;
 pub mod write_unit;
