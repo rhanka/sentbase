@@ -13154,10 +13154,15 @@ mod tests {
         // The data dir must be byte-stable after shutdown returns: no
         // task that can write into it may still be running.
         let root_dir = dir.path().join("root-range");
+        // Review r1 P2-3: skip non-file entries (a subdirectory must not
+        // panic the helper); only regular files carry byte content here.
         let snapshot_files = |d: &Path| -> BTreeMap<String, Vec<u8>> {
             let mut files = BTreeMap::new();
             for entry in std::fs::read_dir(d).unwrap() {
                 let entry = entry.unwrap();
+                if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                    continue;
+                }
                 files.insert(
                     entry.file_name().to_string_lossy().into_owned(),
                     std::fs::read(entry.path()).unwrap(),
