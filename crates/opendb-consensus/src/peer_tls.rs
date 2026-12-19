@@ -958,3 +958,1766 @@ pub fn build_server_config_with_time_provider(
     config.alpn_protocols = vec![channel.alpn().to_vec()];
     Ok(Arc::new(config))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use rustls_pki_types::pem::PemObject;
+    use rustls_pki_types::{
+        CertificateDer, PrivateKeyDer, ServerName, SubjectPublicKeyInfoDer, UnixTime,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio_rustls::rustls::client::{
+        ClientSessionStore, Tls12ClientSessionValue, Tls13ClientSessionValue,
+    };
+    use tokio_rustls::rustls::sign::{CertifiedKey, Signer, SigningKey};
+    use tokio_rustls::rustls::time_provider::TimeProvider;
+    use tokio_rustls::rustls::{
+        ClientConfig, HandshakeKind, NamedGroup, ProtocolVersion, ServerConfig, SignatureAlgorithm,
+        SignatureScheme,
+    };
+    use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+    use super::*;
+
+    /// 2026-02-01T00:00:00Z — inside the 2026-01-01..2026-04-01 fixture leaf window.
+    const FIXTURE_NOW_SECS: u64 = 1_769_904_000;
+    /// 2025-12-31T23:59:59Z — 1 second before fixture notBefore (2026-01-01T00:00:00Z).
+    const BEFORE_FIXTURE_WINDOW_SECS: u64 = 1_767_225_599;
+    /// 2026-04-01T00:00:01Z — 1 second after fixture leaf notAfter (2026-04-01T00:00:00Z).
+    const AFTER_LEAF_WINDOW_SECS: u64 = 1_775_001_601;
+    /// 2046-01-01T00:00:01Z — 1 second after fixture root CA notAfter (2046-01-01T00:00:00Z).
+    const AFTER_ROOT_WINDOW_SECS: u64 = 2_398_377_601;
+
+    const FIXTURES_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/fixtures/peer_tls");
+
+    fn fixture_now() -> UnixTime {
+        UnixTime::since_unix_epoch(Duration::from_secs(FIXTURE_NOW_SECS))
+    }
+
+    #[derive(Debug)]
+    struct FixedTimeProvider(UnixTime);
+
+    impl TimeProvider for FixedTimeProvider {
+        fn current_time(&self) -> Option<UnixTime> {
+            Some(self.0)
+        }
+    }
+
+    fn fixed_time_provider() -> Arc<dyn TimeProvider> {
+        Arc::new(FixedTimeProvider(fixture_now()))
+    }
+
+    fn load_cert(name: &str) -> CertificateDer<'static> {
+        let path = Path::new(FIXTURES_DIR).join(name);
+        CertificateDer::from_pem_file(&path)
+            .unwrap_or_else(|e| panic!("failed to load cert {}: {e}", path.display()))
+    }
+
+    fn load_key(name: &str) -> PrivateKeyDer<'static> {
+        let path = Path::new(FIXTURES_DIR).join(name);
+        PrivateKeyDer::from_pem_file(&path)
+            .unwrap_or_else(|e| panic!("failed to load key {}: {e}", path.display()))
+    }
+
+    fn load_material(
+        chain_files: &[&str],
+        key_file: &str,
+        cluster: &str,
+        node_id: u64,
+        prefix: Option<&str>,
+    ) -> ValidatedLocalMaterial {
+        let chain: Vec<_> = chain_files.iter().map(|f| load_cert(f)).collect();
+        let key = load_key(key_file);
+        let root = load_cert("root-ca.pem");
+        validate_local_material(chain, key, &[root], cluster, node_id, prefix, fixture_now())
+            .expect("fixture material should validate")
+    }
+
+    // -------------------------------------------------------------------------
+    // Identity grammar tests (§6.2 D-2)
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn identity_canonical_forms_accepted() {
+        assert_eq!(
+            parse_peer_identity_uri("opendb://prod-cluster/node/0", None),
+            Ok(PeerIdentity {
+                cluster: "prod-cluster".to_owned(),
+                node_id: 0,
+            })
+        );
+        assert_eq!(
+            parse_peer_identity_uri("opendb://prod-cluster/node/1", None),
+            Ok(PeerIdentity {
+                cluster: "prod-cluster".to_owned(),
+                node_id: 1,
+            })
+        );
+        assert_eq!(
+            parse_peer_identity_uri("opendb://a.b-c.d0/node/18446744073709551615", None),
+            Ok(PeerIdentity {
+                cluster: "a.b-c.d0".to_owned(),
+                node_id: u64::MAX,
+            })
+        );
+        // Prefixed form accepted only with exact configured prefix.
+        assert_eq!(
+            parse_peer_identity_uri("opendb://prod-cluster/node/opendb-1", Some("opendb")),
+            Ok(PeerIdentity {
+                cluster: "prod-cluster".to_owned(),
+                node_id: 1,
+            })
+        );
+        assert_eq!(
+            parse_peer_identity_uri("opendb://prod-cluster/node/my-pod-0", Some("my-pod")),
+            Ok(PeerIdentity {
+                cluster: "prod-cluster".to_owned(),
+                node_id: 0,
+            })
+        );
+        // Canonical unprefixed form remains valid when a prefix is configured.
+        assert_eq!(
+            parse_peer_identity_uri("opendb://prod-cluster/node/42", Some("opendb")),
+            Ok(PeerIdentity {
+                cluster: "prod-cluster".to_owned(),
+                node_id: 42,
+            })
+        );
+    }
+
+    #[test]
+    fn identity_refusal_cases() {
+        // Leading zero and overflow
+        for uri in [
+            "opendb://prod-cluster/node/01",
+            "opendb://prod-cluster/node/00",
+            "opendb://prod-cluster/node/18446744073709551616",
+            "opendb://prod-cluster/node/+1",
+            "opendb://prod-cluster/node/*",
+            "opendb://prod-cluster/node/1a",
+        ] {
+            assert_eq!(
+                parse_peer_identity_uri(uri, None),
+                Err(PeerTlsError::InvalidNodeId),
+                "expected InvalidNodeId for {uri}"
+            );
+        }
+        assert_eq!(
+            parse_peer_identity_uri("opendb://prod-cluster/node/opendb-01", Some("opendb")),
+            Err(PeerTlsError::InvalidNodeId)
+        );
+        assert_eq!(
+            parse_peer_identity_uri(
+                "opendb://prod-cluster/node/opendb-18446744073709551616",
+                Some("opendb")
+            ),
+            Err(PeerTlsError::InvalidNodeId)
+        );
+
+        // Scheme case, escapes, port, user info, query, fragment, trailing slash, non-ASCII,
+        // wildcards, invalid cluster labels
+        let long_label = "a".repeat(64);
+        let long_label_uri = format!("opendb://{long_label}/node/1");
+        let long_sub = format!(
+            "{}.{}.{}.{}.{}",
+            "a".repeat(60),
+            "b".repeat(60),
+            "c".repeat(60),
+            "d".repeat(60),
+            "e".repeat(20)
+        );
+        let long_sub_uri = format!("opendb://{long_sub}/node/1");
+
+        for uri in [
+            "OPENDB://prod-cluster/node/1",
+            "OpenDb://prod-cluster/node/1",
+            "https://prod-cluster/node/1",
+            "opendb:/prod-cluster/node/1",
+            "opendb://prod-cluster/node/%31",
+            "opendb://prod%2dcluster/node/1",
+            "opendb://prod-cluster:443/node/1",
+            "opendb://user@prod-cluster/node/1",
+            "opendb://prod-cluster/node/1?foo=bar",
+            "opendb://prod-cluster/node/1#frag",
+            "opendb://prod-cluster/node/1/",
+            "opendb://prod-cluster/node/1/extra",
+            "opendb://prod-cluster/nodes/1",
+            "opendb://prod-cluster/node/",
+            "opendb://prod-cl\u{00fc}ster/node/1",
+            "opendb://prod-cluster/node/\u{0661}",
+            "opendb://*/node/1",
+            "opendb://*.prod-cluster/node/1",
+            "opendb://-bad/node/1",
+            "opendb://bad-/node/1",
+            "opendb://Prod/node/1",
+            "opendb://a..b/node/1",
+            "opendb://a_b/node/1",
+            "opendb:///node/1",
+            long_label_uri.as_str(),
+            long_sub_uri.as_str(),
+        ] {
+            assert_eq!(
+                parse_peer_identity_uri(uri, None),
+                Err(PeerTlsError::InvalidIdentityUri),
+                "expected InvalidIdentityUri for {uri}"
+            );
+        }
+
+        // Prefix without setting
+        assert_eq!(
+            parse_peer_identity_uri("opendb://prod-cluster/node/opendb-1", None),
+            Err(PeerTlsError::PrefixNotConfigured)
+        );
+        // Negative sign without prefix setting
+        assert_eq!(
+            parse_peer_identity_uri("opendb://prod-cluster/node/-1", None),
+            Err(PeerTlsError::PrefixNotConfigured)
+        );
+
+        // Wrong prefix
+        assert_eq!(
+            parse_peer_identity_uri("opendb://prod-cluster/node/other-1", Some("opendb")),
+            Err(PeerTlsError::WrongNodeNamePrefix)
+        );
+        assert_eq!(
+            parse_peer_identity_uri("opendb://prod-cluster/node/opendb-extra-1", Some("opendb")),
+            Err(PeerTlsError::InvalidNodeId)
+        );
+
+        // Invalid configured prefix labels
+        let long_prefix = "p".repeat(64);
+        for bad_prefix in [
+            "",
+            "-bad",
+            "bad-",
+            "Bad",
+            "a.b",
+            "a_b",
+            long_prefix.as_str(),
+        ] {
+            assert_eq!(
+                parse_peer_identity_uri("opendb://prod-cluster/node/1", Some(bad_prefix)),
+                Err(PeerTlsError::InvalidNodeNamePrefix),
+                "expected InvalidNodeNamePrefix for {bad_prefix}"
+            );
+        }
+    }
+
+    #[test]
+    fn leaf_san_duplicate_malformed_prefix_and_ignored_other_sans() {
+        // node-2 carries DNS, IP SANs and CN in addition to its canonical URI SAN.
+        let valid2 = validate_leaf_profile(&load_cert("node-2.pem"), None, fixture_now())
+            .expect("node-2 leaf with extra DNS/IP SAN and CN must pass");
+        assert_eq!(
+            valid2.identity,
+            PeerIdentity {
+                cluster: "prod-cluster".to_owned(),
+                node_id: 2,
+            }
+        );
+
+        // Prefixed leaf fixture.
+        assert_eq!(
+            validate_leaf_profile(&load_cert("node-1-prefix.pem"), None, fixture_now()),
+            Err(PeerTlsError::PrefixNotConfigured)
+        );
+        assert_eq!(
+            validate_leaf_profile(
+                &load_cert("node-1-prefix.pem"),
+                Some("other"),
+                fixture_now()
+            ),
+            Err(PeerTlsError::WrongNodeNamePrefix)
+        );
+        assert_eq!(
+            validate_leaf_profile(
+                &load_cert("node-1-prefix.pem"),
+                Some("opendb"),
+                fixture_now()
+            )
+            .expect("matching prefix accepted")
+            .identity,
+            PeerIdentity {
+                cluster: "prod-cluster".to_owned(),
+                node_id: 1,
+            }
+        );
+
+        // Duplicate opendb URI SAN refused.
+        assert_eq!(
+            validate_leaf_profile(&load_cert("leaf-duplicate-san.pem"), None, fixture_now()),
+            Err(PeerTlsError::DuplicateIdentity)
+        );
+        // Valid first identity + malformed second opendb identity refused.
+        assert_eq!(
+            validate_leaf_profile(
+                &load_cert("leaf-malformed-second-san.pem"),
+                None,
+                fixture_now()
+            ),
+            Err(PeerTlsError::InvalidNodeId)
+        );
+        // Missing SAN extension refused.
+        assert_eq!(
+            validate_leaf_profile(&load_cert("leaf-no-san.pem"), None, fixture_now()),
+            Err(PeerTlsError::MissingIdentity)
+        );
+
+        // Mutating the URI SAN bytes in real DER tests strict SAN decoding directly:
+        // 1) invalid UTF-8 triggers x509-parser's GeneralName::Invalid -> MalformedSan
+        // 2) non-ASCII UTF-8 triggers our ASCII guard -> InvalidIdentityUri
+        // 3) uppercase scheme OPENDB:// triggers our scheme-case guard -> InvalidIdentityUri
+        let base_der = load_cert("node-1.pem").as_ref().to_vec();
+        let needle = b"opendb://prod-cluster/node/1";
+        let pos = base_der
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .expect("URI SAN bytes present in node-1.pem DER");
+
+        let mut invalid_utf8_der = base_der.clone();
+        invalid_utf8_der[pos + 9..pos + 13].copy_from_slice(&[0xff, 0xfe, 0xfd, 0xfc]);
+        assert_eq!(
+            validate_leaf_profile(&CertificateDer::from(invalid_utf8_der), None, fixture_now()),
+            Err(PeerTlsError::MalformedSan)
+        );
+
+        let mut non_ascii_utf8_der = base_der.clone();
+        non_ascii_utf8_der[pos + 9..pos + 11].copy_from_slice(&[0xc3, 0xbc]); // 'ü'
+        assert_eq!(
+            validate_leaf_profile(
+                &CertificateDer::from(non_ascii_utf8_der),
+                None,
+                fixture_now()
+            ),
+            Err(PeerTlsError::InvalidIdentityUri)
+        );
+
+        let mut upper_scheme_der = base_der;
+        upper_scheme_der[pos..pos + 6].copy_from_slice(b"OPENDB");
+        assert_eq!(
+            validate_leaf_profile(&CertificateDer::from(upper_scheme_der), None, fixture_now()),
+            Err(PeerTlsError::InvalidIdentityUri)
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Chain, anchor, leaf EKU, lifetime, and keys_match() tests (§6.3)
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn chain_cases_direct_intermediate_role_restricted_and_uri_name_constraint() {
+        let root = load_cert("root-ca.pem");
+        let other_root = load_cert("other-root-ca.pem");
+
+        // 1. Direct root accepted in both roles; untrusted root refused.
+        let node1 = load_cert("node-1.pem");
+        verify_chain_for_role(
+            std::slice::from_ref(&node1),
+            std::slice::from_ref(&root),
+            PeerCertRole::Server,
+            fixture_now(),
+        )
+        .expect("direct root server role");
+        verify_chain_for_role(
+            std::slice::from_ref(&node1),
+            std::slice::from_ref(&root),
+            PeerCertRole::Client,
+            fixture_now(),
+        )
+        .expect("direct root client role");
+        assert_eq!(
+            verify_chain_for_role(
+                std::slice::from_ref(&node1),
+                std::slice::from_ref(&other_root),
+                PeerCertRole::Server,
+                fixture_now(),
+            ),
+            Err(PeerTlsError::ChainVerificationFailed)
+        );
+
+        // 2. Intermediate without EKU accepted in both roles.
+        let int_no_eku = load_cert("intermediate-no-eku.pem");
+        let leaf_via_int = load_cert("node-1-via-int-no-eku.pem");
+        let int_chain = [leaf_via_int, int_no_eku];
+        verify_chain_for_role(
+            &int_chain,
+            std::slice::from_ref(&root),
+            PeerCertRole::Server,
+            fixture_now(),
+        )
+        .expect("intermediate without EKU accepted for server");
+        verify_chain_for_role(
+            &int_chain,
+            std::slice::from_ref(&root),
+            PeerCertRole::Client,
+            fixture_now(),
+        )
+        .expect("intermediate without EKU accepted for client");
+
+        // authorize_peer extracts leaf + intermediate notAfter.
+        assert_eq!(
+            parse_intermediate_not_after(&int_chain[1]),
+            Ok(2_082_758_400) // 2036-01-01T00:00:00Z
+        );
+        let exp = PeerAuthExpectation::exact_node("prod-cluster", 1, None).unwrap();
+        let auth = authorize_peer(&int_chain, &exp, fixture_now()).expect("authorize int chain");
+        assert_eq!(auth.identity.node_id, 1);
+        assert_eq!(auth.leaf_not_after_unix_secs, 1_775_001_600); // 2026-04-01T00:00:00Z
+        assert_eq!(auth.earliest_not_after_unix_secs, 1_775_001_600);
+
+        // 3. Role-restricted intermediate (serverAuth only): passes Server, fails Client.
+        let int_srv = load_cert("intermediate-server-only.pem");
+        let leaf_via_srv = load_cert("node-1-via-int-server-only.pem");
+        let srv_only_chain = [leaf_via_srv, int_srv];
+        verify_chain_for_role(
+            &srv_only_chain,
+            std::slice::from_ref(&root),
+            PeerCertRole::Server,
+            fixture_now(),
+        )
+        .expect("server-only intermediate passes server role");
+        assert_eq!(
+            verify_chain_for_role(
+                &srv_only_chain,
+                std::slice::from_ref(&root),
+                PeerCertRole::Client,
+                fixture_now(),
+            ),
+            Err(PeerTlsError::ChainVerificationFailed)
+        );
+
+        // 4. CA with URI name constraint refused by webpki (negative test).
+        let uri_nc_ca = load_cert("ca-uri-name-constraint.pem");
+        let leaf_via_uri_nc = load_cert("node-1-via-uri-nc-ca.pem");
+        assert_eq!(
+            verify_chain_for_role(
+                std::slice::from_ref(&leaf_via_uri_nc),
+                std::slice::from_ref(&uri_nc_ca),
+                PeerCertRole::Server,
+                fixture_now(),
+            ),
+            Err(PeerTlsError::ChainVerificationFailed)
+        );
+        assert_eq!(
+            verify_chain_for_role(
+                std::slice::from_ref(&leaf_via_uri_nc),
+                std::slice::from_ref(&uri_nc_ca),
+                PeerCertRole::Client,
+                fixture_now(),
+            ),
+            Err(PeerTlsError::ChainVerificationFailed)
+        );
+    }
+
+    #[test]
+    fn anchor_profile_and_time_validity() {
+        let root = load_cert("root-ca.pem");
+        validate_trust_anchor(&root, fixture_now()).expect("valid root CA");
+
+        // Time bounds evaluated at parameter `now`.
+        assert_eq!(
+            validate_trust_anchor(
+                &root,
+                UnixTime::since_unix_epoch(Duration::from_secs(BEFORE_FIXTURE_WINDOW_SECS))
+            ),
+            Err(PeerTlsError::AnchorNotYetValid)
+        );
+        assert_eq!(
+            validate_trust_anchor(
+                &root,
+                UnixTime::since_unix_epoch(Duration::from_secs(AFTER_ROOT_WINDOW_SECS))
+            ),
+            Err(PeerTlsError::AnchorExpired)
+        );
+
+        // Missing CA:TRUE or keyCertSign refused.
+        assert_eq!(
+            validate_trust_anchor(&load_cert("non-ca-anchor.pem"), fixture_now()),
+            Err(PeerTlsError::InvalidTrustAnchor)
+        );
+        assert_eq!(
+            validate_trust_anchor(&load_cert("ca-no-keycertsign.pem"), fixture_now()),
+            Err(PeerTlsError::InvalidTrustAnchor)
+        );
+
+        // Bundle cardinality bounds: 0 refused, 16 accepted, 17 refused.
+        assert_eq!(
+            build_root_cert_store(&[], fixture_now()).unwrap_err(),
+            PeerTlsError::EmptyTrustBundle
+        );
+        let sixteen: Vec<_> = (0..MAX_TRUST_ANCHORS).map(|_| root.clone()).collect();
+        assert_eq!(
+            build_root_cert_store(&sixteen, fixture_now())
+                .expect("16 anchors accepted")
+                .len(),
+            MAX_TRUST_ANCHORS
+        );
+        let seventeen: Vec<_> = (0..=MAX_TRUST_ANCHORS).map(|_| root.clone()).collect();
+        assert_eq!(
+            build_root_cert_store(&seventeen, fixture_now()).unwrap_err(),
+            PeerTlsError::TooManyTrustAnchors
+        );
+    }
+
+    #[test]
+    fn leaf_eku_key_usage_lifetime_and_time_bounds() {
+        // EKU refusals: server-only, client-only, absent.
+        assert_eq!(
+            validate_leaf_profile(&load_cert("leaf-server-only-eku.pem"), None, fixture_now()),
+            Err(PeerTlsError::MissingRequiredExtendedKeyUsage)
+        );
+        assert_eq!(
+            validate_leaf_profile(&load_cert("leaf-client-only-eku.pem"), None, fixture_now()),
+            Err(PeerTlsError::MissingRequiredExtendedKeyUsage)
+        );
+        assert_eq!(
+            validate_leaf_profile(&load_cert("leaf-no-eku.pem"), None, fixture_now()),
+            Err(PeerTlsError::MissingExtendedKeyUsage)
+        );
+
+        // Missing digitalSignature keyUsage refused.
+        assert_eq!(
+            validate_leaf_profile(
+                &load_cert("leaf-no-digital-signature.pem"),
+                None,
+                fixture_now()
+            ),
+            Err(PeerTlsError::MissingDigitalSignatureKeyUsage)
+        );
+
+        // Over 90 days (90d + 1s) refused; exact 90 days accepted.
+        assert_eq!(
+            validate_leaf_profile(&load_cert("leaf-over-90d.pem"), None, fixture_now()),
+            Err(PeerTlsError::LeafLifetimeExceedsLimit)
+        );
+        let node1 = load_cert("node-1.pem");
+        let leaf =
+            validate_leaf_profile(&node1, None, fixture_now()).expect("exact 90-day leaf accepted");
+        assert_eq!(
+            (leaf.not_after_unix_secs - leaf.not_before_unix_secs) as u64,
+            MAX_LEAF_LIFETIME_SECS
+        );
+
+        // Leaf not-yet-valid and expired evaluated at `now`.
+        assert_eq!(
+            validate_leaf_profile(
+                &node1,
+                None,
+                UnixTime::since_unix_epoch(Duration::from_secs(BEFORE_FIXTURE_WINDOW_SECS))
+            ),
+            Err(PeerTlsError::LeafNotYetValid)
+        );
+        assert_eq!(
+            validate_leaf_profile(
+                &node1,
+                None,
+                UnixTime::since_unix_epoch(Duration::from_secs(AFTER_LEAF_WINDOW_SECS))
+            ),
+            Err(PeerTlsError::LeafExpired)
+        );
+
+        // CA cert passed as leaf refused.
+        assert_eq!(
+            validate_leaf_profile(&load_cert("root-ca.pem"), None, fixture_now()),
+            Err(PeerTlsError::LeafIsCa)
+        );
+    }
+
+    #[derive(Debug)]
+    struct UnknownPublicKeySigningKey(Arc<dyn SigningKey>);
+
+    impl SigningKey for UnknownPublicKeySigningKey {
+        fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
+            self.0.choose_scheme(offered)
+        }
+
+        fn algorithm(&self) -> SignatureAlgorithm {
+            self.0.algorithm()
+        }
+
+        fn public_key(&self) -> Option<SubjectPublicKeyInfoDer<'_>> {
+            None
+        }
+    }
+
+    #[test]
+    fn keys_match_positive_mismatch_and_unknown_refused() {
+        let provider = rustls::crypto::ring::default_provider();
+        let node1_cert = load_cert("node-1.pem");
+        let node1_key = provider
+            .key_provider
+            .load_private_key(load_key("node-1-key.pem"))
+            .unwrap();
+        let node2_key = provider
+            .key_provider
+            .load_private_key(load_key("node-2-key.pem"))
+            .unwrap();
+
+        // Matching pair succeeds.
+        let matching = CertifiedKey::new(vec![node1_cert.clone()], Arc::clone(&node1_key));
+        verify_keys_match(&matching).expect("matching key pair succeeds");
+
+        // Mismatched pair refused.
+        let mismatched = CertifiedKey::new(vec![node1_cert.clone()], node2_key);
+        assert_eq!(
+            verify_keys_match(&mismatched),
+            Err(PeerTlsError::KeyMismatch)
+        );
+
+        // Unknown result from keys_match() treated as hard refusal.
+        let unknown_key: Arc<dyn SigningKey> = Arc::new(UnknownPublicKeySigningKey(node1_key));
+        let unknown = CertifiedKey::new(vec![node1_cert.clone()], Arc::clone(&unknown_key));
+        assert!(matches!(
+            unknown.keys_match(),
+            Err(rustls::Error::InconsistentKeys(
+                rustls::InconsistentKeys::Unknown
+            ))
+        ));
+        assert_eq!(
+            verify_keys_match(&unknown),
+            Err(PeerTlsError::KeyMatchUnknown)
+        );
+
+        // Also refused end-to-end by validate_local_material_with_signing_key.
+        let root = load_cert("root-ca.pem");
+        assert_eq!(
+            validate_local_material_with_signing_key(
+                vec![node1_cert],
+                unknown_key,
+                &[root],
+                "prod-cluster",
+                1,
+                None,
+                fixture_now(),
+            )
+            .unwrap_err(),
+            PeerTlsError::KeyMatchUnknown
+        );
+    }
+
+    #[test]
+    fn local_material_requires_suitability_in_both_roles() {
+        let root = load_cert("root-ca.pem");
+
+        // Direct root and intermediate-without-EKU both succeed in both roles.
+        let _ = load_material(&["node-1.pem"], "node-1-key.pem", "prod-cluster", 1, None);
+        let _ = load_material(
+            &["node-1-via-int-no-eku.pem", "intermediate-no-eku.pem"],
+            "node-1-via-int-no-eku-key.pem",
+            "prod-cluster",
+            1,
+            None,
+        );
+
+        // Role-restricted intermediate (serverAuth only) passes server role but fails client
+        // role, so validate_local_material must refuse it.
+        let res = validate_local_material(
+            vec![
+                load_cert("node-1-via-int-server-only.pem"),
+                load_cert("intermediate-server-only.pem"),
+            ],
+            load_key("node-1-key.pem"),
+            std::slice::from_ref(&root),
+            "prod-cluster",
+            1,
+            None,
+            fixture_now(),
+        );
+        assert_eq!(res.unwrap_err(), PeerTlsError::ChainVerificationFailed);
+
+        // Mismatched local node ID or cluster refused.
+        let wrong_node = validate_local_material(
+            vec![load_cert("node-1.pem")],
+            load_key("node-1-key.pem"),
+            std::slice::from_ref(&root),
+            "prod-cluster",
+            2,
+            None,
+            fixture_now(),
+        );
+        assert_eq!(wrong_node.unwrap_err(), PeerTlsError::NodeIdMismatch);
+
+        let wrong_cluster = validate_local_material(
+            vec![load_cert("node-1.pem")],
+            load_key("node-1-key.pem"),
+            &[root],
+            "other-cluster",
+            1,
+            None,
+            fixture_now(),
+        );
+        assert_eq!(wrong_cluster.unwrap_err(), PeerTlsError::ClusterMismatch);
+    }
+
+    // -------------------------------------------------------------------------
+    // Loopback mutual TLS 1.3 handshake tests (§8.1, §14 11a)
+    // -------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn loopback_mtls13_happy_path_peer_and_forward_and_intermediate_chain() {
+        for (channel, server_chain, server_key) in [
+            (PeerChannel::Peer, &["node-1.pem"][..], "node-1-key.pem"),
+            (PeerChannel::Forward, &["node-1.pem"][..], "node-1-key.pem"),
+            (
+                PeerChannel::Peer,
+                &["node-1-via-int-no-eku.pem", "intermediate-no-eku.pem"][..],
+                "node-1-via-int-no-eku-key.pem",
+            ),
+        ] {
+            let server_mat = load_material(server_chain, server_key, "prod-cluster", 1, None);
+            let client_mat =
+                load_material(&["node-2.pem"], "node-2-key.pem", "prod-cluster", 2, None);
+
+            let server_cfg =
+                build_server_config_with_time_provider(&server_mat, channel, fixed_time_provider())
+                    .unwrap();
+            let client_cfg =
+                build_client_config_with_time_provider(&client_mat, channel, fixed_time_provider())
+                    .unwrap();
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let server_leaf_na = server_mat.leaf_not_after_unix_secs;
+            let server_dispatched = Arc::new(AtomicUsize::new(0));
+            let server_dispatched_task = Arc::clone(&server_dispatched);
+
+            let server_task = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let acceptor = TlsAcceptor::from(server_cfg);
+                let mut tls = acceptor.accept(tcp).await.expect("server TLS accept");
+                let conn = tls.get_ref().1;
+                assert_eq!(conn.protocol_version(), Some(ProtocolVersion::TLSv1_3));
+                assert_eq!(conn.alpn_protocol(), Some(channel.alpn()));
+                let exp = PeerAuthExpectation::same_cluster("prod-cluster", None).unwrap();
+                let auth =
+                    authorize_tls_connection(conn, channel, &exp, 7, server_leaf_na, fixture_now())
+                        .expect("server authorize_tls_connection");
+                assert_eq!(
+                    StreamAuth::Tls(auth.clone()),
+                    StreamAuth::Tls(TlsStreamAuth {
+                        peer: PeerIdentity {
+                            cluster: "prod-cluster".to_owned(),
+                            node_id: 2,
+                        },
+                        channel,
+                        material_generation: 7,
+                        earliest_not_after_unix_secs: auth.earliest_not_after_unix_secs,
+                    })
+                );
+                let mut buf = [0u8; 4];
+                tls.read_exact(&mut buf).await.unwrap();
+                assert_eq!(&buf, b"ping");
+                server_dispatched_task.fetch_add(1, Ordering::SeqCst);
+                tls.write_all(b"pong").await.unwrap();
+                tls.flush().await.unwrap();
+            });
+
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let connector = TlsConnector::from(client_cfg);
+            let mut tls = connector
+                .connect(dummy_server_name(), tcp)
+                .await
+                .expect("client TLS connect");
+            let conn = tls.get_ref().1;
+            assert_eq!(conn.protocol_version(), Some(ProtocolVersion::TLSv1_3));
+            assert_eq!(conn.alpn_protocol(), Some(channel.alpn()));
+            let exp = PeerAuthExpectation::exact_node("prod-cluster", 1, None).unwrap();
+            let auth = authorize_tls_connection(
+                conn,
+                channel,
+                &exp,
+                3,
+                client_mat.leaf_not_after_unix_secs,
+                fixture_now(),
+            )
+            .expect("client authorize_tls_connection");
+            assert_eq!(auth.peer.node_id, 1);
+            assert_eq!(auth.channel, channel);
+
+            tls.write_all(b"ping").await.unwrap();
+            tls.flush().await.unwrap();
+            let mut reply = [0u8; 4];
+            tls.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b"pong");
+
+            server_task.await.unwrap();
+            assert_eq!(server_dispatched.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn loopback_wrong_alpn_refused_and_nothing_dispatched() {
+        let server_mat = load_material(&["node-1.pem"], "node-1-key.pem", "prod-cluster", 1, None);
+        let client_mat = load_material(&["node-2.pem"], "node-2-key.pem", "prod-cluster", 2, None);
+
+        let server_cfg = build_server_config_with_time_provider(
+            &server_mat,
+            PeerChannel::Peer,
+            fixed_time_provider(),
+        )
+        .unwrap();
+        // Client offers Forward ALPN while server requires Peer ALPN.
+        let client_cfg = build_client_config_with_time_provider(
+            &client_mat,
+            PeerChannel::Forward,
+            fixed_time_provider(),
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_dispatched = Arc::new(AtomicUsize::new(0));
+        let server_dispatched_task = Arc::clone(&server_dispatched);
+
+        let server_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let acceptor = TlsAcceptor::from(server_cfg);
+            let res = acceptor.accept(tcp).await;
+            assert!(res.is_err(), "server must reject wrong ALPN");
+            if res.is_ok() {
+                server_dispatched_task.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let connector = TlsConnector::from(client_cfg);
+        let client_dispatched = AtomicUsize::new(0);
+        let res = connector.connect(dummy_server_name(), tcp).await;
+        assert!(res.is_err(), "client must see ALPN rejection");
+        if res.is_ok() {
+            client_dispatched.fetch_add(1, Ordering::SeqCst);
+        }
+
+        server_task.await.unwrap();
+        assert_eq!(server_dispatched.load(Ordering::SeqCst), 0);
+        assert_eq!(client_dispatched.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn loopback_missing_alpn_refused_both_directions_and_nothing_dispatched() {
+        let server_mat = load_material(&["node-1.pem"], "node-1-key.pem", "prod-cluster", 1, None);
+        let client_mat = load_material(&["node-2.pem"], "node-2-key.pem", "prod-cluster", 2, None);
+
+        // Direction 1: client sends NO ALPN -> server refuses in authorize_tls_connection and dispatches nothing.
+        {
+            let server_cfg = build_server_config_with_time_provider(
+                &server_mat,
+                PeerChannel::Peer,
+                fixed_time_provider(),
+            )
+            .unwrap();
+            let mut raw_client = (*build_client_config_with_time_provider(
+                &client_mat,
+                PeerChannel::Peer,
+                fixed_time_provider(),
+            )
+            .unwrap())
+            .clone();
+            raw_client.alpn_protocols.clear();
+            let client_cfg = Arc::new(raw_client);
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server_dispatched = Arc::new(AtomicUsize::new(0));
+            let server_dispatched_task = Arc::clone(&server_dispatched);
+            let server_leaf_na = server_mat.leaf_not_after_unix_secs;
+
+            let server_task = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let acceptor = TlsAcceptor::from(server_cfg);
+                let tls = acceptor.accept(tcp).await.expect("TLS layer finishes");
+                let exp = PeerAuthExpectation::same_cluster("prod-cluster", None).unwrap();
+                let err = authorize_tls_connection(
+                    tls.get_ref().1,
+                    PeerChannel::Peer,
+                    &exp,
+                    1,
+                    server_leaf_na,
+                    fixture_now(),
+                )
+                .unwrap_err();
+                assert_eq!(err, PeerTlsError::MissingAlpn);
+                // Connection dropped without reading or dispatching.
+                drop(tls);
+                let _ = server_dispatched_task;
+            });
+
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let connector = TlsConnector::from(client_cfg);
+            if let Ok(mut tls) = connector.connect(dummy_server_name(), tcp).await {
+                // Even if the client writes bytes in TLS 1.3 before server drops, server dispatches nothing.
+                let _ = tls.write_all(b"unauth").await;
+                let _ = tls.flush().await;
+            }
+            server_task.await.unwrap();
+            assert_eq!(server_dispatched.load(Ordering::SeqCst), 0);
+        }
+
+        // Direction 2: server sends NO ALPN -> client refuses in authorize_tls_connection and dispatches nothing.
+        {
+            let mut raw_server = (*build_server_config_with_time_provider(
+                &server_mat,
+                PeerChannel::Peer,
+                fixed_time_provider(),
+            )
+            .unwrap())
+            .clone();
+            raw_server.alpn_protocols.clear();
+            let server_cfg = Arc::new(raw_server);
+            let client_cfg = build_client_config_with_time_provider(
+                &client_mat,
+                PeerChannel::Peer,
+                fixed_time_provider(),
+            )
+            .unwrap();
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server_task = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let acceptor = TlsAcceptor::from(server_cfg);
+                let _ = acceptor.accept(tcp).await;
+            });
+
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let connector = TlsConnector::from(client_cfg);
+            let client_dispatched = AtomicUsize::new(0);
+            let tls = connector
+                .connect(dummy_server_name(), tcp)
+                .await
+                .expect("TLS layer finishes");
+            let exp = PeerAuthExpectation::exact_node("prod-cluster", 1, None).unwrap();
+            let err = authorize_tls_connection(
+                tls.get_ref().1,
+                PeerChannel::Peer,
+                &exp,
+                1,
+                client_mat.leaf_not_after_unix_secs,
+                fixture_now(),
+            )
+            .unwrap_err();
+            assert_eq!(err, PeerTlsError::MissingAlpn);
+            assert_eq!(client_dispatched.load(Ordering::SeqCst), 0);
+            drop(tls);
+            server_task.await.unwrap();
+        }
+    }
+
+    /// Minimal wire-valid TLS 1.2-only ClientHello (legacy_version 0x0303, ECDHE-ECDSA-AES128-GCM,
+    /// ALPN opendb-peer/1, no supported_versions extension).
+    fn tls12_only_client_hello() -> Vec<u8> {
+        let mut body = Vec::new();
+        // client_version = TLS 1.2 (0x0303)
+        body.extend_from_slice(&[0x03, 0x03]);
+        // random (32 bytes)
+        body.extend_from_slice(&[0x42; 32]);
+        // session_id (0 bytes)
+        body.push(0x00);
+        // cipher_suites: TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 (0xc0, 0x2b)
+        body.extend_from_slice(&[0x00, 0x02, 0xc0, 0x2b]);
+        // compression_methods: null (0x00)
+        body.extend_from_slice(&[0x01, 0x00]);
+        // extensions: ALPN = opendb-peer/1 (no supported_versions => TLS 1.2 only)
+        let mut alpn_ext = Vec::new();
+        let proto = ALPN_PEER_V1;
+        let list_len = (1 + proto.len()) as u16;
+        alpn_ext.extend_from_slice(&[0x00, 0x10]); // ext type ALPN
+        alpn_ext.extend_from_slice(&(2 + list_len).to_be_bytes());
+        alpn_ext.extend_from_slice(&list_len.to_be_bytes());
+        alpn_ext.push(proto.len() as u8);
+        alpn_ext.extend_from_slice(proto);
+        body.extend_from_slice(&(alpn_ext.len() as u16).to_be_bytes());
+        body.extend_from_slice(&alpn_ext);
+
+        let mut handshake = Vec::new();
+        handshake.push(0x01); // HandshakeType::ClientHello
+        let hs_len = body.len() as u32;
+        handshake.extend_from_slice(&hs_len.to_be_bytes()[1..4]);
+        handshake.extend_from_slice(&body);
+
+        let mut record = Vec::new();
+        record.push(0x16); // ContentType::Handshake
+        record.extend_from_slice(&[0x03, 0x03]); // TLS 1.2 record version
+        record.extend_from_slice(&(handshake.len() as u16).to_be_bytes());
+        record.extend_from_slice(&handshake);
+        record
+    }
+
+    /// Minimal wire-valid TLS 1.2-only ServerHello (server_version 0x0303, no supported_versions).
+    fn tls12_only_server_hello() -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]); // server_version = TLS 1.2
+        body.extend_from_slice(&[0x24; 32]); // random
+        body.push(0x00); // session_id
+        body.extend_from_slice(&[0xc0, 0x2b]); // TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+        body.push(0x00); // compression method null
+        body.extend_from_slice(&[0x00, 0x00]); // empty extensions
+
+        let mut handshake = Vec::new();
+        handshake.push(0x02); // HandshakeType::ServerHello
+        let hs_len = body.len() as u32;
+        handshake.extend_from_slice(&hs_len.to_be_bytes()[1..4]);
+        handshake.extend_from_slice(&body);
+
+        let mut record = Vec::new();
+        record.push(0x16);
+        record.extend_from_slice(&[0x03, 0x03]);
+        record.extend_from_slice(&(handshake.len() as u16).to_be_bytes());
+        record.extend_from_slice(&handshake);
+        record
+    }
+
+    #[tokio::test]
+    async fn loopback_tls12_only_refused_both_ends_and_nothing_dispatched() {
+        // Server refuses TLS 1.2-only ClientHello.
+        {
+            let server_mat =
+                load_material(&["node-1.pem"], "node-1-key.pem", "prod-cluster", 1, None);
+            let server_cfg = build_server_config_with_time_provider(
+                &server_mat,
+                PeerChannel::Peer,
+                fixed_time_provider(),
+            )
+            .unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server_dispatched = Arc::new(AtomicUsize::new(0));
+            let server_dispatched_task = Arc::clone(&server_dispatched);
+
+            let server_task = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let acceptor = TlsAcceptor::from(server_cfg);
+                let res = acceptor.accept(tcp).await;
+                assert!(res.is_err(), "server must refuse TLS 1.2-only ClientHello");
+                if res.is_ok() {
+                    server_dispatched_task.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+
+            let mut client_tcp = TcpStream::connect(addr).await.unwrap();
+            client_tcp
+                .write_all(&tls12_only_client_hello())
+                .await
+                .unwrap();
+            client_tcp.flush().await.unwrap();
+            let mut alert = [0u8; 64];
+            let n = client_tcp.read(&mut alert).await.unwrap_or(0);
+            // Server sends a TLS fatal alert (content type 0x15) or closes immediately.
+            if n > 0 {
+                assert_eq!(alert[0], 0x15, "expected TLS alert record");
+            }
+            server_task.await.unwrap();
+            assert_eq!(server_dispatched.load(Ordering::SeqCst), 0);
+        }
+
+        // Client refuses TLS 1.2-only ServerHello.
+        {
+            let client_mat =
+                load_material(&["node-2.pem"], "node-2-key.pem", "prod-cluster", 2, None);
+            let client_cfg = build_client_config_with_time_provider(
+                &client_mat,
+                PeerChannel::Peer,
+                fixed_time_provider(),
+            )
+            .unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let server_task = tokio::spawn(async move {
+                let (mut tcp, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = tcp.read(&mut buf).await;
+                let _ = tcp.write_all(&tls12_only_server_hello()).await;
+                let _ = tcp.flush().await;
+            });
+
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let connector = TlsConnector::from(client_cfg);
+            let client_dispatched = AtomicUsize::new(0);
+            let res = connector.connect(dummy_server_name(), tcp).await;
+            assert!(res.is_err(), "client must refuse TLS 1.2-only ServerHello");
+            if res.is_ok() {
+                client_dispatched.fetch_add(1, Ordering::SeqCst);
+            }
+            server_task.await.unwrap();
+            assert_eq!(client_dispatched.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn loopback_no_client_certificate_refused_and_nothing_dispatched() {
+        let server_mat = load_material(&["node-1.pem"], "node-1-key.pem", "prod-cluster", 1, None);
+        let server_cfg = build_server_config_with_time_provider(
+            &server_mat,
+            PeerChannel::Peer,
+            fixed_time_provider(),
+        )
+        .unwrap();
+
+        // Client presents NO client certificate.
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let verifier = Arc::new(PeerServerCertVerifier::new(Arc::clone(&server_mat.roots)));
+        let mut no_cert_client =
+            ClientConfig::builder_with_details(provider, fixed_time_provider())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(verifier)
+                .with_no_client_auth();
+        no_cert_client.enable_sni = false;
+        no_cert_client.alpn_protocols = vec![ALPN_PEER_V1.to_vec()];
+        let client_cfg = Arc::new(no_cert_client);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_dispatched = Arc::new(AtomicUsize::new(0));
+        let server_dispatched_task = Arc::clone(&server_dispatched);
+
+        let server_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let acceptor = TlsAcceptor::from(server_cfg);
+            let res = acceptor.accept(tcp).await;
+            assert!(
+                res.is_err(),
+                "server must refuse client without certificate"
+            );
+            if res.is_ok() {
+                server_dispatched_task.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let connector = TlsConnector::from(client_cfg);
+        if let Ok(mut tls) = connector.connect(dummy_server_name(), tcp).await {
+            // In TLS 1.3 a client can write before the server processes Certificate;
+            // the server rejects the handshake and discards those bytes unread.
+            let _ = tls.write_all(b"should-never-dispatch").await;
+            let _ = tls.flush().await;
+            let mut reply = [0u8; 8];
+            let read_res = tls.read(&mut reply).await;
+            assert!(
+                read_res.is_err() || matches!(read_res, Ok(0)),
+                "server must reject and close"
+            );
+        }
+
+        server_task.await.unwrap();
+        assert_eq!(server_dispatched.load(Ordering::SeqCst), 0);
+    }
+
+    #[derive(Debug)]
+    struct ForgingSigner(Box<dyn Signer>);
+
+    impl Signer for ForgingSigner {
+        fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rustls::Error> {
+            let mut sig = self.0.sign(message)?;
+            if let Some(last) = sig.last_mut() {
+                *last ^= 0x01;
+            }
+            Ok(sig)
+        }
+
+        fn scheme(&self) -> SignatureScheme {
+            self.0.scheme()
+        }
+    }
+
+    #[derive(Debug)]
+    struct ForgingSigningKey(Arc<dyn SigningKey>);
+
+    impl SigningKey for ForgingSigningKey {
+        fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
+            self.0
+                .choose_scheme(offered)
+                .map(|s| Box::new(ForgingSigner(s)) as Box<dyn Signer>)
+        }
+
+        fn algorithm(&self) -> SignatureAlgorithm {
+            self.0.algorithm()
+        }
+
+        fn public_key(&self) -> Option<SubjectPublicKeyInfoDer<'_>> {
+            self.0.public_key()
+        }
+    }
+
+    #[tokio::test]
+    async fn loopback_forged_certificate_verify_refused_both_directions_and_nothing_dispatched() {
+        let server_mat = load_material(&["node-1.pem"], "node-1-key.pem", "prod-cluster", 1, None);
+        let client_mat = load_material(&["node-2.pem"], "node-2-key.pem", "prod-cluster", 2, None);
+
+        // Direction 1: Server sends forged CertificateVerify -> client rejects and dispatches nothing.
+        {
+            let mut forged_server_mat = server_mat.clone();
+            let forged_ck = CertifiedKey::new(
+                server_mat.certified_key.cert.clone(),
+                Arc::new(ForgingSigningKey(Arc::clone(&server_mat.certified_key.key))),
+            );
+            forged_server_mat.certified_key = Arc::new(forged_ck);
+
+            let server_cfg = build_server_config_with_time_provider(
+                &forged_server_mat,
+                PeerChannel::Peer,
+                fixed_time_provider(),
+            )
+            .unwrap();
+            let client_cfg = build_client_config_with_time_provider(
+                &client_mat,
+                PeerChannel::Peer,
+                fixed_time_provider(),
+            )
+            .unwrap();
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server_task = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let acceptor = TlsAcceptor::from(server_cfg);
+                let _ = acceptor.accept(tcp).await;
+            });
+
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let connector = TlsConnector::from(client_cfg);
+            let client_dispatched = AtomicUsize::new(0);
+            let res = connector.connect(dummy_server_name(), tcp).await;
+            assert!(
+                res.is_err(),
+                "client must reject forged server CertificateVerify"
+            );
+            if res.is_ok() {
+                client_dispatched.fetch_add(1, Ordering::SeqCst);
+            }
+            server_task.await.unwrap();
+            assert_eq!(client_dispatched.load(Ordering::SeqCst), 0);
+        }
+
+        // Direction 2: Client sends forged CertificateVerify -> server rejects and dispatches nothing.
+        {
+            let mut forged_client_mat = client_mat.clone();
+            let forged_ck = CertifiedKey::new(
+                client_mat.certified_key.cert.clone(),
+                Arc::new(ForgingSigningKey(Arc::clone(&client_mat.certified_key.key))),
+            );
+            forged_client_mat.certified_key = Arc::new(forged_ck);
+
+            let server_cfg = build_server_config_with_time_provider(
+                &server_mat,
+                PeerChannel::Peer,
+                fixed_time_provider(),
+            )
+            .unwrap();
+            let client_cfg = build_client_config_with_time_provider(
+                &forged_client_mat,
+                PeerChannel::Peer,
+                fixed_time_provider(),
+            )
+            .unwrap();
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server_dispatched = Arc::new(AtomicUsize::new(0));
+            let server_dispatched_task = Arc::clone(&server_dispatched);
+
+            let server_task = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let acceptor = TlsAcceptor::from(server_cfg);
+                let res = acceptor.accept(tcp).await;
+                assert!(
+                    res.is_err(),
+                    "server must reject forged client CertificateVerify"
+                );
+                if res.is_ok() {
+                    server_dispatched_task.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let connector = TlsConnector::from(client_cfg);
+            if let Ok(mut tls) = connector.connect(dummy_server_name(), tcp).await {
+                let _ = tls.write_all(b"forged-client").await;
+                let _ = tls.flush().await;
+            }
+            server_task.await.unwrap();
+            assert_eq!(server_dispatched.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn loopback_wrong_cluster_and_wrong_node_refused_before_dispatch() {
+        let server_mat = load_material(&["node-1.pem"], "node-1-key.pem", "prod-cluster", 1, None);
+        let wrong_cluster_mat = load_material(
+            &["leaf-wrong-cluster.pem"],
+            "leaf-wrong-cluster-key.pem",
+            "other-cluster",
+            1,
+            None,
+        );
+
+        // Wrong cluster: server rejects in authorize_tls_connection and dispatches nothing.
+        {
+            let server_cfg = build_server_config_with_time_provider(
+                &server_mat,
+                PeerChannel::Peer,
+                fixed_time_provider(),
+            )
+            .unwrap();
+            let client_cfg = build_client_config_with_time_provider(
+                &wrong_cluster_mat,
+                PeerChannel::Peer,
+                fixed_time_provider(),
+            )
+            .unwrap();
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server_dispatched = Arc::new(AtomicUsize::new(0));
+            let server_dispatched_task = Arc::clone(&server_dispatched);
+            let server_leaf_na = server_mat.leaf_not_after_unix_secs;
+
+            let server_task = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let acceptor = TlsAcceptor::from(server_cfg);
+                let tls = acceptor.accept(tcp).await.expect("same CA passes webpki");
+                let exp = PeerAuthExpectation::same_cluster("prod-cluster", None).unwrap();
+                let res = authorize_tls_connection(
+                    tls.get_ref().1,
+                    PeerChannel::Peer,
+                    &exp,
+                    1,
+                    server_leaf_na,
+                    fixture_now(),
+                );
+                if res.is_ok() {
+                    server_dispatched_task.fetch_add(1, Ordering::SeqCst);
+                }
+                assert_eq!(res.unwrap_err(), PeerTlsError::ClusterMismatch);
+            });
+
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let connector = TlsConnector::from(client_cfg);
+            if let Ok(mut tls) = connector.connect(dummy_server_name(), tcp).await {
+                let _ = tls.write_all(b"wrong-cluster").await;
+                let _ = tls.flush().await;
+            }
+            server_task.await.unwrap();
+            assert_eq!(server_dispatched.load(Ordering::SeqCst), 0);
+        }
+
+        // Wrong target node ID: client rejects in authorize_tls_connection and writes nothing.
+        {
+            let client_mat =
+                load_material(&["node-2.pem"], "node-2-key.pem", "prod-cluster", 2, None);
+            let server_cfg = build_server_config_with_time_provider(
+                &server_mat,
+                PeerChannel::Peer,
+                fixed_time_provider(),
+            )
+            .unwrap();
+            let client_cfg = build_client_config_with_time_provider(
+                &client_mat,
+                PeerChannel::Peer,
+                fixed_time_provider(),
+            )
+            .unwrap();
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server_task = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let acceptor = TlsAcceptor::from(server_cfg);
+                let _ = acceptor.accept(tcp).await;
+            });
+
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let connector = TlsConnector::from(client_cfg);
+            let client_dispatched = AtomicUsize::new(0);
+            let tls = connector
+                .connect(dummy_server_name(), tcp)
+                .await
+                .expect("TLS layer succeeds");
+            let exp = PeerAuthExpectation::exact_node("prod-cluster", 99, None).unwrap();
+            let err = authorize_tls_connection(
+                tls.get_ref().1,
+                PeerChannel::Peer,
+                &exp,
+                1,
+                client_mat.leaf_not_after_unix_secs,
+                fixture_now(),
+            )
+            .unwrap_err();
+            assert_eq!(err, PeerTlsError::NodeIdMismatch);
+            assert_eq!(client_dispatched.load(Ordering::SeqCst), 0);
+            drop(tls);
+            server_task.await.unwrap();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Resumption, tickets and early data disabled (§8.1, D-12, §14 11a)
+    // -------------------------------------------------------------------------
+
+    #[derive(Debug, Default)]
+    struct SpyClientSessionStore {
+        tls13_tickets_received: AtomicUsize,
+        tls12_sessions_received: AtomicUsize,
+    }
+
+    impl ClientSessionStore for SpyClientSessionStore {
+        fn set_kx_hint(&self, _server_name: ServerName<'static>, _group: NamedGroup) {}
+
+        fn kx_hint(&self, _server_name: &ServerName<'_>) -> Option<NamedGroup> {
+            None
+        }
+
+        fn set_tls12_session(
+            &self,
+            _server_name: ServerName<'static>,
+            _value: Tls12ClientSessionValue,
+        ) {
+            self.tls12_sessions_received.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn tls12_session(&self, _server_name: &ServerName<'_>) -> Option<Tls12ClientSessionValue> {
+            None
+        }
+
+        fn remove_tls12_session(&self, _server_name: &ServerName<'_>) {}
+
+        fn insert_tls13_ticket(
+            &self,
+            _server_name: ServerName<'static>,
+            _value: Tls13ClientSessionValue,
+        ) {
+            self.tls13_tickets_received.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn take_tls13_ticket(
+            &self,
+            _server_name: &ServerName<'static>,
+        ) -> Option<Tls13ClientSessionValue> {
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn resumption_tickets_and_early_data_are_disabled() {
+        let server_mat = load_material(&["node-1.pem"], "node-1-key.pem", "prod-cluster", 1, None);
+        let client_mat = load_material(&["node-2.pem"], "node-2-key.pem", "prod-cluster", 2, None);
+
+        // Verify default-time-provider constructors also disable everything.
+        let default_server_cfg = build_server_config(&server_mat, PeerChannel::Peer).unwrap();
+        let default_client_cfg = build_client_config(&client_mat, PeerChannel::Peer).unwrap();
+
+        assert!(!default_client_cfg.enable_sni);
+        assert!(!default_client_cfg.enable_early_data);
+        assert_eq!(
+            default_client_cfg.alpn_protocols,
+            vec![ALPN_PEER_V1.to_vec()]
+        );
+
+        assert_eq!(default_server_cfg.send_tls13_tickets, 0);
+        assert_eq!(default_server_cfg.max_early_data_size, 0);
+        assert!(!default_server_cfg.ticketer.enabled());
+        assert_eq!(default_server_cfg.ticketer.lifetime(), 0);
+        assert!(default_server_cfg.ticketer.encrypt(b"secret").is_none());
+        assert!(default_server_cfg.ticketer.decrypt(b"secret").is_none());
+        assert!(!default_server_cfg.session_storage.can_cache());
+
+        // Wire check 1: Spy client connects to our ServerConfig -> zero TLS 1.3 tickets emitted.
+        let server_cfg = build_server_config_with_time_provider(
+            &server_mat,
+            PeerChannel::Peer,
+            fixed_time_provider(),
+        )
+        .unwrap();
+        let spy_store = Arc::new(SpyClientSessionStore::default());
+        let mut spy_client = (*build_client_config_with_time_provider(
+            &client_mat,
+            PeerChannel::Peer,
+            fixed_time_provider(),
+        )
+        .unwrap())
+        .clone();
+        spy_client.resumption = rustls::client::Resumption::store(Arc::clone(&spy_store) as _);
+        let spy_client_cfg = Arc::new(spy_client);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_cfg_clone = Arc::clone(&server_cfg);
+        let server_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let acceptor = TlsAcceptor::from(server_cfg_clone);
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            assert_eq!(tls.get_ref().1.handshake_kind(), Some(HandshakeKind::Full));
+            assert!(tls.get_mut().1.early_data().is_none());
+            tls.write_all(b"ok").await.unwrap();
+            tls.flush().await.unwrap();
+        });
+
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let mut tls = TlsConnector::from(spy_client_cfg)
+            .connect(dummy_server_name(), tcp)
+            .await
+            .unwrap();
+        let mut buf = [0u8; 2];
+        tls.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ok");
+        assert!(!tls.get_ref().1.is_early_data_accepted());
+        server_task.await.unwrap();
+        assert_eq!(spy_store.tls13_tickets_received.load(Ordering::SeqCst), 0);
+        assert_eq!(spy_store.tls12_sessions_received.load(Ordering::SeqCst), 0);
+
+        // Wire check 2: Our ClientConfig runs two handshakes against a server WITH tickets enabled
+        // -> both handshakes are Full (never Resumed), proving client resumption is disabled.
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let client_verifier = WebPkiClientVerifier::builder_with_provider(
+            Arc::clone(&server_mat.roots),
+            Arc::clone(&provider),
+        )
+        .build()
+        .unwrap();
+        let mut ticket_server = ServerConfig::builder_with_details(provider, fixed_time_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_client_cert_verifier(client_verifier)
+            .with_cert_resolver(Arc::new(SingleCertAndKey::from(Arc::clone(
+                &server_mat.certified_key,
+            ))));
+        ticket_server.alpn_protocols = vec![ALPN_PEER_V1.to_vec()];
+        ticket_server.send_tls13_tickets = 2;
+        let ticket_server_cfg = Arc::new(ticket_server);
+
+        let client_cfg = build_client_config_with_time_provider(
+            &client_mat,
+            PeerChannel::Peer,
+            fixed_time_provider(),
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut tls = TlsAcceptor::from(Arc::clone(&ticket_server_cfg))
+                    .accept(tcp)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    tls.get_ref().1.handshake_kind(),
+                    Some(HandshakeKind::Full),
+                    "client with resumption disabled must always perform a Full handshake"
+                );
+                tls.write_all(b"hi").await.unwrap();
+                tls.flush().await.unwrap();
+            }
+        });
+
+        for _ in 0..2 {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let mut tls = TlsConnector::from(Arc::clone(&client_cfg))
+                .connect(dummy_server_name(), tcp)
+                .await
+                .unwrap();
+            assert_eq!(tls.get_ref().1.handshake_kind(), Some(HandshakeKind::Full));
+            assert!(!tls.get_ref().1.is_early_data_accepted());
+            let mut buf = [0u8; 2];
+            tls.read_exact(&mut buf).await.unwrap();
+        }
+        server_task.await.unwrap();
+    }
+
+    // -------------------------------------------------------------------------
+    // Malformed input never panics (§14 11a)
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn malformed_der_and_uri_inputs_never_panic() {
+        let root = load_cert("root-ca.pem");
+        let valid_der = load_cert("node-1.pem").as_ref().to_vec();
+        let exp = PeerAuthExpectation::same_cluster("prod-cluster", Some("opendb".into())).unwrap();
+
+        let mut corpus: Vec<Vec<u8>> = vec![
+            vec![],
+            vec![0x00],
+            vec![0x30, 0x00],
+            vec![0x30, 0x84, 0xff, 0xff, 0xff, 0xff],
+            vec![0x30, 0x80, 0x00, 0x00],
+            vec![0xff; 64],
+        ];
+        // Trailing bytes after a valid DER cert must be rejected cleanly.
+        let mut with_trailing = valid_der.clone();
+        with_trailing.push(0x00);
+        corpus.push(with_trailing);
+
+        // Truncations of a real DER cert.
+        for len in (0..valid_der.len()).step_by(7) {
+            corpus.push(valid_der[..len].to_vec());
+        }
+        // Single-byte corruptions across the real DER cert.
+        for idx in (0..valid_der.len()).step_by(8) {
+            let mut mutated = valid_der.clone();
+            mutated[idx] ^= 0xff;
+            corpus.push(mutated);
+        }
+
+        for bytes in &corpus {
+            let der = CertificateDer::from(bytes.as_slice());
+            let _ = validate_leaf_profile(&der, None, fixture_now());
+            let _ = validate_leaf_profile(&der, Some("opendb"), fixture_now());
+            let _ = validate_trust_anchor(&der, fixture_now());
+            let _ = parse_intermediate_not_after(&der);
+            let _ = authorize_peer(std::slice::from_ref(&der), &exp, fixture_now());
+            let _ = verify_chain_for_role(
+                std::slice::from_ref(&der),
+                std::slice::from_ref(&root),
+                PeerCertRole::Server,
+                fixture_now(),
+            );
+            let _ = verify_chain_for_role(
+                std::slice::from_ref(&der),
+                std::slice::from_ref(&root),
+                PeerCertRole::Client,
+                fixture_now(),
+            );
+        }
+
+        // Trailing bytes specifically must return MalformedCertificate.
+        let trailing_der = CertificateDer::from(corpus[6].as_slice());
+        assert_eq!(
+            validate_leaf_profile(&trailing_der, None, fixture_now()),
+            Err(PeerTlsError::MalformedCertificate)
+        );
+        assert_eq!(
+            validate_trust_anchor(&trailing_der, fixture_now()),
+            Err(PeerTlsError::MalformedCertificate)
+        );
+
+        // Adversarial URI inputs never panic.
+        let huge = "a".repeat(65_536);
+        for bad_uri in [
+            "",
+            "\0",
+            "opendb://",
+            "opendb:///",
+            "opendb://c/node/\0",
+            "opendb://c/node/---",
+            "opendb://c/node/-",
+            "opendb://c/node/999999999999999999999999999999999999999999",
+            huge.as_str(),
+        ] {
+            assert!(parse_peer_identity_uri(bad_uri, None).is_err());
+            assert!(parse_peer_identity_uri(bad_uri, Some("opendb")).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn loopback_single_eku_leaf_refused_post_handshake_and_sni_omitted() {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let server_mat = load_material(&["node-1.pem"], "node-1-key.pem", "prod-cluster", 1, None);
+        let client_mat = load_material(&["node-2.pem"], "node-2-key.pem", "prod-cluster", 2, None);
+
+        // 1. Verify SNI is omitted on the wire in ClientHello.
+        {
+            let client_cfg = build_client_config_with_time_provider(
+                &client_mat,
+                PeerChannel::Peer,
+                fixed_time_provider(),
+            )
+            .unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let capture_task = tokio::spawn(async move {
+                let (mut tcp, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 2048];
+                let n = tcp.read(&mut buf).await.unwrap();
+                buf.truncate(n);
+                buf
+            });
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let _ = TlsConnector::from(client_cfg)
+                .connect(dummy_server_name(), tcp)
+                .await;
+            let client_hello = capture_task.await.unwrap();
+            assert!(!client_hello.is_empty());
+            assert!(
+                !client_hello
+                    .windows(b"peer.opendb.invalid".len())
+                    .any(|w| w == b"peer.opendb.invalid"),
+                "SNI hostname must not appear on the wire"
+            );
+        }
+
+        // 2. Server presenting server-only EKU leaf passes webpki server check but is refused
+        // by client authorize_tls_connection with MissingRequiredExtendedKeyUsage.
+        {
+            let srv_only_key = provider
+                .key_provider
+                .load_private_key(load_key("node-1-key.pem"))
+                .unwrap();
+            let srv_only_ck = Arc::new(CertifiedKey::new(
+                vec![load_cert("leaf-server-only-eku.pem")],
+                srv_only_key,
+            ));
+            let client_verifier = WebPkiClientVerifier::builder_with_provider(
+                Arc::clone(&server_mat.roots),
+                Arc::clone(&provider),
+            )
+            .build()
+            .unwrap();
+            let mut srv_cfg =
+                ServerConfig::builder_with_details(Arc::clone(&provider), fixed_time_provider())
+                    .with_protocol_versions(&[&rustls::version::TLS13])
+                    .unwrap()
+                    .with_client_cert_verifier(client_verifier)
+                    .with_cert_resolver(Arc::new(SingleCertAndKey::from(srv_only_ck)));
+            srv_cfg.alpn_protocols = vec![ALPN_PEER_V1.to_vec()];
+            let srv_cfg = Arc::new(srv_cfg);
+
+            let client_cfg = build_client_config_with_time_provider(
+                &client_mat,
+                PeerChannel::Peer,
+                fixed_time_provider(),
+            )
+            .unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server_task = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let _ = TlsAcceptor::from(srv_cfg).accept(tcp).await;
+            });
+
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let tls = TlsConnector::from(client_cfg)
+                .connect(dummy_server_name(), tcp)
+                .await
+                .expect("webpki server check passes serverAuth leaf");
+            let client_dispatched = AtomicUsize::new(0);
+            let exp = PeerAuthExpectation::exact_node("prod-cluster", 1, None).unwrap();
+            let res = authorize_tls_connection(
+                tls.get_ref().1,
+                PeerChannel::Peer,
+                &exp,
+                1,
+                client_mat.leaf_not_after_unix_secs,
+                fixture_now(),
+            );
+            if res.is_ok() {
+                client_dispatched.fetch_add(1, Ordering::SeqCst);
+            }
+            assert_eq!(
+                res.unwrap_err(),
+                PeerTlsError::MissingRequiredExtendedKeyUsage
+            );
+            assert_eq!(client_dispatched.load(Ordering::SeqCst), 0);
+            drop(tls);
+            server_task.await.unwrap();
+        }
+    }
+}
