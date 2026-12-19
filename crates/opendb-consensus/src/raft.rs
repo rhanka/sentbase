@@ -13073,21 +13073,12 @@ mod tests {
         submit_snapshot_record(&harness, snapshot_create_record(14, 18)).await;
         submit_snapshot_record(&harness, snapshot_insert_record(15, 19, 1)).await;
 
-        // Park the next apply on the apply gate and the next background
-        // build on the build gate.
-        let apply_guard = harness.pause_apply().await;
+        // Park the next background build on the build gate FIRST: the SM
+        // worker spawns the build task and stays free, so the later apply
+        // can park on the apply gate afterwards. Doing this in the opposite
+        // order would race: an apply parked on the gate would stop the SM
+        // worker from ever processing the build trigger.
         let build_guard = harness.pause_snapshot_build().await;
-
-        // Queue an apply behind the gate: client_write returns at commit,
-        // but the SM worker blocks on apply_gate before persisting.
-        let submit_handle = {
-            let harness = Arc::clone(&harness);
-            tokio::spawn(async move {
-                submit_snapshot_record(&harness, snapshot_insert_record(16, 20, 2)).await;
-            })
-        };
-
-        // Trigger a background build that parks on the build gate.
         harness
             .trigger_snapshot()
             .await
@@ -13096,6 +13087,42 @@ mod tests {
             .wait_snapshot_build_parked(std::time::Duration::from_secs(10))
             .await
             .expect("builder parks on the build gate");
+
+        // Now park the next apply on the apply gate: the entry commits, but
+        // the SM worker blocks on apply_gate before persisting, so
+        // client_write stays pending. Wait until the entry is committed so
+        // the apply is genuinely in flight (not merely unsubmitted) when
+        // shutdown starts.
+        let apply_guard = harness.pause_apply().await;
+        let committed_before = {
+            let st = harness.store.state.0.lock().await;
+            st.committed.map(|id| id.index).unwrap_or(0)
+        };
+        let submit_handle = {
+            let harness = Arc::clone(&harness);
+            tokio::spawn(async move {
+                harness
+                    .submit(RootRangeCommand {
+                        records: vec![snapshot_insert_record(16, 20, 2)],
+                        base_records: None,
+                    })
+                    .await
+            })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let committed_now = {
+                    let st = harness.store.state.0.lock().await;
+                    st.committed.map(|id| id.index).unwrap_or(0)
+                };
+                if committed_now > committed_before {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("entry commits while apply is parked on the gate");
 
         // Start shutdown; it must block while the gates are held: the SM
         // worker cannot exit while an apply is parked, and the background
@@ -13110,15 +13137,19 @@ mod tests {
             "shutdown must block while an apply and a build are in flight"
         );
 
-        // Release both gates; shutdown must now complete.
+        // Release both gates; shutdown must now complete. The pending
+        // client_write either sees its apply complete or fails with
+        // "raft stopped" if the core exits first — either way no write may
+        // land in the data dir after shutdown returns, which is what the
+        // byte-stability assertion below pins.
         drop(apply_guard);
         drop(build_guard);
-        submit_handle.await.expect("submit task joins");
         tokio::time::timeout(std::time::Duration::from_secs(15), shutdown_handle)
             .await
             .expect("shutdown completes after gates released")
             .expect("shutdown task joins")
             .expect("shutdown ok");
+        let _ = submit_handle.await;
 
         // The data dir must be byte-stable after shutdown returns: no
         // task that can write into it may still be running.
