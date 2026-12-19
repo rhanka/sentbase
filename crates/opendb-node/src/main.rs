@@ -57,6 +57,11 @@ async fn main() -> anyhow::Result<()> {
     let snapshot_config = config
         .validate_snapshot_gates()
         .context("validate snapshot gates")?;
+    // Validate OpenRaft / join-mode runtime config before creating the data
+    // directory or binding any socket (design §8.4, lot 09g).
+    config
+        .validate_openraft_runtime()
+        .context("validate root range openraft runtime config")?;
     tokio::fs::create_dir_all(&config.data_dir)
         .await
         .with_context(|| format!("create data dir {}", config.data_dir.display()))?;
@@ -306,23 +311,37 @@ async fn open_root_range(
     commit_delay: WalCommitDelay,
     snapshot_config: SnapshotConfig,
 ) -> anyhow::Result<(Arc<RootRange>, Option<RootRangePeerServer>)> {
+    config
+        .validate_openraft_runtime()
+        .context("validate root range openraft runtime config")?;
     if config.uses_openraft() {
-        config
-            .validate_openraft_runtime()
-            .context("validate root range openraft runtime config")?;
-        let (root_range, peer_server) = RootRange::new_raft_backed_with_commit_delay(
-            &config.data_dir,
-            config.node_id,
-            config.root_range_peers(),
-            commit_delay,
-            snapshot_config,
-        )
-        .await
-        .context("open raft-backed root range")?;
-        peer_server
-            .initialize_cluster()
+        let (root_range, peer_server) = if config.join {
+            RootRange::new_raft_backed_join_with_commit_delay(
+                &config.data_dir,
+                config.node_id,
+                config.root_range_peers(),
+                commit_delay,
+                snapshot_config,
+            )
             .await
-            .context("initialize root range raft cluster")?;
+            .context("open raft-backed root range in join mode")?
+        } else {
+            RootRange::new_raft_backed_with_commit_delay(
+                &config.data_dir,
+                config.node_id,
+                config.root_range_peers(),
+                commit_delay,
+                snapshot_config,
+            )
+            .await
+            .context("open raft-backed root range")?
+        };
+        if !config.join {
+            peer_server
+                .initialize_cluster()
+                .await
+                .context("initialize root range raft cluster")?;
+        }
         return Ok((root_range, Some(peer_server)));
     }
 
@@ -499,5 +518,64 @@ mod wal_commit_delay_tests {
         .expect("maintain_recovery_status must refresh set_snapshot_status");
         refresh_task.abort();
         let _ = refresh_task.await;
+    }
+
+    #[tokio::test]
+    async fn open_root_range_in_join_mode_skips_initialize_and_cannot_latch_without_voters() {
+        let dir = tempfile::tempdir().expect("join tempdir");
+        let cfg = NodeConfig::try_parse_from([
+            "opendb-node",
+            "--node-id=3",
+            "--join",
+            "--data-dir",
+            dir.path().to_str().unwrap(),
+            "--initial-peers",
+            "0=127.0.0.1:1,1=127.0.0.1:2,2=127.0.0.1:3",
+        ])
+        .expect("parse join config");
+
+        let mut snap_cfg = SnapshotConfig::default_for_build();
+        snap_cfg.snapshots_permitted = true;
+        snap_cfg.build_configured = true;
+
+        let (root_range, peer_server) = open_root_range(&cfg, WalCommitDelay::default(), snap_cfg)
+            .await
+            .expect("open root range in join mode");
+        let peer_server = peer_server.expect("join mode creates peer server");
+
+        // `initialize_cluster()` must be refused in join mode.
+        let init_err = peer_server
+            .initialize_cluster()
+            .await
+            .expect_err("join mode must refuse initialize_cluster()");
+        assert!(
+            init_err.to_string().contains("join mode"),
+            "unexpected error: {init_err}"
+        );
+
+        // No Raft state or cluster latch written; armed joiner with no
+        // effective voters cannot finalize or become leader.
+        let (_snap_status, cluster_status) = root_range
+            .snapshot_status()
+            .await
+            .expect("raft snapshot status");
+        assert!(!cluster_status.finalized);
+        assert!(!cluster_status.build_active);
+        assert!(cluster_status.confirmed_voters.is_empty());
+        assert!(cluster_status.peers.is_empty());
+        assert_eq!(
+            cluster_status.build_inactive_reason,
+            Some("awaiting-voter-confirmation")
+        );
+        assert!(!peer_server.is_leader(3).await);
+        assert!(
+            !dir.path()
+                .join("root-range")
+                .join("snapshot-cluster-version.json")
+                .exists(),
+            "armed joiner with no effective voters must not write latch file"
+        );
+
+        peer_server.shutdown().await.expect("shutdown joiner");
     }
 }

@@ -26,7 +26,7 @@ use opendb_storage::{
     wal_writer::{WalCommitDelay, WalWriter},
 };
 use openraft::BasicNode;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -410,6 +410,63 @@ impl RootRange {
         commit_delay: WalCommitDelay,
         snapshot_config: SnapshotConfig,
     ) -> OpenDbResult<(Arc<Self>, RootRangePeerServer)> {
+        Self::open_raft_backed(
+            data_dir,
+            node_id,
+            peers,
+            commit_delay,
+            snapshot_config,
+            false,
+        )
+        .await
+    }
+
+    /// Open a Raft-backed root range in explicit join mode (design §8.4,
+    /// lot 09g): `existing_peers` names the existing cluster's genesis /
+    /// bootstrap peers (self is not required and is never inserted into
+    /// `bootstrap_replica_node_ids`), and `initialize_cluster()` must not
+    /// be called.
+    pub async fn new_raft_backed_join(
+        data_dir: impl AsRef<Path>,
+        node_id: OpenDbRaftNodeId,
+        existing_peers: Vec<RootRangePeer>,
+    ) -> OpenDbResult<(Arc<Self>, RootRangePeerServer)> {
+        Self::new_raft_backed_join_with_commit_delay(
+            data_dir,
+            node_id,
+            existing_peers,
+            WalCommitDelay::default(),
+            SnapshotConfig::default_for_build(),
+        )
+        .await
+    }
+
+    pub async fn new_raft_backed_join_with_commit_delay(
+        data_dir: impl AsRef<Path>,
+        node_id: OpenDbRaftNodeId,
+        existing_peers: Vec<RootRangePeer>,
+        commit_delay: WalCommitDelay,
+        snapshot_config: SnapshotConfig,
+    ) -> OpenDbResult<(Arc<Self>, RootRangePeerServer)> {
+        Self::open_raft_backed(
+            data_dir,
+            node_id,
+            existing_peers,
+            commit_delay,
+            snapshot_config,
+            true,
+        )
+        .await
+    }
+
+    async fn open_raft_backed(
+        data_dir: impl AsRef<Path>,
+        node_id: OpenDbRaftNodeId,
+        peers: Vec<RootRangePeer>,
+        commit_delay: WalCommitDelay,
+        snapshot_config: SnapshotConfig,
+        join_mode: bool,
+    ) -> OpenDbResult<(Arc<Self>, RootRangePeerServer)> {
         if commit_delay != WalCommitDelay::default() {
             return Err(OpenDbError::InvalidInput(
                 "OPENDB_WAL_COMMIT_DELAY_MICROS must be 0 in OpenRaft mode".to_string(),
@@ -425,21 +482,31 @@ impl RootRange {
                 "root range OpenRaft requires at least one initial peer".to_string(),
             ));
         }
-        if !members.contains_key(&node_id) {
+        if !join_mode && !members.contains_key(&node_id) {
             return Err(OpenDbError::InvalidInput(format!(
                 "root range OpenRaft node id {node_id} is missing from initial peers"
             )));
         }
+        // In join mode `bootstrap_replica_node_ids` is the existing cluster's
+        // genesis set verbatim (never substitute or insert self, design §8.4).
         let bootstrap_replica_node_ids = members.keys().copied().collect::<Vec<_>>();
-        let raft = Arc::new(
+        let raft = Arc::new(if join_mode {
+            RootRangeRaftHarness::new_join_with_snapshot_config(
+                node_id,
+                data_dir.as_ref(),
+                members,
+                snapshot_config,
+            )
+            .await?
+        } else {
             RootRangeRaftHarness::new_with_snapshot_config(
                 node_id,
                 data_dir.as_ref(),
                 members,
                 snapshot_config,
             )
-            .await?,
-        );
+            .await?
+        });
         let wal = Wal::new(data_dir.as_ref().join("root-range").join("commit.wal"));
         let wal_writer = WalWriter::spawn(wal.clone());
         let root_range = Arc::new(Self {
@@ -457,6 +524,44 @@ impl RootRange {
         });
 
         Ok((root_range, RootRangePeerServer { raft }))
+    }
+
+    /// Add a non-voting learner to the root-range Raft group (design §8.4,
+    /// lot 09g). Exposed behind the same consensus boundary as
+    /// `initialize_cluster()`.
+    pub async fn add_learner(
+        &self,
+        node_id: OpenDbRaftNodeId,
+        addr: impl Into<String>,
+        blocking: bool,
+    ) -> OpenDbResult<()> {
+        match &self.proposal_path {
+            RootRangeProposalPath::OpenRaft(raft) => {
+                raft.add_learner(node_id, addr.into(), blocking).await
+            }
+            RootRangeProposalPath::Local(_) => Err(OpenDbError::InvalidInput(
+                "add_learner requires OpenRaft mode".to_owned(),
+            )),
+        }
+    }
+
+    /// Change the voting membership of the root-range Raft group (design
+    /// §§8.4, 9.2, lot 09g). Enforces fresh `SnapshotCapability` `1` for
+    /// promotion candidates before submitting `change_membership`.
+    pub async fn change_membership(
+        &self,
+        voters: impl IntoIterator<Item = OpenDbRaftNodeId>,
+        retain: bool,
+    ) -> OpenDbResult<()> {
+        match &self.proposal_path {
+            RootRangeProposalPath::OpenRaft(raft) => {
+                raft.change_membership(voters.into_iter().collect::<BTreeSet<_>>(), retain)
+                    .await
+            }
+            RootRangeProposalPath::Local(_) => Err(OpenDbError::InvalidInput(
+                "change_membership requires OpenRaft mode".to_owned(),
+            )),
+        }
     }
 
     pub fn is_raft_backed(&self) -> bool {
@@ -1913,6 +2018,25 @@ impl RootRangePeerServer {
 
     pub async fn initialize_cluster(&self) -> OpenDbResult<()> {
         self.raft.initialize_cluster().await
+    }
+
+    pub async fn add_learner(
+        &self,
+        node_id: OpenDbRaftNodeId,
+        addr: impl Into<String>,
+        blocking: bool,
+    ) -> OpenDbResult<()> {
+        self.raft.add_learner(node_id, addr.into(), blocking).await
+    }
+
+    pub async fn change_membership(
+        &self,
+        voters: impl IntoIterator<Item = OpenDbRaftNodeId>,
+        retain: bool,
+    ) -> OpenDbResult<()> {
+        self.raft
+            .change_membership(voters.into_iter().collect::<BTreeSet<_>>(), retain)
+            .await
     }
 
     pub async fn serve(&self, addr: SocketAddr) -> OpenDbResult<()> {

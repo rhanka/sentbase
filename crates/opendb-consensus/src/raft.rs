@@ -640,6 +640,16 @@ struct SnapshotClusterPolicyState {
     applied_membership_id: Option<RootRangeLogId>,
     effective_membership_log_id: Option<RootRangeLogId>,
     effective_voters: BTreeSet<OpenDbRaftNodeId>,
+    /// Current effective learner IDs observed from `membership_config`
+    /// (design §§9.2, 12 09g): learners never count toward D-9 finalization
+    /// and never appear in `snapshotCluster.peers`, but `full_snapshot`
+    /// requires a fresh `SnapshotCapability` `1` before sending to any
+    /// learner.
+    effective_learners: BTreeSet<OpenDbRaftNodeId>,
+    /// Learner IDs with an in-flight `add_learner` call so `full_snapshot`
+    /// cannot race ahead of `observe_effective_membership` and skip the
+    /// learner capability probe.
+    pending_learners: BTreeSet<OpenDbRaftNodeId>,
     prev_observed_membership: Option<(RootRangeLogId, BTreeSet<OpenDbRaftNodeId>)>,
     update_pending: bool,
     pending_revocations: BTreeSet<OpenDbRaftNodeId>,
@@ -809,6 +819,7 @@ struct SnapshotRuntimePolicy {
     chunk_bytes: AtomicUsize,
     max_bytes: AtomicU64,
     transfer_timeout_ms: AtomicU64,
+    probe_timeout_ms: AtomicU64,
     log_threshold: AtomicU64,
     byte_threshold: AtomicU64,
     min_free_bytes: AtomicU64,
@@ -839,6 +850,9 @@ impl SnapshotRuntimePolicy {
             chunk_bytes: AtomicUsize::new(DEFAULT_SNAPSHOT_CHUNK_BYTES),
             max_bytes: AtomicU64::new(DEFAULT_SNAPSHOT_MAX_BYTES),
             transfer_timeout_ms: AtomicU64::new(DEFAULT_SNAPSHOT_TRANSFER_TIMEOUT_MS),
+            probe_timeout_ms: AtomicU64::new(
+                SnapshotProberConfig::default().probe_timeout.as_millis() as u64,
+            ),
             log_threshold: AtomicU64::new(DEFAULT_SNAPSHOT_LOG_THRESHOLD),
             byte_threshold: AtomicU64::new(DEFAULT_SNAPSHOT_BYTE_THRESHOLD),
             min_free_bytes: AtomicU64::new(DEFAULT_SNAPSHOT_MIN_FREE_BYTES),
@@ -873,6 +887,9 @@ impl SnapshotRuntimePolicy {
             max_bytes: AtomicU64::new(config.max_bytes),
             transfer_timeout_ms: AtomicU64::new(
                 config.transfer_timeout_secs.saturating_mul(1_000).max(1),
+            ),
+            probe_timeout_ms: AtomicU64::new(
+                SnapshotProberConfig::default().probe_timeout.as_millis() as u64,
             ),
             log_threshold: AtomicU64::new(config.log_threshold),
             byte_threshold: AtomicU64::new(config.byte_threshold),
@@ -943,6 +960,55 @@ impl SnapshotRuntimePolicy {
         let mut st = self.lock_cluster();
         st.applied_membership_id = applied_membership_id;
         st.track_activation_edge(permitted, configured);
+    }
+
+    fn set_probe_timeout(&self, timeout: std::time::Duration) {
+        let ms = u64::try_from(timeout.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        self.probe_timeout_ms.store(ms, Ordering::SeqCst);
+    }
+
+    fn probe_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.probe_timeout_ms.load(Ordering::SeqCst).max(1))
+    }
+
+    fn register_pending_learner(&self, node_id: OpenDbRaftNodeId) {
+        let mut st = self.lock_cluster();
+        st.pending_learners.insert(node_id);
+    }
+
+    fn finish_pending_learner(&self, node_id: OpenDbRaftNodeId, added: bool) {
+        let mut st = self.lock_cluster();
+        st.pending_learners.remove(&node_id);
+        if added && !st.effective_voters.contains(&node_id) {
+            st.effective_learners.insert(node_id);
+        }
+    }
+
+    fn sync_applied_learners(&self, learners: BTreeSet<OpenDbRaftNodeId>) {
+        let mut guard = self.lock_cluster();
+        let st = &mut *guard;
+        st.effective_learners = learners;
+        let voters = &st.effective_voters;
+        let learners = &st.effective_learners;
+        st.pending_learners
+            .retain(|id| !voters.contains(id) && !learners.contains(id));
+    }
+
+    /// True when `target` is a learner (or non-voter outside legacy
+    /// fixture-override tests) that MUST confirm a fresh `SnapshotCapability`
+    /// `1` before the leader sends it a snapshot (design §§9.2, 12 09g).
+    fn is_learner_target(&self, target: OpenDbRaftNodeId) -> bool {
+        let st = self.lock_cluster();
+        if st.effective_learners.contains(&target) || st.pending_learners.contains(&target) {
+            return true;
+        }
+        #[cfg(any(test, feature = "test-forward-auth"))]
+        if self.fixture_build_override.load(Ordering::SeqCst) {
+            return false;
+        }
+        !st.effective_voters.contains(&target)
     }
 
     fn activation_edge_seq(&self) -> u64 {
@@ -1410,6 +1476,7 @@ pub(crate) struct RaftWriteFence {
 
 pub(crate) struct RootRangeRaftHarness {
     node_id: OpenDbRaftNodeId,
+    join_mode: bool,
     raft: Raft<RootRangeTypeConfig, RootRangeRaftStateMachine>,
     members: BTreeMap<OpenDbRaftNodeId, BasicNode>,
     store: RootRangeRaftStore,
@@ -1492,7 +1559,38 @@ impl RootRangeRaftHarness {
     ) -> OpenDbResult<Self> {
         snapshot_config.validate()?;
         let policy = Arc::new(SnapshotRuntimePolicy::from_config(&snapshot_config));
-        Self::new_with_policy_and_config(node_id, data_dir, members, policy, &snapshot_config).await
+        Self::new_with_policy_and_config(
+            node_id,
+            false,
+            data_dir,
+            members,
+            policy,
+            &snapshot_config,
+        )
+        .await
+    }
+
+    /// Open a Raft harness in explicit join mode (design §8.4, lot 09g):
+    /// `existing_members` names the existing cluster's genesis/bootstrap peers
+    /// (self is not required and is never inserted into `bootstrap_replica_node_ids`),
+    /// and `initialize_cluster()` is refused.
+    pub(crate) async fn new_join_with_snapshot_config(
+        node_id: OpenDbRaftNodeId,
+        data_dir: impl AsRef<Path>,
+        existing_members: BTreeMap<OpenDbRaftNodeId, BasicNode>,
+        snapshot_config: SnapshotConfig,
+    ) -> OpenDbResult<Self> {
+        snapshot_config.validate()?;
+        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&snapshot_config));
+        Self::new_with_policy_and_config(
+            node_id,
+            true,
+            data_dir,
+            existing_members,
+            policy,
+            &snapshot_config,
+        )
+        .await
     }
 
     #[cfg(test)]
@@ -1504,11 +1602,20 @@ impl RootRangeRaftHarness {
     ) -> OpenDbResult<Self> {
         let snapshot_config = SnapshotConfig::default_for_build();
         let policy = Arc::new(SnapshotRuntimePolicy::new(gates));
-        Self::new_with_policy_and_config(node_id, data_dir, members, policy, &snapshot_config).await
+        Self::new_with_policy_and_config(
+            node_id,
+            false,
+            data_dir,
+            members,
+            policy,
+            &snapshot_config,
+        )
+        .await
     }
 
     async fn new_with_policy_and_config(
         node_id: OpenDbRaftNodeId,
+        join_mode: bool,
         data_dir: impl AsRef<Path>,
         members: BTreeMap<OpenDbRaftNodeId, BasicNode>,
         policy: Arc<SnapshotRuntimePolicy>,
@@ -1516,6 +1623,7 @@ impl RootRangeRaftHarness {
     ) -> OpenDbResult<Self> {
         Self::new_with_policy_config_and_prober(
             node_id,
+            join_mode,
             data_dir,
             members,
             policy,
@@ -1539,6 +1647,7 @@ impl RootRangeRaftHarness {
         let policy = Arc::new(SnapshotRuntimePolicy::from_config(&snapshot_config));
         Self::new_with_policy_config_and_prober(
             node_id,
+            false,
             data_dir,
             members,
             policy,
@@ -1549,8 +1658,35 @@ impl RootRangeRaftHarness {
         .await
     }
 
+    #[cfg(test)]
+    #[allow(dead_code)]
+    async fn new_join_with_snapshot_config_and_prober(
+        node_id: OpenDbRaftNodeId,
+        data_dir: impl AsRef<Path>,
+        existing_members: BTreeMap<OpenDbRaftNodeId, BasicNode>,
+        snapshot_config: SnapshotConfig,
+        prober_clock: Arc<dyn ProberClock>,
+        prober_config: SnapshotProberConfig,
+    ) -> OpenDbResult<Self> {
+        snapshot_config.validate()?;
+        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&snapshot_config));
+        Self::new_with_policy_config_and_prober(
+            node_id,
+            true,
+            data_dir,
+            existing_members,
+            policy,
+            &snapshot_config,
+            prober_clock,
+            prober_config,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn new_with_policy_config_and_prober(
         node_id: OpenDbRaftNodeId,
+        join_mode: bool,
         data_dir: impl AsRef<Path>,
         members: BTreeMap<OpenDbRaftNodeId, BasicNode>,
         policy: Arc<SnapshotRuntimePolicy>,
@@ -1558,6 +1694,7 @@ impl RootRangeRaftHarness {
         prober_clock: Arc<dyn ProberClock>,
         prober_config: SnapshotProberConfig,
     ) -> OpenDbResult<Self> {
+        policy.set_probe_timeout(prober_config.probe_timeout);
         let data_dir = data_dir.as_ref();
         let bootstrap_replica_node_ids = members.keys().copied().collect::<Vec<_>>();
         let root_range = RootRange::new_with_authority_and_bootstrap_replicas(
@@ -1626,6 +1763,7 @@ impl RootRangeRaftHarness {
 
         Ok(Self {
             node_id,
+            join_mode,
             raft,
             members,
             store: harness_store,
@@ -1681,6 +1819,11 @@ impl RootRangeRaftHarness {
     }
 
     pub(crate) async fn initialize_cluster(&self) -> OpenDbResult<()> {
+        if self.join_mode {
+            return Err(OpenDbError::InvalidInput(
+                "cannot call initialize_cluster() on a node started in join mode".to_owned(),
+            ));
+        }
         if self.raft.is_initialized().await.map_err(|err| {
             OpenDbError::Storage(format!("read root range raft init state: {err}"))
         })? {
@@ -1691,6 +1834,103 @@ impl RootRangeRaftHarness {
             .initialize(self.members.clone())
             .await
             .map_err(|err| OpenDbError::Storage(format!("initialize root range raft: {err}")))
+    }
+
+    /// Add a non-voting learner to the root-range Raft group (design §8.4,
+    /// lot 09g). Registers `node_id` as a pending learner before submitting
+    /// to openraft so `full_snapshot` cannot race ahead of
+    /// `observe_effective_membership` and skip the D-9 fresh capability-`1`
+    /// check.
+    pub(crate) async fn add_learner(
+        &self,
+        node_id: OpenDbRaftNodeId,
+        addr: String,
+        blocking: bool,
+    ) -> OpenDbResult<()> {
+        let addr = addr.trim().to_owned();
+        if addr.is_empty() {
+            return Err(OpenDbError::InvalidInput(
+                "add_learner requires a non-empty peer address".to_owned(),
+            ));
+        }
+        self.policy.register_pending_learner(node_id);
+        let result = self
+            .raft
+            .add_learner(node_id, BasicNode::new(addr), blocking)
+            .await
+            .map(|_| ())
+            .map_err(map_client_write_error);
+        self.policy.finish_pending_learner(node_id, result.is_ok());
+        result
+    }
+
+    /// Change the voting membership of the root-range Raft group (design
+    /// §§8.4, 9.2, lot 09g). When snapshots are permitted or finalized on
+    /// this node, every candidate not already in the effective voter set
+    /// MUST confirm a fresh `SnapshotCapability` `1` before
+    /// `raft.change_membership` is invoked.
+    pub(crate) async fn change_membership(
+        &self,
+        voters: BTreeSet<OpenDbRaftNodeId>,
+        retain: bool,
+    ) -> OpenDbResult<()> {
+        if voters.is_empty() {
+            return Err(OpenDbError::InvalidInput(
+                "change_membership requires a non-empty voter set".to_owned(),
+            ));
+        }
+        let _ = self.as_leader_id()?;
+        let enforce_capability = self.policy.snapshots_permitted()
+            || self.policy.durable_latch_finalized.load(Ordering::SeqCst);
+        if enforce_capability {
+            let current_membership = self
+                .raft
+                .metrics()
+                .borrow_watched()
+                .membership_config
+                .clone();
+            let current_voters: BTreeSet<OpenDbRaftNodeId> =
+                current_membership.voter_ids().collect();
+            for &candidate_id in voters.difference(&current_voters) {
+                if candidate_id == self.node_id {
+                    if !self.policy.snapshots_permitted() {
+                        return Err(OpenDbError::InvalidInput(format!(
+                            "cannot promote self (node {candidate_id}) to voter without snapshot capability 1"
+                        )));
+                    }
+                    continue;
+                }
+                let Some(node) = current_membership.get_node(&candidate_id) else {
+                    return Err(OpenDbError::InvalidInput(format!(
+                        "cannot promote node {candidate_id} to voter before it is added as a learner"
+                    )));
+                };
+                let resp = probe_peer_snapshot_capability(
+                    &node.addr,
+                    self.prober_config.probe_timeout,
+                )
+                .await
+                .map_err(|err| {
+                    OpenDbError::InvalidInput(format!(
+                        "cannot promote node {candidate_id} at {} without fresh snapshot capability 1: {err}",
+                        node.addr
+                    ))
+                })?;
+                if resp.snapshot_receive_version != SNAPSHOT_CAPABILITY_RECEIVE_VERSION {
+                    return Err(OpenDbError::InvalidInput(format!(
+                        "cannot promote node {candidate_id} at {}: advertised snapshot receive version {}, expected {}",
+                        node.addr,
+                        resp.snapshot_receive_version,
+                        SNAPSHOT_CAPABILITY_RECEIVE_VERSION
+                    )));
+                }
+            }
+        }
+        self.raft
+            .change_membership(voters, retain)
+            .await
+            .map(|_| ())
+            .map_err(map_client_write_error)
     }
 
     #[cfg(test)]
@@ -3341,7 +3581,6 @@ impl RootRangeRaftHarness {
     }
 }
 
-#[cfg(test)]
 fn map_client_write_error(
     err: RaftError<RootRangeTypeConfig, ClientWriteError<RootRangeTypeConfig>>,
 ) -> OpenDbError {
@@ -4060,6 +4299,13 @@ impl RootRangeRaftStore {
         let selected_snapshot_index = state.current_snapshot_index;
         reclaim_snapshot_orphans(&snapshot_dir, selected_snapshot_index).await?;
         policy.initialize_from_startup(loaded_latch, *state.last_membership.log_id());
+        policy.sync_applied_learners(
+            state
+                .last_membership
+                .membership()
+                .non_write_voter_ids()
+                .collect(),
+        );
         let store = Self {
             state: SharedRaftLogStore::new(state),
             policy,
@@ -6534,6 +6780,13 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
                             state.last_applied_membership_transition =
                                 Some((prev_membership_id, entry.log_id));
                             self.policy.set_applied_membership_id(Some(entry.log_id));
+                            self.policy.sync_applied_learners(
+                                state
+                                    .last_membership
+                                    .membership()
+                                    .non_write_voter_ids()
+                                    .collect(),
+                            );
                             self.membership_applied_notify.notify_waiters();
                             if self.policy.snapshot_build_enabled() {
                                 self.watchdog_notify.notify_waiters();
@@ -8580,6 +8833,46 @@ impl RaftNetworkV2<RootRangeTypeConfig> for TcpRaftNetwork {
             )));
         }
         let overall_deadline = Instant::now() + self.policy.transfer_timeout();
+
+        tokio::pin!(cancel);
+
+        // Design §§9.2, 12 (09g): never send a snapshot to a learner without
+        // a fresh `SnapshotCapability` `1`. Probing before opening the binary
+        // stream or incrementing transfer telemetry guarantees a capability-0
+        // or unreachable learner never receives snapshot bytes and never trips
+        // the D-3 voter suppression flag.
+        if self.policy.is_learner_target(self.target) {
+            let probe_timeout = step_ttl
+                .min(overall_deadline.saturating_duration_since(Instant::now()))
+                .min(self.policy.probe_timeout())
+                .max(std::time::Duration::from_millis(1));
+            let probe_result = tokio::select! {
+                biased;
+                closed = &mut cancel => return Err(StreamingError::Closed(closed)),
+                res = probe_peer_snapshot_capability(&self.node.addr, probe_timeout) => res,
+            };
+            match probe_result {
+                Ok(resp)
+                    if resp.snapshot_receive_version == SNAPSHOT_CAPABILITY_RECEIVE_VERSION => {}
+                Ok(resp) => {
+                    return Err(StreamingError::Unreachable(Unreachable::from_string(
+                        format!(
+                            "learner {} at {} advertised snapshot receive version {}, refusing snapshot send",
+                            self.target, self.node.addr, resp.snapshot_receive_version
+                        ),
+                    )));
+                }
+                Err(err) => {
+                    return Err(StreamingError::Unreachable(Unreachable::from_string(
+                        format!(
+                            "learner {} at {} did not confirm snapshot capability 1 before send: {err}",
+                            self.target, self.node.addr
+                        ),
+                    )));
+                }
+            }
+        }
+
         let chunk_size = self
             .policy
             .chunk_bytes()
@@ -8595,8 +8888,6 @@ impl RaftNetworkV2<RootRangeTypeConfig> for TcpRaftNetwork {
             total_len,
             &transfer_id,
         );
-
-        tokio::pin!(cancel);
 
         // Helper: run one step bounded by both `cancel` and the step/overall deadline.
         macro_rules! run_bounded {
@@ -9259,6 +9550,8 @@ fn observe_effective_membership(
 ) {
     let eff_log_id = *membership.log_id();
     let eff_voters: BTreeSet<OpenDbRaftNodeId> = membership.voter_ids().collect();
+    let eff_learners: BTreeSet<OpenDbRaftNodeId> =
+        membership.membership().non_write_voter_ids().collect();
     let eff_addrs: BTreeMap<OpenDbRaftNodeId, String> = membership
         .nodes()
         .map(|(id, node)| (*id, node.addr.clone()))
@@ -9267,7 +9560,9 @@ fn observe_effective_membership(
     let permitted = policy.snapshots_permitted();
     let configured = policy.snapshot_build_configured();
     let mut st = policy.lock_cluster();
-    let changed = st.effective_membership_log_id != eff_log_id || st.effective_voters != eff_voters;
+    let changed = st.effective_membership_log_id != eff_log_id
+        || st.effective_voters != eff_voters
+        || st.effective_learners != eff_learners;
     if changed {
         if let Some(new_id) = eff_log_id
             && !eff_voters.is_empty()
@@ -9291,6 +9586,13 @@ fn observe_effective_membership(
         }
         st.effective_membership_log_id = eff_log_id;
         st.effective_voters = eff_voters.clone();
+        st.effective_learners = eff_learners;
+        let st_ref = &mut *st;
+        let voters_ref = &st_ref.effective_voters;
+        let learners_ref = &st_ref.effective_learners;
+        st_ref
+            .pending_learners
+            .retain(|id| !voters_ref.contains(id) && !learners_ref.contains(id));
         st.pending_revocations.clear();
         if let Some(latch) = &st.latch {
             st.update_pending =

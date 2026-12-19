@@ -66,6 +66,13 @@ pub struct NodeConfig {
     #[arg(long, env = "OPENDB_BOOTSTRAP_NODE_ID", default_value_t = 0)]
     pub bootstrap_node_id: OpenDbRaftNodeId,
 
+    /// Join an existing Raft cluster as a learner (design §8.4, lot 09g):
+    /// `OPENDB_INITIAL_PEERS` names the existing cluster's genesis/bootstrap
+    /// peers (self is not required and is never inserted into
+    /// `bootstrap_replica_node_ids`), and `initialize_cluster()` is skipped.
+    #[arg(long, env = "OPENDB_JOIN", default_value_t = false)]
+    pub join: bool,
+
     /// Production forward switch (design §3.10): `on` fails startup
     /// until ODB-RAFT-11 peer authentication ships.
     #[arg(long, env = "OPENDB_FORWARD_WRITES", default_value = "")]
@@ -182,7 +189,8 @@ impl NodeConfig {
             .iter()
             .map(|peer| RootRangePeer {
                 node_id: peer.node_id,
-                addr: if peer.node_id == self.node_id
+                addr: if !self.join
+                    && peer.node_id == self.node_id
                     && self.advertise_addr != DEFAULT_ADVERTISE_ADDR
                 {
                     self.advertise_addr.clone()
@@ -201,6 +209,19 @@ impl NodeConfig {
 
     pub fn validate_openraft_runtime(&self) -> OpenDbResult<()> {
         if !self.uses_openraft() {
+            if self.join {
+                return Err(OpenDbError::InvalidInput(
+                    "OPENDB_JOIN / --join requires non-empty OPENDB_INITIAL_PEERS naming the existing cluster"
+                        .to_owned(),
+                ));
+            }
+            return Ok(());
+        }
+
+        if self.join {
+            // Join mode (design §8.4): `initial_peers` names the existing
+            // cluster's genesis/bootstrap peers; self is not required to be
+            // listed and `initialize_cluster()` is skipped.
             return Ok(());
         }
 
@@ -953,6 +974,74 @@ pub(crate) mod tests {
                 if message.contains("bootstrap node id 9")
                     && message.contains("OPENDB_INITIAL_PEERS")
         ));
+    }
+
+    #[test]
+    fn join_mode_accepts_existing_peers_without_self_and_refuses_empty_peers() {
+        let existing = "0=opendb-0.peer:7000,1=opendb-1.peer:7000,2=opendb-2.peer:7000";
+        let join_cfg = NodeConfig::try_parse_from([
+            "opendb-node",
+            "--node-id=3",
+            "--join",
+            "--initial-peers",
+            existing,
+        ])
+        .unwrap();
+        assert!(join_cfg.join);
+        assert!(join_cfg.uses_openraft());
+        join_cfg
+            .validate_openraft_runtime()
+            .expect("join mode must allow self absent from initial_peers");
+        let peers = join_cfg.root_range_peers();
+        assert_eq!(
+            peers.iter().map(|p| p.node_id).collect::<Vec<_>>(),
+            vec![0, 1, 2],
+            "join mode must keep existing cluster peers verbatim without inserting self"
+        );
+
+        // Non-zero genesis IDs (default bootstrap_node_id=0 absent) are valid in join mode.
+        let non_zero_genesis = NodeConfig::try_parse_from([
+            "opendb-node",
+            "--node-id=13",
+            "--join",
+            "--initial-peers",
+            "10=host-10:7000,11=host-11:7000,12=host-12:7000",
+        ])
+        .unwrap();
+        non_zero_genesis
+            .validate_openraft_runtime()
+            .expect("join mode does not require default bootstrap_node_id in existing peers");
+
+        // OPENDB_JOIN env var enables join mode.
+        with_env_var("OPENDB_JOIN", "true", || {
+            let env_cfg = NodeConfig::try_parse_from([
+                "opendb-node",
+                "--node-id=3",
+                "--initial-peers",
+                existing,
+            ])
+            .unwrap();
+            assert!(env_cfg.join);
+            env_cfg.validate_openraft_runtime().unwrap();
+        });
+
+        // Join mode without OPENDB_INITIAL_PEERS is refused.
+        let empty_join =
+            NodeConfig::try_parse_from(["opendb-node", "--node-id=3", "--join"]).unwrap();
+        let err = empty_join
+            .validate_openraft_runtime()
+            .expect_err("join mode requires non-empty initial_peers");
+        assert!(
+            err.to_string().contains("OPENDB_INITIAL_PEERS"),
+            "unexpected error: {err}"
+        );
+
+        // Genesis mode (without --join) still refuses missing self.
+        let genesis_missing_self =
+            NodeConfig::try_parse_from(["opendb-node", "--node-id=3", "--initial-peers", existing])
+                .unwrap();
+        assert!(!genesis_missing_self.join);
+        assert!(genesis_missing_self.validate_openraft_runtime().is_err());
     }
 
     #[test]
