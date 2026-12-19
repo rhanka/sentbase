@@ -87,13 +87,16 @@ async fn main() -> anyhow::Result<()> {
             .root_range()
             .set_write_deadline(std::time::Duration::from_millis(config.write_deadline_ms));
     }
-    health_state.set_recovery_status(opened_database.compute_recovery_status().await?.into());
     #[cfg(feature = "test-forward-auth")]
     health_state.set_forward_test_mode(config.forward_test_enabled().unwrap_or(false));
-    health_state.set_snapshot_test_mode(snapshot_config.snapshots_permitted);
     // §10.3 `/status` snapshot blocks (09f-2): publish the initial
     // snapshot status alongside the recovery status.
-    health_state.set_snapshot_status(opened_database.root_range().snapshot_status().await);
+    publish_initial_health_status(
+        &opened_database,
+        &health_state,
+        snapshot_config.snapshots_permitted,
+    )
+    .await?;
     let shared = Arc::new(opened_database);
     tracing::info!(
         node_id = config.node_id,
@@ -249,6 +252,30 @@ async fn maintain_root_range_bootstrap(
     }
 }
 
+async fn publish_initial_health_status(
+    opened_database: &SharedDatabase,
+    health_state: &HealthState,
+    snapshot_test_mode: bool,
+) -> anyhow::Result<()> {
+    health_state.set_recovery_status(opened_database.compute_recovery_status().await?.into());
+    health_state.set_snapshot_test_mode(snapshot_test_mode);
+    health_state.set_snapshot_status(opened_database.root_range().snapshot_status().await);
+    Ok(())
+}
+
+async fn refresh_health_status_once(shared: &SharedDatabase, health_state: &HealthState) {
+    let snapshot = shared.compute_recovery_status().await;
+    match snapshot {
+        Ok(status) => health_state.set_recovery_status(status.into()),
+        Err(error) => {
+            tracing::warn!(?error, "refresh recovery status failed");
+        }
+    }
+    // §10.3 `/status` snapshot blocks (09f-2): refresh beside the
+    // recovery status so build/rotation/cluster state stays current.
+    health_state.set_snapshot_status(shared.root_range().snapshot_status().await);
+}
+
 async fn maintain_recovery_status(
     shared: Arc<SharedDatabase>,
     health_state: HealthState,
@@ -260,16 +287,7 @@ async fn maintain_recovery_status(
     interval.tick().await;
     loop {
         interval.tick().await;
-        let snapshot = shared.compute_recovery_status().await;
-        match snapshot {
-            Ok(status) => health_state.set_recovery_status(status.into()),
-            Err(error) => {
-                tracing::warn!(?error, "refresh recovery status failed");
-            }
-        }
-        // §10.3 `/status` snapshot blocks (09f-2): refresh beside the
-        // recovery status so build/rotation/cluster state stays current.
-        health_state.set_snapshot_status(shared.root_range().snapshot_status().await);
+        refresh_health_status_once(&shared, &health_state).await;
     }
 }
 
