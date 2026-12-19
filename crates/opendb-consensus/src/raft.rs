@@ -1544,6 +1544,11 @@ pub(crate) struct RootRangeRaftHarness {
     prober_passes: Arc<AtomicU64>,
     #[cfg(test)]
     last_receive_rejection: Arc<std::sync::Mutex<Option<String>>>,
+    /// Set by the SM wrapper's `Drop` when the openraft state-machine worker
+    /// task exits (09g drill fix); `shutdown()` waits for it so no
+    /// state-machine write into the data dir outlives the harness.
+    sm_exited: Arc<AtomicBool>,
+    sm_exited_notify: Arc<Notify>,
 }
 
 impl RootRangeRaftHarness {
@@ -1694,7 +1699,14 @@ impl RootRangeRaftHarness {
         store.builder_node_id = node_id;
         let published = store.state.0.lock().await.published.subscribe();
         let harness_store = store.clone();
-        let (log_store, state_machine) = (RootRangeRaftLogStore::new(store.clone()), store);
+        // 09g drill fix: the SM worker owns the wrapper; its Drop signals
+        // worker exit, which shutdown() awaits before returning.
+        let sm_exited = Arc::new(AtomicBool::new(false));
+        let sm_exited_notify = Arc::new(Notify::new());
+        let (log_store, state_machine) = (
+            RootRangeRaftLogStore::new(store.clone()),
+            SignaledStateMachine::new(store, Arc::clone(&sm_exited), Arc::clone(&sm_exited_notify)),
+        );
         let config = Arc::new(root_range_raft_config(snapshot_config)?);
         let raft = Raft::new(
             node_id,
@@ -1795,6 +1807,8 @@ impl RootRangeRaftHarness {
             prober_passes,
             #[cfg(test)]
             last_receive_rejection: Arc::new(std::sync::Mutex::new(None)),
+            sm_exited,
+            sm_exited_notify,
         })
     }
 
@@ -3603,6 +3617,58 @@ impl RootRangeRaftHarness {
         if let Some(prober_handle) = prober_handle {
             let _ = prober_handle.await;
         }
+        // 09g drill fix (production defect: shutdown returned while writes
+        // into the data dir continued). openraft 0.10.2 joins only the
+        // RaftCore task; the state-machine worker keeps draining queued
+        // commands (applies, installs, build triggers) after the core exits,
+        // and nothing joins it. Once `raft.shutdown()` has returned, the
+        // core task is dropped (tokio drops a finished task's future inside
+        // its final poll), the SM command channel is closed, and no new
+        // command can ever be added — so the worker drains exactly the
+        // commands queued at core exit and then exits, dropping the SM
+        // wrapper whose `Drop` sets `sm_exited`. Waiting for that flag joins
+        // the worker by observation: after it, no state-machine write can
+        // still be in flight or queued. The notify is registered before the
+        // flag re-check so the drop between the two cannot be missed.
+        loop {
+            let notified = self.sm_exited_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.sm_exited.load(Ordering::SeqCst) {
+                break;
+            }
+            notified.await;
+        }
+        // Join every store-owned background snapshot build. A build's B5
+        // step persists the selection and can rotate `commit.wal`, so an
+        // unjoined build would write into the data dir after shutdown.
+        // Builds spawn only from the SM worker (try_create_snapshot_builder
+        // case 3), which has exited by now, so the handle list is final;
+        // the loop re-checks anyway in case a handle was pushed between the
+        // worker's exit and the first take.
+        loop {
+            let handles = match self.store.background_build_handles.lock() {
+                Ok(mut guard) => std::mem::take(&mut *guard),
+                Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
+            };
+            if handles.is_empty() {
+                break;
+            }
+            for handle in handles {
+                let _ = handle.await;
+            }
+        }
+        // Quiesce and join the WAL writer task: every append request was
+        // answered before its apply completed, so the writer is idle here;
+        // shutdown signals it to drain-and-exit and joins the handle, so no
+        // task that can write `commit.wal` outlives this call. The writer
+        // handle is cloned out from under the store mutex first: the join
+        // awaits the writer task, which must never wait on that mutex.
+        let wal_writer = {
+            let state = self.store.state.0.lock().await;
+            state.root_range.wal_writer.clone()
+        };
+        wal_writer.shutdown().await;
         raft_shutdown
     }
 }
@@ -4041,6 +4107,12 @@ struct RootRangeRaftStore {
     try_create_snapshot_builder_calls: Arc<AtomicU64>,
     #[cfg(test)]
     snapshot_build_spawns: Arc<AtomicU64>,
+    /// Join handles of store-owned background snapshot builds (09g drill
+    /// fix): the spawn site retains each handle so `shutdown()` can join
+    /// every in-flight build before returning — a build's B5 step persists
+    /// the selection and can rotate `commit.wal`, so an unjoined build writes
+    /// into the data dir after shutdown.
+    background_build_handles: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
 }
 
 // openraft 0.10 removed `RaftStorage` and its `Adaptor`: an application implements the log
@@ -4059,7 +4131,88 @@ impl RootRangeRaftLogStore {
     }
 }
 
-type RootRangeRaftStateMachine = RootRangeRaftStore;
+/// State-machine wrapper that signals when the openraft SM worker exits
+/// (09g drill fix). openraft 0.10.2 joins only the RaftCore task at
+/// `Raft::shutdown()`; the SM worker keeps draining queued commands (applies,
+/// installs, build triggers) after the core is gone, and nothing joins it —
+/// its `join_handle` is `#[allow(dead_code)]` in openraft. The worker owns
+/// this value, so its `Drop` fires exactly when the worker task exits, which
+/// is the join signal `RootRangeRaftHarness::shutdown()` waits for before
+/// returning: after it, no state-machine write into the data dir can still
+/// be in flight or queued.
+#[derive(Debug)]
+struct SignaledStateMachine {
+    store: RootRangeRaftStore,
+    exited: Arc<AtomicBool>,
+    exited_notify: Arc<Notify>,
+}
+
+impl SignaledStateMachine {
+    fn new(store: RootRangeRaftStore, exited: Arc<AtomicBool>, exited_notify: Arc<Notify>) -> Self {
+        Self {
+            store,
+            exited,
+            exited_notify,
+        }
+    }
+}
+
+impl Drop for SignaledStateMachine {
+    fn drop(&mut self) {
+        self.exited.store(true, Ordering::SeqCst);
+        self.exited_notify.notify_waiters();
+    }
+}
+
+impl RaftStateMachine<RootRangeTypeConfig> for SignaledStateMachine {
+    type SnapshotData = SnapshotFile;
+    type SnapshotBuilder = RootRangeRaftSnapshotBuilder;
+
+    async fn applied_state(
+        &mut self,
+    ) -> Result<
+        (
+            Option<RootRangeLogId>,
+            StoredMembershipOf<RootRangeTypeConfig>,
+        ),
+        std::io::Error,
+    > {
+        self.store.applied_state().await
+    }
+
+    async fn apply<Strm>(&mut self, entries: Strm) -> Result<(), std::io::Error>
+    where
+        Strm: Stream<Item = Result<EntryResponder<RootRangeTypeConfig>, std::io::Error>>
+            + Unpin
+            + openraft::OptionalSend,
+    {
+        self.store.apply(entries).await
+    }
+
+    async fn try_create_snapshot_builder(&mut self, force: bool) -> Option<Self::SnapshotBuilder> {
+        self.store.try_create_snapshot_builder(force).await
+    }
+
+    async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
+        self.store.get_snapshot_builder().await
+    }
+
+    async fn install_snapshot(
+        &mut self,
+        meta: &RootRangeSnapshotMeta,
+        snapshot: Self::SnapshotData,
+    ) -> Result<(), std::io::Error> {
+        self.store.install_snapshot(meta, snapshot).await
+    }
+
+    async fn get_current_snapshot(
+        &mut self,
+    ) -> Result<Option<SnapshotOf<RootRangeTypeConfig, Self::SnapshotData>>, std::io::Error> {
+        self.store.get_current_snapshot().await
+    }
+}
+
+type RootRangeRaftStateMachine = SignaledStateMachine;
 
 #[derive(Debug)]
 struct RootRangeRaftStoreState {
@@ -4372,6 +4525,7 @@ impl RootRangeRaftStore {
             try_create_snapshot_builder_calls: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
             snapshot_build_spawns: Arc::new(AtomicU64::new(0)),
+            background_build_handles: Arc::new(std::sync::Mutex::new(Vec::new())),
         };
         // 09f-2 (design §6.1, §9.2, §10.1): arm the byte watchdog and the
         // log-count activation threshold from the operator-armed
@@ -7149,7 +7303,13 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
         drop(state);
         self.watchdog_notify.notify_waiters();
 
-        tokio::spawn(run_background_snapshot_build(self.clone(), job));
+        // 09g drill fix: retain the join handle so harness shutdown() can
+        // join every in-flight background build before returning.
+        let build_handle = tokio::spawn(run_background_snapshot_build(self.clone(), job));
+        match self.background_build_handles.lock() {
+            Ok(mut guard) => guard.push(build_handle),
+            Err(poisoned) => poisoned.into_inner().push(build_handle),
+        }
         None
     }
 

@@ -67,7 +67,7 @@ in-flight background build.
 - [x] **Lot 1 — Quiesce and join commit.wal writers in shutdown()**
   - [x] WalWriter: retain the writer JoinHandle; add a close+join that drains
         queued appends and awaits the task; wire it through RootRange.
-  - [ ] Store/harness shutdown: after `raft.shutdown()` returns, wait for
+  - [x] Store/harness shutdown: after `raft.shutdown()` returns, wait for
         in-flight state-machine applies to drain (no new apply batches can
         start once the core is stopped), join the WalWriter, and signal+join
         any in-flight background snapshot build — mirroring the existing
