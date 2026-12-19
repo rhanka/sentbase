@@ -1,9 +1,9 @@
 # Authenticated, encrypted peer transport (ODB-RAFT-11)
 
-Date: 2026-12-19 (revision r3, 2026-12-19; see [Review r2 disposition](#20-review-r2-disposition))
-Status: Design proposal, revision r3. No lot is built. Owner decisions of
+Date: 2026-12-19 (revision r4, 2026-12-19; see [Review r3 disposition](#21-review-r3-disposition))
+Status: Design proposal, revision r4. No lot is built. Owner decisions of
 2026-12-19 are recorded in §17 (identity, parser crate, leaf lifetime and
-revocation, migration policy). Decisions D-1..D-21 not marked "decided by
+revocation, migration policy). Decisions D-1..D-22 not marked "decided by
 the owner" are the author's recommendations. OQ-1, OQ-3, OQ-4, OQ-6, OQ-9,
 OQ-11, OQ-12 and OQ-13 are open (§18). This branch changes documentation
 only.
@@ -16,15 +16,10 @@ snapshot spec"; its decisions are "snapshot D-n", its rules "Rule S-n") and
 `docs/notes/raft-not-leader-forwarding-v2-2026-12-11.md` ("the forwarding
 note").
 
-Revision history. r1 (`460ef03`) was reviewed cross-family: CHANGES, 2 P0,
-9 P1, 4 P2, all folded into r2 (`0bea051`, §19). r2 was reviewed again:
-CHANGES, with ten earlier findings still partial and two new P1. r3 folds
-those in (§20) and records four owner decisions. Every finding was checked
-against the repository and the pinned sources before it changed this text.
-The r2 review moved three things from wording to mechanism: when an effect
-of a plaintext stream becomes irrevocable (§10.3), what evidence survives a
-restart (§10.4, §11.1), and whether the rollout and release tests can
-actually run (§12.2, §14).
+Revision history. r1 (`460ef03`), r2 (`0bea051`) and r3 (`7e20a8e`) were
+each reviewed cross-family with verdict CHANGES; r4 folds the third review
+in. §19-§21 give the dispositions. Every finding was checked against the
+repository and the pinned sources before it changed this text.
 
 Rules are T-1..T-11. §16 lists what was verified by reading sources and
 what is `UNVERIFIED`.
@@ -106,18 +101,14 @@ certificate for an exact cluster and node ID is that node, and the node
 cannot check the issuer's policy); tampering while any member accepted
 plaintext (no later handshake validates prior history; evidence of it is a
 recovery incident); volumetric denial of service (F-10); traffic analysis;
-harvest-now-decrypt-later (R-7); wall-clock attacks (a wrong clock costs
+harvest-now-decrypt-later (accepted for v1); wall-clock attacks (a wrong clock costs
 connectivity, and can extend acceptance of an expired leaf by its error).
 
 ## 4. State of the art
 
-From the sources cited by the r1 review, which the author did not fetch
-(§16): etcd v3.6 operations guide (security, runtime configuration) and
-`client/pkg/transport/listener.go` on `release-3.6`; CockroachDB stable
-documentation (`rotate-certificates`, `cockroach-cert`, transport layer
-security reference, `security.ocsp.mode`); PingCAP stable documentation
-(`enable-tls-between-components`, `tiup-component-cluster-tls`); PostgreSQL
-current documentation (`ssl-tcp`, `libpq-ssl`, `protocol-replication`).
+From the documentation pages cited by the r1 review for etcd v3.6,
+CockroachDB, TiKV / PD and PostgreSQL, which the author did not fetch
+(§16).
 
 | Topic | etcd 3.6 | CockroachDB | TiKV / PD | PostgreSQL physical replication | opendb (this spec) |
 |---|---|---|---|---|---|
@@ -129,11 +120,9 @@ current documentation (`ssl-tcp`, `libpq-ssl`, `protocol-replication`).
 | Plaintext to TLS | Peer URL change needs a member update and restart | No in-place migration documented | TiUP limits toggling to a single-PD cluster | `sslmode=prefer` is a compatibility option | `off`, `permissive`, `strict` with a latch and an isolation precondition (D-7, D-8, D-15) |
 | Revocation | Peer CRL file | CRLs unsupported; OCSP off by default; long CLI default lifetimes | None documented | CRL files and directories | 90-day leaves, CA rotation, no CRL (owner decision, D-9) |
 
-Taken: mutual TLS as the only secure mode and no-restart rotation of leaf
-and CA (CockroachDB); peer material separate from client-facing material,
-and no "encrypted but unauthenticated" mode (etcd's `--peer-auto-tls` is
-the counter-example); PostgreSQL's caveat that the permissive setting is a
-compatibility option. Declined: member allow-lists as the identity
+Taken: mutual TLS as the only secure mode, no-restart rotation, peer
+material separate from client-facing material, no "encrypted but
+unauthenticated" mode. Declined: member allow-lists as the identity
 mechanism, which cannot say which node is speaking.
 
 None of the cited pages documents a verified, automatic, zero-downtime
@@ -272,11 +261,22 @@ Interactions:
 - *Wrong-cluster refusal* moves to the first handshake and works for equal
   bootstrap sets, between nodes that use TLS. A join with the mode `off`
   keeps today's behavior.
-- *09g join.* In a shipping build with the mode not `off`, a leader calls
-  `add_learner` only if it enforces and holds fresh `PeerHello` evidence
-  (§10.3) that the joiner enforces. The existing capability checks before a
-  learner send and before promotion stay, including for a pending learner
-  and after any wait.
+- *09g join (D-22).* In a shipping build with the mode not `off`, a leader
+  calls `add_learner` only if it enforces and holds fresh *candidate
+  evidence* that the joiner enforces. A candidate is not a member and an
+  empty joiner has no membership, so the member probes of §10.3 cannot
+  produce it. The route is: the leader dials `PeerHello` to the proposed
+  (ID, address), which it has before openraft sees them; a node that
+  receives an authorized `PeerHello` from a same-cluster node it holds no
+  evidence for dials that node back at the `advertisedAddr` of the
+  request, expecting exactly that identity (T-3), so a wrong address only
+  fails. This needs no log and no bootstrap entry for the leader. Candidate
+  evidence is keyed by (ID, address), kept apart from fleet evidence, and
+  authorizes nothing but this admission. After admission both sides
+  refresh it under the new membership by the same route until the learner
+  has installed state; that refreshed evidence is what §10.4 needs before a
+  snapshot is sent to it. No reverse path, no admission. The existing
+  capability checks before a learner send and before promotion stay.
 - *Identity reuse (D-20).* Reusing the node ID of a voter whose data was
   lost is **not supported in v1**. A wiped voter is removed and a new node
   joins under a new ID. Nothing in the node detects a wipe: an empty
@@ -311,15 +311,11 @@ the handshake, and the same checks run on local material at load:
 | Private key corresponds to the leaf | Local leaf | Positive check at load |
 | `cA` true, `keyCertSign`, valid at `now` | Each configured anchor, at load, reload and on the time tick | Strict decoding |
 
-r2 required the dual usage through two webpki path validations with
-`KeyUsage::required`. That validator runs on every certificate of the path,
-so it would reject a valid leaf under an ordinary intermediate that has no
-extended key usage. r3 checks the dual usage on the leaf only.
-
-r2 also recommended a URI name constraint on the CA. webpki 0.103.17 fails
-closed on URI name constraints, so such a chain would never verify. The
-recommendation is withdrawn; the exact assignment is enforced by issuer
-policy and by `authorize_peer()`. The documented CA profile is
+The dual usage is checked on the leaf only: webpki's usage validator runs
+on every certificate of a path and would reject an ordinary intermediate
+without extended key usage. No URI name constraint is put on the CA:
+webpki 0.103.17 fails closed on them. The exact assignment is enforced by
+issuer policy and `authorize_peer()`. The documented CA profile is
 `basicConstraints` critical with `cA` true, and `keyCertSign`.
 
 ### 6.4 D-3 — No hostname verification
@@ -350,7 +346,7 @@ The maximum leaf lifetime is 90 days and is not a setting (owner decision).
 `opendb-node --peer-tls-check` validates settings and material, prints the
 identity, the leaf and bundle fingerprints and the validity dates, and
 exits. It is the preflight for a coordinated start, where stopped peers
-cannot answer probes, and the inspection tool of §12.4.
+cannot answer probes, and the inspection tool of §12.3.
 
 Everything is validated in `main.rs` before the data directory is created
 or changed and before any bind, including the startup classification of
@@ -395,11 +391,8 @@ from accept through classification, handshake and `authorize_peer`; an
 admitted connection then moves to a bounded serving pool with a first-frame
 idle bound and a cap on aggregate bytes held from read through dispatch.
 Every exit releases its permits. The forward ingress keeps its own pools.
-Lot 11b fixes the concrete limits.
-
-This bounds memory and tasks. It does not keep healthy peers served during
-a flood, and the heartbeat expectation is stated for non-saturating load
-only (F-10).
+Lot 11b fixes the concrete limits. This bounds memory and tasks; it does
+not keep healthy peers served during a flood (F-10).
 
 Dispatch on the first byte, without consuming it:
 
@@ -439,13 +432,9 @@ with these limits, and nothing more is claimed for it:
   success and entirely at cutover (§10.3).
 
 A node whose certificate is refused by a TLS-speaking peer gets no
-plaintext retry toward it. It may still reach peers that do not speak TLS
-at all, so r2's "cut off at once in every phase" was too strong (F-2).
-
-Whether to replace automatic detection by an explicit operator list of
-legacy targets is OQ-9. The r2 review accepts automatic detection given the
-isolation precondition, and asks that the list remain available for
-deployments that want a positive legacy inventory.
+plaintext retry toward it, but may still reach peers that do not speak TLS
+(F-2). Whether an explicit operator list of legacy targets is also offered
+is OQ-9.
 
 ### 8.4 D-12 — One connection per call; the exchange budget
 
@@ -456,22 +445,26 @@ transfer, probe and forwarded unit; no resumption, no early data.
 37.5 ms for replication and heartbeat and 112.5 ms for vote at the default
 timers, and 150 ms per snapshot step. A flat budget of that size would make
 a legal append impossible: one command may be 15 MiB and a batch 16 MiB,
-and 15 MiB alone needs about 126 ms on a 1 Gbit/s link. Retrying cannot
-help, because a single entry cannot be split. The budget is therefore
-size-aware:
+and 15 MiB alone needs about 126 ms on a 1 Gbit/s link. A single entry
+cannot be split, so the budget is size-aware:
 
 ```
 deadline = entry + soft_ttl + ceil(request_bytes / B_min)
 ```
 
-with `B_min` the supported minimum sustained peer throughput, a constant
-proposed at 12.5 MiB/s (100 Mbit/s). A heartbeat is bound by `soft_ttl`
-alone; a 16 MiB batch gets about 1.3 s more. This applies in `off` too, so
-lot 11b carries the gate: near-limit single entries and catch-up batches at
-`B_min` with default options reach a durable acknowledgment and replication
-continues. Snapshot transfer keeps its step, overall and cancellation
-bounds; probes keep theirs; forwarding counts TLS and `Hello` inside its
-submission budget.
+`B_min` is the supported minimum sustained **application** throughput of
+one exchange: request bytes through batch measurement, encoding, TLS, the
+wire, the peer's disk and the acknowledgment. It is proposed at 8 MiB/s on
+a supported link of at least 100 Mbit/s (12,500,000 B/s, about
+11.9 MiB/s), which leaves a third as headroom; lot 11b measures whether
+that headroom is enough (`UNVERIFIED-9`). A heartbeat is bound by
+`soft_ttl` alone; a 16 MiB batch gets 2 s more. Within the total, an
+exchange that moves no byte for `soft_ttl` ends. This applies in `off`
+too: lot 11b gates plaintext and lot 11c gates TLS on near-limit single
+entries and catch-up batches at the envelope with default options reaching
+a durable acknowledgment, with replication continuing. Snapshot transfer
+keeps its step, overall and cancellation bounds; probes keep theirs;
+forwarding counts TLS and `Hello` inside its submission budget.
 
 The handshake cost is estimated, not measured (`UNVERIFIED-3`); lot 11c
 measures it under OQ-4, and a miss blocks release pending a measured remedy
@@ -480,11 +473,9 @@ measures it under OQ-4, and a miss blocks release pending a measured remedy
 ### 8.5 D-11 — Crypto choices
 
 **Decision.** rustls through tokio-rustls; the `ring` provider chosen
-explicitly; TLS 1.3 only on peer channels; provider default suites; leaf
-keys of any type webpki verifies with `ring`, ECDSA P-256 recommended; FIPS
-and post-quantum key exchange are non-goals. `aws-lc-rs` was considered and
-not chosen (a C and CMake build, a second crypto stack, features that are
-non-goals here).
+explicitly (`aws-lc-rs` would add a C build and a second crypto stack);
+TLS 1.3 only on peer channels; provider default suites; leaf keys of any
+type webpki verifies with `ring`, ECDSA P-256 recommended.
 
 ## 9. Failure semantics (D-10, Rule T-5)
 
@@ -507,10 +498,9 @@ Retry behavior is that of the pinned openraft (§16).
 
 Why none of this becomes `Fatal`: the dialer is called only from network
 methods, probers and the forward client; the listener reaches the core only
-after T-3 and T-4; an admitted install carries its admission as a token and
-storage never rechecks TLS; `StorageError` is never built for transport.
-Each lot audits every error conversion on the paths it changes; a grep of
-the storage implementations is a second check, not the proof.
+after T-3 and T-4; an admitted install carries its admission as a token;
+`StorageError` is never built for transport. Each lot audits every error
+conversion on the paths it changes.
 
 ## 10. Migrating a live cluster
 
@@ -522,8 +512,6 @@ network isolated from untrusted writers and observers throughout phases
 stopped-cluster rollback happens only on an explicit owner decision.
 
 - The migration preserves availability. It secures nothing retroactively.
-- A latched voter still trusts a leader that accepts plaintext, so local
-  enforcement says nothing about the cluster (§1).
 - Once **any** node has latched, no live member may be reopened to
   plaintext.
 - A pre-ODB-RAFT-11 binary ignores every file of this design. Keeping old
@@ -560,8 +548,8 @@ peer_auth_enforced() = mode == strict && latch_durable && cutover_published
 
 **PeerHello.** A read-only JSON method, sent and answered only on
 authorized `Tls` streams. Request and response both carry
-`{helloVersion: 1, cluster, nodeId, mode, enforced, fleetState,
-processGeneration, materialGeneration, binaryVersion}`, each bound to its
+`{helloVersion: 1, cluster, nodeId, advertisedAddr, mode, enforced,
+fleetState, processGeneration, materialGeneration, binaryVersion}`, each bound to its
 stream by T-4. Old binaries never see it; `SnapshotCapability` is
 untouched. Every node with the mode not `off` probes every other member
 every 10 s on a fresh connection.
@@ -630,61 +618,65 @@ before the sync, so no peer ever saw this node as enforcing.
 
 Latch contents: `{enforced, cluster, node_id, enforcement_epoch,
 enforced_at_unix_ms, fleet}`. `enforcement_epoch` is a random identifier
-generated at each latch write; §11.1 binds snapshot evidence to it.
+generated when an enforcement history starts (the fresh, immediate or
+confirmed latch creation) and kept through every later fleet rewrite;
+§11.1 binds snapshot evidence to it.
 
 **`immediate`** bypasses confirmation only: never identity, the durable
 latch or snapshot D-9. It can cut off a member that was not ready and can
 lose quorum. Preconditions (D-16): the operator has verified a TLS-capable
-majority of each voting configuration with `--peer-tls-check`. For a member
-that is down for good during phase 2 the sequence is: stop the migration,
-release the membership freeze, remove the member through governed
-membership change, then start confirmation again with fresh evidence
-(F-5). That removal needs the control path of OQ-12.
+majority of each voting configuration with `--peer-tls-check`. A member
+that is down for good during phase 2 halts the migration (F-5): removing
+it needs the governed control path of OQ-12, which v1 does not ship.
 
 ### 10.4 Fleet state
 
 The latch's `fleet` field is one of:
 
 - `unconfirmed`;
-- `confirmed{membership_log_id, members}`;
+- `confirmed{membership}`, the full stored membership: log ID, every
+  voter set of a joint configuration, learners and addresses;
 - `suspended{regression_id, by, since}`.
 
 ```
 peer_fleet_enforced() = peer_auth_enforced() && fleet is confirmed
-                        && every current member is in fleet.members
+    && current membership is known, non-empty and contains this node
+    && effective == committed == fleet.membership   (whole record, not the IDs)
 ```
 
-*First confirmation* requires a stable membership (effective equals
-committed, as openraft's metrics expose both), this node included, and
-§10.3 evidence with `enforced: true` for every other member.
+*Confirmation* needs that stable membership and §10.3 evidence with
+`enforced: true` for every other member, all taken under it.
 
-*Membership change.* Nothing is carried on trust. A member of the new
-configuration that is not in `fleet.members` (an added node, a returning
-one, a removal that was reverted, a configuration this node did not
-observe) needs this node's own fresh evidence before the predicate is true
-again; until then features pause on this node. r2 carried confirmation
-through the leader's admission rule, which has no base case when a pending
-removal reverts.
+*Continuity.* A sampled view cannot certify what happened between two
+samples, so nothing is carried. The first observation of an effective or
+committed membership that differs from the confirmed record (a pending
+change, even one that later reverts to the same log ID; a skipped
+configuration with the same IDs and other roles or addresses; the removal
+of this node; an empty view) sets the state to `unconfirmed`, in memory at
+once and then durably. Only a fresh confirmation of the full configuration
+restores it. A fleet rewrite computed for an older view is discarded under
+the latch's serialization.
 
 *Regression.* A fresh authenticated `PeerHello` reporting `enforced: false`
 from a member is negative evidence and is kept: the node records
-`suspended` durably, and features stay off. Later silence, a later
-`enforced: true` and a restart of this node do **not** clear it. Resuming
-requires fresh positive evidence from every member **and** the operator's
-`OPENDB_PEER_TLS_ACK_REGRESSION=<regression_id>`, given after the D-15
-incident procedure, because a new handshake cannot validate what happened
-in between. Removing the member does not clear it either. r2 let the
-predicate recover after 30 s of silence.
+`suspended`, and features stay off. Later silence, a later
+`enforced: true`, the member's removal and a restart of this node do not
+clear it. Resuming requires fresh positive evidence from every member
+**and** the operator's `OPENDB_PEER_TLS_ACK_REGRESSION=<regression_id>`,
+given after the D-15 incident procedure.
 
-*Silence* from a confirmed member changes nothing: one node being down
-does not turn features off.
+*Silence* from a member of an unchanged confirmed membership changes
+nothing: one node being down does not turn features off.
 
-*Write failures.* Every fleet rewrite is serialized with the latch and
-synced. If it fails, local enforcement is unaffected; the in-memory state
-takes the safer value (suspended stays suspended, a confirmation is
-withheld) and the write is retried. A crash before a suspension reached
-disk loses that record; the member is observed again at the next probe if
-it still reports false. This residual is stated, not hidden.
+*Write failures.* Fleet rewrites are serialized with the latch and synced.
+A confirmation is published only after its sync. A downgrade (departure or
+suspension) takes effect in memory first; if its write fails the node
+reports `fleetWriteError`, keeps features off and retries. If the process
+then dies before the write succeeds, the old confirmation is still on disk
+and no later probe can reconstruct the incident. The guarantee of F-11 is
+therefore conditional on the record being durable: a node that reported
+`fleetWriteError` and restarted is quarantined by the operator under the
+D-15 incident procedure. This residual is stated, not hidden.
 
 ### 10.5 Procedure and rollback
 
@@ -692,14 +684,24 @@ Rolling path, isolated network, membership frozen:
 
 1. Issue and inspect a certificate per node.
 2. Restart each node to `permissive`, one at a time, non-leaders first,
-   re-evaluating who leads before each restart. After each: the node has
-   caught up to a committed position sampled from the leader before the
-   restart, it is in the membership, and each of its edges is in the
-   expected state: legacy connectivity toward nodes not yet restarted,
-   mutual TLS in both directions toward those already restarted.
+   re-evaluating who leads before each restart. After each, the node is in
+   the membership, has caught up, and each of its edges is in the expected
+   state: legacy connectivity toward nodes not yet restarted, mutual TLS in
+   both directions toward those already restarted. "Caught up" has two
+   branches. If the leader exposes the `raft` status block: the restarted
+   node has applied a committed position sampled from the leader before
+   the restart. If the leader is a pre-ODB-RAFT-11 binary, which exposes
+   no such position (the first restarts of an all-old fleet): on the
+   restarted node, under an unchanged leader ID and membership log ID, the
+   cluster commit position it reports has advanced since its first status
+   read after the restart (a new leader report, not cached state; the
+   procedure's write load supplies the entries), it has applied through
+   that position, and the position advances again afterwards. A leader
+   change restarts the wait.
 3. After the last restart, and before any `strict`: every edge is mutual
    TLS in both directions on every node.
-4. Restart each node to `strict` with no feature switch changed.
+4. Restart each node to `strict`, one at a time under the same catch-up
+   rule, with no feature switch changed.
 5. Wait for `enforced: true` and `fleetState: confirmed` on every node.
 6. Feature enablement is a later, separate restart (§11.3).
 
@@ -714,14 +716,10 @@ evidence loses its binding automatically (§11.1).
 
 ### 10.6 Startup classification (D-21)
 
-r2 used "some files present and others not" to detect a partial restore.
-That test rejects normal directories: an old voter has no identity file, an
-upgraded permissive voter has identity and no latch, a voter that never
-compacted has no snapshot, and a fresh strict learner restarted before
-admission has identity and latch and no Raft state. r3 classifies the
-directory before any mutation and decides per class. Existing store
-validation (WAL recovery markers, durable intents, the snapshot latch) runs
-unchanged underneath.
+File presence alone cannot detect a partial restore: an old voter has no
+identity file, an upgraded permissive voter no latch, a never-compacted
+voter no snapshot. The directory is classified before any mutation and
+decided per class; existing store validation runs unchanged underneath.
 
 | Directory at start | `off` | `permissive` | `strict` |
 |---|---|---|---|
@@ -781,12 +779,15 @@ answered `1`, not how. The record gains
 kinds are refused.
 
 - In a shipping build a record counts only if its `enforcement_epoch`
-  equals the current latch's. A fixture record, a restored one, or one that
-  survived a stopped reset has no matching epoch. r2 used a bare literal,
-  which would have survived a reset and counted again after re-enforcement.
+  equals the current latch's. A fixture record and one that survived a
+  stopped reset have no matching epoch. A full backup restores both files
+  with matching epochs, so the epoch does not detect a paired restore: the
+  runbook requires both records to be invalidated and the node requalified
+  before an ambiguously restored directory is readmitted (OQ-12).
 - A record that does not count takes the **initial** path: confirmed
-  voters are cleared, revocations are kept until fresh positives clear
-  them, and every remote voter must answer `1` on an authorized stream in
+  voters are cleared, revocations are kept apart until fresh positives
+  clear them (the merged decoder requires revoked voters to be confirmed
+  ones), and every remote voter must answer `1` on an authorized stream in
   the current membership, even if the voter set is unchanged.
 - Self confirms by local receive eligibility (`production_permitted()`),
   only while it is a voter. Every remote confirmation comes from an
@@ -794,10 +795,8 @@ kinds are refused.
 - Old strict readers reject the extended shape. That is acceptable: an old
   binary cannot join an enforcing cluster.
 
-r2's claim that a member leaving enforcement pauses builds cluster-wide is
-withdrawn: a received `0` suppresses decisions where it was observed and
-cancels no queued purge. Downgrade is forbidden operationally and reported
-through §10.4.
+A received `0` suppresses decisions where it was observed and cancels no
+queued purge; downgrade is forbidden operationally and reported (§10.4).
 
 ### 11.2 D-6 and D-18 — Forwarding
 
@@ -832,9 +831,8 @@ never replayed.
 
 ### 11.3 Enablement (D-19)
 
-r2 required unchanged refusals through lot 11j, positive release matrices
-in 11h and 11i, and both features in the shipping image in 11j. Those
-cannot all hold: the node refuses both switches before bind. r3 orders it:
+The node refuses both switches before bind, so positive tests of a
+shipping binary cannot precede the gate edit. The order is:
 
 - Through lots 11h and 11i, **public startup stays closed**: a shipping
   build still refuses `OPENDB_RAFT_SNAPSHOTS=on` and
@@ -889,24 +887,34 @@ re-evaluates the validity of its leaf, intermediates and anchors and
 rebuilds its configurations: an expired anchor leaves the trust set, an
 anchor that became valid enters it, an expired local leaf is no longer
 offered. If every anchor has expired there is no usable path and
-connections fail; the last valid configuration is not retained. Streams on
-a superseded generation get no new work; work already admitted to the core
-completes.
+connections fail; the last valid configuration is not retained.
 
-**The bound.** With no CRL, the time to cut off a leaked key is:
+**What the cutoff measures.** The guarantee is about the **last admission
+of new work under the old trust** on a node. Work already submitted to the
+core (an admitted install, an enqueued proposal) completes and is outside
+it. Two mechanisms make that point enforceable. A stream on a superseded
+generation is admitted no new work. And a certificate check at the
+handshake says nothing about later use: the stream record (T-10) keeps the
+earliest `notAfter` of the presented chain and of the local leaf, and each
+admission of work on the stream (a frame, a snapshot chunk, a forwarded
+unit) is refused once the clock passes it plus the supported skew (60 s).
 
-- by CA rotation: the time to distribute a bundle to every node, plus the
-  reload period (at most 300 s), plus the longest work a stream may still
-  carry, which is the configured snapshot transfer timeout or write
-  deadline. `/status` reports that sum as `trustCutoffBoundSecs`; with
-  defaults it is about six minutes after distribution;
-- otherwise: the remaining life of the leaf, at most 90 days, plus the
-  supported clock skew (60 s).
+**The bound.** With no CRL, a leaked key is cut off:
 
-A failed reload keeps the old bundle and therefore extends the first bound
-on that node: a reload failure is an alarm, and a rotation step is not
-finished until `/status` on **every** node shows the expected bundle and
-leaf fingerprints. A lifetime limits one leaf, not a key that is reused
+- by CA rotation, per node, counted from that node's **observed adoption**
+  of the bundle without the old CA: at most the admission deadline plus the
+  longest configured serving limit (transfer timeout, write deadline,
+  exchange budget). `/status` reports it as `trustCutoffBoundSecs`. The
+  time before adoption is not bounded by the node: distribution is
+  external, and with polling disabled a valid replacement can wait for a
+  signal indefinitely without any failure. The field is therefore `null`
+  (unknown) while polling is disabled or the last reload attempt failed;
+  otherwise the reload period is added. For the fleet, the cutoff exists
+  only once every member shows the expected bundle fingerprint;
+- otherwise at the leaf's expiry, at most 90 days away, plus the skew.
+
+A reload failure is an alarm, and a rotation step is not finished until
+`/status` on **every** node shows the expected fingerprints. A lifetime limits one leaf, not a key that is reused
 across renewals, so the documentation requires a new key at each renewal.
 Issuers should backdate `notBefore` by the supported skew and renew at two
 thirds of the lifetime.
@@ -925,13 +933,14 @@ nothing, gains no Secret permission, and its view is advisory.
 
 *Isolation.* The base ships a NetworkPolicy restricting the peer and
 forward ports to the cluster's own pods. It supplies the D-15 precondition
-only where the network plugin enforces policies (`UNVERIFIED-5`).
+only where the network plugin enforces policies (`UNVERIFIED-5`), and it
+restricts reachability only: keeping observers off the peer network is a
+separate operator requirement that no status endpoint can attest.
 
 *Rollout.* `/ready` is true only on the leader, so a `RollingUpdate` waits
 indefinitely on a restarted follower. The migration is an `OnDelete`
 rollout following §10.5. Its per-pod wait needs values `/status` does not
-expose today: lot 11e adds `raft: {leaderId, committedIndex,
-lastAppliedIndex, membershipLogId, voters, learners}`.
+expose today: lot 11e adds the `raft` block of §13.
 
 *Staging.* A restartable init container from the node image copies each
 complete mounted generation into a new directory of the memory-backed
@@ -963,12 +972,10 @@ Then (lot 11j) the advisory condition `PeerTransportSecure`:
   including zero pods;
 - `False` with a reason otherwise.
 
-### 12.3 Plain hosts
+### 12.3 Plain hosts, issuance and inspection
 
-One directory per generation and a symlink switched by rename; the key
-owned by the service user with mode `0600` or `0400`.
-
-### 12.4 Issuance and inspection
+On a plain host: one directory per generation and a symlink switched by
+rename; the key owned by the service user with mode `0600` or `0400`.
 
 The README carries the `openssl` commands: an EC P-256 CA with the profile
 of §6.3; per node a new EC P-256 key and a certificate with
@@ -983,14 +990,16 @@ generation and the lab's pinned `openssl` image are owned by lots 11a and
 `/status` gains two blocks; `/ready` and `/live` are unchanged.
 
 ```
-raft: { leaderId, committedIndex, lastAppliedIndex, membershipLogId, voters, learners }
+raft: { leaderId, clusterCommittedIndex, localCommittedIndex, lastAppliedIndex,
+        membershipLogId, voters, learners }
 peerTls: {
   mode, enforced, enforcementEpoch, enforcedAtUnixMs,
   enforcementBlockedReason: null | "mode-not-strict" | "unknown-membership"
       | "awaiting-peer-confirmation" | "cutover-in-progress" | "latch-error",
   enforcementBlockedBy: [nodeId], latchError,
   fleetState: "unconfirmed" | "confirmed" | "reconfirming" | "suspended",
-  fleetPendingMembers: [nodeId], regression: { id, by, sinceUnixMs } | null,
+  fleetPendingMembers: [nodeId], fleetWriteError,
+  regression: { id, by, sinceUnixMs } | null,
   cluster, nodeId, fips: false, materialGeneration, processGeneration,
   trustCutoffBoundSecs,
   certificate: { identity, fingerprintSha256, notBeforeUnixMs, notAfterUnixMs, state } | null,
@@ -1040,21 +1049,19 @@ cases.
 | Lot | Needs | Content | Gate available in that PR |
 |---|---|---|---|
 | 11a | Owner decisions on identity, parser, lifetime (given) | Parser admission; then identity, profile and verifiers | Unit and loopback-handshake tests |
-| 11b | — | Framing, flush, exchange budget, admission; plaintext only | Existing suites plus the large-entry gate |
-| 11c | OQ-3, OQ-4, OQ-9 | TLS listener and dialer, `permissive`, identity file, startup classification for `off` and `permissive`, measurement target | In-process and old-binary interop; measurements |
+| 11b | OQ-4 (link and payload envelope) | Framing, flush, exchange budget, admission; plaintext only | Existing suites plus the large-entry gate |
+| 11c | OQ-3, OQ-4, OQ-9, OQ-12 (who may adopt) | TLS listener and dialer, `permissive`, identity file, startup classification for `off` and `permissive`, measurement target | In-process and old-binary interop; measurements |
 | 11d | — | Operator status envelope | Contract test against the node's real body |
 | 11e | — | Reload, time tick, `PeerHello`, status blocks | In-process tests; internal authenticated transfer test |
 | 11f | — | Latch file and the `strict` rows of §10.6, through an internal harness; `strict` startup stays refused | Disk-image and crash tests |
-| 11g | OQ-12 (scope of membership claims) | Cutover barrier; then fleet state; lifts the `strict` refusal | Race suite; in-process migration |
+| 11g | OQ-12 (restore procedure, operational limits) | Cutover barrier; then fleet state; lifts the `strict` refusal | Race suite; in-process migration |
 | 11h | — | Snapshot production path; startup stays closed | Release-profile internal tests; negative binary tests |
 | 11i | OQ-11 | Forwarding production path and clock contract; startup stays closed | Same, plus clock tests |
 | 11j | OQ-12 | Manifests, stager, NetworkPolicy, operator condition, lab infrastructure and `make` target | Operator tests; lab run with features off |
-| 11k | OQ-13 | Enablement candidate | Executable matrices, joint test, lab on the candidate |
+| 11k | OQ-13; OQ-11 if forwarding is enabled | Enablement candidate | Executable matrices, joint test, lab on the candidate |
 
-Order: 11a, 11b, 11c; 11d before 11e; 11e, 11f, 11g; 11h and 11i in
-parallel, both matrices re-run on the merged tree; 11j; 11k. Ten lots (11a
-to 11j) precede enablement. An offline signing helper (OQ-1) is not a lot
-of this plan.
+Order: 11a, 11b, 11c; 11d before 11e; 11e, 11f, 11g; then 11h, 11i and
+11j, none of which needs another (11j runs with features off); 11k.
 
 ### 11a — Parser admission, identity and profile
 
@@ -1069,7 +1076,9 @@ of this plan.
   a direct root, an intermediate without extended key usage (accepted), a
   role-restricted intermediate, a CA with a URI name constraint (refused,
   as a negative test). Leaves: server-only, client-only and no extended key
-  usage refused; over 90 days refused; key not matching the leaf refused. A
+  usage refused; over 90 days refused; key consistency shown positively
+  (`keys_match()`; an unknown result is a refusal); local material
+  suitable in both roles. A
   loopback mutual handshake with TLS 1.3 and ALPN asserted on both ends;
   missing or wrong ALPN, TLS 1.2 only, no client certificate and a forged
   CertificateVerify refused; the rejecting side dispatches nothing.
@@ -1082,7 +1091,8 @@ of this plan.
 - **Acceptance.** A short-writing buffered stream delivers request and
   reply only because of the flush; a failed flush and a stalled response
   end inside the budget as `RPCError::Network`, and the next RPC succeeds.
-  The large-entry gate of §8.4 at `B_min` with default options. The fixed
+  The large-entry gate of §8.4 at the envelope with default options,
+  including batch measurement, and the stall limit. The fixed
   serving and byte limits, with retained frames counted through dispatch.
   Idle before the first byte, partial header, saturation and cancellation:
   permits released, high-water marks asserted, recovery after load.
@@ -1100,7 +1110,8 @@ of this plan.
   every acknowledged write preserved. The retry rule of §8.3 case by case:
   zero-byte close (one retry), partial record, alert, timeout, refused
   certificate, wrong cluster, wrong node (no retry); a full pending pool on
-  a TLS peer; a late retry invalidated by a success. T-4 mismatches closed
+  a TLS peer; a late retry invalidated by a success. The large-entry gate
+  over TLS. T-4 mismatches closed
   before any vote observation; a legitimate higher vote accepted. Each row
   of §9 for Raft sites, with recovery checked after each. TLS snapshot
   transfer is exercised through an internal test with the fixture
@@ -1133,7 +1144,9 @@ the steady-state soak, using full leader IDs.
   independent renames producing a valid mix detected or documented as
   unsupported, per §12.1. An unchanged bundle crossing expiry, a future
   anchor becoming valid, a failed replacement, recovery while isolated
-  after every leaf expired. CA removal during an authenticated transfer
+  after every leaf expired. A node with polling disabled and a replacement
+  waiting reports an unknown cutoff; a stream crossing its peer's expiry
+  is admitted no further work. CA removal during an authenticated transfer
   (internal test): the admitted install completes, no new work on the old
   generation. `PeerHello` both directions, process and material
   generations, late results, a plaintext `PeerHello` closed. Status blocks
@@ -1162,16 +1175,21 @@ the steady-state soak, using full leader IDs.
 - **Acceptance, evidence and fleet.** Mixed generations, asymmetric
   failure, an old probe completing during the sync, a missing joint member
   (blocks) and complete joint coverage (latches), a concurrent reload, an
-  unavailable voter. Fleet: false then silence then restart stays
-  suspended; stale false and true ordering; acknowledgment required to
-  resume; a reverted removal and a skipped configuration force
-  reconfirmation; a clean outage changes nothing; a failed fleet write
-  keeps local enforcement.
+  unavailable voter; evidence revalidated immediately before the rename,
+  and fleet publication withheld if anything changed during the sync.
+  Fleet: false then silence then restart stays suspended; stale false and
+  true ordering; acknowledgment required to resume; a pending removal that
+  reverts to the same log ID, and a skipped configuration with the same
+  IDs, each stay unconfirmed across a restart and at both forwarding ends;
+  removal of self and an empty view; a clean outage changes nothing; a
+  failed downgrade write reports `fleetWriteError`, tested apart from a
+  synced suspension; the epoch unchanged by fleet rewrites.
 - **Acceptance, procedure.** §10.5 in-process with bounded failover,
   majority progress and every acknowledged write preserved; failed startup
   mutates nothing; rollback before any latch in the stated order; the
-  stopped-cluster drill; `immediate` and its quorum-loss case. Join
-  admission and promotion under enforcement, in-process.
+  stopped-cluster drill; `immediate` and its quorum-loss case. Candidate
+  admission (D-22) in-process: both halves, a failing reverse path blocks
+  `add_learner`, candidate evidence grants no fleet authority.
 
 ### 11h — Snapshot production path
 
@@ -1189,7 +1207,9 @@ the steady-state soak, using full leader IDs.
   finalize; revocations preserved; unknown provenance refused; self
   confirmation only as a voter. Explicit `0` against silence; a joint
   change; a failed transfer; rotation mid-install; an installed-snapshot
-  restart. Assertions on actual compaction and core progress. The fixture
+  restart. An empty joiner under a new ID after the leader purged, with
+  the leader outside the joiner's bootstrap set, through install, purge
+  and promotion. Assertions on actual compaction and core progress. The fixture
   suite in `off` mode unchanged. The shipping binary still refuses the
   switch.
 
@@ -1202,7 +1222,8 @@ the steady-state soak, using full leader IDs.
   clocks, slow transit, a suspend between `HelloAck` and enqueue; no
   submission poll after `S'`; cancellation before handoff; 08007 at `D` on
   an unresolved commit, then exactly one effect and no replay. Transport:
-  `Hello` naming another node, foreign origin, non-member, a member removed
+  suspend checked through the final poll; `Hello` naming another node,
+  foreign origin, non-member, a member removed
   or a leadership change between `Hello` and dispatch, plaintext; 0A000;
   `NotSent` before the write; flush counted as write. The forwarding
   note's list over TLS. Forward measurements repeated. Fixture tests
@@ -1219,7 +1240,9 @@ the steady-state soak, using full leader IDs.
   gates node start, failed rotation, retention of two generations. The lab
   runs the **shipping image and base stager** on an isolated kubeconfig
   under the fleet rule, with features off: nonleader-first `OnDelete`
-  migration to fleet confirmation under write load, leader replacement,
+  migration, **starting from an all-old fleet** so that the first two
+  replacements use the legacy-leader branch of §10.5, to fleet
+  confirmation under write load; leader replacement;
   full CA overlap rotation with no pod restart, a pod with another
   cluster's certificate refused. The lab target is distinct from
   `make smoke-k3s` and from the destructive drill.
@@ -1240,10 +1263,14 @@ the steady-state soak, using full leader IDs.
   features armed through migration, leader change, learner promotion,
   reload and a fleet regression, asserting actual compaction, successful
   forwarding and ambiguous-outcome handling; the three named `make`
-  targets; the measurement target; the isolated lab with snapshots on
-  (retained-state follower catches up by snapshot over TLS). Artifact
-  identity recorded; everything re-run after the final change. If OQ-13
-  allows it, the candidate may enable snapshots only.
+  targets; the measurement target; the isolated lab with snapshots on:
+  the leader is shown to have purged past a retained-state follower's
+  prefix, the transfer runs over TLS, the install succeeds and the
+  follower applies through a sampled commit, volume and ID preserved.
+  Artifact identity recorded; everything re-run after the final change.
+  If OQ-13 allows snapshots alone, that candidate carries positive
+  snapshot and negative forwarding matrices, and the joint test moves to
+  the forwarding candidate.
 
 ## 15. Failure modes and risks
 
@@ -1253,53 +1280,40 @@ the steady-state soak, using full leader IDs.
 | F-2 | A node's leaf is refused by its TLS-speaking peers | No plaintext retry toward them; it may still reach peers that do not speak TLS. In phase 2 it blocks every other node's latch | Reissue; stop the roll |
 | F-3 | Bundles updated on some nodes only | Handshakes fail between uncovered nodes | Fingerprint evidence on every node before each step |
 | F-4 | A node started with `off`, an old binary or a restored directory after a latch exists | Enforcing peers refuse it. It is not prevented from starting | Operational fencing; verify before re-admission |
-| F-5 | A member is down for good during phase 2 | Others stay in phase 2 | Stop the migration, governed removal (OQ-12), fresh evidence |
+| F-5 | A member is down for good during phase 2 | Others stay in phase 2 | The migration halts; governed removal is not available in v1 (OQ-12) |
 | F-6 | Clock outside the supported skew | Partitioned; or, on the verifier, acceptance of an expired leaf extended by the error | Fix the clock |
 | F-7 | Reload reads across a pointer swap | Attempt discarded | Next tick |
 | F-8 | Latch write fails | Fresh and immediate: no bind. Confirmed, before rename: phase 2. After rename: plaintext closed, nothing published; a power loss may leave no latch, and the node then confirms again | Fix the disk |
 | F-9 | Two clusters share a CA and a name | Indistinguishable to the transport | Operator error |
 | F-10 | Flood on the peer port | Bounded memory and tasks; handshakes may be dropped, elections may follow | Network policy |
-| F-11 | A member reports `enforced: false` after confirmation | Durable suspension; features off until evidence and acknowledgment | D-15 incident procedure |
+| F-11 | A member reports `enforced: false` after confirmation | Suspension, features off until evidence and acknowledgment; durable only if its write succeeded (§10.4) | D-15 incident procedure; quarantine after `fleetWriteError` and a restart |
 | F-12 | `immediate` while a peer was not ready | That peer is cut off; quorum can be lost | Documented cost of the override |
-| F-13 | A reload keeps failing on one node | It keeps the old bundle; the cutoff bound does not hold there | Alarm; rotation step not complete |
+| F-13 | A reload keeps failing on one node | It keeps the old bundle and reports the cutoff as unknown | Alarm; rotation step not complete |
 
-Risks:
-
-- **R-1 / R-2 (latency, elections under load).** Measured in 11c under
-  OQ-4; a miss blocks release.
-- **R-3 (size of `raft.rs`).** New logic lives in `peer_tls.rs`.
-- **R-4 (permissive mistaken for secure).** T-8, status fields, operator
-  condition.
-- **R-5 (cutover barrier).** A plaintext effect that escapes quiescence is
-  a P0. T-10 means it leaks no D-10 capability; the 11g barrier suite
-  covers the rest.
-- **R-6 (custom verifier).** Only the name step is replaced; negative
-  tests and a security review of 11a.
-- **R-7 (classical key exchange).** Accepted for v1.
-- **R-8 (Kubernetes staging and NetworkPolicy unverified).** 11j's lab.
-- **R-9 (ten lots before enablement).** Fewer, larger lots were judged
-  ungateable in review.
-- **R-10 (wiped voter under genesis settings).** Pre-existing (fact 9); not
-  detected by this design; forbidden by the runbook; closed only by the
-  work behind OQ-12.
-- **R-11 (`B_min` too optimistic).** A deployment slower than 100 Mbit/s
-  between peers cannot replicate near-limit entries. Documented as the
-  supported envelope; 11b measures it.
+| Risk | Treatment |
+|---|---|
+| R-1 / R-2 Latency, elections under load | Measured in 11c under OQ-4; a miss blocks release |
+| R-4 Permissive mistaken for secure | T-8, status fields, operator condition |
+| R-5 A plaintext effect escapes quiescence | T-10 means it leaks no D-10 capability; the 11g barrier suite covers the rest |
+| R-6 Custom verifier | Only the name step is replaced; negative tests and a security review of 11a |
+| R-8 Kubernetes staging and NetworkPolicy unverified | 11j's lab |
+| R-9 Ten lots before enablement | Fewer, larger lots were judged ungateable in review |
+| R-10 Wiped voter under genesis settings | Pre-existing (fact 9); not detected here; forbidden by the runbook; closed only by the work behind OQ-12 |
+| R-11 Envelope too optimistic | Below 100 Mbit/s between peers, near-limit entries cannot replicate; documented as the supported envelope; 11b measures it |
 
 ## 16. Verification index
 
-Verified by reading the repository at `a6113b1`: the listener, client,
-frame helpers and their lack of flush and of deadline; the live
-process-wide permission read at binary dispatch and before install
-admission; `SnapshotConfig::validate()`, `from_config()` and
-`root_range_raft_config()`; the snapshot latch struct and its strict
-decoder; self-confirmation only as a voter; the three capability call
-sites; `MAX_RAFT_COMMAND_LEN` (15 MiB) and the 16 MiB frame; `submit_expect`
-checking the deadline before polling the enqueue; the forward ingress and
-its shared-clock assumption; forwarding note §3.8; `/ready` leader-only;
-the operator decoder; the absence of any caller of the membership wrappers
-in node, operator and lab code; `/status` exposing no committed or applied
-index; the `make` targets named in §14.
+Verified by reading the repository at `a6113b1`: the listener, client and
+frame helpers, with no flush and no deadline; the live process-wide
+permission read at binary dispatch and before install admission; the
+snapshot configuration, arm and latch code, and self-confirmation only as
+a voter; the three capability call sites; the 15 MiB command and 16 MiB
+frame limits; `submit_expect` checking the deadline before polling the
+enqueue; the forward ingress; forwarding note §3.8; `/ready` leader-only;
+the operator decoder; no caller of the membership wrappers in node,
+operator or lab code, and `add_learner` holding ID and address before
+openraft; `/status` exposing no commit or applied position; the `make`
+targets of §14.
 
 Verified by reading the pinned library sources:
 
@@ -1307,22 +1321,19 @@ Verified by reading the pinned library sources:
   tokio-rustls and rustls-pki-types `MIT OR Apache-2.0`; ring
   `Apache-2.0 AND ISC`.
 - webpki: `valid_uri_names()` filters failures; role usages are
-  required-if-present; the usage validator runs for each certificate of the
-  path (`check_issuer_independent_properties` from `build_chain_inner`);
-  URI name constraints fail closed; anchors are not validated; validity is
-  not public.
+  required-if-present and validated for each certificate of the path; URI
+  name constraints fail closed; anchors are not validated; validity is not
+  public.
 - rustls: `builder_with_protocol_versions` uses the process default
   provider; `verify_server_cert_signed_by_trust_anchor` omits name and
-  revocation checks; stateful tickets last 24 hours.
-- tokio-rustls: a write is not guaranteed to reach the socket without a
-  flush.
+  revocation checks; `keys_match()` can answer unknown.
+- tokio-rustls: a write may not reach the socket without a flush.
 - openraft: `Raft::vote` and `Raft::append_entries` await
-  `call_core_oneshot`; server metrics carry both the effective and the
-  committed membership; `soft_ttl()` is three quarters of the option and
-  replication uses the heartbeat interval; replication backoff starts above
-  rank 20; the snapshot transmitter backs off on `Unreachable` and notifies
-  storage on `StorageError`; the heartbeat sender keeps polling a late
-  call.
+  `call_core_oneshot`; metrics carry effective and committed membership,
+  and cluster commit, local commit and applied positions; `soft_ttl()` is
+  three quarters of the option; replication backoff starts above rank 20;
+  the snapshot transmitter backs off on `Unreachable`; `add_learner`
+  submits the change before any optional wait.
 
 Taken from the reviews' citations and not re-read line by line: the rank
 weights (100 and 2); the election path; the snapshot step default
@@ -1349,123 +1360,110 @@ result stands behind any statement above.
 
 ## 17. Decisions
 
-**Decided by the owner on 2026-12-19:**
+Decided by the owner on 2026-12-19:
 
-- **Identity (was OQ-2, OQ-7).** One certificate per node; no wildcard and
-  no cluster-wide certificate; the canonical identity or an exact
-  configured pod-name prefix (D-2).
-- **Parser (was OQ-8).** `x509-parser` is admitted; its dependency tree and
-  licenses are reviewed in lot 11a before it is added (D-17).
-- **Lifetime and revocation (was OQ-5).** Leaves at most 90 days; no CRL;
-  revocation by CA rotation (D-9).
-- **Migration policy (was OQ-10).** Rolling migration with an isolated peer
-  network during the plaintext phases; a stopped-cluster rollback only on
-  an owner decision (D-15).
+| Was | Decision |
+|---|---|
+| OQ-2, OQ-7 | One certificate per node; no wildcard, no cluster-wide certificate; the canonical identity or an exact configured pod-name prefix (D-2) |
+| OQ-8 | `x509-parser` is admitted; its tree and licenses are reviewed in lot 11a before it is added (D-17) |
+| OQ-5 | Leaves at most 90 days; no CRL; revocation by CA rotation (D-9) |
+| OQ-10 | Rolling migration with an isolated peer network during the plaintext phases; a stopped-cluster rollback only on an owner decision (D-15) |
 
-**Author's recommendations:**
+Author's recommendations:
 
-- **D-1** Operator-provided files, one directory, a CA per cluster, no
-  signer in the node.
-- **D-3** No hostname verification.
-- **D-4** Mutual authentication and sender consistency on every channel.
-- **D-5** Snapshot gate: separate arm, runtime permission, evidence bound
-  to the enforcement epoch.
-- **D-6** Forwarding layered on mTLS, `Hello` kept.
-- **D-7** Three modes; one plaintext retry only on a zero-byte close.
-- **D-8** Enforcement latch: bidirectional evidence, quiescence before
-  publication, rename as the irreversible point.
-- **D-10** Transport failures are network errors (not snapshot D-10).
-- **D-11** rustls, explicit `ring`, TLS 1.3 only.
-- **D-12** One connection per call; size-aware exchange budget.
-- **D-13** Files from a volume, `OnDelete` rollout, advisory operator
-  condition.
-- **D-14** `raft` and `peerTls` status blocks.
-- **D-16** Membership frozen during migration; an enforcing leader admits
-  only an enforcing joiner; preconditions for `immediate`.
-- **D-18** Forwarding clock contract; submission and outcome deadlines
-  stated separately.
-- **D-19** Enablement only through a candidate PR on which every gate runs.
-- **D-20** No node ID reuse in v1.
-- **D-21** Startup classification matrix.
+| ID | Decision |
+|---|---|
+| D-1 | Operator-provided files, one directory, a CA per cluster, no signer in the node |
+| D-3 | No hostname verification |
+| D-4 | Mutual authentication and sender consistency on every channel |
+| D-5 | Snapshot gate: separate arm, runtime permission, evidence bound to the enforcement epoch |
+| D-6 | Forwarding layered on mTLS, `Hello` kept |
+| D-7 | Three modes; one plaintext retry only on a zero-byte close |
+| D-8 | Enforcement latch: bidirectional evidence, quiescence before publication, rename as the irreversible point; fleet confirmation bound to membership continuity |
+| D-10 | Transport failures are network errors (not snapshot D-10) |
+| D-11 | rustls, explicit `ring`, TLS 1.3 only |
+| D-12 | One connection per call; size-aware exchange budget |
+| D-13 | Files from a volume, `OnDelete` rollout, advisory operator condition |
+| D-14 | `raft` and `peerTls` status blocks |
+| D-16 | Membership frozen during migration; preconditions for `immediate` |
+| D-18 | Forwarding clock contract; submission and outcome deadlines stated separately |
+| D-19 | Enablement only through a candidate PR on which every gate runs |
+| D-20 | No node ID reuse in v1 |
+| D-21 | Startup classification matrix |
+| D-22 | Candidate evidence before learner admission, by reverse probe to the caller's advertised address |
 
 ## 18. Open questions for the owner
 
-- **OQ-1 Signing helper.** Defer; document `openssl` (recommended). Not a
-  lot of this plan.
+- **OQ-1 Signing helper.** Defer; document `openssl` (recommended).
+  Blocks no lot.
 - **OQ-3 Default mode.** Keep `off` with a warning for existing
-  directories; require an explicit `OPENDB_PEER_TLS_MODE` on an empty
-  Raft-mode directory; name a release where `off` must be explicit
-  everywhere (recommended). Blocks 11c.
-- **OQ-4 Performance gates.** At most 1 ms added at p50 and 20% at p99, no
-  extra election in the steady-state soak, and a supported peer link of at
-  least 100 Mbit/s (`B_min`). The link figure is needed before 11b closes;
-  the measurement protocol before 11c collects results.
-- **OQ-6 Mesh attestation.** Reject (recommended). Removing the unused
-  public constant is a separate compatibility choice.
+  directories and require an explicit `OPENDB_PEER_TLS_MODE` on an empty
+  Raft-mode directory (recommended). Blocks 11c; the base manifest follows
+  by 11j. A release where `off` must be explicit everywhere can wait.
+- **OQ-4 Performance gates.** A supported peer link of at least
+  100 Mbit/s with 15 MiB commands (blocks the close of 11b); the
+  measurement protocol before 11c collects, and thresholds by its
+  acceptance: at most 1 ms added at p50 and 20% at p99, no extra election
+  in the steady-state soak. Repeated in 11i and 11k.
+- **OQ-6 Mesh attestation.** Reject (recommended). Blocks no lot. Removing
+  the unused public constant is a separate compatibility choice.
 - **OQ-9 Legacy plaintext targets.** Automatic zero-byte detection
-  (recommended, accepted by the r2 review under the isolation
-  precondition), or an explicit operator list for deployments that want a
-  positive legacy inventory? Blocks 11c.
-- **OQ-11 Forwarding clock.** Which rate bound and which platforms are
-  supported, and what evidence shows it? Without it production forwarding
-  stays refused. Blocks 11i.
-- **OQ-12 Membership administration (new).** No shipping control path
-  removes a member, adds a learner or promotes one. Should a separate lot
-  add an authorized one (leader resolution, fencing, per-pod join
-  settings, proof of committed removal and promotion), keeping the operator
-  status-only? Until then this design's operational claims stop at
-  migration, rotation and snapshot catch-up of a retained-state follower
-  (recommended: a separate lot, after 11k). The same decision covers who
-  may vouch for legacy adoption and for a restored directory. Blocks the
-  membership claims of 11g and 11j.
-- **OQ-13 Shipping the two features together (new).** If the forwarding
-  clock contract is not met in time, may snapshots be enabled alone
-  (recommended: yes)? Blocks the content of 11k.
+  (recommended, accepted by review under the isolation policy), or also an
+  explicit operator list? Blocks 11c.
+- **OQ-11 Forwarding clock.** Which platforms and which rate premise are
+  supported? Engineering then supplies the evidence. Blocks 11i, and 11k
+  if forwarding is enabled there.
+- **OQ-12 Adoption authority and membership administration.** Two parts.
+  (a) Who may vouch for a legacy directory and for a restored one, and by
+  what procedure: blocks legacy adoption in 11c and the restore procedures
+  of 11f and 11g. (b) No shipping control path removes a member, adds a
+  learner or promotes one. Recommended: a separate lot after 11k, with the
+  operator kept status-only; until then operational claims stop at
+  migration, rotation and snapshot catch-up of a retained-state follower.
+  Part (b) blocks no lot of this plan but bounds what 11g and 11j may
+  claim.
+- **OQ-13 Shipping the two features together.** May snapshots be enabled
+  alone if the forwarding clock contract is not met (recommended: yes)?
+  Blocks 11k. If the answer is no, OQ-11 also blocks 11k.
 
 ## 19. Review r1 disposition
 
-Review of r1 at `460ef03`. All fifteen findings were accepted in r2, one
+Review of r1 at `460ef03`: 2 P0, 9 P1, 4 P2, all accepted in r2, with one
 sub-point declined (an explicit legacy-target list as the default, now
-OQ-9).
-
-| Finding | r2 change, as amended by r3 |
-|---|---|
-| P0-1 Plaintext path not closed atomically | T-10; cutover with quiescence (§10.3) |
-| P0-2 Local enforcement is not cluster integrity | D-15; fleet state (§10.4); enablement separated |
-| P1-1 Fallback and bidirectional readiness | §8.3, §10.3 |
-| P1-2 Fresh strict joiner | §10.3 durability table; §10.6 |
-| P1-3 Operator arm and D-9 provenance | §11.1 |
-| P1-4 Identity and profile | §6.2, §6.3 |
-| P1-5 End of trust | §12.1 |
-| P1-6 Bound work from accept | T-2, §8.2, lot 11b |
-| P1-7 Whole-RPC bound, flush, Fatal proof | T-11, §8.4, §9 |
-| P1-8 Forwarding clock | §11.2, OQ-11 |
-| P1-9 Kubernetes rollout and condition | §12.2, lots 11d and 11j |
-| P2-1 Comparison corrections | §4 |
-| P2-2 rustls construction, sender matrix | §8.1, §6.4, T-4 |
-| P2-3 Lot sizing | §14 |
-| P2-4 Owner decisions | §17, §18 |
+OQ-9). Later reviews re-examined each; §20 and §21 carry their state.
 
 ## 20. Review r2 disposition
 
-Review of r2 at `0bea051`. Each point was checked against the repository
-and the pinned sources (§16) before a verdict.
+Review of r2 at `0bea051`. All findings were accepted in r3 after checking
+the repository and the pinned sources (§16); P1-N2 was accepted by scoping.
+
+| Finding | Where it is resolved | State after the r3 review |
+|---|---|---|
+| P0-1 Serialize effects through the handoff | Quiescence before publication (§10.3), T-10, 11g | Closed |
+| P0-2 Negative evidence, fleet continuity | §10.4, §10.5, §1 | Residual P1, §21 |
+| P1-1 OQ-9 with narrower claims | §8.3, §10.3 | Closed |
+| P1-2 Startup matrix | §10.6, D-20; wipe detection excluded (R-10) | Closed |
+| P1-3 Bind D-9 proof to enforcement history | §11.1 | Closed |
+| P1-4 Recommended chain must verify | §6.3, §6.1, T-2 | Closed |
+| P1-5 Atomic source, enforceable cutoff | §12.1 | Partial, §21 |
+| P1-7 Budget without blocking legal appends | §8.4, §9, 11b | Closed; units corrected in r4 |
+| P1-8 Submission deadline and eventual outcome | §11.2, 11i | Closed |
+| P1-9 First OnDelete replacement, executable condition | §10.5, §12.2, §13 | Partial, §21 |
+| P1-N1 A build the joint test can run | §11.3, 11k | Closed |
+| P1-N2 Supported membership operation for the lab | §2, 11j, OQ-12 | Closed |
+| P1-6, P2-1 to P2-4 | 11b, §4, §14, §17, §18 | Closed |
+
+## 21. Review r3 disposition
+
+Review of r3 at `7e20a8e`: no P0, four P1. It closed P0-1, P1-1 to P1-4,
+P1-7, P1-8, P1-N1 and P1-N2, and accepted three scope boundaries (R-10,
+administration after 11k, the retained-state lab).
 
 | Finding | Verdict | Evidence checked | What changed, where |
 |---|---|---|---|
-| P0-1 Serialize effects through the handoff | Accepted | `Raft::vote` / `append_entries` await `call_core_oneshot`; the client records snapshot D-3 after the read | Cutover quiesces: inbound tasks cancelled and joined, outbound exchanges counted and cancellable, delivery inside the counted region, retry on timeout (§10.3); T-10 carries the channel; barrier suite in 11g |
-| P0-2 Negative evidence, fleet continuity | Accepted | Metrics expose effective and committed membership separately | Durable `suspended` state cleared only by evidence plus operator acknowledgment; no carry on trust, per-member reconfirmation; stable membership for first confirmation; write-failure semantics; rollback order before any latch (§10.4, §10.5); local receive and capability `1` named as the exceptions (§1) |
-| P1-1 OQ-9 with narrower claims | Accepted | — | Zero-byte rule with exclusions, scoped memory, fixture probes separated, F-2 narrowed (§8.3); `PeerHello` request metadata, per-direction times, generation correlation, rename as irreversible point (§10.3) |
-| P1-2 Startup matrix | Accepted, one part recorded as pre-existing | `main.rs` calls `initialize_cluster()` on every non-join start | §10.6 matrix; both disk images after an unsynced rename (§10.3, F-8); no ID reuse (D-20). **Not solved here:** detecting a wiped voter under genesis settings, which exists on `main` independently of this design (R-10, OQ-12) |
-| P1-3 Bind D-9 proof to enforcement history | Accepted | Latch struct and self-confirmation code | `enforcement_epoch` binding, initial path for unbound records, self proof defined, separate fixture path, activation on the last prerequisite (§11.1) |
-| P1-4 Recommended chain must verify | Accepted | webpki fails closed on URI constraints; the usage validator runs per path certificate | URI constraint withdrawn; dual usage decoded on the leaf only; key correspondence and public-key comparison; "no dispatch on the rejecting side" (§6.3, §6.1, T-2) |
-| P1-5 Atomic source, enforceable cutoff | Accepted | Transfer timeout is configurable; polling could be disabled | One directory behind one pointer; time tick independent of files and of polling; expired anchors withdrawn; bound stated as a sum and reported; reload period capped (§12.1, F-13) |
-| P1-7 Budget without blocking legal appends | Accepted | `soft_ttl()` is 3/4 of the heartbeat interval; 15 MiB commands | Size-aware deadline with `B_min`, gate in 11b (§8.4); listener rows split before and after dispatch; refusal memory limited to classified persistent refusals (§9) |
-| P1-8 Submission deadline and eventual outcome | Accepted | `submit_expect` checks the deadline before polling the enqueue | Contract restated; 11i acceptance rewritten; leadership re-checked before dispatch (§11.2) |
-| P1-9 First OnDelete replacement, executable condition | Accepted | `/status` has no committed or applied index; CRD has a replica count only | Per-edge expectations and a full matrix before `strict` (§10.5); `raft` status block; expected membership defined; `True` requires enforcement and fleet confirmation; capped reads; stager startup probe (§12.2, §13) |
-| P1-N1 A build the joint test can run | Accepted | The node refuses both switches before bind | Public startup closed through 11h and 11i; candidate PR 11k carries the gate edits and every gate (§11.3, §14) |
-| P1-N2 Supported membership operation for the lab | Accepted by scoping | No caller of the membership wrappers outside consensus | Lab limited to a retained-state lagging follower; remove and rejoin in-process only; operational claim deferred to OQ-12 (non-goal in §2, lot 11j) |
-| P1-6, P2-2 | Closed by the review | — | Concrete limits fixed in 11b |
-| P2-1 Remaining universal claim | Accepted | — | §4 limited to the cited pages; PostgreSQL client-certificate options distinguished |
-| P2-3 Lot order and gates | Accepted | — | Lot table with the gate available per PR; 11j split from the enablement candidate; R-9 count corrected |
-| P2-4 Owner decisions and dependencies | Accepted | — | Four decisions recorded as decided; OQ-12 and OQ-13 added; engineering items (barrier, evidence invalidation, profile, time arithmetic, test sequencing) decided in the text, not delegated |
+| P0-2 residual: membership continuity | Accepted | openraft metrics expose only current effective and committed views | Predicate compares the whole membership record, known, non-empty, containing self; any observed departure unconfirms, even if the log ID returns; stale rewrites discarded; epoch stable through fleet rewrites; F-11 conditional on a durable record, quarantine otherwise (§10.3, §10.4, 11g) |
+| P1-5 What the cutoff measures | Accepted | Deadlines are configurable; neither rustls nor webpki times a running connection | Endpoint is the last admission of new work under old trust; per-stream expiry checked at each admission; bound counted from observed adoption; `null` when polling is off or a reload failed (§12.1, F-13, 11e) |
+| P1-9 First rolling restart observable | Accepted | `/status` on `main` has no commit position; openraft separates cluster commit, local commit and applied | Legacy-leader branch of the catch-up rule; `raft` block fields; lab starts from an all-old fleet; same rule in the strict roll (§10.5, §13, 11j) |
+| P1-N3 Learner admission cycle | Accepted | `add_learner` holds ID and address before openraft; join start has bootstrap peers only | D-22: candidate evidence by reverse probe to the caller's advertised address, separate from fleet evidence, refreshed until install (§6.2, 11g, 11h) |
+| Lot checks | Accepted | `keys_match()` can return unknown; 100 Mbit/s is 11.9 MiB/s | Envelope and `B_min` corrected with headroom and a stall limit (§8.4); acceptance additions in 11a, 11b, 11c, 11g, 11h, 11i, 11k; paired restore (§11.1); F-5 halts |
+| Owner questions | Accepted | — | Each OQ names the lot it blocks; OQ-12 split into adoption authority and administration (§14, §18) |
