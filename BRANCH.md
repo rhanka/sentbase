@@ -119,7 +119,7 @@ Build lot 11a of `docs/specs/2026-12-19-raft-peer-mtls-design.md` (ODB-RAFT-11, 
 - [x] **Lot 4 — Unit and loopback mutual TLS 1.3 handshake tests**
   - [x] Unit tests for identity canonical forms and every refusal case, chain cases, leaf EKU and 90-day refusal, `keys_match()` (including unknown -> refusal), local material dual-role validation, malformed DER fuzz/negative inputs (never panics).
   - [x] Loopback mutual TLS 1.3 handshake tests: happy path with ALPN asserted on both ends; refusals for missing/wrong ALPN, TLS 1.2 only, no client certificate, forged `CertificateVerify` (both directions); rejecting side dispatches nothing; resumption, tickets, and early data disabled.
-- [ ] **Lot 5 — Final validation & report**
-  - [ ] Run locked gates sequentially: `make lint`, `make test`, `make check`, `make sbom`, `make check-admission`, `make scope-check`, `make check-no-python`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`.
-  - [ ] Write `.h2a/RAFT11A-REPORT.md` and copy to `/home/antoinefa/src/sentbase/tmp/packets/RAFT11A-REPORT.md`.
-  - [ ] Run `make clean-target`.
+- [x] **Lot 5 — Final validation & report**
+  - [x] Run locked gates sequentially: `make lint`, `make test`, `make check`, `make sbom`, `make check-admission`, `make scope-check`, `make check-no-python`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`.
+  - [x] Write `.h2a/RAFT11A-REPORT.md` (copy to `/home/antoinefa/src/sentbase/tmp/packets/RAFT11A-REPORT.md` blocked by sandbox read-only filesystem outside worktree; noted in report).
+  - [x] Run `make clean-target`.
