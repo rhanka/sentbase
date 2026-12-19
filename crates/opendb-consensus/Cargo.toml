@@ -18,12 +18,18 @@ openraft.workspace = true
 openraft-legacy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-# BR09f2-EX1: spec §10.3 mandates structured `tracing` events at crash-point
+# BR09f-EX1: spec §10.3 mandates structured `tracing` events at crash-point
 # transitions and ODB-RAFT-18 P2-N1 requires the latchError operator signal.
 # `tracing` is already a workspace dependency (root Cargo.toml, used by
 # opendb-node) already in Cargo.lock; this wires the existing workspace
 # dependency into the consensus crate without adding any new crate.
 tracing.workspace = true
+# BR09f-EX2: spec §10.1 (`OPENDB_RAFT_SNAPSHOT_MIN_FREE_BYTES`, UNVERIFIED-6)
+# requires measuring real free space on the data-dir filesystem on build and
+# receive preflights via POSIX `statvfs`. `libc 0.2.191` (MIT OR Apache-2.0)
+# is already locked in Cargo.lock and in the release SBOM; this adds only the
+# dependency edge without adding any new crate.
+libc = "0.2"
 tokio.workspace = true
 
 [dev-dependencies]
