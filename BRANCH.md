@@ -75,9 +75,9 @@ Build lot 09g of `docs/specs/2026-12-16-raft-snapshots-design.md` (r5c): add `ad
   - [x] Run all serialized locked gates (`make lint`, `make test`, `make test-test-forward`, `make test-node`, `make check`, `make scope-check`, `make check-no-python`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`).
   - [x] Write `.h2a/RAFT09G-REPORT.md` and copy to `/home/antoinefa/src/sentbase/tmp/packets/RAFT09G-REPORT.md`.
   - [x] Run `make clean-target`.
-- [ ] **Lot 6 — Review r1 fixes (Sonnet cross-family review)**
+- [x] **Lot 6 — Review r1 fixes (Sonnet cross-family review)**
   - [x] P1-1 & P2-9: isolate `KUBECONFIG` on every `k3d` and `kubectl` invocation (plus `--kubeconfig` on `kubectl`), enforce `~/.kube/config` hash precondition + postcondition, fix `..foo` path boundary check, and add TS unit tests.
   - [x] P1-2: add idempotent once-only `SIGINT`/`SIGTERM`/`SIGHUP` cleanup with prefix-guarded `k3d cluster delete` even if `create` is interrupted, and add TS cleanup-plan unit tests.
   - [x] P2-6 & P2-7 & P2-10 (TS/lab): stop pod via StatefulSet scale-down + short-lived wipe helper pod before wiping PVC, factor in-scope `k3s-smoke.ts` helpers (`captureCommand`, `summarizeOpenDbPods`), add explicit TS test timeouts and missing-binary hint.
   - [x] P2-1..P2-7 (Rust): add `learner_snapshot_probe_refusals` counter and direct probe-refusal assertion, add unknown-capability (`unknown`) + accurately labeled capability-0 (`not-capable`) drill stages, document `pre_lot_v2_startup_rejections` oracle limit, `is_learner_target` production/fixture scope, and `change_membership` gate-off skip, remove dead `new_join_with_snapshot_config_and_prober`, replace fixed sleeps with deterministic synchronization, and add `AddrInUse` bind retry in `restart_voter`.
-  - [ ] Re-run all serialized locked gates, append "Review r1 fixes" to `.h2a/RAFT09G-REPORT.md`, copy packet, and run `make clean-target`.
+  - [x] Re-run all serialized locked gates, append "Review r1 fixes" to `.h2a/RAFT09G-REPORT.md`, copy packet, and run `make clean-target`.
