@@ -652,6 +652,12 @@ struct SnapshotClusterPolicyState {
     d3_incapable_voters: BTreeSet<OpenDbRaftNodeId>,
     peer_probes: BTreeMap<OpenDbRaftNodeId, PeerProbeRecord>,
     build_eligible: bool,
+    /// Tracks the previous value of `effective_snapshot_build_enabled()`
+    /// so every `false -> true` transition increments `activation_edge_seq`
+    /// even when a `true -> false -> true` pause/resume completes within a
+    /// single forwarder sleep interval (design §9.2 Activation).
+    last_effective_build_enabled: bool,
+    activation_edge_seq: u64,
 }
 
 impl SnapshotClusterPolicyState {
@@ -676,6 +682,18 @@ impl SnapshotClusterPolicyState {
             .any(|v| self.d3_incapable_voters.contains(v))
     }
 
+    fn track_activation_edge(&mut self, permitted: bool, build_configured: bool) {
+        let now_enabled = self.effective_snapshot_build_enabled(
+            permitted,
+            build_configured,
+            self.applied_membership_id,
+        );
+        if now_enabled && !self.last_effective_build_enabled {
+            self.activation_edge_seq = self.activation_edge_seq.saturating_add(1);
+        }
+        self.last_effective_build_enabled = now_enabled;
+    }
+
     fn recompute_build_eligible(&mut self, permitted: bool, build_configured: bool) {
         let previous = self.build_eligible;
         self.build_eligible = permitted
@@ -683,6 +701,7 @@ impl SnapshotClusterPolicyState {
             && self.snapshot_finalized()
             && self.latch_error.is_none()
             && !self.snapshot_build_suppressed();
+        self.track_activation_edge(permitted, build_configured);
         // §10.3 tracing (09f-2): structured events on the
         // finalize/suppress/resume transitions of the §10.1 predicate,
         // the field-diagnosis surface for "why did builds stop/start".
@@ -919,8 +938,15 @@ impl SnapshotRuntimePolicy {
     }
 
     fn set_applied_membership_id(&self, applied_membership_id: Option<RootRangeLogId>) {
+        let permitted = self.snapshots_permitted();
+        let configured = self.snapshot_build_configured();
         let mut st = self.lock_cluster();
         st.applied_membership_id = applied_membership_id;
+        st.track_activation_edge(permitted, configured);
+    }
+
+    fn activation_edge_seq(&self) -> u64 {
+        self.lock_cluster().activation_edge_seq
     }
 
     fn local_capability_response(&self) -> SnapshotCapabilityResponse {
@@ -8082,6 +8108,7 @@ async fn snapshot_forwarder_loop(
     // value to detect false→true transitions (initial activation on
     // restart, resumption after a membership pause or D-3 clearance).
     let mut last_build_enabled = store.policy.snapshot_build_enabled();
+    let mut last_edge_seq = store.policy.activation_edge_seq();
     loop {
         if shutdown_flag.load(Ordering::SeqCst) {
             return;
@@ -8092,15 +8119,18 @@ async fn snapshot_forwarder_loop(
         // one backoff cycle.
         store.sync_watchdog_thresholds().await;
         // §9.2 Activation: on each false→true transition of
-        // `snapshot_build_enabled()`, check pending work under the store
-        // mutex — reconstruct the byte flag from retained bytes and set
-        // `activation_pending` if the log-count threshold is due — then
-        // wake the watchdog Notify so this loop re-issues the trigger.
+        // `snapshot_build_enabled()` (including brief pause→resume edges
+        // captured via `activation_edge_seq`), check pending work under
+        // the store mutex — reconstruct the byte flag from retained bytes
+        // and set `activation_pending` if the log-count threshold is due —
+        // then wake the watchdog Notify so this loop re-issues the trigger.
         let build_enabled = store.policy.snapshot_build_enabled();
-        if build_enabled && !last_build_enabled {
+        let edge_seq = store.policy.activation_edge_seq();
+        if build_enabled && (!last_build_enabled || edge_seq != last_edge_seq) {
             store.reconstruct_activation_pending().await;
         }
         last_build_enabled = build_enabled;
+        last_edge_seq = edge_seq;
         // Register wakeups before checking predicates so no transition
         // between the check and the select can be missed while idle.
         let ready = store.completed_ready.notified();
@@ -9654,8 +9684,12 @@ async fn reconcile_snapshot_cluster_pass(
     crash_point: u8,
 ) {
     let now = clock.now();
+    let was_enabled = policy.snapshot_build_enabled();
     let (eff_log_id, eff_voters, eff_addrs) =
         observe_effective_membership(policy, effective_membership, now);
+    if !was_enabled && policy.snapshot_build_enabled() {
+        store.watchdog_notify.notify_waiters();
+    }
 
     let Some(curr_id) = eff_log_id else {
         return;
@@ -22741,89 +22775,307 @@ mod tests {
         harness2.shutdown().await.expect("shutdown");
     }
 
-    /// [09f-2] §12 Suppression: inject an explicit JSON refusal after
-    /// finalization; require no new spawns or sends while scheduled
-    /// purge succeeds and the leader stays alive.
+    /// [09f-2] §12 Suppression (P1-5): inject an explicit JSON refusal
+    /// from a REAL peer listener after finalization; flag the peer (not
+    /// self), require zero new spawns and zero new sends across crossed
+    /// thresholds while scheduled purge succeeds and the leader stays alive.
     #[tokio::test]
     async fn live_suppression_on_explicit_refusal_after_finalization_09f2() {
         let dir = tempfile::tempdir().expect("09f-2 live suppression tempdir");
+        let mut listeners = Vec::with_capacity(3);
+        let mut addrs = Vec::with_capacity(3);
+        for _ in 0..3 {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            addrs.push(listener.local_addr().unwrap());
+            listeners.push(listener);
+        }
+        let members: BTreeMap<OpenDbRaftNodeId, BasicNode> = (0..3)
+            .map(|id| (id as u64, BasicNode::new(addrs[id].to_string())))
+            .collect();
+        let node_dirs: Vec<PathBuf> = (0..3).map(|id| dir.path().join(format!("n{id}"))).collect();
+
         let mut cfg = SnapshotConfig::default_for_build();
         cfg.snapshots_permitted = true;
         cfg.build_configured = true;
-        let harness = Arc::new(
-            RootRangeRaftHarness::new_with_snapshot_config(
-                0,
-                dir.path(),
-                BTreeMap::from([(0, BasicNode::new("in-process-root-range-0"))]),
-                cfg,
-            )
+        cfg.log_threshold = 5;
+        cfg.keep_logs = 0;
+
+        let mut nodes = Vec::with_capacity(3);
+        let mut servers = Vec::with_capacity(3);
+        for (id, listener) in listeners.into_iter().enumerate() {
+            let harness = Arc::new(
+                RootRangeRaftHarness::new_with_snapshot_config(
+                    id as u64,
+                    &node_dirs[id],
+                    members.clone(),
+                    cfg.clone(),
+                )
+                .await
+                .expect("start node"),
+            );
+            if id != 0 {
+                harness.raft.runtime_config().elect(false);
+            }
+            let serve_node = Arc::clone(&harness);
+            servers.push(tokio::spawn(async move {
+                let _ = serve_node.serve_peer_rpc_with_listener(listener).await;
+            }));
+            nodes.push(harness);
+        }
+        nodes[0].initialize_cluster().await.unwrap();
+        nodes[0]
+            .wait_for_leader(0, std::time::Duration::from_secs(30))
             .await
-            .expect("start node"),
-        );
-        harness.initialize_single_node().await.expect("init");
-        harness
-            .wait_for_leader(0, std::time::Duration::from_secs(10))
-            .await
-            .expect("leader");
-        // Wait for the FULL §10.1 effective predicate (not just the
-        // policy-level build_eligible flag): build_inactive_reason
-        // checks the applied-membership match before the D-3 suppression
-        // reason, so the membership must be fully applied first.
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            .unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
             loop {
-                if harness.snapshot_build_enabled() {
+                if nodes.iter().all(|n| n.snapshot_build_enabled()) {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             }
         })
         .await
-        .expect("node finalizes and the effective predicate activates");
+        .expect("all 3 voters finalize and activate");
 
-        // Inject the D-3 flag directly (simulating an explicit JSON
-        // refusal from a peer carrying "disabled in milestone 1").
-        // In a single-node cluster the only effective voter is self (0),
-        // so the flag lands on voter 0 — the suppression predicate
-        // (`effective_voters.any(d3_incapable_voters.contains)`) and the
-        // `incapable-voter-detected` reason are the same code path the
-        // real-listener D-3 tests exercise with a remote peer.
-        harness.policy.mark_peer_incapable_d3(0);
+        // Build and select an initial snapshot L1 before suppression.
+        submit_snapshot_record(&nodes[0], CommitRecord::root_bootstrap(vec![0, 1, 2])).await;
+        submit_snapshot_record(&nodes[0], snapshot_create_record(14, 18)).await;
+        for i in 0..6u64 {
+            submit_snapshot_record(
+                &nodes[0],
+                snapshot_insert_record(100 + i, 2000 + i, i as i64),
+            )
+            .await;
+        }
+        let l1 = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                if let Some(id) = nodes[0]
+                    .store
+                    .state
+                    .0
+                    .lock()
+                    .await
+                    .current_snapshot
+                    .as_ref()
+                    .and_then(|m| m.last_log_id)
+                {
+                    break id;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("leader builds initial snapshot L1");
 
-        // Builds must now be suppressed.
+        // Replace node 2 with a real gated-off listener answering binary `S`
+        // with EOF and legacy JSON `InstallSnapshot` with the exact pre-lot
+        // `Fatal` carrying `"disabled in milestone 1"`.
+        servers[2].abort();
+        let _ = servers.remove(2).await;
+        nodes[2].shutdown().await.unwrap();
+        let gated_dir = dir.path().join("gated-peer-2");
+        let gated_peer = Arc::new(
+            RootRangeRaftHarness::new_with_snapshot_gates(
+                2,
+                &gated_dir,
+                BTreeMap::from([(2, BasicNode::new(addrs[2].to_string()))]),
+                SnapshotGates::disabled(),
+            )
+            .await
+            .expect("create gated peer 2"),
+        );
+        gated_peer.raft.runtime_config().elect(false);
+        gated_peer
+            .initialize_single_node()
+            .await
+            .expect("init gated peer 2");
+        let listener2 = TcpListener::bind(addrs[2]).await.unwrap();
+        let serve_gated = Arc::clone(&gated_peer);
+        servers.push(tokio::spawn(async move {
+            let _ = serve_gated.serve_peer_rpc_with_listener(listener2).await;
+        }));
+
+        // Drive `full_snapshot` from leader 0 to peer 2 through the real
+        // listener so peer 2's explicit JSON `Fatal` sets D-3 on peer 2
+        // (NOT self 0!).
+        let snap_for_send = nodes[0]
+            .store
+            .clone()
+            .get_current_snapshot()
+            .await
+            .expect("get L1")
+            .expect("L1 present");
+        let mut net_to_2 = TcpRaftNetwork {
+            target: 2,
+            node: BasicNode::new(addrs[2].to_string()),
+            policy: Arc::clone(&nodes[0].policy),
+        };
+        let send_err = net_to_2
+            .full_snapshot(
+                RootRangeVote::new_committed(10, 0),
+                snap_for_send,
+                futures::future::pending(),
+                RPCOption::new(std::time::Duration::from_secs(5)),
+            )
+            .await
+            .expect_err("pre-lot refusal returns Unreachable");
+        assert!(matches!(send_err, StreamingError::Unreachable(_)));
+
+        // Verify peer 2 (not self 0) is flagged, builds are suppressed, and
+        // `/status` reports `incapable-voter-detected` + peer 2 `incapable-flagged`.
+        {
+            let st = nodes[0].policy.lock_cluster();
+            assert!(
+                st.d3_incapable_voters.contains(&2) && !st.d3_incapable_voters.contains(&0),
+                "D-3 must flag peer 2, not self 0: {:?}",
+                st.d3_incapable_voters
+            );
+        }
+        assert!(!nodes[0].snapshot_build_eligible());
+        assert!(!nodes[0].snapshot_build_enabled());
+        let cluster_st = nodes[0].snapshot_cluster_status();
+        assert_eq!(
+            cluster_st.build_inactive_reason,
+            Some("incapable-voter-detected")
+        );
+        let peer2_st = cluster_st
+            .peers
+            .iter()
+            .find(|p| p.node_id == 2)
+            .expect("peer 2 listed");
+        assert_eq!(peer2_st.state, "incapable-flagged");
+
+        // Record baselines after suppression engaged.
+        let spawns_before = nodes[0].store.snapshot_build_spawns.load(Ordering::SeqCst);
+        let sent_before = nodes[0].snapshot_transfer_bytes_sent();
+        let deferrals_before = nodes[0]
+            .store
+            .snapshot_build_inactive_deferrals
+            .load(Ordering::SeqCst);
+        let snapshot_before = nodes[0].store.state.0.lock().await.current_snapshot_index;
+
+        // Cross `log_threshold = 5` on leader 0 (quorum {0, 1} still commits)
+        // and also issue a manual trigger: NO new build may spawn and NO new
+        // send may run.
+        for i in 0..8u64 {
+            submit_snapshot_record(
+                &nodes[0],
+                snapshot_insert_record(200 + i, 3000 + i, 100 + i as i64),
+            )
+            .await;
+        }
+        nodes[0]
+            .raft
+            .trigger()
+            .snapshot()
+            .await
+            .expect("trigger snapshot under suppression");
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if nodes[0]
+                    .store
+                    .snapshot_build_inactive_deferrals
+                    .load(Ordering::SeqCst)
+                    > deferrals_before
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("Case 3 deferred under suppression");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(
+            nodes[0].store.snapshot_build_spawns.load(Ordering::SeqCst),
+            spawns_before,
+            "no new snapshot build may spawn under D-3 suppression"
+        );
+        assert_eq!(
+            nodes[0].store.state.0.lock().await.current_snapshot_index,
+            snapshot_before,
+            "selected snapshot must not advance under D-3 suppression"
+        );
         assert!(
-            !harness.snapshot_build_eligible(),
-            "builds suppressed after D-3 flag"
-        );
-        let status = harness.snapshot_cluster_status();
-        assert_eq!(
-            status.build_inactive_reason,
-            Some("incapable-voter-detected"),
-            "suppression reason reported"
+            !nodes[0].store.state.0.lock().await.snapshot_build_running,
+            "no build running under suppression"
         );
 
-        // The leader stays alive and purge still succeeds (purge reads
-        // no finalization or capability state, §9.2).
-        submit_snapshot_record(&harness, CommitRecord::root_bootstrap(vec![0])).await;
-        submit_snapshot_record(&harness, snapshot_create_record(14, 18)).await;
-        let _applied = harness.published_prefix().last_applied.unwrap();
+        // Attempt a snapshot send to peer 1: must be refused locally with
+        // `Unreachable` and ZERO bytes transmitted.
+        let snap_no_send = nodes[0]
+            .store
+            .clone()
+            .get_current_snapshot()
+            .await
+            .expect("get L1")
+            .expect("L1 present");
+        let mut net_to_1 = TcpRaftNetwork {
+            target: 1,
+            node: BasicNode::new(addrs[1].to_string()),
+            policy: Arc::clone(&nodes[0].policy),
+        };
+        let blocked_send = net_to_1
+            .full_snapshot(
+                RootRangeVote::new_committed(10, 0),
+                snap_no_send,
+                futures::future::pending(),
+                RPCOption::new(std::time::Duration::from_secs(5)),
+            )
+            .await
+            .expect_err("send must be refused under D-3 suppression");
+        assert!(matches!(blocked_send, StreamingError::Unreachable(_)));
         assert_eq!(
-            harness.raft.metrics().borrow_watched().current_leader,
+            nodes[0].snapshot_transfer_bytes_sent(),
+            sent_before,
+            "no snapshot bytes sent under D-3 suppression"
+        );
+
+        // Scheduled purge through L1 MUST still succeed while suppressed,
+        // and the leader stays alive and commits new writes.
+        nodes[0]
+            .raft
+            .trigger()
+            .purge_log(l1.index)
+            .await
+            .expect("trigger purge under suppression");
+        wait_for_purge_point(&nodes[0], l1).await;
+        assert_eq!(
+            nodes[0].raft.metrics().borrow_watched().current_leader,
             Some(0),
-            "leader stays alive under suppression"
+            "leader stays alive after purge under suppression"
         );
+        submit_snapshot_record(&nodes[0], snapshot_insert_record(300, 4000, 999)).await;
 
-        harness.shutdown().await.expect("shutdown");
+        for srv in servers {
+            srv.abort();
+            let _ = srv.await;
+        }
+        gated_peer.shutdown().await.unwrap();
+        nodes[0].shutdown().await.unwrap();
+        nodes[1].shutdown().await.unwrap();
     }
 
-    /// [09f-2] §12 Status: golden `/status` JSON for both snapshot
-    /// blocks — field names, null handling, and the distinct
-    /// `latchError` field.
+    /// [09f-2] §12 Status (P1-4): real golden `/status` JSON equality for
+    /// both `snapshot` and `snapshotCluster` blocks — covering exact fields,
+    /// `lastLogId`/`purgedLogId` `<term>:<node>:<index>` format,
+    /// `builtDurationMs`, `sendingTo`/`receivingFrom`, reason precedence,
+    /// `finalized: true` with `buildActive: false`, sorted peers excluding
+    /// self/learners/removed IDs, three explicit `null`s ONLY for never-seen
+    /// peers, post-expiry `unknown` retaining last versions + exact increasing
+    /// age, independent `lastError`/`latchError` survival & clearing, empty
+    /// voter arrays, and finalized single-voter shape.
     #[tokio::test]
     async fn status_snapshot_blocks_golden_json_09f2() {
+        // Part 1: live finalized single-voter harness after a real build + purge.
         let dir = tempfile::tempdir().expect("09f-2 golden status tempdir");
         let mut cfg = SnapshotConfig::default_for_build();
         cfg.snapshots_permitted = true;
         cfg.build_configured = true;
+        cfg.log_threshold = 5;
+        cfg.keep_logs = 0;
         let harness = RootRangeRaftHarness::new_with_snapshot_config(
             0,
             dir.path(),
@@ -22834,94 +23086,1599 @@ mod tests {
         .expect("start node");
         harness.initialize_single_node().await.expect("init");
         harness
-            .wait_for_leader(0, std::time::Duration::from_secs(10))
+            .wait_for_leader(0, std::time::Duration::from_secs(15))
             .await
             .expect("leader");
-        // Wait for the FULL §10.1 effective predicate (build_active),
-        // not just the policy-level build_eligible flag: build_active
-        // additionally requires the latch membership log ID to match the
-        // applied membership ID, which lands when the membership entry
-        // is applied after initialize.
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
             loop {
                 if harness.snapshot_build_enabled() {
                     break;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
             }
         })
         .await
-        .expect("node finalizes and the effective predicate activates");
+        .expect("node finalizes and activates");
+
+        submit_snapshot_record(&harness, CommitRecord::root_bootstrap(vec![0])).await;
+        submit_snapshot_record(&harness, snapshot_create_record(14, 18)).await;
+        for i in 0..5u64 {
+            submit_snapshot_record(&harness, snapshot_insert_record(20 + i, 100 + i, i as i64))
+                .await;
+        }
+        let selected_id = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                if let Some(id) = harness
+                    .store
+                    .state
+                    .0
+                    .lock()
+                    .await
+                    .current_snapshot
+                    .as_ref()
+                    .and_then(|m| m.last_log_id)
+                {
+                    break id;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("snapshot built");
+        harness
+            .raft
+            .trigger()
+            .purge_log(selected_id.index)
+            .await
+            .expect("trigger purge");
+        wait_for_purge_point(&harness, selected_id).await;
 
         let (snapshot, cluster) = harness.snapshot_status().await;
-
-        // Golden JSON shape for the `snapshot` block.
-        let snapshot_json = serde_json::to_value(&snapshot).expect("serialize snapshot");
-        assert!(
-            snapshot_json.get("lastLogId").is_some(),
-            "snapshot.lastLogId present"
+        let expected_id_str = format!(
+            "{}:{}:{}",
+            selected_id.leader_id.term, selected_id.leader_id.node_id, selected_id.index
         );
-        assert!(
-            snapshot_json.get("generationIndex").is_some(),
-            "snapshot.generationIndex present"
-        );
-        assert!(
-            snapshot_json.get("bytes").is_some(),
-            "snapshot.bytes present"
-        );
-        assert!(
-            snapshot_json.get("builtDurationMs").is_some(),
-            "snapshot.builtDurationMs present"
-        );
-        assert!(
-            snapshot_json.get("lastError").is_some(),
-            "snapshot.lastError present"
-        );
-        assert!(
-            snapshot_json.get("purgedLogId").is_some(),
-            "snapshot.purgedLogId present"
-        );
-        assert!(
-            snapshot_json.get("retainedLogEntries").is_some(),
-            "snapshot.retainedLogEntries present"
-        );
-        assert!(
-            snapshot_json.get("walSuffixBytes").is_some(),
-            "snapshot.walSuffixBytes present"
-        );
-
-        // Golden JSON shape for the `snapshotCluster` block.
-        let cluster_json = serde_json::to_value(&cluster).expect("serialize cluster");
+        let built_ms = snapshot
+            .built_duration_ms
+            .expect("builtDurationMs populated after local build");
+        assert!(snapshot.bytes > 0, "selected snapshot has nonzero bytes");
         assert_eq!(
-            cluster_json["receiveVersion"],
-            serde_json::json!(SNAPSHOT_CAPABILITY_RECEIVE_VERSION)
-        );
-        assert!(cluster_json["binaryVersion"].is_string());
-        assert_eq!(cluster_json["finalized"], serde_json::json!(true));
-        assert!(
-            cluster_json["confirmedVoters"].is_array(),
-            "confirmedVoters is an array"
-        );
-        assert_eq!(cluster_json["buildActive"], serde_json::json!(true));
-        assert!(
-            cluster_json["buildInactiveReason"].is_null(),
-            "buildInactiveReason null when active"
-        );
-        assert!(
-            cluster_json["latchError"].is_null(),
-            "latchError null initially — distinct from snapshot.lastError"
-        );
-        assert!(
-            cluster_json["peers"].is_array(),
-            "peers is an array (empty for self-only)"
+            serde_json::to_value(&snapshot).expect("serialize snapshot"),
+            serde_json::json!({
+                "lastLogId": expected_id_str,
+                "generationIndex": selected_id.index,
+                "bytes": snapshot.bytes,
+                "builtDurationMs": built_ms,
+                "lastError": null,
+                "buildFailures": 0,
+                "purgedLogId": expected_id_str,
+                "retainedLogEntries": snapshot.retained_log_entries,
+                "walSuffixBytes": snapshot.wal_suffix_bytes,
+                "rotationFailures": 0,
+                "rotationLastError": null,
+                "transferBytesSent": 0,
+                "transferBytesReceived": 0,
+                "sendingTo": [],
+                "receivingFrom": null,
+            })
         );
         assert_eq!(
-            cluster_json["peers"],
-            serde_json::json!([]),
-            "self-only cluster reports peers: []"
+            serde_json::to_value(&cluster).expect("serialize cluster"),
+            serde_json::json!({
+                "receiveVersion": 1,
+                "binaryVersion": env!("CARGO_PKG_VERSION"),
+                "finalized": true,
+                "confirmedVoters": [0],
+                "buildActive": true,
+                "buildInactiveReason": null,
+                "latchError": null,
+                "peers": [],
+            })
+        );
+
+        // Active transfer progress (`sendingTo` / `receivingFrom`) populates
+        // while guards are live and clears cleanly on drop.
+        {
+            let mut out = OutgoingTransferGuard::start(
+                Arc::clone(&harness.policy),
+                1,
+                selected_id,
+                1024,
+                "tx-golden-out",
+            );
+            out.update(512);
+            let mut inc = IncomingTransferGuard::start(
+                Arc::clone(&harness.policy),
+                2,
+                selected_id,
+                2048,
+                "tx-golden-in",
+            );
+            inc.update(256);
+            let (snap_xfer, _) = harness.snapshot_status().await;
+            let xfer_json = serde_json::to_value(&snap_xfer).unwrap();
+            assert_eq!(
+                xfer_json["sendingTo"],
+                serde_json::json!([{
+                    "peerId": 1,
+                    "bytesDone": 512,
+                    "bytesTotal": 1024,
+                }])
+            );
+            assert_eq!(
+                xfer_json["receivingFrom"],
+                serde_json::json!({
+                    "peerId": 2,
+                    "bytesDone": 256,
+                    "bytesTotal": 2048,
+                })
+            );
+        }
+        let (snap_after_drop, _) = harness.snapshot_status().await;
+        assert!(snap_after_drop.sending_to.is_empty());
+        assert!(snap_after_drop.receiving_from.is_none());
+
+        // Part 2: F-1 `snapshot.lastError` + `latchError` survive Case-3
+        // deferrals independently; durable latch retry clears ONLY `latchError`.
+        harness.store.state.0.lock().await.snapshot_last_error =
+            Some("F-1 injected encode error".to_owned());
+        {
+            let mut st = harness.policy.lock_cluster();
+            st.latch_error = Some("disk fault on latch".to_owned());
+            st.recompute_build_eligible(true, true);
+        }
+        let mut sm = harness.store.clone();
+        for _ in 0..3 {
+            assert!(sm.try_create_snapshot_builder(false).await.is_none());
+        }
+        let (snap_both_err, cluster_both_err) = harness.snapshot_status().await;
+        assert_eq!(
+            snap_both_err.last_error.as_deref(),
+            Some("F-1 injected encode error")
+        );
+        assert_eq!(
+            cluster_both_err.latch_error.as_deref(),
+            Some("disk fault on latch")
+        );
+        assert!(cluster_both_err.finalized);
+        assert!(!cluster_both_err.build_active);
+        assert_eq!(
+            cluster_both_err.build_inactive_reason,
+            Some("membership-unconfirmed")
+        );
+        // Durable latch rewrite clears ONLY `latchError`.
+        let latch_candidate = harness
+            .policy
+            .lock_cluster()
+            .latch
+            .clone()
+            .expect("latch present");
+        let latch_mid = latch_candidate.membership_log_id;
+        commit_snapshot_cluster_latch_update(
+            &harness.policy,
+            &dir.path().join("root-range"),
+            &harness.snapshot_latch_write_lock,
+            latch_candidate,
+            || Some(latch_mid),
+            LATCH_CRASH_NONE,
+        )
+        .await;
+        let (snap_after_retry, cluster_after_retry) = harness.snapshot_status().await;
+        assert_eq!(
+            snap_after_retry.last_error.as_deref(),
+            Some("F-1 injected encode error"),
+            "snapshot.lastError must survive durable latch recovery"
+        );
+        assert_eq!(
+            cluster_after_retry.latch_error, None,
+            "durable latch retry clears latchError"
+        );
+        assert!(cluster_after_retry.build_active);
+        assert_eq!(cluster_after_retry.build_inactive_reason, None);
+
+        harness.shutdown().await.expect("shutdown");
+
+        // Part 3: deterministic `ManualProberClock` golden JSON for empty
+        // voters, sorted peers (excluding self/learners/removed), never-seen
+        // nulls, post-expiry `unknown` retaining last versions + exact
+        // increasing age, `finalized: true` + `buildActive: false`, and full
+        // reason precedence.
+        let clock = ManualProberClock::new(10_000);
+        let prober_cfg = SnapshotProberConfig::default(); // freshness_window = 30s
+        let mut p_cfg = SnapshotConfig::default_for_build();
+        p_cfg.snapshots_permitted = true;
+        p_cfg.build_configured = true;
+        p_cfg.binary_version = "0.9.9".to_owned();
+        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&p_cfg));
+
+        // 3a. Empty voter set: both `confirmedVoters` and `peers` are `[]`.
+        assert_eq!(
+            serde_json::to_value(policy.snapshot_cluster_status(
+                0,
+                clock.now(),
+                prober_cfg.freshness_window
+            ))
+            .unwrap(),
+            serde_json::json!({
+                "receiveVersion": 1,
+                "binaryVersion": "0.9.9",
+                "finalized": false,
+                "confirmedVoters": [],
+                "buildActive": false,
+                "buildInactiveReason": "awaiting-voter-confirmation",
+                "latchError": null,
+                "peers": [],
+            })
+        );
+
+        // 3b. Membership with self=0, voters={0, 1, 2, 3}, learner=99 (and
+        // previously observed removed voter 4).
+        let m0 = test_log_id(1, 0, 1);
+        let mem0 = test_stored_membership(Some(m0), &[0, 4], &[], &[]);
+        observe_effective_membership(&policy, &mem0, clock.now());
+        record_peer_capability_probe_outcome(
+            &policy,
+            4,
+            m0,
+            Ok(SnapshotCapabilityResponse {
+                snapshot_receive_version: 1,
+                binary_version: "0.9.8".to_owned(),
+                finalized: false,
+                build_active: false,
+            }),
+            clock.now(),
+            &prober_cfg,
+        );
+
+        let m1 = test_log_id(1, 0, 2);
+        // Voters {0, 1, 2, 3} plus learner 99; voter 4 removed.
+        let mem1 = test_stored_membership(Some(m1), &[0, 3, 1, 2], &[], &[(99, "127.0.0.1:99")]);
+        observe_effective_membership(&policy, &mem1, clock.now());
+        policy.set_applied_membership_id(Some(m1));
+
+        // Peer 1 answers `1` at t=10_000; peer 2 answers `0` at t=11_000;
+        // peer 3 has NEVER answered (three explicit nulls).
+        record_peer_capability_probe_outcome(
+            &policy,
+            1,
+            m1,
+            Ok(SnapshotCapabilityResponse {
+                snapshot_receive_version: 1,
+                binary_version: "0.9.9".to_owned(),
+                finalized: true,
+                build_active: false,
+            }),
+            clock.now(),
+            &prober_cfg,
+        );
+        clock.advance(std::time::Duration::from_millis(1_000)); // t=11_000
+        record_peer_capability_probe_outcome(
+            &policy,
+            2,
+            m1,
+            Ok(SnapshotCapabilityResponse {
+                snapshot_receive_version: 0,
+                binary_version: "0.9.0".to_owned(),
+                finalized: false,
+                build_active: false,
+            }),
+            clock.now(),
+            &prober_cfg,
+        );
+        clock.advance(std::time::Duration::from_millis(2_000)); // t=13_000
+
+        assert_eq!(
+            serde_json::to_value(policy.snapshot_cluster_status(
+                0,
+                clock.now(),
+                prober_cfg.freshness_window
+            ))
+            .unwrap(),
+            serde_json::json!({
+                "receiveVersion": 1,
+                "binaryVersion": "0.9.9",
+                "finalized": false,
+                "confirmedVoters": [],
+                "buildActive": false,
+                "buildInactiveReason": "awaiting-voter-confirmation",
+                "latchError": null,
+                "peers": [
+                    {
+                        "nodeId": 1,
+                        "receiveVersion": 1,
+                        "binaryVersion": "0.9.9",
+                        "state": "confirmed",
+                        "observedAgeMs": 3000,
+                    },
+                    {
+                        "nodeId": 2,
+                        "receiveVersion": 0,
+                        "binaryVersion": "0.9.0",
+                        "state": "not-capable",
+                        "observedAgeMs": 2000,
+                    },
+                    {
+                        "nodeId": 3,
+                        "receiveVersion": null,
+                        "binaryVersion": null,
+                        "state": "unknown",
+                        "observedAgeMs": null,
+                    },
+                ],
+            })
+        );
+
+        // 3c. Advance past `freshness_window` (30s): peers 1 & 2 expire to
+        // `unknown` while retaining BOTH last versions and exact increasing age;
+        // peer 3 keeps three explicit nulls.
+        clock.advance(std::time::Duration::from_millis(30_000)); // t=43_000
+        let expired_json = serde_json::to_value(policy.snapshot_cluster_status(
+            0,
+            clock.now(),
+            prober_cfg.freshness_window,
+        ))
+        .unwrap();
+        assert_eq!(
+            expired_json["peers"],
+            serde_json::json!([
+                {
+                    "nodeId": 1,
+                    "receiveVersion": 1,
+                    "binaryVersion": "0.9.9",
+                    "state": "unknown",
+                    "observedAgeMs": 33000,
+                },
+                {
+                    "nodeId": 2,
+                    "receiveVersion": 0,
+                    "binaryVersion": "0.9.0",
+                    "state": "unknown",
+                    "observedAgeMs": 32000,
+                },
+                {
+                    "nodeId": 3,
+                    "receiveVersion": null,
+                    "binaryVersion": null,
+                    "state": "unknown",
+                    "observedAgeMs": null,
+                },
+            ])
+        );
+        // Age continues to increase monotonically on subsequent ticks.
+        clock.advance(std::time::Duration::from_millis(5_000)); // t=48_000
+        let expired_later =
+            policy.snapshot_cluster_status(0, clock.now(), prober_cfg.freshness_window);
+        assert_eq!(expired_later.peers[0].observed_age_ms, Some(38_000));
+        assert_eq!(expired_later.peers[1].observed_age_ms, Some(37_000));
+        assert_eq!(expired_later.peers[2].observed_age_ms, None);
+
+        // 3d. Reason precedence + `finalized: true` with `buildActive: false`:
+        // Install a finalized latch covering {0, 1, 2, 3} at m1, then stack
+        // EVERY disabling condition and peel them off one by one in §10.3 order.
+        {
+            let mut st = policy.lock_cluster();
+            st.latch = Some(SnapshotClusterVersionLatch {
+                finalized: true,
+                receive_version: SNAPSHOT_CAPABILITY_RECEIVE_VERSION,
+                membership_log_id: m1,
+                confirmed_voters: BTreeSet::from([0, 1, 2, 3]),
+                revoked_voters: BTreeSet::new(),
+            });
+            st.update_pending = false;
+            st.d3_incapable_voters.insert(2);
+            st.applied_membership_id = Some(m0); // mismatch
+        }
+        policy.set_snapshot_build_configured(false, false);
+        let st1 = policy.snapshot_cluster_status(0, clock.now(), prober_cfg.freshness_window);
+        assert!(st1.finalized && !st1.build_active);
+        assert_eq!(st1.build_inactive_reason, Some("gate-not-permitted"));
+
+        policy.set_snapshot_build_configured(true, false);
+        let st2 = policy.snapshot_cluster_status(0, clock.now(), prober_cfg.freshness_window);
+        assert!(st2.finalized && !st2.build_active);
+        assert_eq!(st2.build_inactive_reason, Some("build-switch-off"));
+
+        policy.set_snapshot_build_configured(true, true);
+        let st3 = policy.snapshot_cluster_status(0, clock.now(), prober_cfg.freshness_window);
+        assert!(st3.finalized && !st3.build_active);
+        assert_eq!(st3.build_inactive_reason, Some("membership-unconfirmed"));
+
+        policy.set_applied_membership_id(Some(m1));
+        let st4 = policy.snapshot_cluster_status(0, clock.now(), prober_cfg.freshness_window);
+        assert!(st4.finalized && !st4.build_active);
+        assert_eq!(st4.build_inactive_reason, Some("incapable-voter-detected"));
+        assert_eq!(st4.peers[1].state, "incapable-flagged");
+
+        {
+            let mut st = policy.lock_cluster();
+            st.d3_incapable_voters.clear();
+            st.recompute_build_eligible(true, true);
+        }
+        let st5 = policy.snapshot_cluster_status(0, clock.now(), prober_cfg.freshness_window);
+        assert!(st5.finalized && st5.build_active);
+        assert_eq!(st5.build_inactive_reason, None);
+    }
+
+    /// [09f-2] §12 Membership/activation (P1-3): writes stopped before
+    /// activation across count-only (exact N entries ending at N-1, byte
+    /// threshold 0, after Case 3 deferred and `snapshot_tried_at` advanced),
+    /// byte-only (inactive Case 3 preserves `watchdog_pending` without
+    /// spinning), and simultaneous crossings raced with `BuildSnapshotDone(None)`.
+    #[tokio::test]
+    async fn activation_writes_stopped_count_only_byte_only_and_simultaneous_09f2() {
+        async fn run_mixed_cluster_stopped_writes(
+            label: &str,
+            log_threshold: u64,
+            byte_threshold: u64,
+            submit_large: bool,
+            race_deferral_before_activate: bool,
+        ) {
+            let dir = tempfile::tempdir().expect("activation stopped-writes tempdir");
+            let mut listeners = Vec::with_capacity(3);
+            let mut addrs = Vec::with_capacity(3);
+            for _ in 0..3 {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                addrs.push(listener.local_addr().unwrap());
+                listeners.push(listener);
+            }
+            let members: BTreeMap<OpenDbRaftNodeId, BasicNode> = (0..3)
+                .map(|id| (id as u64, BasicNode::new(addrs[id].to_string())))
+                .collect();
+            let node_dirs: Vec<PathBuf> =
+                (0..3).map(|id| dir.path().join(format!("n{id}"))).collect();
+
+            let mut armed_cfg = SnapshotConfig::default_for_build();
+            armed_cfg.snapshots_permitted = true;
+            armed_cfg.build_configured = true;
+            armed_cfg.log_threshold = log_threshold;
+            armed_cfg.byte_threshold = byte_threshold;
+            let mut gated_cfg = SnapshotConfig::default_for_build();
+            gated_cfg.snapshots_permitted = false;
+            gated_cfg.build_configured = false;
+
+            let mut nodes = Vec::with_capacity(3);
+            let mut servers = Vec::with_capacity(3);
+            for (id, listener) in listeners.into_iter().enumerate() {
+                let cfg = if id < 2 {
+                    armed_cfg.clone()
+                } else {
+                    gated_cfg.clone()
+                };
+                let harness = Arc::new(
+                    RootRangeRaftHarness::new_with_snapshot_config(
+                        id as u64,
+                        &node_dirs[id],
+                        members.clone(),
+                        cfg,
+                    )
+                    .await
+                    .expect("start node"),
+                );
+                if id != 0 {
+                    harness.raft.runtime_config().elect(false);
+                }
+                let serve_node = Arc::clone(&harness);
+                servers.push(tokio::spawn(async move {
+                    let _ = serve_node.serve_peer_rpc_with_listener(listener).await;
+                }));
+                nodes.push(harness);
+            }
+            nodes[0].initialize_cluster().await.unwrap();
+            nodes[0]
+                .wait_for_leader(0, std::time::Duration::from_secs(30))
+                .await
+                .unwrap();
+
+            // Submit initial entries (retrying transient NotLeader): index 0
+            // membership, index 1 blank, index 2 bootstrap, index 3 create,
+            // index 4 large table / insert.
+            let mut records = vec![
+                CommitRecord::root_bootstrap(vec![0, 1, 2]),
+                snapshot_create_record(14, 18),
+            ];
+            if submit_large {
+                records.push(snapshot_create_large_table_record(15, 19));
+                let payload = "w".repeat(200 * 1024);
+                records.push(snapshot_insert_large_record(100, 1000, 1, &payload));
+            } else {
+                // Exactly N=5 applied entries ending at index N-1 = 4.
+                records.push(snapshot_insert_record(100, 1000, 1));
+            }
+            for record in records {
+                let deadline = Instant::now() + std::time::Duration::from_secs(30);
+                loop {
+                    match nodes[0]
+                        .submit(RootRangeCommand {
+                            records: vec![record.clone()],
+                            base_records: None,
+                        })
+                        .await
+                    {
+                        Ok(response) => {
+                            assert_eq!(response, RootRangeResponse::Applied);
+                            break;
+                        }
+                        Err(OpenDbError::NotLeader { .. }) if Instant::now() < deadline => {
+                            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                        }
+                        Err(err) => panic!("{label}: submit record failed: {err}"),
+                    }
+                }
+            }
+            if !submit_large {
+                let applied = nodes[0].published_prefix().last_applied.unwrap();
+                assert_eq!(
+                    applied.index,
+                    log_threshold - 1,
+                    "{label}: exact N applied entries ending at index N-1"
+                );
+            }
+
+            // Wait for Case 3 inactive deferral (so `snapshot_tried_at` has
+            // advanced in count cases, or manually verify Case 3 preserves
+            // `watchdog_pending` in byte cases).
+            if log_threshold <= 10 {
+                tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                    loop {
+                        if nodes[0]
+                            .store
+                            .snapshot_build_inactive_deferrals
+                            .load(Ordering::SeqCst)
+                            > 0
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{label}: expected inactive Case 3 deferral"));
+            }
+            if byte_threshold > 0 {
+                assert!(
+                    nodes[0].store.state.0.lock().await.watchdog_pending,
+                    "{label}: byte crossing set watchdog_pending"
+                );
+                assert!(
+                    !nodes[0].store.has_watchdog_pending().await,
+                    "{label}: B6 must idle while inactive"
+                );
+                // Manual trigger while inactive must defer at Case 3 and
+                // preserve `watchdog_pending` without spinning.
+                let def_before = nodes[0]
+                    .store
+                    .snapshot_build_inactive_deferrals
+                    .load(Ordering::SeqCst);
+                nodes[0].raft.trigger().snapshot().await.unwrap();
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    loop {
+                        if nodes[0]
+                            .store
+                            .snapshot_build_inactive_deferrals
+                            .load(Ordering::SeqCst)
+                            > def_before
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                assert!(
+                    nodes[0].store.state.0.lock().await.watchdog_pending,
+                    "{label}: inactive Case 3 must preserve watchdog_pending"
+                );
+                let def_after = nodes[0]
+                    .store
+                    .snapshot_build_inactive_deferrals
+                    .load(Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                assert_eq!(
+                    nodes[0]
+                        .store
+                        .snapshot_build_inactive_deferrals
+                        .load(Ordering::SeqCst),
+                    def_after,
+                    "{label}: inactive Case 3 must not spin"
+                );
+            }
+            assert!(
+                nodes[0]
+                    .store
+                    .state
+                    .0
+                    .lock()
+                    .await
+                    .current_snapshot_index
+                    .is_none(),
+                "{label}: no snapshot built before activation"
+            );
+
+            // WRITES ARE NOW STOPPED. Optionally queue a `BuildSnapshotDone(None)`
+            // right as node 2 flips capable to race activation with deferral.
+            let target_applied = nodes[0].published_prefix().last_applied.unwrap();
+            if race_deferral_before_activate {
+                let _ = nodes[0].raft.trigger().snapshot().await;
+            }
+            nodes[2].set_snapshot_build_configured(true, true);
+            for n in &nodes {
+                n.snapshot_prober_notify.notify_waiters();
+                n.store.watchdog_notify.notify_waiters();
+            }
+
+            // Require ONE due build to complete automatically with NO new
+            // writes and NO manual trigger!
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                loop {
+                    if nodes[0]
+                        .store
+                        .state
+                        .0
+                        .lock()
+                        .await
+                        .current_snapshot
+                        .as_ref()
+                        .and_then(|m| m.last_log_id)
+                        .is_some_and(|id| id.index >= target_applied.index)
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!("{label}: due build must run on activation with writes stopped")
+            });
+            assert_eq!(
+                nodes[0].store.snapshot_build_spawns.load(Ordering::SeqCst),
+                1,
+                "{label}: exactly one due build spawned on activation"
+            );
+            {
+                let state = nodes[0].store.state.0.lock().await;
+                assert!(!state.watchdog_pending);
+                assert!(!state.activation_pending);
+            }
+
+            for srv in servers {
+                srv.abort();
+                let _ = srv.await;
+            }
+            for node in nodes {
+                node.shutdown().await.unwrap();
+            }
+        }
+
+        // 1. Exact N=5 applied entries with no selection and byte threshold 0.
+        run_mixed_cluster_stopped_writes("count_only_exact_N", 5, 0, false, false).await;
+        // 2. Byte-only crossing (high log threshold, small byte threshold).
+        run_mixed_cluster_stopped_writes("byte_only", 100_000, 128 * 1024, true, false).await;
+        // 3. Simultaneous crossings raced with queued BuildSnapshotDone(None).
+        run_mixed_cluster_stopped_writes("simultaneous_raced", 5, 128 * 1024, true, true).await;
+    }
+
+    /// [09f-2] §12 Membership/activation (P1-3): resumption after a pause
+    /// with a prior selection, and activation with apply lag (committed
+    /// prefix qualifies before `last_applied` catches up).
+    #[tokio::test]
+    async fn activation_resumption_apply_lag_and_prior_selection_09f2() {
+        let dir = tempfile::tempdir().expect("activation resumption+lag tempdir");
+        let mut cfg = SnapshotConfig::default_for_build();
+        cfg.snapshots_permitted = true;
+        cfg.build_configured = true;
+        cfg.log_threshold = 5;
+        cfg.byte_threshold = 0;
+        let harness = Arc::new(
+            RootRangeRaftHarness::new_with_snapshot_config(
+                0,
+                dir.path(),
+                BTreeMap::from([(0, BasicNode::new("in-process-root-range-0"))]),
+                cfg,
+            )
+            .await
+            .expect("start harness"),
+        );
+        harness.initialize_single_node().await.expect("init");
+        harness
+            .wait_for_leader(0, std::time::Duration::from_secs(15))
+            .await
+            .expect("leader");
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                if harness.snapshot_build_enabled() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("self-finalizes");
+
+        // Build prior selection L1.
+        submit_snapshot_record(&harness, CommitRecord::root_bootstrap(vec![0])).await;
+        submit_snapshot_record(&harness, snapshot_create_record(14, 18)).await;
+        for i in 0..4u64 {
+            submit_snapshot_record(&harness, snapshot_insert_record(20 + i, 100 + i, i as i64))
+                .await;
+        }
+        let l1 = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                if let Some(id) = harness
+                    .store
+                    .state
+                    .0
+                    .lock()
+                    .await
+                    .current_snapshot
+                    .as_ref()
+                    .and_then(|m| m.last_log_id)
+                {
+                    break id;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("prior selection L1 built");
+        let spawns_at_l1 = harness.store.snapshot_build_spawns.load(Ordering::SeqCst);
+
+        // Subcase A: pause builds via `update_pending = true` (simulating a
+        // membership pause while `build_configured` stays on), write 5 entries
+        // past L1, stop writes, then resume and verify ONE due build lands
+        // without new writes or manual trigger.
+        {
+            let mut st = harness.policy.lock_cluster();
+            st.update_pending = true;
+            st.recompute_build_eligible(true, true);
+        }
+        assert!(!harness.snapshot_build_enabled());
+        for i in 0..5u64 {
+            submit_snapshot_record(
+                &harness,
+                snapshot_insert_record(100 + i, 200 + i, 100 + i as i64),
+            )
+            .await;
+        }
+        let after_pause_writes = harness.published_prefix().last_applied.unwrap();
+        assert_eq!(
+            harness.store.snapshot_build_spawns.load(Ordering::SeqCst),
+            spawns_at_l1,
+            "no build spawns while paused"
+        );
+        // Resume with writes stopped.
+        {
+            let mut st = harness.policy.lock_cluster();
+            st.update_pending = false;
+            st.recompute_build_eligible(true, true);
+        }
+        harness.store.watchdog_notify.notify_waiters();
+        wait_for_snapshot_generation(&harness, after_pause_writes).await;
+        assert_eq!(
+            harness.store.snapshot_build_spawns.load(Ordering::SeqCst),
+            spawns_at_l1 + 1,
+            "resumption with prior selection spawns exactly one due build"
+        );
+
+        // Subcase B: apply lag — pause activation, hold `apply_gate`, commit
+        // 5 entries so `state.committed` qualifies while `last_applied` still
+        // lags, resume activation while lagged, then release `apply_gate` with
+        // NO new writes and verify the build runs once apply catches up.
+        let l2 = harness
+            .store
+            .state
+            .0
+            .lock()
+            .await
+            .current_snapshot
+            .as_ref()
+            .and_then(|m| m.last_log_id)
+            .unwrap();
+        let spawns_at_l2 = harness.store.snapshot_build_spawns.load(Ordering::SeqCst);
+        {
+            let mut st = harness.policy.lock_cluster();
+            st.update_pending = true;
+            st.recompute_build_eligible(true, true);
+        }
+        // Let forwarder observe `build_enabled == false` so the next flip is
+        // detected as a `false -> true` edge.
+        harness.store.watchdog_notify.notify_waiters();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let apply_guard = harness.store.apply_gate.lock().await;
+        let mut pending_submits = Vec::new();
+        for i in 0..5u64 {
+            let h = Arc::clone(&harness);
+            pending_submits.push(tokio::spawn(async move {
+                submit_snapshot_record(
+                    &h,
+                    snapshot_insert_record(200 + i, 300 + i, 200 + i as i64),
+                )
+                .await;
+            }));
+        }
+        // Wait until all 5 entries are committed while `last_applied` stays behind.
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                let committed_next = harness
+                    .store
+                    .state
+                    .0
+                    .lock()
+                    .await
+                    .committed
+                    .map(|id| id.index + 1)
+                    .unwrap_or(0);
+                if committed_next >= (l2.index + 1) + 5 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("5 entries committed while apply is lagged");
+        assert_eq!(
+            harness.published_prefix().last_applied,
+            Some(l2),
+            "last_applied lagged behind committed"
+        );
+
+        // Activate while apply is lagged: `reconstruct_activation_pending`
+        // must record `activation_recheck_on_publish = true`.
+        {
+            let mut st = harness.policy.lock_cluster();
+            st.update_pending = false;
+            st.recompute_build_eligible(true, true);
+        }
+        harness.store.watchdog_notify.notify_waiters();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if harness
+                    .store
+                    .state
+                    .0
+                    .lock()
+                    .await
+                    .activation_recheck_on_publish
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("apply-lag activation armed recheck_on_publish");
+
+        // Release `apply_gate` with NO new writes: apply catches up, triggers
+        // the recheck on publish, and lands exactly one snapshot build.
+        drop(apply_guard);
+        for task in pending_submits {
+            task.await.unwrap();
+        }
+        let target_after_lag = harness.published_prefix().last_applied.unwrap();
+        wait_for_snapshot_generation(&harness, target_after_lag).await;
+        assert_eq!(
+            harness.store.snapshot_build_spawns.load(Ordering::SeqCst),
+            spawns_at_l2 + 1,
+            "apply-lag recheck spawned exactly one due build without new writes"
+        );
+        let _ = l1;
+        harness.shutdown().await.expect("shutdown");
+    }
+
+    /// [09f-2] §12 Membership/activation (P1-3): restart a finalized node
+    /// with writes stopped and membership unchanged — count-only and
+    /// byte-only each produce exactly one build without new writes; below
+    /// both thresholds produces no extra build.
+    #[tokio::test]
+    async fn activation_restart_finalized_node_writes_stopped_09f2() {
+        async fn run_restart_case(
+            label: &str,
+            log_threshold: u64,
+            byte_threshold: u64,
+            write_large_while_off: bool,
+            write_count_while_off: u64,
+        ) {
+            let dir = tempfile::tempdir().expect("restart finalized tempdir");
+            let mut armed_cfg = SnapshotConfig::default_for_build();
+            armed_cfg.snapshots_permitted = true;
+            armed_cfg.build_configured = true;
+            armed_cfg.log_threshold = log_threshold;
+            armed_cfg.byte_threshold = byte_threshold;
+
+            // Phase 1: finalize (write latch) and select an initial snapshot L1.
+            let h1 = RootRangeRaftHarness::new_with_snapshot_config(
+                0,
+                dir.path(),
+                BTreeMap::from([(0, BasicNode::new("in-process-root-range-0"))]),
+                armed_cfg.clone(),
+            )
+            .await
+            .unwrap();
+            h1.initialize_single_node().await.unwrap();
+            h1.wait_for_leader(0, std::time::Duration::from_secs(15))
+                .await
+                .unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                loop {
+                    if h1.snapshot_build_enabled() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .unwrap();
+            submit_snapshot_record(&h1, CommitRecord::root_bootstrap(vec![0])).await;
+            submit_snapshot_record(&h1, snapshot_create_record(14, 18)).await;
+            submit_snapshot_record(&h1, snapshot_create_large_table_record(15, 19)).await;
+            let l1 = h1.published_prefix().last_applied.unwrap();
+            h1.trigger_snapshot().await.unwrap();
+            wait_for_snapshot_generation(&h1, l1).await;
+            h1.shutdown().await.unwrap();
+
+            // Phase 2: reopen with builds off (preserving the latch on disk)
+            // and apply work past the target threshold without building.
+            let mut off_cfg = armed_cfg.clone();
+            off_cfg.build_configured = false;
+            let h2 = RootRangeRaftHarness::new_with_snapshot_config(
+                0,
+                dir.path(),
+                BTreeMap::from([(0, BasicNode::new("in-process-root-range-0"))]),
+                off_cfg,
+            )
+            .await
+            .unwrap();
+            h2.wait_for_leader(0, std::time::Duration::from_secs(15))
+                .await
+                .unwrap();
+            if write_large_while_off {
+                let payload = "r".repeat(200 * 1024);
+                submit_snapshot_record(&h2, snapshot_insert_large_record(100, 1000, 1, &payload))
+                    .await;
+            }
+            for i in 0..write_count_while_off {
+                submit_snapshot_record(
+                    &h2,
+                    snapshot_insert_record(200 + i, 2000 + i, 10 + i as i64),
+                )
+                .await;
+            }
+            let target_applied = h2.published_prefix().last_applied.unwrap();
+            assert_eq!(
+                h2.store.state.0.lock().await.current_snapshot_index,
+                Some(l1.index),
+                "{label}: no build while build_configured=false"
+            );
+            h2.shutdown().await.unwrap();
+
+            // Phase 3: restart finalized node armed, with WRITES STOPPED.
+            // Openraft may append one election Blank entry on restart, so
+            // verify the due build covers `target_applied` and spawns once.
+            let h3 = RootRangeRaftHarness::new_with_snapshot_config(
+                0,
+                dir.path(),
+                BTreeMap::from([(0, BasicNode::new("in-process-root-range-0"))]),
+                armed_cfg.clone(),
+            )
+            .await
+            .unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                loop {
+                    if h3
+                        .store
+                        .state
+                        .0
+                        .lock()
+                        .await
+                        .current_snapshot
+                        .as_ref()
+                        .and_then(|m| m.last_log_id)
+                        .is_some_and(|id| id.index >= target_applied.index)
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "{label}: restart with writes stopped did not select snapshot >= {}",
+                    target_applied.index
+                )
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            assert_eq!(
+                h3.store.snapshot_build_spawns.load(Ordering::SeqCst),
+                1,
+                "{label}: restart with writes stopped must spawn exactly one build"
+            );
+            h3.shutdown().await.unwrap();
+
+            // Phase 4: restart AGAIN with writes stopped (now below both
+            // thresholds) -> expect ZERO extra builds!
+            let h4 = RootRangeRaftHarness::new_with_snapshot_config(
+                0,
+                dir.path(),
+                BTreeMap::from([(0, BasicNode::new("in-process-root-range-0"))]),
+                armed_cfg,
+            )
+            .await
+            .unwrap();
+            h4.wait_for_leader(0, std::time::Duration::from_secs(15))
+                .await
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            assert_eq!(
+                h4.store.snapshot_build_spawns.load(Ordering::SeqCst),
+                0,
+                "{label}: restart below both thresholds must spawn no extra build"
+            );
+            h4.shutdown().await.unwrap();
+        }
+
+        run_restart_case("count_only_restart", 5, 0, false, 5).await;
+        run_restart_case("byte_only_restart", 100_000, 128 * 1024, true, 0).await;
+    }
+
+    /// [09f-2] §12 Admission (P1-3): unknown voter in synthetic membership
+    /// gives `membership-unconfirmed` until durable; watch ahead of apply
+    /// and apply ahead of watch both make Case 3 defer, B6 idle, and sends
+    /// back off while at most one prior admitted build finishes.
+    #[tokio::test]
+    async fn admission_unknown_voter_and_watch_apply_mismatch_09f2() {
+        let dir = tempfile::tempdir().expect("09f-2 admission mismatch tempdir");
+        let mut cfg = SnapshotConfig::default_for_build();
+        cfg.snapshots_permitted = true;
+        cfg.build_configured = true;
+        cfg.log_threshold = 100_000;
+        cfg.byte_threshold = 0;
+        let harness = RootRangeRaftHarness::new_with_snapshot_config(
+            0,
+            dir.path(),
+            BTreeMap::from([(0, BasicNode::new("in-process-root-range-0"))]),
+            cfg,
+        )
+        .await
+        .expect("start harness");
+        harness.initialize_single_node().await.expect("init");
+        harness
+            .wait_for_leader(0, std::time::Duration::from_secs(15))
+            .await
+            .expect("leader");
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                if harness.snapshot_build_enabled() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("self-finalizes");
+
+        submit_snapshot_record(&harness, CommitRecord::root_bootstrap(vec![0])).await;
+        submit_snapshot_record(&harness, snapshot_create_record(14, 18)).await;
+
+        let m1 = harness
+            .store
+            .state
+            .0
+            .lock()
+            .await
+            .last_membership
+            .log_id()
+            .expect("initial membership log_id");
+        let dummy_snap_path = dir.path().join("dummy-mismatch.odsn");
+        std::fs::write(&dummy_snap_path, vec![0_u8; 64]).unwrap();
+
+        // Part 1: Watch ahead of apply (with a prior build already parked on
+        // the build gate so we prove at most ONE prior build finishes).
+        let build_gate = harness.pause_snapshot_build().await;
+        let prior_applied = harness.published_prefix().last_applied.unwrap();
+        harness
+            .raft
+            .trigger()
+            .snapshot()
+            .await
+            .expect("spawn prior admitted build");
+        harness
+            .wait_snapshot_build_parked(std::time::Duration::from_secs(15))
+            .await
+            .expect("prior build parked");
+        assert_eq!(
+            harness.store.snapshot_build_spawns.load(Ordering::SeqCst),
+            1
+        );
+
+        let m2 = test_log_id(m1.leader_id.term + 1, 0, m1.index + 50);
+        let mem2 = test_stored_membership(Some(m2), &[0, 1], &[], &[]);
+        // Synthetic membership with unknown voter 1 -> `membership-unconfirmed`.
+        observe_effective_membership(&harness.policy, &mem2, harness.prober_clock.now());
+        {
+            let st = harness.snapshot_cluster_status();
+            assert!(!st.build_active);
+            assert_eq!(st.build_inactive_reason, Some("membership-unconfirmed"));
+        }
+        // Even if latch advances to m2 (watch + latch ahead of apply m1),
+        // applied membership is still m1 -> mismatch!
+        {
+            let mut st = harness.policy.lock_cluster();
+            st.latch = Some(SnapshotClusterVersionLatch {
+                finalized: true,
+                receive_version: SNAPSHOT_CAPABILITY_RECEIVE_VERSION,
+                membership_log_id: m2,
+                confirmed_voters: BTreeSet::from([0, 1]),
+                revoked_voters: BTreeSet::new(),
+            });
+            st.update_pending = false;
+            st.recompute_build_eligible(true, true);
+        }
+        assert!(harness.snapshot_build_eligible(), "latch+watch match m2");
+        assert!(
+            !harness.snapshot_build_enabled(),
+            "watch ahead of apply must disable snapshot_build_enabled()"
+        );
+        assert_eq!(
+            harness.snapshot_cluster_status().build_inactive_reason,
+            Some("membership-unconfirmed")
+        );
+        // Release the ONE already-admitted prior build: it finishes B5 cleanly!
+        drop(build_gate);
+        wait_for_snapshot_generation(&harness, prior_applied).await;
+        // Wait for Case 1 to drain the completed slot.
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if !harness.store.has_completed_snapshot().await {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("prior completed slot drained");
+
+        // Now set pending requests and verify B6 idles, Case 3 defers without
+        // touching `lastError` and preserves pending flags, and `full_snapshot`
+        // backs off with `Unreachable`.
+        submit_snapshot_record(&harness, snapshot_insert_record(50, 500, 1)).await;
+        {
+            let mut state = harness.store.state.0.lock().await;
+            state.snapshot_byte_threshold = 1;
+            state.watchdog_pending = true;
+            state.activation_pending = true;
+            state.snapshot_last_error = Some("preserved-error".to_owned());
+        }
+        assert!(
+            !harness.store.has_watchdog_pending().await,
+            "B6 must idle under watch-ahead-of-apply mismatch"
+        );
+        let def_before = harness
+            .store
+            .snapshot_build_inactive_deferrals
+            .load(Ordering::SeqCst);
+        let mut sm = harness.store.clone();
+        assert!(sm.try_create_snapshot_builder(false).await.is_none());
+        assert_eq!(
+            harness
+                .store
+                .snapshot_build_inactive_deferrals
+                .load(Ordering::SeqCst),
+            def_before + 1
+        );
+        {
+            let state = harness.store.state.0.lock().await;
+            assert!(state.watchdog_pending && state.activation_pending);
+            assert_eq!(
+                state.snapshot_last_error.as_deref(),
+                Some("preserved-error")
+            );
+        }
+        assert_eq!(
+            harness.store.snapshot_build_spawns.load(Ordering::SeqCst),
+            1,
+            "no new build spawned under watch-ahead-of-apply mismatch"
+        );
+        let mut net = TcpRaftNetwork {
+            target: 1,
+            node: BasicNode::new("127.0.0.1:1".to_owned()),
+            policy: Arc::clone(&harness.policy),
+        };
+        let send_err = net
+            .full_snapshot(
+                RootRangeVote::new_committed(1, 0),
+                openraft::storage::Snapshot {
+                    meta: RootRangeSnapshotMeta {
+                        last_log_id: Some(m1),
+                        last_membership: mem2.clone(),
+                    },
+                    snapshot: SnapshotFile::from_file(
+                        fs::File::open(&dummy_snap_path).await.unwrap(),
+                    ),
+                },
+                futures::future::pending(),
+                RPCOption::new(std::time::Duration::from_secs(2)),
+            )
+            .await
+            .expect_err("full_snapshot must back off under watch-ahead-of-apply mismatch");
+        assert!(matches!(send_err, StreamingError::Unreachable(_)));
+
+        // Part 2: Apply ahead of watch — set `state.last_membership` to m3
+        // while watch+latch still sit at m2 (even if the policy mirror were
+        // lagging at m2, Case 3 reads `*state.last_membership.log_id()` directly!).
+        let m3 = test_log_id(m2.leader_id.term, 0, m2.index + 1);
+        let mem3 = test_stored_membership(Some(m3), &[0, 1], &[], &[]);
+        harness.policy.set_applied_membership_id(Some(m2)); // stale mirror
+        harness.store.state.0.lock().await.last_membership = mem3.clone();
+        let def_before_2 = harness
+            .store
+            .snapshot_build_inactive_deferrals
+            .load(Ordering::SeqCst);
+        assert!(
+            sm.try_create_snapshot_builder(false).await.is_none(),
+            "Case 3 must defer on direct last_membership mismatch even if mirror lags"
+        );
+        assert_eq!(
+            harness
+                .store
+                .snapshot_build_inactive_deferrals
+                .load(Ordering::SeqCst),
+            def_before_2 + 1
+        );
+        // Once the mirror reflects m3, B6 idles and full_snapshot backs off too.
+        harness.policy.set_applied_membership_id(Some(m3));
+        assert!(!harness.store.has_watchdog_pending().await);
+        assert_eq!(
+            harness.snapshot_cluster_status().build_inactive_reason,
+            Some("membership-unconfirmed")
+        );
+        let send_err2 = net
+            .full_snapshot(
+                RootRangeVote::new_committed(1, 0),
+                openraft::storage::Snapshot {
+                    meta: RootRangeSnapshotMeta {
+                        last_log_id: Some(m1),
+                        last_membership: mem3,
+                    },
+                    snapshot: SnapshotFile::from_file(
+                        fs::File::open(&dummy_snap_path).await.unwrap(),
+                    ),
+                },
+                futures::future::pending(),
+                RPCOption::new(std::time::Duration::from_secs(2)),
+            )
+            .await
+            .expect_err("full_snapshot must back off under apply-ahead-of-watch mismatch");
+        assert!(matches!(send_err2, StreamingError::Unreachable(_)));
+        assert_eq!(
+            harness.store.snapshot_build_spawns.load(Ordering::SeqCst),
+            1
+        );
+
+        // Part 3: Unknown voter 1 gets confirmed durably at m3 -> resumes!
+        let mem3_watch = test_stored_membership(Some(m3), &[0, 1], &[], &[]);
+        observe_effective_membership(&harness.policy, &mem3_watch, harness.prober_clock.now());
+        record_peer_capability_probe_outcome(
+            &harness.policy,
+            1,
+            m3,
+            Ok(SnapshotCapabilityResponse {
+                snapshot_receive_version: 1,
+                binary_version: "0.1.0".to_owned(),
+                finalized: true,
+                build_active: false,
+            }),
+            harness.prober_clock.now(),
+            &harness.prober_config,
+        );
+        let plan = plan_snapshot_cluster_latch_update(
+            &harness.policy,
+            0,
+            m3,
+            Some(m3),
+            None,
+            harness.prober_clock.now(),
+            harness.prober_config.freshness_window,
+        )
+        .expect("durable latch plan once unknown voter confirms");
+        commit_snapshot_cluster_latch_update(
+            &harness.policy,
+            &dir.path().join("root-range"),
+            &harness.snapshot_latch_write_lock,
+            plan,
+            || Some(m3),
+            LATCH_CRASH_NONE,
+        )
+        .await;
+        assert!(harness.snapshot_build_enabled());
+        assert_eq!(
+            harness.snapshot_cluster_status().build_inactive_reason,
+            None
         );
 
         harness.shutdown().await.expect("shutdown");
+    }
+
+    /// [09f-2] §12 Admission (P1-3): three-call-site predicate matrix —
+    /// exercises `configured × latch × current-voter confirmation ×
+    /// applied-membership × D-3 flag` at all three live call sites:
+    /// Case 3 (`None` + inactive deferral), `full_snapshot` (`Unreachable`
+    /// with 0 TCP connects), and watchdog (`has_watchdog_pending()` false).
+    #[tokio::test]
+    async fn admission_three_call_site_predicate_matrix_09f2() {
+        let dir = tempfile::tempdir().expect("09f-2 3-call-site matrix tempdir");
+        let dummy_snap_path = dir.path().join("dummy-matrix.odsn");
+        std::fs::write(&dummy_snap_path, vec![0_u8; 64]).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connects = Arc::new(AtomicUsize::new(0));
+        let connects_srv = Arc::clone(&connects);
+        let srv = tokio::spawn(async move {
+            while let Ok((_stream, _)) = listener.accept().await {
+                connects_srv.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let m1 = test_log_id(1, 0, 1);
+        let m0 = test_log_id(1, 0, 0);
+        let mem1 = test_stored_membership(Some(m1), &[0, 1], &[], &[]);
+
+        struct Case {
+            name: &'static str,
+            permitted: bool,
+            configured: bool,
+            has_latch: bool,
+            voter_1_confirmed: bool,
+            applied_matches: bool,
+            d3_flagged: bool,
+            expect_allowed: bool,
+        }
+
+        let cases = [
+            Case {
+                name: "not_permitted",
+                permitted: false,
+                configured: true,
+                has_latch: true,
+                voter_1_confirmed: true,
+                applied_matches: true,
+                d3_flagged: false,
+                expect_allowed: false,
+            },
+            Case {
+                name: "build_switch_off",
+                permitted: true,
+                configured: false,
+                has_latch: true,
+                voter_1_confirmed: true,
+                applied_matches: true,
+                d3_flagged: false,
+                expect_allowed: false,
+            },
+            Case {
+                name: "unlatched",
+                permitted: true,
+                configured: true,
+                has_latch: false,
+                voter_1_confirmed: true,
+                applied_matches: true,
+                d3_flagged: false,
+                expect_allowed: false,
+            },
+            Case {
+                name: "voter_unconfirmed",
+                permitted: true,
+                configured: true,
+                has_latch: true,
+                voter_1_confirmed: false,
+                applied_matches: true,
+                d3_flagged: false,
+                expect_allowed: false,
+            },
+            Case {
+                name: "applied_membership_mismatch",
+                permitted: true,
+                configured: true,
+                has_latch: true,
+                voter_1_confirmed: true,
+                applied_matches: false,
+                d3_flagged: false,
+                expect_allowed: false,
+            },
+            Case {
+                name: "d3_suppressed",
+                permitted: true,
+                configured: true,
+                has_latch: true,
+                voter_1_confirmed: true,
+                applied_matches: true,
+                d3_flagged: true,
+                expect_allowed: false,
+            },
+            Case {
+                name: "all_conditions_met",
+                permitted: true,
+                configured: true,
+                has_latch: true,
+                voter_1_confirmed: true,
+                applied_matches: true,
+                d3_flagged: false,
+                expect_allowed: true,
+            },
+        ];
+
+        for case in cases {
+            let case_dir = dir.path().join(case.name);
+            let mut cfg = SnapshotConfig::default_for_build();
+            cfg.snapshots_permitted = case.permitted;
+            cfg.build_configured = case.configured;
+            cfg.byte_threshold = 1;
+            cfg.log_threshold = 100_000;
+            let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg));
+            let root_range = RootRange::new_with_authority_and_bootstrap_replicas(
+                &case_dir,
+                crate::root_range::RootRangeAuthority::Standalone,
+                vec![0, 1],
+            );
+            let mut store =
+                RootRangeRaftStore::open_with_policy(root_range, &case_dir, Arc::clone(&policy))
+                    .await
+                    .unwrap();
+
+            // Seed one applied entry + cached projection so an allowed Case 3
+            // actually reaches spawn (B1 pin succeeds).
+            let applied_id = test_log_id(1, 0, 2);
+            let applied_mem_id = if case.applied_matches { m1 } else { m0 };
+            {
+                let mut state = store.state.0.lock().await;
+                state.last_applied = Some(applied_id);
+                state.last_membership =
+                    test_stored_membership(Some(applied_mem_id), &[0, 1], &[], &[]);
+                state.snapshot_byte_threshold = 1;
+                state.watchdog_pending = true;
+                state.activation_pending = true;
+                state.snapshot_last_error = Some("untouched-err".to_owned());
+                state
+                    .root_range
+                    .install_recovered_projection(
+                        SemanticReplay::default(),
+                        state.wal_generation,
+                        0,
+                    )
+                    .await;
+            }
+            observe_effective_membership(&policy, &mem1, std::time::Duration::from_secs(1));
+            policy.set_applied_membership_id(Some(applied_mem_id));
+            {
+                let mut st = policy.lock_cluster();
+                st.latch = if case.has_latch {
+                    Some(SnapshotClusterVersionLatch {
+                        finalized: true,
+                        receive_version: SNAPSHOT_CAPABILITY_RECEIVE_VERSION,
+                        membership_log_id: m1,
+                        confirmed_voters: if case.voter_1_confirmed {
+                            BTreeSet::from([0, 1])
+                        } else {
+                            BTreeSet::from([0])
+                        },
+                        revoked_voters: BTreeSet::new(),
+                    })
+                } else {
+                    None
+                };
+                st.update_pending = false;
+                if case.d3_flagged {
+                    st.d3_incapable_voters.insert(1);
+                }
+                st.recompute_build_eligible(case.permitted, case.permitted && case.configured);
+            }
+
+            // Call site 1: Watchdog (`has_watchdog_pending()`).
+            assert_eq!(
+                store.has_watchdog_pending().await,
+                case.expect_allowed,
+                "{}: has_watchdog_pending mismatch",
+                case.name
+            );
+
+            // Call site 2: `full_snapshot` network send.
+            let connects_before = connects.load(Ordering::SeqCst);
+            let mut net = TcpRaftNetwork {
+                target: 1,
+                node: BasicNode::new(addr.to_string()),
+                policy: Arc::clone(&policy),
+            };
+            let _ = net
+                .full_snapshot(
+                    RootRangeVote::new_committed(1, 0),
+                    openraft::storage::Snapshot {
+                        meta: RootRangeSnapshotMeta {
+                            last_log_id: Some(m1),
+                            last_membership: mem1.clone(),
+                        },
+                        snapshot: SnapshotFile::from_file(
+                            fs::File::open(&dummy_snap_path).await.unwrap(),
+                        ),
+                    },
+                    futures::future::pending(),
+                    RPCOption::new(std::time::Duration::from_secs(2)),
+                )
+                .await;
+            if case.expect_allowed {
+                assert!(
+                    connects.load(Ordering::SeqCst) > connects_before,
+                    "{}: allowed full_snapshot must attempt network connect",
+                    case.name
+                );
+            } else {
+                assert_eq!(
+                    connects.load(Ordering::SeqCst),
+                    connects_before,
+                    "{}: disallowed full_snapshot must refuse locally without connecting",
+                    case.name
+                );
+            }
+
+            // Call site 3: Case 3 (`try_create_snapshot_builder(false)`).
+            let park = store.snapshot_build_gate.clone().lock_owned().await;
+            let def_before = store
+                .snapshot_build_inactive_deferrals
+                .load(Ordering::SeqCst);
+            let builder = store.try_create_snapshot_builder(false).await;
+            assert!(
+                builder.is_none(),
+                "{}: Case 3 always returns None",
+                case.name
+            );
+            if case.expect_allowed {
+                assert_eq!(
+                    store.snapshot_build_spawns.load(Ordering::SeqCst),
+                    1,
+                    "{}: allowed Case 3 must spawn build",
+                    case.name
+                );
+                assert_eq!(
+                    store
+                        .snapshot_build_inactive_deferrals
+                        .load(Ordering::SeqCst),
+                    def_before
+                );
+            } else {
+                assert_eq!(
+                    store.snapshot_build_spawns.load(Ordering::SeqCst),
+                    0,
+                    "{}: disallowed Case 3 must NOT spawn build",
+                    case.name
+                );
+                assert_eq!(
+                    store
+                        .snapshot_build_inactive_deferrals
+                        .load(Ordering::SeqCst),
+                    def_before + 1,
+                    "{}: disallowed Case 3 must record inactive deferral",
+                    case.name
+                );
+                let state = store.state.0.lock().await;
+                assert_eq!(
+                    state.snapshot_last_error.as_deref(),
+                    Some("untouched-err"),
+                    "{}: inactive Case 3 must leave lastError unchanged",
+                    case.name
+                );
+                assert!(
+                    state.watchdog_pending && state.activation_pending,
+                    "{}: inactive Case 3 must preserve pending requests",
+                    case.name
+                );
+            }
+            drop(park);
+        }
+
+        srv.abort();
+        let _ = srv.await;
     }
 
     /// [P1-2] `OPENDB_RAFT_SNAPSHOT_MIN_FREE_BYTES` build preflight:
