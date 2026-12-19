@@ -13049,6 +13049,104 @@ mod tests {
         );
     }
 
+    /// 09g drill fix regression (production defect: `shutdown()` returned
+    /// while writes into the data dir continued). Park an apply on
+    /// `apply_gate` and a background build on `snapshot_build_gate`, start
+    /// shutdown, assert it blocks while both gates are held, release them,
+    /// and assert the data dir is byte-stable across a sleep window after
+    /// shutdown returns — and that the WAL writer now refuses appends.
+    #[tokio::test]
+    async fn shutdown_quiesces_all_data_dir_writers() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let harness = Arc::new(start_single_node_snapshot_harness(dir.path()).await);
+        submit_snapshot_record(&harness, CommitRecord::root_bootstrap(vec![0])).await;
+        submit_snapshot_record(&harness, snapshot_create_record(14, 18)).await;
+        submit_snapshot_record(&harness, snapshot_insert_record(15, 19, 1)).await;
+
+        // Park the next apply on the apply gate and the next background
+        // build on the build gate.
+        let apply_guard = harness.pause_apply().await;
+        let build_guard = harness.pause_snapshot_build().await;
+
+        // Queue an apply behind the gate: client_write returns at commit,
+        // but the SM worker blocks on apply_gate before persisting.
+        let submit_handle = {
+            let harness = Arc::clone(&harness);
+            tokio::spawn(async move {
+                submit_snapshot_record(&harness, snapshot_insert_record(16, 20, 2)).await;
+            })
+        };
+
+        // Trigger a background build that parks on the build gate.
+        harness
+            .trigger_snapshot()
+            .await
+            .expect("trigger snapshot build");
+        harness
+            .wait_snapshot_build_parked(std::time::Duration::from_secs(10))
+            .await
+            .expect("builder parks on the build gate");
+
+        // Start shutdown; it must block while the gates are held: the SM
+        // worker cannot exit while an apply is parked, and the background
+        // build handle cannot be joined while the build is parked.
+        let shutdown_handle = {
+            let harness = Arc::clone(&harness);
+            tokio::spawn(async move { harness.shutdown().await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            !shutdown_handle.is_finished(),
+            "shutdown must block while an apply and a build are in flight"
+        );
+
+        // Release both gates; shutdown must now complete.
+        drop(apply_guard);
+        drop(build_guard);
+        submit_handle.await.expect("submit task joins");
+        tokio::time::timeout(std::time::Duration::from_secs(15), shutdown_handle)
+            .await
+            .expect("shutdown completes after gates released")
+            .expect("shutdown task joins")
+            .expect("shutdown ok");
+
+        // The data dir must be byte-stable after shutdown returns: no
+        // task that can write into it may still be running.
+        let root_dir = dir.path().join("root-range");
+        let snapshot_files = |d: &Path| -> BTreeMap<String, Vec<u8>> {
+            let mut files = BTreeMap::new();
+            for entry in std::fs::read_dir(d).unwrap() {
+                let entry = entry.unwrap();
+                files.insert(
+                    entry.file_name().to_string_lossy().into_owned(),
+                    std::fs::read(entry.path()).unwrap(),
+                );
+            }
+            files
+        };
+        let before = snapshot_files(&root_dir);
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let after = snapshot_files(&root_dir);
+        assert_eq!(
+            before, after,
+            "data dir must be byte-stable after shutdown() returns"
+        );
+
+        // The WAL writer must refuse new appends after shutdown.
+        let wal_writer = {
+            let state = harness.store.state.0.lock().await;
+            state.root_range.wal_writer.clone()
+        };
+        let err = wal_writer
+            .append_with_len(snapshot_insert_record(17, 21, 3))
+            .await
+            .expect_err("wal writer refuses appends after shutdown");
+        assert!(
+            err.to_string().contains("closed"),
+            "unexpected error: {err}"
+        );
+    }
+
     /// Section 5.3 / rework item 3 hygiene: a lend whose open fails
     /// (the generation file vanished outside the protocol — a genuine
     /// storage failure, not a lifecycle race) rolls its loan
@@ -27325,6 +27423,33 @@ mod tests {
             .unwrap_or_else(|_| {
                 panic!("voter {idx} must build snapshot, purge, rotate WAL, and persist v3")
             });
+        }
+
+        // 09g drill fix (test-only race, separate from the shutdown
+        // quiescence defect): the marker wait above does not bound the
+        // applied index, so a voter can build/purge/rotate on an early
+        // prefix while the final Stage-4 entries are still replicating.
+        // Stage 6 then recovers fewer rows than `final_tx - 4`. Wait
+        // deterministically until every voter has applied the leader's
+        // committed prefix before voter 2 is stopped. The target is the
+        // leader's committed index, which already covers every Stage-4
+        // entry because each submit returned only after commit.
+        let leader_committed = {
+            let st = nodes[0].store.state.0.lock().await;
+            st.committed.expect("leader has committed entries before drill shutdown")
+        };
+        for (idx, node) in nodes.iter().enumerate() {
+            wait_for_harness_condition_09g(
+                node,
+                std::time::Duration::from_secs(20),
+                &format!("voter {idx} applies the leader committed prefix {leader_committed} before drill shutdown"),
+                |h| {
+                    h.published_prefix()
+                        .last_applied
+                        .is_some_and(|id| id.index >= leader_committed.index)
+                },
+            )
+            .await;
         }
 
         // --- Stage 5: Old-binary node CANNOT start on the new data dir ---
