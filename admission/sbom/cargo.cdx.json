@@ -6573,7 +6573,6 @@
         "pkg:cargo/opendb-storage@0.1.0",
         "pkg:cargo/openraft-legacy@0.10.2",
         "pkg:cargo/openraft@0.10.2",
-        "pkg:cargo/ring@0.17.14",
         "pkg:cargo/rustls-pki-types@1.14.1",
         "pkg:cargo/rustls-webpki@0.103.17",
         "pkg:cargo/serde@1.0.229",
@@ -7376,7 +7375,7 @@
       },
       {
         "name": "sentbase:inputSha256",
-        "value": "53f5b7f3f386402336c0bdae03f8b9fabf9e42764220393be23bc646da92ffee"
+        "value": "79379967d306ea357ad5ada3f3a3b2832af72304ed02cdbe012b29cf5fff884e"
       }
     ]
   },

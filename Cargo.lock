@@ -1524,7 +1524,6 @@ dependencies = [
  "opendb-storage",
  "openraft",
  "openraft-legacy",
- "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "serde",

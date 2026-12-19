@@ -42,7 +42,7 @@ Build lot 11a of `docs/specs/2026-12-19-raft-peer-mtls-design.md` (ODB-RAFT-11, 
 - subagent/agent: `blocked` / `deferred` / `cancelled` / `attention`
 - conductor/owner: `clarification` / `acknowledge` / `refuse`
 - **Exceptions declared**:
-  - `BR11a-EX1` — `crates/opendb-consensus/Cargo.toml` and `Cargo.lock`: add dependency edges from `opendb-consensus` to already-locked TLS crates `tokio-rustls` (`0.26.4`, `default-features = false`, `features = ["ring"]`), `rustls-pki-types` (`1.14.1`, `default-features = false`, `features = ["std"]`), `rustls-webpki` (`0.103.17`, `default-features = false`, `features = ["ring", "std"]`), and `ring` (`0.17.14`). Reason: spec §8.1 mandates that `peer_tls.rs` lives in `opendb-consensus` and uses rustls 0.23 with the explicit `ring` provider and TLS 1.3 only, reusing the exact crates already locked in `Cargo.lock`. Impact: adds edges only in `crates/opendb-consensus/Cargo.toml` and `Cargo.lock` to already-locked permissive crates (`MIT OR Apache-2.0`, `ISC`, `Apache-2.0 AND ISC`); no version bumps. Rollback: remove the four dependency lines from `crates/opendb-consensus/Cargo.toml` and restore `Cargo.lock`.
+  - `BR11a-EX1` — `crates/opendb-consensus/Cargo.toml` and `Cargo.lock`: add dependency edges from `opendb-consensus` to already-locked TLS crates `tokio-rustls` (`0.26.4`, `default-features = false`, `features = ["ring"]`), `rustls-pki-types` (`1.14.1`, `default-features = false`, `features = ["std"]`), and `rustls-webpki` (`0.103.17`, `default-features = false`, `features = ["ring", "std"]`) (`ring 0.17.14` is pulled transitively through the `ring` features rather than declared as an unused direct edge). Reason: spec §8.1 mandates that `peer_tls.rs` lives in `opendb-consensus` and uses rustls 0.23 with the explicit `ring` provider and TLS 1.3 only, reusing the exact crates already locked in `Cargo.lock`. Impact: adds edges only in `crates/opendb-consensus/Cargo.toml` and `Cargo.lock` to already-locked permissive crates (`MIT OR Apache-2.0`, `ISC`); no version bumps. Rollback: remove the three dependency lines from `crates/opendb-consensus/Cargo.toml` and restore `Cargo.lock`.
   - `BR11a-EX2` — `crates/opendb-consensus/Cargo.toml` and `Cargo.lock`: add the owner-admitted `x509-parser` crate (`default-features = false`) for strict X.509 certificate decoding (§6.3 D-17, §17 owner decision 2026-12-19). Reason: `rustls-webpki` filters unparseable URI SANs, does not enforce dual EKU on the leaf only, does not validate anchor CA constraints/validity, and hides `notAfter`; `x509-parser` provides strict DER parsing of every field required by §6.3 under MIT/Apache-2.0 permissive licensing. Impact: adds `x509-parser` and its MIT/Apache-2.0/permissive transitive tree to `crates/opendb-consensus/Cargo.toml` and `Cargo.lock`, with full tree and license table recorded in the first commit. Rollback: remove `x509-parser` from `crates/opendb-consensus/Cargo.toml` and restore `Cargo.lock`.
   - `BR11a-EX3` — `admission/sbom/cargo.cdx.json`, `admission/verdicts.json`, and `admission/REPORT.md`: regenerate the Cargo SBOM (`make sbom`) and admission verdicts/report (`make admission-verdicts`) so `make check-admission` passes after modifying `crates/opendb-consensus/Cargo.toml` and `Cargo.lock`. Reason: `tools/admission/check.ts` verifies byte-for-byte equality of `admission/sbom/cargo.cdx.json`, `admission/verdicts.json`, and `admission/REPORT.md` against `cargo metadata` and the manifests. Impact: additive entries for the new edges and `x509-parser` dependency tree in the admission register, all passing the MIT-compatible allowlist. Rollback: revert the three admission files together with `BR11a-EX1`/`BR11a-EX2`.
 
@@ -51,7 +51,6 @@ Build lot 11a of `docs/specs/2026-12-19-raft-peer-mtls-design.md` (ODB-RAFT-11, 
 ### Direct edges added to `crates/opendb-consensus/Cargo.toml`
 | Crate | Version | License | Status |
 |---|---|---|---|
-| `ring` | `0.17.14` | `Apache-2.0 AND ISC` | already locked |
 | `rustls-pki-types` | `1.14.1` | `MIT OR Apache-2.0` | already locked |
 | `rustls-webpki` | `0.103.17` | `ISC` | already locked |
 | `tokio-rustls` | `0.26.4` | `MIT OR Apache-2.0` | already locked |
@@ -106,7 +105,7 @@ Build lot 11a of `docs/specs/2026-12-19-raft-peer-mtls-design.md` (ODB-RAFT-11, 
   - [x] Confirm worktree `tmp/raft11a` (`feat/raft-peer-tls-identity`) and hooks.
   - [x] Declare `BRANCH.md` scope boundaries and `BR11a-EX1`..`BR11a-EX3`.
 - [x] **Lot 1 — Parser admission & dependency edges (first commit)**
-  - [x] Add `x509-parser` and the locked TLS edges (`tokio-rustls`, `rustls-pki-types`, `rustls-webpki`, `ring`) to `crates/opendb-consensus/Cargo.toml`.
+  - [x] Add `x509-parser` and the locked TLS edges (`tokio-rustls`, `rustls-pki-types`, `rustls-webpki`) to `crates/opendb-consensus/Cargo.toml`.
   - [x] Lock `Cargo.lock`, regenerate `admission/sbom/cargo.cdx.json`, `admission/verdicts.json`, and `admission/REPORT.md`.
   - [x] Verify full `x509-parser` dependency tree, licenses, and §6.3 field coverage; pass `make check-admission` and record the dependency/license table in the first commit.
 - [x] **Lot 2 — Committed certificate fixtures**
@@ -123,3 +122,8 @@ Build lot 11a of `docs/specs/2026-12-19-raft-peer-mtls-design.md` (ODB-RAFT-11, 
   - [x] Run locked gates sequentially: `make lint`, `make test`, `make check`, `make sbom`, `make check-admission`, `make scope-check`, `make check-no-python`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`.
   - [x] Write `.h2a/RAFT11A-REPORT.md` (copy to `/home/antoinefa/src/sentbase/tmp/packets/RAFT11A-REPORT.md` blocked by sandbox read-only filesystem outside worktree; noted in report).
   - [x] Run `make clean-target`.
+- [ ] **Lot 6 — Review r1 fixes (Sonnet cross-family review)**
+  - [x] Remove unused direct `ring` edge from `crates/opendb-consensus/Cargo.toml` and refresh `Cargo.lock` + `admission/sbom/cargo.cdx.json`.
+  - [ ] Add P1-1 loopback handshake tests exercising `PeerServerCertVerifier::verify_server_cert`, server `WebPkiClientVerifier`, expired leaves on both sides (`AFTER_LEAF_WINDOW_SECS`), and identity mismatch (dialed node N vs presented node M); verify each fails when its verifier is temporarily stubbed to `Ok`.
+  - [ ] Wire loopback dispatch counters to the real post-handshake dispatch harness with a positive control; add positive control for URI name-constraint refusal; document non-`opendb` malformed URI SAN refusal against spec §6.2/§6.3 with tests; clarify fixture recipe non-byte-identical regeneration in `README.md` and wall-clock comment on `build_*_config`.
+  - [ ] Re-run all locked gates sequentially, append "Review r1 fixes" to `.h2a/RAFT11A-REPORT.md`, copy to packets, and run `make clean-target`.

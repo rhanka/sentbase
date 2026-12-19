@@ -31,8 +31,8 @@ tracing.workspace = true
 # dependency edge without adding any new crate.
 libc = "0.2"
 # BR11a-EX1: spec §8.1 wires the already-locked rustls 0.23 / ring / webpki
-# stack into opendb-consensus (default features off, ring only, TLS 1.3 only).
-ring = "0.17.14"
+# stack into opendb-consensus (default features off, ring only via tokio-rustls
+# and rustls-webpki features, TLS 1.3 only; no unused direct ring edge).
 rustls-pki-types = { version = "1.14.1", default-features = false, features = ["std"] }
 rustls-webpki = { version = "0.103.17", default-features = false, features = ["ring", "std"] }
 tokio.workspace = true
