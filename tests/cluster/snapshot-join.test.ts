@@ -1,6 +1,7 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -14,14 +15,29 @@ import {
   parseSmokeOptions
 } from "../../tools/k3s-smoke.js";
 import {
+  LAB_CLEANUP_SIGNALS,
   LAB_CLUSTER_PREFIX,
   LAB_IMAGE_TAG,
   LAB_NAMESPACE,
+  LAB_WIPE_POD_NAME,
   allocateEphemeralPort,
+  assertDefaultKubeConfigUnchanged,
   assertIsolatedKubeconfigPath,
   buildDisposableK3dCreateArgs,
+  buildIsolatedKubeEnv,
+  buildK3dClusterCreateCommand,
+  buildK3dClusterDeleteCommand,
+  buildK3dImageImportCommand,
+  buildK3dKubeconfigGetCommand,
+  buildKubectlCommand,
+  buildLabCleanupPlan,
+  createIdempotentCleanupController,
+  defaultKubeConfigStamp,
   isPvcGrowthBounded,
+  pollUntil,
+  registerLabSignalHandlers,
   renderLabManifests,
+  renderWipeHelperPodManifest,
   type NodeStatusPayload
 } from "../../tools/k3s-snapshot-lab.js";
 import { preparePgwireRun } from "../../tools/pgwire-run.js";
@@ -56,28 +72,16 @@ afterEach(async () => {
   }
 });
 
-async function pollUntil<T>(
-  label: string,
-  timeoutMs: number,
-  probe: () => Promise<T>
-): Promise<T> {
-  const deadline = Date.now() + timeoutMs;
-  let lastError: unknown;
-  while (Date.now() < deadline) {
-    try {
-      return await probe();
-    } catch (error) {
-      lastError = error;
-      await new Promise((r) => setTimeout(r, 100));
-    }
+function assertNodeBinaryExists(): void {
+  if (!existsSync(nodeBinary)) {
+    throw new Error(
+      `missing ${nodeBinary}; build it first with \`make build\` (or run via \`make vitest\`)`
+    );
   }
-  throw new Error(
-    `timed out waiting for ${label}: ${lastError instanceof Error ? lastError.message : String(lastError)}`
-  );
 }
 
 describe("09g k3s snapshot lab isolation and non-destructive smoke guards", () => {
-  it("refuses any kubeconfig path outside the worktree or under ~/.kube", () => {
+  it("refuses any kubeconfig path outside the worktree or under ~/.kube while allowing ..foo inside worktree", () => {
     const fakeHome = "/home/tester";
     const fakeWorktree = "/home/tester/src/sentbase/tmp/raft09g";
 
@@ -88,11 +92,29 @@ describe("09g k3s snapshot lab isolation and non-destructive smoke guards", () =
     );
     expect(ok).toBe(join(fakeWorktree, "tmp", "raft09g-lab", "kubeconfig"));
 
+    // A directory whose name starts with ".." inside the worktree is still inside the worktree.
+    const dotDotDir = assertIsolatedKubeconfigPath(
+      join(fakeWorktree, "..lab", "kubeconfig"),
+      fakeWorktree,
+      fakeHome
+    );
+    expect(dotDotDir).toBe(join(fakeWorktree, "..lab", "kubeconfig"));
+
     expect(() =>
       assertIsolatedKubeconfigPath(join(fakeHome, ".kube", "config"), fakeWorktree, fakeHome)
     ).toThrow(/never touch/u);
     expect(() =>
+      assertIsolatedKubeconfigPath(join(fakeHome, ".kube"), fakeWorktree, fakeHome)
+    ).toThrow(/never touch/u);
+    expect(() =>
       assertIsolatedKubeconfigPath("/tmp/external-kubeconfig", fakeWorktree, fakeHome)
+    ).toThrow(/must reside inside worktree/u);
+    expect(() =>
+      assertIsolatedKubeconfigPath(
+        join(fakeWorktree, "..", "sibling-worktree", "kubeconfig"),
+        fakeWorktree,
+        fakeHome
+      )
     ).toThrow(/must reside inside worktree/u);
     expect(() =>
       assertIsolatedKubeconfigPath(
@@ -104,18 +126,202 @@ describe("09g k3s snapshot lab isolation and non-destructive smoke guards", () =
     expect(() => assertIsolatedKubeconfigPath("", fakeWorktree, fakeHome)).toThrow(/empty/u);
   });
 
-  it("builds disposable k3d args that never mutate default kubeconfig or context", () => {
-    const cluster = `${LAB_CLUSTER_PREFIX}12345`;
-    const args = buildDisposableK3dCreateArgs(cluster, 41234);
+  it("pins every k3d and kubectl invocation env and args to the isolated worktree KUBECONFIG and never ~/.kube", () => {
+    const fakeHome = "/home/tester";
+    const fakeWorktree = "/home/tester/src/sentbase/tmp/raft09g";
+    const labKubeconfig = join(fakeWorktree, "tmp", "raft09g-lab-999", "kubeconfig");
+    const cluster = `${LAB_CLUSTER_PREFIX}999`;
+    const poisonedBaseEnv: NodeJS.ProcessEnv = {
+      PATH: "/usr/bin",
+      KUBECONFIG: join(fakeHome, ".kube", "config")
+    };
 
-    expect(args).toContain("--kubeconfig-update-default=false");
-    expect(args).toContain("--kubeconfig-switch-context=false");
-    expect(args).toContain("127.0.0.1:41234");
+    const isolatedEnv = buildIsolatedKubeEnv(labKubeconfig, poisonedBaseEnv, fakeWorktree, fakeHome);
+    expect(isolatedEnv.KUBECONFIG).toBe(labKubeconfig);
+    expect(isolatedEnv.KUBECONFIG).not.toContain(".kube");
+    expect(() =>
+      buildIsolatedKubeEnv(join(fakeHome, ".kube", "config"), poisonedBaseEnv, fakeWorktree, fakeHome)
+    ).toThrow(/never touch/u);
+
+    const k3dSpecs = [
+      buildK3dClusterCreateCommand("k3d", cluster, 41234, labKubeconfig, poisonedBaseEnv, fakeWorktree, fakeHome),
+      buildK3dKubeconfigGetCommand("k3d", cluster, labKubeconfig, poisonedBaseEnv, fakeWorktree, fakeHome),
+      buildK3dImageImportCommand("k3d", join(fakeWorktree, "tmp", "img.tar"), cluster, labKubeconfig, poisonedBaseEnv, fakeWorktree, fakeHome),
+      buildK3dClusterDeleteCommand("k3d", cluster, labKubeconfig, poisonedBaseEnv, fakeWorktree, fakeHome)
+    ];
+
+    for (const spec of k3dSpecs) {
+      expect(spec.command).toBe("k3d");
+      expect(spec.env.KUBECONFIG).toBe(labKubeconfig);
+      expect(spec.env.KUBECONFIG?.startsWith(fakeWorktree)).toBe(true);
+      expect(spec.env.KUBECONFIG).not.toContain(".kube");
+      expect(spec.args.join(" ")).not.toContain(".kube");
+    }
+
+    expect(k3dSpecs[0]!.args).toContain("--kubeconfig-update-default=false");
+    expect(k3dSpecs[0]!.args).toContain("--kubeconfig-switch-context=false");
+    expect(k3dSpecs[0]!.args).toContain("127.0.0.1:41234");
     expect(kubeContextIsAllowed(`k3d-${cluster}`, false)).toBe(true);
     expect(kubeContextIsAllowed("prod-cluster-admin", false)).toBe(false);
+
+    // Every cluster-scoped k3d command refuses non-lab cluster names.
     expect(() => buildDisposableK3dCreateArgs("prod-cluster", 41234)).toThrow(
       /disposable lab cluster name/u
     );
+    expect(() =>
+      buildK3dClusterDeleteCommand("k3d", "prod-cluster", labKubeconfig, poisonedBaseEnv, fakeWorktree, fakeHome)
+    ).toThrow(/disposable lab cluster name/u);
+    expect(() =>
+      buildK3dKubeconfigGetCommand("k3d", LAB_CLUSTER_PREFIX, labKubeconfig, poisonedBaseEnv, fakeWorktree, fakeHome)
+    ).toThrow(/disposable lab cluster name/u);
+    expect(() =>
+      buildK3dImageImportCommand("k3d", "img.tar", "other-cluster", labKubeconfig, poisonedBaseEnv, fakeWorktree, fakeHome)
+    ).toThrow(/disposable lab cluster name/u);
+
+    // Every kubectl command carries BOTH explicit `--kubeconfig` args AND isolated env.
+    const kubectlCalls = [
+      ["config", "current-context"],
+      ["apply", "-f", "-"],
+      ["get", "pods", "-n", LAB_NAMESPACE, "-o", "json"],
+      ["port-forward", "pod/opendb-0", "18080:8080", "-n", LAB_NAMESPACE],
+      ["scale", "statefulset/opendb", "--replicas=2", "-n", LAB_NAMESPACE],
+      ["delete", "pod", LAB_WIPE_POD_NAME, "-n", LAB_NAMESPACE]
+    ];
+    for (const args of kubectlCalls) {
+      const spec = buildKubectlCommand("kubectl", args, labKubeconfig, poisonedBaseEnv, fakeWorktree, fakeHome);
+      expect(spec.command).toBe("kubectl");
+      expect(spec.env.KUBECONFIG).toBe(labKubeconfig);
+      expect(spec.env.KUBECONFIG).not.toContain(".kube");
+      expect(spec.args.slice(0, 2)).toEqual(["--kubeconfig", labKubeconfig]);
+      expect(spec.args.slice(2)).toEqual(args);
+    }
+  });
+
+  it("enforces ~/.kube/config hash check as both precondition and postcondition", async () => {
+    const fakeHome = await mkdtemp(join(os.tmpdir(), "opendb-kube-stamp-"));
+    tempDirs.push(fakeHome);
+
+    const absentStamp = await defaultKubeConfigStamp(fakeHome);
+    expect(absentStamp.exists).toBe(false);
+    await expect(
+      assertDefaultKubeConfigUnchanged(absentStamp, "precondition", fakeHome)
+    ).resolves.toEqual(absentStamp);
+
+    const kubeDir = join(fakeHome, ".kube");
+    const kubeFile = join(kubeDir, "config");
+    await mkdir(kubeDir, { recursive: true });
+    await writeFile(kubeFile, "apiVersion: v1\ncurrent-context: prod\n", "utf8");
+
+    await expect(
+      assertDefaultKubeConfigUnchanged(absentStamp, "postcondition", fakeHome)
+    ).rejects.toThrow(/KUBE SAFETY VIOLATION/u);
+
+    const existingStamp = await defaultKubeConfigStamp(fakeHome);
+    expect(existingStamp.exists).toBe(true);
+    await expect(
+      assertDefaultKubeConfigUnchanged(existingStamp, "precondition", fakeHome)
+    ).resolves.toEqual(existingStamp);
+
+    await writeFile(kubeFile, "apiVersion: v1\ncurrent-context: mutated\n", "utf8");
+    await expect(
+      assertDefaultKubeConfigUnchanged(existingStamp, "postcondition", fakeHome)
+    ).rejects.toThrow(/KUBE SAFETY VIOLATION/u);
+  });
+
+  it("builds a prefix-guarded cleanup plan with isolated KUBECONFIG and runs cleanup once across signals", async () => {
+    const fakeHome = "/home/tester";
+    const fakeWorktree = "/home/tester/src/sentbase/tmp/raft09g";
+    const labDir = join(fakeWorktree, "tmp", "raft09g-lab-42");
+    const labKubeconfig = join(labDir, "kubeconfig");
+    const cluster = `${LAB_CLUSTER_PREFIX}42`;
+    const poisonedEnv: NodeJS.ProcessEnv = { KUBECONFIG: join(fakeHome, ".kube", "config") };
+
+    // When create is reserved (even if interrupted mid-create), cleanup always
+    // runs prefix-guarded `k3d cluster delete` with the isolated KUBECONFIG.
+    const interruptedPlan = buildLabCleanupPlan({
+      k3d: "k3d",
+      clusterName: cluster,
+      clusterNameReserved: true,
+      imageTag: LAB_IMAGE_TAG,
+      imageBuildAttempted: true,
+      labDir,
+      kubeconfigPath: labKubeconfig,
+      baseEnv: poisonedEnv,
+      worktreeRoot: fakeWorktree,
+      homeDir: fakeHome
+    });
+    expect(interruptedPlan.k3dDelete).not.toBeNull();
+    expect(interruptedPlan.k3dDelete?.args).toEqual(["cluster", "delete", cluster]);
+    expect(interruptedPlan.k3dDelete?.env.KUBECONFIG).toBe(labKubeconfig);
+    expect(interruptedPlan.k3dDelete?.env.KUBECONFIG).not.toContain(".kube");
+    expect(interruptedPlan.dockerRmi).toEqual({
+      command: "docker",
+      args: ["rmi", "-f", LAB_IMAGE_TAG]
+    });
+    expect(interruptedPlan.removeLabDir).toBe(labDir);
+
+    // Before cluster name is reserved, cleanup skips k3d delete.
+    const preCreatePlan = buildLabCleanupPlan({
+      k3d: "k3d",
+      clusterName: cluster,
+      clusterNameReserved: false,
+      imageTag: LAB_IMAGE_TAG,
+      imageBuildAttempted: false,
+      labDir,
+      kubeconfigPath: labKubeconfig,
+      baseEnv: poisonedEnv,
+      worktreeRoot: fakeWorktree,
+      homeDir: fakeHome
+    });
+    expect(preCreatePlan.k3dDelete).toBeNull();
+    expect(preCreatePlan.dockerRmi).toBeNull();
+
+    // Non-lab cluster name is always refused in cleanup plan.
+    expect(() =>
+      buildLabCleanupPlan({
+        k3d: "k3d",
+        clusterName: "prod-k3d-cluster",
+        clusterNameReserved: true,
+        imageTag: LAB_IMAGE_TAG,
+        imageBuildAttempted: false,
+        labDir,
+        kubeconfigPath: labKubeconfig,
+        baseEnv: poisonedEnv,
+        worktreeRoot: fakeWorktree,
+        homeDir: fakeHome
+      })
+    ).toThrow(/disposable lab cluster name/u);
+
+    // Idempotent once-only controller + SIGINT/SIGTERM/SIGHUP handlers.
+    const reasons: string[] = [];
+    const controller = createIdempotentCleanupController(async (reason) => {
+      reasons.push(reason);
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    const fakeProcess = new EventEmitter();
+    const signalPromises: Promise<void>[] = [];
+    const unregister = registerLabSignalHandlers(
+      (sig) => {
+        signalPromises.push(controller.runOnce(sig));
+      },
+      LAB_CLEANUP_SIGNALS,
+      fakeProcess
+    );
+    expect(LAB_CLEANUP_SIGNALS).toEqual(["SIGINT", "SIGTERM", "SIGHUP"]);
+
+    fakeProcess.emit("SIGINT");
+    fakeProcess.emit("SIGTERM");
+    fakeProcess.emit("SIGHUP");
+    signalPromises.push(controller.runOnce("finally"));
+    await Promise.all(signalPromises);
+
+    expect(controller.hasStarted()).toBe(true);
+    expect(reasons).toEqual(["SIGINT"]);
+
+    unregister();
+    expect(fakeProcess.listenerCount("SIGINT")).toBe(0);
+    expect(fakeProcess.listenerCount("SIGTERM")).toBe(0);
+    expect(fakeProcess.listenerCount("SIGHUP")).toBe(0);
   });
 
   it("keeps make smoke-k3s non-destructive by default", () => {
@@ -129,7 +335,7 @@ describe("09g k3s snapshot lab isolation and non-destructive smoke guards", () =
     expect(rendered).not.toContain("rm -rf");
   });
 
-  it("renders a 3-node lab StatefulSet with snapshot knobs and checks PVC growth bounds", () => {
+  it("renders a 3-node lab StatefulSet, stopped-pod wipe helper, and checks PVC growth bounds", () => {
     const yaml = renderLabManifests({
       namespace: LAB_NAMESPACE,
       image: LAB_IMAGE_TAG,
@@ -144,6 +350,12 @@ describe("09g k3s snapshot lab isolation and non-destructive smoke guards", () =
     expect(yaml).toContain("OPENDB_TEST_RAFT_SNAPSHOTS");
     expect(yaml).toContain("OPENDB_RAFT_SNAPSHOTS");
     expect(yaml).toContain("storageClassName: local-path");
+
+    const wipeYaml = renderWipeHelperPodManifest(LAB_NAMESPACE, LAB_IMAGE_TAG, "data-opendb-2");
+    expect(wipeYaml).toContain(`name: ${LAB_WIPE_POD_NAME}`);
+    expect(wipeYaml).toContain("restartPolicy: Never");
+    expect(wipeYaml).toContain("claimName: data-opendb-2");
+    expect(wipeYaml).toContain("rm -rf /var/lib/opendb/root-range");
 
     expect(
       isPvcGrowthBounded({
@@ -165,252 +377,260 @@ describe("09g k3s snapshot lab isolation and non-destructive smoke guards", () =
 });
 
 describe("09g opendb-node join mode and multi-node cluster validation", () => {
-  it("refuses --join without --initial-peers and refuses genesis without self before creating data dir", async () => {
-    expect(existsSync(nodeBinary)).toBe(true);
-    const pgRun = preparePgwireRun({ label: "join-cli" });
-    const tmpRoot = await mkdtemp(join(os.tmpdir(), "opendb-join-cli-"));
-    tempDirs.push(tmpRoot);
-    try {
-      const joinNoPeersDir = join(tmpRoot, "join-no-peers");
-      await expect(
-        execFileAsync(
+  it(
+    "refuses --join without --initial-peers and refuses genesis without self before creating data dir",
+    async () => {
+      assertNodeBinaryExists();
+      const pgRun = preparePgwireRun({ label: "join-cli" });
+      const tmpRoot = await mkdtemp(join(os.tmpdir(), "opendb-join-cli-"));
+      tempDirs.push(tmpRoot);
+      try {
+        const joinNoPeersDir = join(tmpRoot, "join-no-peers");
+        await expect(
+          execFileAsync(
+            nodeBinary,
+            [
+              "--node-id=3",
+              "--join",
+              "--data-dir",
+              joinNoPeersDir,
+              "--pgwire-verifier-file",
+              pgRun.verifierFile
+            ],
+            { timeout: 10_000 }
+          )
+        ).rejects.toMatchObject({
+          stderr: expect.stringContaining("OPENDB_INITIAL_PEERS")
+        });
+        expect(existsSync(joinNoPeersDir)).toBe(false);
+
+        const genesisMissingSelfDir = join(tmpRoot, "genesis-missing-self");
+        await expect(
+          execFileAsync(
+            nodeBinary,
+            [
+              "--node-id=3",
+              "--data-dir",
+              genesisMissingSelfDir,
+              "--initial-peers",
+              "0=127.0.0.1:1,1=127.0.0.1:2,2=127.0.0.1:3",
+              "--pgwire-verifier-file",
+              pgRun.verifierFile
+            ],
+            { timeout: 10_000 }
+          )
+        ).rejects.toMatchObject({
+          stderr: expect.stringContaining("missing from OPENDB_INITIAL_PEERS")
+        });
+        expect(existsSync(genesisMissingSelfDir)).toBe(false);
+
+        // D-10 gate stays enforced in join mode on non-fixture builds.
+        const gatedJoinDir = join(tmpRoot, "gated-join");
+        await expect(
+          execFileAsync(
+            nodeBinary,
+            [
+              "--node-id=3",
+              "--join",
+              "--data-dir",
+              gatedJoinDir,
+              "--initial-peers",
+              "0=127.0.0.1:1,1=127.0.0.1:2,2=127.0.0.1:3",
+              "--raft-snapshots=on",
+              "--pgwire-verifier-file",
+              pgRun.verifierFile
+            ],
+            { timeout: 10_000 }
+          )
+        ).rejects.toMatchObject({
+          stderr: expect.stringContaining("OPENDB_RAFT_SNAPSHOTS=on")
+        });
+        expect(existsSync(gatedJoinDir)).toBe(false);
+      } finally {
+        pgRun.cleanup();
+      }
+    },
+    45_000
+  );
+
+  it(
+    "runs a 3-node genesis cluster with a 4th --join node on ephemeral ports without self-initializing the joiner",
+    async () => {
+      assertNodeBinaryExists();
+      const pgRun = preparePgwireRun({ label: "join-cluster" });
+      const tmpRoot = await mkdtemp(join(os.tmpdir(), "opendb-join-cluster-"));
+      tempDirs.push(tmpRoot);
+
+      try {
+        // Allocate ephemeral ports for 3 genesis voters + 1 joining node (zero fixed ports).
+        const nodes = await Promise.all(
+          [0, 1, 2, 3].map(async (id) => ({
+            id,
+            pgwirePort: await allocateEphemeralPort(),
+            healthPort: await allocateEphemeralPort(),
+            adminPort: await allocateEphemeralPort(),
+            internalPort: await allocateEphemeralPort(),
+            dataDir: join(tmpRoot, `node-${id}`)
+          }))
+        );
+
+        const genesisPeers = nodes
+          .slice(0, 3)
+          .map((n) => `${n.id}=127.0.0.1:${n.internalPort}`)
+          .join(",");
+
+        // Spawn the 3 genesis voters.
+        for (const n of nodes.slice(0, 3)) {
+          const child = spawn(
+            nodeBinary,
+            [
+              `--node-id=${n.id}`,
+              "--data-dir",
+              n.dataDir,
+              "--pgwire-addr",
+              `127.0.0.1:${n.pgwirePort}`,
+              "--health-addr",
+              `127.0.0.1:${n.healthPort}`,
+              "--admin-addr",
+              `127.0.0.1:${n.adminPort}`,
+              "--internal-addr",
+              `127.0.0.1:${n.internalPort}`,
+              "--advertise-addr",
+              `127.0.0.1:${n.internalPort}`,
+              "--initial-peers",
+              genesisPeers,
+              "--bootstrap-node-id=0",
+              "--pgwire-verifier-file",
+              pgRun.verifierFile
+            ],
+            { cwd: repoRoot, stdio: ["ignore", "pipe", "pipe"] }
+          );
+          spawnedChildren.push(child);
+        }
+
+        // Helper: find the current Ready leader among the 3 genesis voters and
+        // run a SQL statement list against it, tolerating leader changes under load.
+        const findLeader = async () => {
+          for (const n of nodes.slice(0, 3)) {
+            try {
+              const res = await fetch(`http://127.0.0.1:${n.healthPort}/ready`);
+              if (res.status === 200) {
+                return n;
+              }
+            } catch {
+              // node starting up
+            }
+          }
+          throw new Error("no genesis leader ready yet");
+        };
+
+        const runOnCurrentLeader = async (statements: string[]) => {
+          const leader = await findLeader();
+          const client = new Client({
+            host: "127.0.0.1",
+            port: leader.pgwirePort,
+            user: pgRun.user,
+            password: pgRun.password,
+            database: "postgres",
+            connectionTimeoutMillis: 5_000,
+            query_timeout: 10_000
+          });
+          await client.connect();
+          try {
+            const outputs: Array<{ rows: Record<string, unknown>[] }> = [];
+            for (const sql of statements) {
+              try {
+                const res = await client.query(sql);
+                outputs.push({ rows: res.rows as Record<string, unknown>[] });
+              } catch (err) {
+                const msg = err instanceof Error ? err.message : String(err);
+                if (msg.includes("already exists") || msg.includes("duplicate key")) {
+                  outputs.push({ rows: [] });
+                } else {
+                  throw err;
+                }
+              }
+            }
+            return outputs;
+          } finally {
+            await client.end().catch(() => {});
+          }
+        };
+
+        // Execute SQL writes through whichever genesis voter is currently leader.
+        await pollUntil("genesis leader bootstrapped and serves SQL", 20_000, 100, async () => {
+          await runOnCurrentLeader([
+            "CREATE TABLE join_ts_check (id INT PRIMARY KEY, label TEXT)",
+            "INSERT INTO join_ts_check VALUES (1, 'genesis-ok')"
+          ]);
+        });
+
+        // Spawn the 4th node with `--join` and the existing 3-peer genesis list
+        // (self id 3 is NOT in `--initial-peers`).
+        const joiner = nodes[3]!;
+        const joinChild = spawn(
           nodeBinary,
           [
-            "--node-id=3",
+            `--node-id=${joiner.id}`,
             "--join",
             "--data-dir",
-            joinNoPeersDir,
-            "--pgwire-verifier-file",
-            pgRun.verifierFile
-          ],
-          { timeout: 10_000 }
-        )
-      ).rejects.toMatchObject({
-        stderr: expect.stringContaining("OPENDB_INITIAL_PEERS")
-      });
-      expect(existsSync(joinNoPeersDir)).toBe(false);
-
-      const genesisMissingSelfDir = join(tmpRoot, "genesis-missing-self");
-      await expect(
-        execFileAsync(
-          nodeBinary,
-          [
-            "--node-id=3",
-            "--data-dir",
-            genesisMissingSelfDir,
-            "--initial-peers",
-            "0=127.0.0.1:1,1=127.0.0.1:2,2=127.0.0.1:3",
-            "--pgwire-verifier-file",
-            pgRun.verifierFile
-          ],
-          { timeout: 10_000 }
-        )
-      ).rejects.toMatchObject({
-        stderr: expect.stringContaining("missing from OPENDB_INITIAL_PEERS")
-      });
-      expect(existsSync(genesisMissingSelfDir)).toBe(false);
-
-      // D-10 gate stays enforced in join mode on non-fixture builds.
-      const gatedJoinDir = join(tmpRoot, "gated-join");
-      await expect(
-        execFileAsync(
-          nodeBinary,
-          [
-            "--node-id=3",
-            "--join",
-            "--data-dir",
-            gatedJoinDir,
-            "--initial-peers",
-            "0=127.0.0.1:1,1=127.0.0.1:2,2=127.0.0.1:3",
-            "--raft-snapshots=on",
-            "--pgwire-verifier-file",
-            pgRun.verifierFile
-          ],
-          { timeout: 10_000 }
-        )
-      ).rejects.toMatchObject({
-        stderr: expect.stringContaining("OPENDB_RAFT_SNAPSHOTS=on")
-      });
-      expect(existsSync(gatedJoinDir)).toBe(false);
-    } finally {
-      pgRun.cleanup();
-    }
-  });
-
-  it("runs a 3-node genesis cluster with a 4th --join node on ephemeral ports without self-initializing the joiner", async () => {
-    expect(existsSync(nodeBinary)).toBe(true);
-    const pgRun = preparePgwireRun({ label: "join-cluster" });
-    const tmpRoot = await mkdtemp(join(os.tmpdir(), "opendb-join-cluster-"));
-    tempDirs.push(tmpRoot);
-
-    try {
-      // Allocate ephemeral ports for 3 genesis voters + 1 joining node (zero fixed ports).
-      const nodes = await Promise.all(
-        [0, 1, 2, 3].map(async (id) => ({
-          id,
-          pgwirePort: await allocateEphemeralPort(),
-          healthPort: await allocateEphemeralPort(),
-          adminPort: await allocateEphemeralPort(),
-          internalPort: await allocateEphemeralPort(),
-          dataDir: join(tmpRoot, `node-${id}`)
-        }))
-      );
-
-      const genesisPeers = nodes
-        .slice(0, 3)
-        .map((n) => `${n.id}=127.0.0.1:${n.internalPort}`)
-        .join(",");
-
-      // Spawn the 3 genesis voters.
-      for (const n of nodes.slice(0, 3)) {
-        const child = spawn(
-          nodeBinary,
-          [
-            `--node-id=${n.id}`,
-            "--data-dir",
-            n.dataDir,
+            joiner.dataDir,
             "--pgwire-addr",
-            `127.0.0.1:${n.pgwirePort}`,
+            `127.0.0.1:${joiner.pgwirePort}`,
             "--health-addr",
-            `127.0.0.1:${n.healthPort}`,
+            `127.0.0.1:${joiner.healthPort}`,
             "--admin-addr",
-            `127.0.0.1:${n.adminPort}`,
+            `127.0.0.1:${joiner.adminPort}`,
             "--internal-addr",
-            `127.0.0.1:${n.internalPort}`,
+            `127.0.0.1:${joiner.internalPort}`,
             "--advertise-addr",
-            `127.0.0.1:${n.internalPort}`,
+            `127.0.0.1:${joiner.internalPort}`,
             "--initial-peers",
             genesisPeers,
-            "--bootstrap-node-id=0",
             "--pgwire-verifier-file",
             pgRun.verifierFile
           ],
           { cwd: repoRoot, stdio: ["ignore", "pipe", "pipe"] }
         );
-        spawnedChildren.push(child);
-      }
+        spawnedChildren.push(joinChild);
 
-      // Helper: find the current Ready leader among the 3 genesis voters and
-      // run a SQL statement list against it, tolerating leader changes under load.
-      const findLeader = async () => {
-        for (const n of nodes.slice(0, 3)) {
-          try {
-            const res = await fetch(`http://127.0.0.1:${n.healthPort}/ready`);
-            if (res.status === 200) {
-              return n;
-            }
-          } catch {
-            // node starting up
+        // Verify the joiner serves /healthz 200, /ready 503, and /status with
+        // unfinalized empty membership and no raft-state.json / latch written.
+        const joinStatus = await pollUntil("joiner /status responds", 15_000, 100, async () => {
+          const healthz = await fetch(`http://127.0.0.1:${joiner.healthPort}/healthz`);
+          if (healthz.status !== 200) {
+            throw new Error(`/healthz returned ${healthz.status}`);
           }
-        }
-        throw new Error("no genesis leader ready yet");
-      };
-
-      const runOnCurrentLeader = async (statements: string[]) => {
-        const leader = await findLeader();
-        const client = new Client({
-          host: "127.0.0.1",
-          port: leader.pgwirePort,
-          user: pgRun.user,
-          password: pgRun.password,
-          database: "postgres",
-          connectionTimeoutMillis: 5_000,
-          query_timeout: 10_000
+          const statusRes = await fetch(`http://127.0.0.1:${joiner.healthPort}/status`);
+          if (statusRes.status !== 200) {
+            throw new Error(`/status returned ${statusRes.status}`);
+          }
+          return (await statusRes.json()) as NodeStatusPayload;
         });
-        await client.connect();
-        try {
-          const outputs: Array<{ rows: Record<string, unknown>[] }> = [];
-          for (const sql of statements) {
-            try {
-              const res = await client.query(sql);
-              outputs.push({ rows: res.rows as Record<string, unknown>[] });
-            } catch (err) {
-              const msg = err instanceof Error ? err.message : String(err);
-              if (msg.includes("already exists") || msg.includes("duplicate key")) {
-                outputs.push({ rows: [] });
-              } else {
-                throw err;
-              }
-            }
-          }
-          return outputs;
-        } finally {
-          await client.end().catch(() => {});
-        }
-      };
 
-      // Execute SQL writes through whichever genesis voter is currently leader.
-      await pollUntil("genesis leader bootstrapped and serves SQL", 20_000, async () => {
-        await runOnCurrentLeader([
-          "CREATE TABLE join_ts_check (id INT PRIMARY KEY, label TEXT)",
-          "INSERT INTO join_ts_check VALUES (1, 'genesis-ok')"
-        ]);
-      });
+        const readyRes = await fetch(`http://127.0.0.1:${joiner.healthPort}/ready`);
+        expect(readyRes.status).toBe(503);
+        expect(joinStatus.rootDescriptorKnown).toBe(false);
+        expect(joinStatus.snapshotCluster?.finalized).toBe(false);
+        expect(joinStatus.snapshotCluster?.buildActive).toBe(false);
+        expect(joinStatus.snapshotCluster?.confirmedVoters).toEqual([]);
+        expect(joinStatus.snapshotCluster?.peers).toEqual([]);
+        expect(
+          existsSync(join(joiner.dataDir, "root-range", "snapshot-cluster-version.json"))
+        ).toBe(false);
+        expect(existsSync(join(joiner.dataDir, "root-range", "raft-state.json"))).toBe(false);
 
-      // Spawn the 4th node with `--join` and the existing 3-peer genesis list
-      // (self id 3 is NOT in `--initial-peers`).
-      const joiner = nodes[3]!;
-      const joinChild = spawn(
-        nodeBinary,
-        [
-          `--node-id=${joiner.id}`,
-          "--join",
-          "--data-dir",
-          joiner.dataDir,
-          "--pgwire-addr",
-          `127.0.0.1:${joiner.pgwirePort}`,
-          "--health-addr",
-          `127.0.0.1:${joiner.healthPort}`,
-          "--admin-addr",
-          `127.0.0.1:${joiner.adminPort}`,
-          "--internal-addr",
-          `127.0.0.1:${joiner.internalPort}`,
-          "--advertise-addr",
-          `127.0.0.1:${joiner.internalPort}`,
-          "--initial-peers",
-          genesisPeers,
-          "--pgwire-verifier-file",
-          pgRun.verifierFile
-        ],
-        { cwd: repoRoot, stdio: ["ignore", "pipe", "pipe"] }
-      );
-      spawnedChildren.push(joinChild);
-
-      // Verify the joiner serves /healthz 200, /ready 503, and /status with
-      // unfinalized empty membership and no raft-state.json / latch written.
-      const joinStatus = await pollUntil("joiner /status responds", 15_000, async () => {
-        const healthz = await fetch(`http://127.0.0.1:${joiner.healthPort}/healthz`);
-        if (healthz.status !== 200) {
-          throw new Error(`/healthz returned ${healthz.status}`);
-        }
-        const statusRes = await fetch(`http://127.0.0.1:${joiner.healthPort}/status`);
-        if (statusRes.status !== 200) {
-          throw new Error(`/status returned ${statusRes.status}`);
-        }
-        return (await statusRes.json()) as NodeStatusPayload;
-      });
-
-      const readyRes = await fetch(`http://127.0.0.1:${joiner.healthPort}/ready`);
-      expect(readyRes.status).toBe(503);
-      expect(joinStatus.rootDescriptorKnown).toBe(false);
-      expect(joinStatus.snapshotCluster?.finalized).toBe(false);
-      expect(joinStatus.snapshotCluster?.buildActive).toBe(false);
-      expect(joinStatus.snapshotCluster?.confirmedVoters).toEqual([]);
-      expect(joinStatus.snapshotCluster?.peers).toEqual([]);
-      expect(
-        existsSync(join(joiner.dataDir, "root-range", "snapshot-cluster-version.json"))
-      ).toBe(false);
-      expect(existsSync(join(joiner.dataDir, "root-range", "raft-state.json"))).toBe(false);
-
-      // Verify the 3-node genesis cluster still serves SQL cleanly.
-      const selectRes = await pollUntil("genesis cluster serves SELECT", 15_000, async () => {
-        return await runOnCurrentLeader([
-          "SELECT label FROM join_ts_check WHERE id = 1"
-        ]);
-      });
-      expect(JSON.stringify(selectRes[0]?.rows ?? [])).toContain("genesis-ok");
-    } finally {
-      pgRun.cleanup();
-    }
-  });
+        // Verify the 3-node genesis cluster still serves SQL cleanly.
+        const selectRes = await pollUntil("genesis cluster serves SELECT", 15_000, 100, async () => {
+          return await runOnCurrentLeader([
+            "SELECT label FROM join_ts_check WHERE id = 1"
+          ]);
+        });
+        expect(JSON.stringify(selectRes[0]?.rows ?? [])).toContain("genesis-ok");
+      } finally {
+        pgRun.cleanup();
+      }
+    },
+    120_000
+  );
 });
