@@ -4222,4 +4222,57 @@ mod tests {
         );
         peer.shutdown().await.unwrap();
     }
+
+    #[tokio::test]
+    async fn root_range_join_constructor_and_membership_wrappers_respect_boundaries() {
+        // Standalone RootRange refuses add_learner and change_membership.
+        let standalone_dir = tempfile::tempdir().unwrap();
+        let standalone = RootRange::new(standalone_dir.path());
+        assert!(
+            standalone
+                .add_learner(1, "127.0.0.1:7001", false)
+                .await
+                .is_err()
+        );
+        assert!(standalone.change_membership([0, 1], false).await.is_err());
+
+        // Join mode requires non-empty existing peers and does NOT require self
+        // in peers; `bootstrap_replica_node_ids` equals the existing set verbatim.
+        let empty_dir = tempfile::tempdir().unwrap();
+        assert!(
+            RootRange::new_raft_backed_join(empty_dir.path(), 3, Vec::new())
+                .await
+                .is_err()
+        );
+
+        let join_dir = tempfile::tempdir().unwrap();
+        let existing_peers = vec![
+            RootRangePeer {
+                node_id: 0,
+                addr: "127.0.0.1:1".to_owned(),
+            },
+            RootRangePeer {
+                node_id: 1,
+                addr: "127.0.0.1:2".to_owned(),
+            },
+            RootRangePeer {
+                node_id: 2,
+                addr: "127.0.0.1:3".to_owned(),
+            },
+        ];
+        let (join_range, join_peer) =
+            RootRange::new_raft_backed_join(join_dir.path(), 3, existing_peers)
+                .await
+                .expect("join mode opens without self in peers");
+        assert_eq!(join_range.bootstrap_replica_node_ids, vec![0, 1, 2]);
+        assert!(
+            join_peer.initialize_cluster().await.is_err(),
+            "join mode refuses initialize_cluster()"
+        );
+        assert!(
+            join_peer.ensure_leader().await.is_err(),
+            "unjoined node refuses linearizable reads"
+        );
+        join_peer.shutdown().await.unwrap();
+    }
 }
