@@ -1,6 +1,7 @@
 use crate::peer_tls::{
-    PeerExchangeBudget, flush_bounded, read_exact_bounded, read_first_byte_then_exact_bounded,
-    write_all_bounded,
+    BytePermit, PeerAdmission, PeerExchangeBudget, PeerFirstByteClass, PendingPermit, StreamAuth,
+    classify_peer_first_byte, exchange_transfer_allowance, flush_bounded, peek_first_byte_bounded,
+    read_exact_bounded, read_first_byte_then_exact_bounded, write_all_bounded,
 };
 use crate::root_range::{
     OpenDbRaftNodeId, RootRange, RootRangeCommand, SemanticAppendSnapshot, SemanticReplay,
@@ -1492,6 +1493,9 @@ pub(crate) struct RootRangeRaftHarness {
     members: BTreeMap<OpenDbRaftNodeId, BasicNode>,
     store: RootRangeRaftStore,
     policy: Arc<SnapshotRuntimePolicy>,
+    /// Bounded pending/serving/byte admission controller for the peer RPC
+    /// listener (§8.2, Rule T-2, ODB-RAFT-11b).
+    peer_admission: Arc<PeerAdmission>,
     /// Single active incoming transfer slot (design §8.2): lives on the
     /// harness outside the store mutex so chunk staging never blocks apply.
     snapshot_receiver: Arc<tokio::sync::Mutex<Option<ActiveSnapshotTransfer>>>,
@@ -1774,6 +1778,7 @@ impl RootRangeRaftHarness {
             members,
             store: harness_store,
             policy,
+            peer_admission: PeerAdmission::with_defaults(),
             snapshot_receiver: Arc::new(tokio::sync::Mutex::new(None)),
             append_entries_install_gate: Arc::new(tokio::sync::RwLock::new(())),
             append_entries_gate_waiters: Arc::new(tokio::sync::Semaphore::new(
@@ -2670,54 +2675,190 @@ impl RootRangeRaftHarness {
             .store(ms, Ordering::SeqCst);
     }
 
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn peer_admission(&self) -> &Arc<PeerAdmission> {
+        &self.peer_admission
+    }
+
     pub(crate) async fn serve_peer_rpc_with_listener(
         self: Arc<Self>,
         listener: TcpListener,
+    ) -> OpenDbResult<()> {
+        let admission = Arc::clone(&self.peer_admission);
+        self.serve_peer_rpc_with_listener_and_admission(listener, admission)
+            .await
+    }
+
+    pub(crate) async fn serve_peer_rpc_with_listener_and_admission(
+        self: Arc<Self>,
+        listener: TcpListener,
+        admission: Arc<PeerAdmission>,
     ) -> OpenDbResult<()> {
         loop {
             let (stream, _) = listener.accept().await.map_err(|err| {
                 OpenDbError::Storage(format!("accept root range raft RPC connection: {err}"))
             })?;
+            // Rule T-2 / §8.2: take a pending permit BEFORE spawning a task or
+            // peeking the socket; saturated pending pool drops the socket at once.
+            let Some(pending_permit) = admission.try_acquire_pending() else {
+                drop(stream);
+                continue;
+            };
             let node = Arc::clone(&self);
+            let admission = Arc::clone(&admission);
             tokio::spawn(async move {
-                let _ = node.handle_peer_rpc(stream).await;
+                let _ = node
+                    .handle_peer_tcp_connection(stream, pending_permit, admission)
+                    .await;
             });
         }
     }
 
-    async fn handle_peer_rpc(&self, mut stream: TcpStream) -> OpenDbResult<()> {
+    async fn handle_peer_tcp_connection(
+        &self,
+        mut stream: TcpStream,
+        pending_permit: PendingPermit,
+        admission: Arc<PeerAdmission>,
+    ) -> OpenDbResult<()> {
+        let config = admission.config();
+        let admission_deadline = Instant::now() + config.admission_timeout;
+        // §8.2: dispatch on the first byte without consuming it, under the single
+        // admission deadline.
+        let first_byte = match peek_first_byte_bounded(&stream, admission_deadline).await {
+            Ok(byte) => byte,
+            Err(err) => {
+                if err.kind() == ErrorKind::TimedOut {
+                    admission.record_deadline_expired();
+                }
+                return Err(OpenDbError::Storage(format!(
+                    "peek root range raft RPC prologue: {err}"
+                )));
+            }
+        };
+        // §8.2 `off` (plaintext-only) first-byte dispatch table.
+        match classify_peer_first_byte(first_byte) {
+            PeerFirstByteClass::JsonRpc => {}
+            PeerFirstByteClass::BinarySnapshot => {
+                if !self.policy.snapshots_permitted() {
+                    return Err(OpenDbError::Storage(
+                        "root range raft binary snapshot dispatch is disabled".to_owned(),
+                    ));
+                }
+            }
+            PeerFirstByteClass::TlsHandshake => {
+                return Err(OpenDbError::Storage(
+                    "TLS peer connection refused in plaintext mode".to_owned(),
+                ));
+            }
+            PeerFirstByteClass::Invalid(byte) => {
+                return Err(OpenDbError::Storage(format!(
+                    "unexpected root range raft RPC leading byte 0x{byte:02x}"
+                )));
+            }
+        }
+        let Some(_serving_permit) = admission.transition_to_serving(pending_permit) else {
+            return Err(OpenDbError::Storage(
+                "root range raft peer serving pool saturated".to_owned(),
+            ));
+        };
+        self.handle_peer_rpc_stream(&mut stream, StreamAuth::Plaintext, &admission)
+            .await
+    }
+
+    async fn handle_peer_rpc_stream<S>(
+        &self,
+        stream: &mut S,
+        _auth: StreamAuth,
+        admission: &Arc<PeerAdmission>,
+    ) -> OpenDbResult<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let config = admission.config();
+        let header_deadline = Instant::now() + config.first_frame_idle_timeout;
         // Binary snapshot prologue dispatch (design §8.1): a legal JSON
         // frame has 4-byte BE length <= 16 MiB (`0x0100_0000`), so its
         // first byte is `0x00` or `0x01`. Equality with `b'S'` (`0x53`)
         // is an unambiguous dispatch to the binary snapshot protocol.
         let mut first = [0_u8; 1];
-        stream.read_exact(&mut first).await.map_err(|err| {
-            OpenDbError::Storage(format!("read root range raft RPC prologue: {err}"))
-        })?;
-        if first[0] == BINARY_SNAPSHOT_MAGIC {
-            if !self.policy.snapshots_permitted() {
-                // Gated-off mode (§§9.2, 10.1): do not serve binary
-                // snapshot dispatch; close immediately as an old binary
-                // reading a huge frame length does.
+        if let Err(err) = read_exact_bounded(
+            stream,
+            &mut first,
+            header_deadline,
+            config.first_frame_idle_timeout,
+        )
+        .await
+        {
+            if err.kind() == ErrorKind::TimedOut {
+                admission.record_deadline_expired();
+            }
+            return Err(OpenDbError::Storage(format!(
+                "read root range raft RPC prologue: {err}"
+            )));
+        }
+        match classify_peer_first_byte(first[0]) {
+            PeerFirstByteClass::BinarySnapshot => {
+                if !self.policy.snapshots_permitted() {
+                    // Gated-off mode (§§9.2, 10.1): do not serve binary
+                    // snapshot dispatch; close immediately as an old binary
+                    // reading a huge frame length does.
+                    return Err(OpenDbError::Storage(
+                        "root range raft binary snapshot dispatch is disabled".to_owned(),
+                    ));
+                }
+                let mut version = [0_u8; 1];
+                if let Err(err) = read_exact_bounded(
+                    stream,
+                    &mut version,
+                    header_deadline,
+                    config.first_frame_idle_timeout,
+                )
+                .await
+                {
+                    if err.kind() == ErrorKind::TimedOut {
+                        admission.record_deadline_expired();
+                    }
+                    return Err(OpenDbError::Storage(format!(
+                        "read binary snapshot protocol version: {err}"
+                    )));
+                }
+                if version[0] != BINARY_SNAPSHOT_PROTOCOL_VERSION {
+                    return Err(OpenDbError::Storage(format!(
+                        "unsupported binary snapshot protocol version {}",
+                        version[0]
+                    )));
+                }
+                return self.handle_binary_snapshot_stream(stream, admission).await;
+            }
+            PeerFirstByteClass::JsonRpc => {}
+            PeerFirstByteClass::TlsHandshake => {
                 return Err(OpenDbError::Storage(
-                    "root range raft binary snapshot dispatch is disabled".to_owned(),
+                    "TLS peer connection refused in plaintext mode".to_owned(),
                 ));
             }
-            let mut version = [0_u8; 1];
-            stream.read_exact(&mut version).await.map_err(|err| {
-                OpenDbError::Storage(format!("read binary snapshot protocol version: {err}"))
-            })?;
-            if version[0] != BINARY_SNAPSHOT_PROTOCOL_VERSION {
+            PeerFirstByteClass::Invalid(byte) => {
                 return Err(OpenDbError::Storage(format!(
-                    "unsupported binary snapshot protocol version {}",
-                    version[0]
+                    "unexpected root range raft RPC leading byte 0x{byte:02x}"
                 )));
             }
-            return self.handle_binary_snapshot_stream(&mut stream).await;
         }
-        match read_json_frame_after_first_byte::<RootRangeRaftRpcRequest, _>(&mut stream, first[0])
-            .await?
-        {
+
+        // Read the remaining 3 header bytes under the first-frame idle bound,
+        // reserve aggregate retained-frame bytes BEFORE allocating the payload
+        // buffer, and hold `frame_bytes_permit` through dispatch (§8.2, T-2).
+        let (request, frame_bytes_permit) =
+            read_json_frame_after_first_byte_admitted::<RootRangeRaftRpcRequest, _>(
+                stream,
+                first[0],
+                MAX_RAFT_RPC_FRAME_LEN,
+                header_deadline,
+                config.first_frame_idle_timeout,
+                admission,
+            )
+            .await?;
+
+        match request {
             RootRangeRaftRpcRequest::AppendEntries(rpc) => {
                 // Hold a shared read guard across `raft.append_entries` so no
                 // peer AppendEntries can enter `tx_api` and advance
@@ -2782,9 +2923,11 @@ impl RootRangeRaftHarness {
                     .await
                     .map(AppendEntriesResponse::from);
                 drop(_append_gate);
-                write_json_frame(
-                    &mut stream,
+                drop(frame_bytes_permit);
+                write_server_json_response(
+                    stream,
                     &RootRangeRaftRpcResponse::AppendEntries(response),
+                    config.server_write_timeout,
                 )
                 .await
             }
@@ -2801,6 +2944,7 @@ impl RootRangeRaftHarness {
                         leader_commit: None,
                     })
                     .await;
+                drop(frame_bytes_permit);
                 let response = match observed {
                     Ok(Err(openraft::raft::AppendError::HigherVote(vote))) => {
                         Ok(InstallSnapshotResponse { vote })
@@ -2824,15 +2968,22 @@ impl RootRangeRaftHarness {
                         Err(RaftError::Fatal(Fatal::from(err)))
                     }
                 };
-                write_json_frame(
-                    &mut stream,
+                write_server_json_response(
+                    stream,
                     &RootRangeRaftRpcResponse::InstallSnapshot(response),
+                    config.server_write_timeout,
                 )
                 .await
             }
             RootRangeRaftRpcRequest::Vote(rpc) => {
                 let response = self.raft.vote(*rpc).await;
-                write_json_frame(&mut stream, &RootRangeRaftRpcResponse::Vote(response)).await
+                drop(frame_bytes_permit);
+                write_server_json_response(
+                    stream,
+                    &RootRangeRaftRpcResponse::Vote(response),
+                    config.server_write_timeout,
+                )
+                .await
             }
             RootRangeRaftRpcRequest::SnapshotCapability(_rpc) => {
                 // Read-only capability advertisement (design §9.2): no vote
@@ -2840,9 +2991,11 @@ impl RootRangeRaftHarness {
                 // every build including gated-off shipping builds (`0` when
                 // unpermitted, `1` when permitted).
                 let response = self.policy.local_capability_response();
-                write_json_frame(
-                    &mut stream,
+                drop(frame_bytes_permit);
+                write_server_json_response(
+                    stream,
                     &RootRangeRaftRpcResponse::SnapshotCapability(response),
+                    config.server_write_timeout,
                 )
                 .await
             }
@@ -2861,19 +3014,30 @@ impl RootRangeRaftHarness {
     /// `raft.install_full_snapshot`. Any peer-caused rejection drops
     /// staging and closes the connection with the node alive and
     /// `RaftCore` untouched.
-    async fn handle_binary_snapshot_stream(&self, stream: &mut TcpStream) -> OpenDbResult<()> {
+    async fn handle_binary_snapshot_stream<S>(
+        &self,
+        stream: &mut S,
+        admission: &Arc<PeerAdmission>,
+    ) -> OpenDbResult<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
         let _receive_span =
             opendb_common::perf_timing::Span::start(&PERF_SNAPSHOT_TRANSFER_RECEIVE);
         let transfer_timeout = self.policy.transfer_timeout();
         let deadline = Instant::now() + transfer_timeout;
+        let server_write_timeout = admission.config().server_write_timeout;
         let max_bytes = self.policy.max_bytes();
 
-        let (kind, payload) = tokio::time::timeout_at(
-            deadline,
-            read_binary_snapshot_frame(stream, MAX_RAFT_RPC_FRAME_LEN - 4),
+        let header_deadline =
+            deadline.min(Instant::now() + admission.config().first_frame_idle_timeout);
+        let (kind, payload, header_bytes_permit) = read_binary_snapshot_frame_admitted(
+            stream,
+            MAX_RAFT_RPC_FRAME_LEN - 4,
+            admission,
+            header_deadline,
         )
-        .await
-        .map_err(|_| OpenDbError::Storage("snapshot header frame timed out".to_owned()))??;
+        .await?;
         if kind != BINARY_SNAPSHOT_KIND_HEADER {
             return Err(OpenDbError::Storage(format!(
                 "expected binary snapshot header frame 'H', got 0x{kind:02x}"
@@ -2881,6 +3045,7 @@ impl RootRangeRaftHarness {
         }
         let header: BinarySnapshotHeader = serde_json::from_slice(&payload)
             .map_err(|err| OpenDbError::Storage(format!("decode binary snapshot header: {err}")))?;
+        drop(header_bytes_permit);
         if header.transfer_id.is_empty() {
             return Err(OpenDbError::Storage(
                 "binary snapshot header transfer_id must not be empty".to_owned(),
@@ -2935,7 +3100,14 @@ impl RootRangeRaftHarness {
                     vote: higher_vote,
                     installed: false,
                 };
-                let _ = write_binary_snapshot_ack(stream, &ack).await;
+                let ack_deadline = deadline.min(Instant::now() + server_write_timeout);
+                let _ = write_binary_snapshot_ack_bounded(
+                    stream,
+                    &ack,
+                    ack_deadline,
+                    server_write_timeout,
+                )
+                .await;
                 return Ok(());
             }
             Ok(Ok(_)) | Ok(Err(_)) => {}
@@ -3014,12 +3186,15 @@ impl RootRangeRaftHarness {
                 if existing.vote > header.vote && Instant::now() <= existing.deadline {
                     let higher_vote = existing.vote;
                     drop(slot);
-                    let _ = write_binary_snapshot_ack(
+                    let ack_deadline = deadline.min(Instant::now() + server_write_timeout);
+                    let _ = write_binary_snapshot_ack_bounded(
                         stream,
                         &BinarySnapshotAck {
                             vote: higher_vote,
                             installed: false,
                         },
+                        ack_deadline,
+                        server_write_timeout,
                     )
                     .await;
                     return Ok(());
@@ -3063,12 +3238,15 @@ impl RootRangeRaftHarness {
         );
 
         // Send header acceptance ack (not yet installed).
-        if let Err(err) = write_binary_snapshot_ack(
+        let header_ack_deadline = deadline.min(Instant::now() + server_write_timeout);
+        if let Err(err) = write_binary_snapshot_ack_bounded(
             stream,
             &BinarySnapshotAck {
                 vote: header.vote,
                 installed: false,
             },
+            header_ack_deadline,
+            server_write_timeout,
         )
         .await
         {
@@ -3079,22 +3257,18 @@ impl RootRangeRaftHarness {
         // Receive chunks strictly in order (`offset == next_offset`)
         // until `next_offset == total_len`.
         let completed_file = loop {
-            let frame = tokio::time::timeout_at(
+            let (kind, payload, chunk_bytes_permit) = match read_binary_snapshot_frame_admitted(
+                stream,
+                MAX_RAFT_RPC_FRAME_LEN - 4,
+                admission,
                 deadline,
-                read_binary_snapshot_frame(stream, MAX_RAFT_RPC_FRAME_LEN - 4),
             )
-            .await;
-            let (kind, payload) = match frame {
-                Ok(Ok(frame)) => frame,
-                Ok(Err(err)) => {
+            .await
+            {
+                Ok(frame) => frame,
+                Err(err) => {
                     self.abandon_receiver_transfer(&header.transfer_id).await;
                     return Err(err);
-                }
-                Err(_) => {
-                    self.abandon_receiver_transfer(&header.transfer_id).await;
-                    return Err(OpenDbError::Storage(
-                        "snapshot chunk transfer timed out".to_owned(),
-                    ));
                 }
             };
             if kind != BINARY_SNAPSHOT_KIND_CHUNK || payload.len() <= 8 {
@@ -3165,15 +3339,19 @@ impl RootRangeRaftHarness {
                 }
             };
 
+            drop(chunk_bytes_permit);
             if let Some(file) = done_file {
                 break file;
             }
-            if let Err(err) = write_binary_snapshot_ack(
+            let chunk_ack_deadline = deadline.min(Instant::now() + server_write_timeout);
+            if let Err(err) = write_binary_snapshot_ack_bounded(
                 stream,
                 &BinarySnapshotAck {
                     vote: header.vote,
                     installed: false,
                 },
+                chunk_ack_deadline,
+                server_write_timeout,
             )
             .await
             {
@@ -3193,6 +3371,7 @@ impl RootRangeRaftHarness {
                 completed_file,
                 configured_bootstrap,
                 deadline,
+                server_write_timeout,
             )
             .await;
         self.clear_receiver_transfer(&header.transfer_id).await;
@@ -3203,16 +3382,20 @@ impl RootRangeRaftHarness {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn validate_and_install_staged_snapshot(
+    async fn validate_and_install_staged_snapshot<S>(
         &self,
-        stream: &mut TcpStream,
+        stream: &mut S,
         header: BinarySnapshotHeader,
         snap_log_id: RootRangeLogId,
         staging_path: PathBuf,
         mut file: fs::File,
         configured_bootstrap: Vec<OpenDbRaftNodeId>,
         deadline: Instant,
-    ) -> OpenDbResult<()> {
+        server_write_timeout: std::time::Duration,
+    ) -> OpenDbResult<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
         let cleanup_staging = |path: PathBuf| async move {
             let _ = fs::remove_file(path).await;
         };
@@ -3405,12 +3588,15 @@ impl RootRangeRaftHarness {
             drop(install_gate);
             drop(file);
             cleanup_staging(staging_path).await;
-            let _ = write_binary_snapshot_ack(
+            let ack_deadline = deadline.min(Instant::now() + server_write_timeout);
+            let _ = write_binary_snapshot_ack_bounded(
                 stream,
                 &BinarySnapshotAck {
                     vote: local_vote,
                     installed: false,
                 },
+                ack_deadline,
+                server_write_timeout,
             )
             .await;
             return Ok(());
@@ -3544,12 +3730,15 @@ impl RootRangeRaftHarness {
         match install_res {
             Ok(resp) => {
                 let installed = resp.vote <= header.vote;
-                write_binary_snapshot_ack(
+                let ack_deadline = deadline.min(Instant::now() + server_write_timeout);
+                write_binary_snapshot_ack_bounded(
                     stream,
                     &BinarySnapshotAck {
                         vote: resp.vote,
                         installed,
                     },
+                    ack_deadline,
+                    server_write_timeout,
                 )
                 .await
             }
@@ -10616,12 +10805,118 @@ where
         .map_err(|err| OpenDbError::Storage(format!("decode root range raft RPC frame: {err}")))
 }
 
-async fn read_json_frame_after_first_byte<T, S>(stream: &mut S, first_byte: u8) -> OpenDbResult<T>
+/// Reads the remaining 3 bytes of a JSON frame header under `header_deadline`,
+/// reserves `len` bytes from `admission` BEFORE allocating the payload buffer,
+/// reads the payload under a size-aware deadline + `stall_limit`, decodes `T`,
+/// and returns `(value, BytePermit)` so the caller retains the byte permit
+/// through dispatch (§8.2, Rule T-2, ODB-RAFT-11b).
+async fn read_json_frame_after_first_byte_admitted<T, S>(
+    stream: &mut S,
+    first_byte: u8,
+    max_len: usize,
+    header_deadline: Instant,
+    stall_limit: std::time::Duration,
+    admission: &Arc<PeerAdmission>,
+) -> OpenDbResult<(T, BytePermit)>
 where
     S: AsyncRead + Unpin,
     T: serde::de::DeserializeOwned,
 {
-    read_json_frame_after_first_byte_bounded(stream, first_byte, MAX_RAFT_RPC_FRAME_LEN).await
+    let mut rest = [0_u8; 3];
+    if let Err(err) = read_exact_bounded(stream, &mut rest, header_deadline, stall_limit).await {
+        if err.kind() == ErrorKind::TimedOut {
+            admission.record_deadline_expired();
+        }
+        return Err(OpenDbError::Storage(format!(
+            "read root range raft RPC frame length: {err}"
+        )));
+    }
+    let len = u32::from_be_bytes([first_byte, rest[0], rest[1], rest[2]]);
+    let len = usize::try_from(len).map_err(|err| {
+        OpenDbError::Storage(format!("root range raft RPC frame length overflow: {err}"))
+    })?;
+    if len > max_len {
+        return Err(OpenDbError::Storage(format!(
+            "root range raft RPC frame too large: {len}"
+        )));
+    }
+    let Some(byte_permit) = admission.try_acquire_bytes(len) else {
+        return Err(OpenDbError::Storage(format!(
+            "root range raft retained frame byte budget exhausted for {len}-byte frame"
+        )));
+    };
+    let payload_deadline = Instant::now() + stall_limit + exchange_transfer_allowance(len);
+    let mut payload = vec![0_u8; len];
+    if let Err(err) = read_exact_bounded(stream, &mut payload, payload_deadline, stall_limit).await
+    {
+        if err.kind() == ErrorKind::TimedOut {
+            admission.record_deadline_expired();
+        }
+        return Err(OpenDbError::Storage(format!(
+            "read root range raft RPC frame: {err}"
+        )));
+    }
+    let decoded = serde_json::from_slice(&payload)
+        .map_err(|err| OpenDbError::Storage(format!("decode root range raft RPC frame: {err}")))?;
+    Ok((decoded, byte_permit))
+}
+
+async fn read_binary_snapshot_frame_admitted<S>(
+    stream: &mut S,
+    max_body_len: usize,
+    admission: &Arc<PeerAdmission>,
+    deadline: Instant,
+) -> OpenDbResult<(u8, Vec<u8>, BytePermit)>
+where
+    S: AsyncRead + Unpin,
+{
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let mut len_bytes = [0_u8; 4];
+    if let Err(err) = read_exact_bounded(stream, &mut len_bytes, deadline, remaining).await {
+        if err.kind() == ErrorKind::TimedOut {
+            admission.record_deadline_expired();
+        }
+        return Err(classify_snapshot_read_error(
+            "read binary snapshot frame length",
+            err,
+        ));
+    }
+    let len = usize::try_from(u32::from_be_bytes(len_bytes)).map_err(|err| {
+        OpenDbError::Storage(format!("binary snapshot frame length overflow: {err}"))
+    })?;
+    if len < 1 || len > max_body_len {
+        return Err(OpenDbError::Storage(format!(
+            "binary snapshot frame length {len} outside 1..={max_body_len}"
+        )));
+    }
+    let Some(byte_permit) = admission.try_acquire_bytes(len) else {
+        return Err(OpenDbError::Storage(format!(
+            "binary snapshot frame byte budget exhausted for {len}-byte frame"
+        )));
+    };
+    let mut kind = [0_u8; 1];
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if let Err(err) = read_exact_bounded(stream, &mut kind, deadline, remaining).await {
+        if err.kind() == ErrorKind::TimedOut {
+            admission.record_deadline_expired();
+        }
+        return Err(classify_snapshot_read_error(
+            "read binary snapshot frame kind",
+            err,
+        ));
+    }
+    let mut payload = vec![0_u8; len - 1];
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if let Err(err) = read_exact_bounded(stream, &mut payload, deadline, remaining).await {
+        if err.kind() == ErrorKind::TimedOut {
+            admission.record_deadline_expired();
+        }
+        return Err(classify_snapshot_read_error(
+            "read binary snapshot frame payload",
+            err,
+        ));
+    }
+    Ok((kind[0], payload, byte_permit))
 }
 
 async fn read_json_frame_after_first_byte_bounded<T, S>(
@@ -10791,6 +11086,7 @@ where
         .map_err(|err| OpenDbError::Storage(format!("write binary snapshot chunk data: {err}")))
 }
 
+#[cfg(test)]
 async fn write_binary_snapshot_ack<S>(stream: &mut S, ack: &BinarySnapshotAck) -> OpenDbResult<()>
 where
     S: AsyncWrite + Unpin,
@@ -10802,6 +11098,62 @@ where
         .flush()
         .await
         .map_err(|err| OpenDbError::Storage(format!("flush binary snapshot ack: {err}")))
+}
+
+async fn write_binary_snapshot_ack_bounded<S>(
+    stream: &mut S,
+    ack: &BinarySnapshotAck,
+    deadline: Instant,
+    stall_limit: std::time::Duration,
+) -> OpenDbResult<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    let payload = serde_json::to_vec(ack)
+        .map_err(|err| OpenDbError::Storage(format!("encode binary snapshot ack: {err}")))?;
+    let body_len = payload
+        .len()
+        .checked_add(1)
+        .ok_or_else(|| OpenDbError::Storage("binary snapshot frame length overflow".to_owned()))?;
+    if body_len > MAX_RAFT_RPC_FRAME_LEN - 4 {
+        return Err(OpenDbError::Storage(format!(
+            "binary snapshot frame too large: {body_len}"
+        )));
+    }
+    let len = u32::try_from(body_len)
+        .map_err(|err| OpenDbError::Storage(format!("binary snapshot frame length: {err}")))?;
+    write_all_bounded(stream, &len.to_be_bytes(), deadline, stall_limit)
+        .await
+        .map_err(|err| {
+            OpenDbError::Storage(format!("write binary snapshot frame length: {err}"))
+        })?;
+    write_all_bounded(stream, &[BINARY_SNAPSHOT_KIND_ACK], deadline, stall_limit)
+        .await
+        .map_err(|err| OpenDbError::Storage(format!("write binary snapshot frame kind: {err}")))?;
+    write_all_bounded(stream, &payload, deadline, stall_limit)
+        .await
+        .map_err(|err| {
+            OpenDbError::Storage(format!("write binary snapshot frame payload: {err}"))
+        })?;
+    flush_bounded(stream, deadline, stall_limit)
+        .await
+        .map_err(|err| OpenDbError::Storage(format!("flush binary snapshot ack: {err}")))
+}
+
+async fn write_server_json_response<S, T>(
+    stream: &mut S,
+    value: &T,
+    base_timeout: std::time::Duration,
+) -> OpenDbResult<()>
+where
+    S: AsyncWrite + Unpin,
+    T: serde::Serialize,
+{
+    let payload = serde_json::to_vec(value)
+        .map_err(|err| OpenDbError::Storage(format!("encode root range raft RPC frame: {err}")))?;
+    let total_budget = base_timeout.saturating_add(exchange_transfer_allowance(4 + payload.len()));
+    let deadline = Instant::now() + total_budget;
+    write_encoded_json_frame_bounded(stream, &payload, deadline, base_timeout).await
 }
 
 async fn read_binary_snapshot_ack<S>(stream: &mut S) -> OpenDbResult<BinarySnapshotAck>
