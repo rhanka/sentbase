@@ -73,7 +73,7 @@ in-flight background build.
         any in-flight background snapshot build — mirroring the existing
         forwarder/prober join pattern (raft.rs:3574-3604). No new Err path
         into openraft (Rule S-8).
-  - [ ] Lot gate: `make lint` + `make test` + `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`
+  - [x] Lot gate: `make lint` + `make test` + `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`
 - [x] **Lot 2 — Regression test**
   - [x] Test asserting the data dir is byte-stable after shutdown() returns,
         under a pending apply and an in-flight background build
@@ -86,11 +86,11 @@ in-flight background build.
         build/purge/rotate on an early prefix while the final Stage-4 entries
         were still replicating, so Stage 6 recovered fewer rows than
         `final_tx - 4`.)
-- [ ] **Lot 3 — Final validation**
-  - [ ] `make lint`, `make test`, `make test-test-forward`, `make check`,
+- [x] **Lot 3 — Final validation**
+  - [x] `make lint`, `make test`, `make test-test-forward`, `make check`,
         `make scope-check`, `make check-no-python`,
         `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD` — one at a
-        time inside the locks.
-  - [ ] Report at `.h2a/RAFT09G-DRILLFIX-REPORT.md`, copied to
+        time inside the locks. All PASS.
+  - [x] Report at `.h2a/RAFT09G-DRILLFIX-REPORT.md`, copied to
         `/home/antoinefa/src/sentbase/tmp/packets/RAFT09G-DRILLFIX-REPORT.md`.
-  - [ ] `make clean-target` at the end; no uncommitted work left.
+  - [x] `make clean-target` at the end; no uncommitted work left.
