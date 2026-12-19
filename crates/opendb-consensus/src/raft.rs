@@ -25438,4 +25438,1114 @@ mod tests {
         assert_eq!(logs.bytes_after(0), len2_new);
         assert_eq!(logs.bytes_after(2), 0);
     }
+
+    // -----------------------------------------------------------------------
+    // Lot 09g — Learner join, D-9 learner gating, wrong-cluster refusal
+    // -----------------------------------------------------------------------
+
+    /// Helper: submit one commit record on a cluster leader, retrying transient
+    /// `NotLeader` / `Busy` errors up to a generous deadline.
+    async fn submit_record_with_retry_09g(
+        leader: &RootRangeRaftHarness,
+        record: CommitRecord,
+        timeout: std::time::Duration,
+    ) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match leader
+                .submit(RootRangeCommand {
+                    records: vec![record.clone()],
+                    base_records: None,
+                })
+                .await
+            {
+                Ok(RootRangeResponse::Applied) => return,
+                Ok(other) => panic!("unexpected submit response: {other:?}"),
+                Err(_) if Instant::now() < deadline => {
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+                Err(err) => panic!("submit_record_with_retry_09g failed: {err}"),
+            }
+        }
+    }
+
+    /// Helper: event-driven wait until `predicate` holds on a harness's
+    /// prober/status or published state, waking on `prober_state_notify`,
+    /// `published.changed()`, or `raft.metrics().changed()`.
+    async fn wait_for_harness_condition_09g<F>(
+        harness: &RootRangeRaftHarness,
+        timeout: std::time::Duration,
+        label: &str,
+        mut predicate: F,
+    ) where
+        F: FnMut(&RootRangeRaftHarness) -> bool,
+    {
+        let mut published = harness.published.clone();
+        let mut metrics = harness.raft.metrics();
+        tokio::time::timeout(timeout, async {
+            loop {
+                let prober = harness.store.prober_state_notify.notified();
+                let mem_applied = harness.store.membership_applied_notify.notified();
+                tokio::pin!(prober, mem_applied);
+                prober.as_mut().enable();
+                mem_applied.as_mut().enable();
+                published.borrow_and_update();
+                let _ = metrics.borrow_watched();
+                if predicate(harness) {
+                    return;
+                }
+                tokio::select! {
+                    _ = &mut prober => {}
+                    _ = &mut mem_applied => {}
+                    _ = published.changed() => {}
+                    _ = metrics.changed() => {}
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {label}"));
+    }
+
+    /// Helper: build a finalized 3-voter cluster `{0, 1, 2}` with active
+    /// snapshots and real purge history (`last_purged_log_id.is_some()` on the
+    /// leader). Returns `(dirs, addrs, members, nodes, servers, next_tx_id)`.
+    #[allow(clippy::type_complexity)]
+    async fn start_purged_three_voter_cluster_09g(
+        root: &Path,
+        log_threshold: u64,
+        keep_logs: u64,
+        initial_rows: u64,
+    ) -> (
+        Vec<PathBuf>,
+        Vec<SocketAddr>,
+        BTreeMap<OpenDbRaftNodeId, BasicNode>,
+        Vec<Arc<RootRangeRaftHarness>>,
+        Vec<tokio::task::JoinHandle<()>>,
+        u64,
+    ) {
+        let mut listeners = Vec::with_capacity(3);
+        let mut addrs = Vec::with_capacity(3);
+        for _ in 0..3 {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            addrs.push(listener.local_addr().unwrap());
+            listeners.push(listener);
+        }
+        let members: BTreeMap<OpenDbRaftNodeId, BasicNode> = (0..3)
+            .map(|id| (id as u64, BasicNode::new(addrs[id].to_string())))
+            .collect();
+        let node_dirs: Vec<PathBuf> = (0..3).map(|id| root.join(format!("v{id}"))).collect();
+
+        let mut cfg = SnapshotConfig::default_for_build();
+        cfg.snapshots_permitted = true;
+        cfg.build_configured = true;
+        cfg.log_threshold = log_threshold;
+        cfg.keep_logs = keep_logs;
+        cfg.min_free_bytes = 0;
+
+        let mut nodes = Vec::with_capacity(3);
+        let mut servers = Vec::with_capacity(3);
+        for (id, listener) in listeners.into_iter().enumerate() {
+            let harness = Arc::new(
+                RootRangeRaftHarness::new_with_snapshot_config(
+                    id as u64,
+                    &node_dirs[id],
+                    members.clone(),
+                    cfg.clone(),
+                )
+                .await
+                .expect("start voter"),
+            );
+            if id != 0 {
+                harness.raft.runtime_config().elect(false);
+            }
+            let serve_node = Arc::clone(&harness);
+            servers.push(tokio::spawn(async move {
+                let _ = serve_node.serve_peer_rpc_with_listener(listener).await;
+            }));
+            nodes.push(harness);
+        }
+
+        nodes[0].initialize_cluster().await.unwrap();
+        nodes[0]
+            .wait_for_leader(0, std::time::Duration::from_secs(15))
+            .await
+            .unwrap();
+
+        // Wait until all 3 voters finalize and activate builds.
+        for node in &nodes {
+            wait_for_harness_condition_09g(
+                node,
+                std::time::Duration::from_secs(15),
+                "voter finalized and build_active",
+                |h| {
+                    let st = h.snapshot_cluster_status();
+                    st.finalized && st.build_active && st.confirmed_voters == vec![0, 1, 2]
+                },
+            )
+            .await;
+        }
+
+        // Write bootstrap + table + rows past snapshot & purge threshold.
+        submit_record_with_retry_09g(
+            &nodes[0],
+            CommitRecord::root_bootstrap(vec![0, 1, 2]),
+            std::time::Duration::from_secs(15),
+        )
+        .await;
+        submit_record_with_retry_09g(
+            &nodes[0],
+            snapshot_create_record(1, 10),
+            std::time::Duration::from_secs(15),
+        )
+        .await;
+        let mut next_tx = 2_u64;
+        for row in 1..=initial_rows {
+            submit_record_with_retry_09g(
+                &nodes[0],
+                snapshot_insert_record(next_tx, next_tx * 10, row as i64),
+                std::time::Duration::from_secs(15),
+            )
+            .await;
+            next_tx += 1;
+        }
+
+        // Wait for the leader to build a snapshot and purge entries so a fresh
+        // learner MUST catch up via snapshot (cannot catch up from logs).
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            loop {
+                let purged = nodes[0].store.state.0.lock().await.last_purged_log_id;
+                let snap = nodes[0].store.state.0.lock().await.current_snapshot.clone();
+                if purged.is_some() && snap.is_some() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("leader should build snapshot and purge log prefix");
+
+        (node_dirs, addrs, members, nodes, servers, next_tx)
+    }
+
+    /// Helper: start one empty join-mode node (never calls `initialize_cluster`)
+    /// on an ephemeral loopback port.
+    async fn start_join_node_09g(
+        node_id: OpenDbRaftNodeId,
+        data_dir: &Path,
+        existing_members: BTreeMap<OpenDbRaftNodeId, BasicNode>,
+        cfg: SnapshotConfig,
+    ) -> (
+        SocketAddr,
+        Arc<RootRangeRaftHarness>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let harness = Arc::new(
+            RootRangeRaftHarness::new_join_with_snapshot_config(
+                node_id,
+                data_dir,
+                existing_members,
+                cfg,
+            )
+            .await
+            .expect("start join-mode node"),
+        );
+        let serve_node = Arc::clone(&harness);
+        let server = tokio::spawn(async move {
+            let _ = serve_node.serve_peer_rpc_with_listener(listener).await;
+        });
+        (addr, harness, server)
+    }
+
+    /// [09g] Acceptance:
+    /// - 3 voters with purge history + empty 4th node (`OPENDB_TEST_RAFT_SNAPSHOTS=on`,
+    ///   default `OPENDB_RAFT_SNAPSHOTS=off`) joins as learner via snapshot (I4
+    ///   empty-WAL shortcut), survives openraft's queued post-install `purge(L_s)`,
+    ///   and promotes to voter only after advertising `1`.
+    /// - Linearizable reads are served only after promotion.
+    /// - `membership-unconfirmed` holds on every armed voter until the promoted
+    ///   voter's confirmation is persisted.
+    /// - Repeat after removal and re-addition of the same node ID (`3`).
+    #[tokio::test]
+    async fn learner_empty_node_joins_via_snapshot_survives_post_install_purge_and_promotes_09g() {
+        let dir = tempfile::tempdir().expect("09g learner join tempdir");
+        let (node_dirs, _addrs, members, nodes, servers, mut next_tx) =
+            start_purged_three_voter_cluster_09g(dir.path(), 4, 2, 16).await;
+
+        // Start empty 4th node in join mode with OPENDB_TEST_RAFT_SNAPSHOTS=on
+        // and the default OPENDB_RAFT_SNAPSHOTS=off (install-capable, builds off).
+        let mut learner_cfg = SnapshotConfig::default_for_build();
+        learner_cfg.snapshots_permitted = true;
+        learner_cfg.build_configured = false;
+        learner_cfg.min_free_bytes = 0;
+
+        let learner_dir_1 = dir.path().join("n3_first");
+        let (addr3, learner3, server3) =
+            start_join_node_09g(3, &learner_dir_1, members.clone(), learner_cfg.clone()).await;
+
+        // Join mode refuses `initialize_cluster()` and starts with an empty WAL.
+        assert!(learner3.initialize_cluster().await.is_err());
+        {
+            let st = learner3.store.state.0.lock().await;
+            assert_eq!(st.applied_wal_len, Some(0));
+            assert_eq!(st.last_applied, None);
+            assert_eq!(st.root_range.bootstrap_replica_node_ids, vec![0, 1, 2]);
+        }
+
+        // Leader adds node 3 as a learner; openraft replicates via snapshot.
+        nodes[0]
+            .add_learner(3, addr3.to_string(), false)
+            .await
+            .expect("add learner 3");
+
+        // Wait until learner 3 receives and installs the snapshot AND survives
+        // openraft's unconditionally queued post-install `purge(L_s)` while
+        // `build_configured == false` (the r3 regression at its sharpest).
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            loop {
+                let (snap_id, purged, wal_gen, failed) = {
+                    let st = learner3.store.state.0.lock().await;
+                    (
+                        st.current_snapshot.as_ref().and_then(|m| m.last_log_id),
+                        st.last_purged_log_id,
+                        st.wal_generation,
+                        st.apply_failed,
+                    )
+                };
+                assert!(!failed, "learner must survive post-install purge(L_s)");
+                if let (Some(snap_id), Some(purged)) = (snap_id, purged)
+                    && purged.index >= snap_id.index
+                    && wal_gen >= 2
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("learner 3 installs snapshot (I4 shortcut) and completes post-install purge");
+
+        assert!(
+            learner3.snapshot_transfer_bytes_received() > 0,
+            "learner 3 must have received snapshot bytes"
+        );
+        assert!(
+            learner3.install_snapshot_call_count() >= 1,
+            "learner 3 must have invoked install_snapshot"
+        );
+
+        // Submit post-install suffix writes and verify learner 3 keeps applying.
+        let suffix_tx = next_tx;
+        submit_record_with_retry_09g(
+            &nodes[0],
+            snapshot_insert_record(next_tx, next_tx * 10, 1001),
+            std::time::Duration::from_secs(15),
+        )
+        .await;
+        next_tx += 1;
+
+        let leader_applied = nodes[0].published_prefix().last_applied.unwrap();
+        wait_for_harness_condition_09g(
+            &learner3,
+            std::time::Duration::from_secs(15),
+            "learner 3 applies suffix entry",
+            |h| {
+                h.published_prefix()
+                    .last_applied
+                    .is_some_and(|id| id.index >= leader_applied.index)
+            },
+        )
+        .await;
+        let learner_snap = learner3.applied_semantic_snapshot().await.unwrap();
+        assert_eq!(
+            learner_snap.last_applied_ids().map(|(tx, _)| tx),
+            Some(suffix_tx),
+            "learner 3 must hold both snapshot state and post-install suffix"
+        );
+
+        // Linearizable reads MUST NOT be served by learner 3 before promotion.
+        assert!(
+            learner3.ensure_linearizable_leader().await.is_err(),
+            "learner must refuse linearizable reads before promotion"
+        );
+        let _ = learner3.raft.trigger().elect(false).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(
+            !learner3.is_leader(3).await,
+            "learner must not become leader before promotion"
+        );
+        assert!(
+            learner3.ensure_linearizable_leader().await.is_err(),
+            "learner must still refuse linearizable reads after election attempt"
+        );
+
+        // Hold `snapshot_latch_write_lock` on all armed voters {0, 1, 2} so we
+        // deterministically observe `membership-unconfirmed` after promotion
+        // until the new voter's confirmation is persisted.
+        let mut latch_guards = Vec::with_capacity(3);
+        for node in &nodes {
+            latch_guards.push(node.snapshot_latch_write_lock.lock().await);
+        }
+
+        // Promote learner 3 to voter: succeeds because learner 3 freshly
+        // advertises SnapshotCapability 1.
+        nodes[0]
+            .change_membership(BTreeSet::from([0, 1, 2, 3]), false)
+            .await
+            .expect("promote capable learner 3 to voter");
+
+        // Wait until all 3 armed voters observe effective voters {0, 1, 2, 3}.
+        for (idx, node) in nodes.iter().enumerate() {
+            wait_for_harness_condition_09g(
+                node,
+                std::time::Duration::from_secs(15),
+                &format!("voter {idx} reports membership-unconfirmed"),
+                |h| {
+                    let st = h.snapshot_cluster_status();
+                    st.finalized
+                        && !st.build_active
+                        && st.build_inactive_reason == Some("membership-unconfirmed")
+                },
+            )
+            .await;
+        }
+
+        // Release latch write locks: every armed voter persists confirmation
+        // for voter 3 and resumes `build_active == true`.
+        drop(latch_guards);
+        for (idx, node) in nodes.iter().enumerate() {
+            wait_for_harness_condition_09g(
+                node,
+                std::time::Duration::from_secs(15),
+                &format!("voter {idx} confirms promoted voter 3"),
+                |h| {
+                    let st = h.snapshot_cluster_status();
+                    st.finalized
+                        && st.build_active
+                        && st.build_inactive_reason.is_none()
+                        && st.confirmed_voters == vec![0, 1, 2, 3]
+                },
+            )
+            .await;
+        }
+
+        // Linearizable reads ARE served after promotion once node 3 is leader.
+        for node in &nodes {
+            node.raft.runtime_config().elect(false);
+        }
+        learner3.raft.runtime_config().elect(true);
+        // Trigger election on promoted voter 3 until it wins leadership.
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                let _ = learner3.raft.trigger().elect(false).await;
+                if learner3.is_leader(3).await {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("promoted voter 3 becomes leader");
+        learner3
+            .ensure_linearizable_leader()
+            .await
+            .expect("promoted voter serves linearizable reads");
+        let promoted_tx = next_tx;
+        submit_record_with_retry_09g(
+            &learner3,
+            snapshot_insert_record(next_tx, next_tx * 10, 2002),
+            std::time::Duration::from_secs(15),
+        )
+        .await;
+        next_tx += 1;
+        let promoted_applied = learner3.published_prefix().last_applied.unwrap();
+        wait_for_harness_condition_09g(
+            &nodes[0],
+            std::time::Duration::from_secs(15),
+            "voter 0 receives write from promoted leader 3",
+            |h| {
+                h.published_prefix()
+                    .last_applied
+                    .is_some_and(|id| id.index >= promoted_applied.index)
+            },
+        )
+        .await;
+        assert_eq!(
+            nodes[0]
+                .applied_semantic_snapshot()
+                .await
+                .unwrap()
+                .last_applied_ids()
+                .map(|(tx, _)| tx),
+            Some(promoted_tx)
+        );
+
+        // Repeat after removal and re-addition of the SAME node ID (3):
+        // Transfer leadership back to node 0 first.
+        learner3.raft.runtime_config().elect(false);
+        nodes[0].raft.runtime_config().elect(true);
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                let _ = nodes[0].raft.trigger().elect(false).await;
+                if nodes[0].is_leader(0).await {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("node 0 regains leadership");
+
+        // Remove voter 3 (retain = false): voters {0, 1, 2} must prune ID 3
+        // from their durable latch and confirmed_voters.
+        nodes[0]
+            .change_membership(BTreeSet::from([0, 1, 2]), false)
+            .await
+            .expect("remove voter 3");
+        for (idx, node) in nodes.iter().enumerate() {
+            wait_for_harness_condition_09g(
+                node,
+                std::time::Duration::from_secs(15),
+                &format!("voter {idx} prunes removed voter 3"),
+                |h| {
+                    let st = h.snapshot_cluster_status();
+                    st.finalized && st.build_active && st.confirmed_voters == vec![0, 1, 2]
+                },
+            )
+            .await;
+            let on_disk =
+                load_and_validate_snapshot_cluster_latch(&node_dirs[idx].join("root-range"))
+                    .await
+                    .unwrap()
+                    .expect("latch present");
+            assert_eq!(
+                on_disk.confirmed_voters,
+                BTreeSet::from([0, 1, 2]),
+                "removed ID 3 must be pruned from persisted latch on voter {idx}"
+            );
+        }
+
+        server3.abort();
+        let _ = server3.await;
+        learner3.shutdown().await.unwrap();
+
+        // Advance history past another snapshot/purge cycle before re-adding ID 3.
+        for row in 0..8 {
+            submit_record_with_retry_09g(
+                &nodes[0],
+                snapshot_insert_record(next_tx, next_tx * 10, 3000 + row),
+                std::time::Duration::from_secs(15),
+            )
+            .await;
+            next_tx += 1;
+        }
+        let prev_purged = nodes[0]
+            .store
+            .state
+            .0
+            .lock()
+            .await
+            .last_purged_log_id
+            .map(|id| id.index)
+            .unwrap_or(0);
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            loop {
+                let purged = nodes[0]
+                    .store
+                    .state
+                    .0
+                    .lock()
+                    .await
+                    .last_purged_log_id
+                    .map(|id| id.index)
+                    .unwrap_or(0);
+                if purged >= prev_purged && purged > 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("leader has purge history before re-adding ID 3");
+
+        // Start a brand-new empty node with the SAME ID 3 in join mode.
+        let learner_dir_2 = dir.path().join("n3_readded");
+        let (addr3_re, learner3_re, server3_re) =
+            start_join_node_09g(3, &learner_dir_2, members.clone(), learner_cfg).await;
+
+        nodes[0]
+            .add_learner(3, addr3_re.to_string(), false)
+            .await
+            .expect("re-add learner 3");
+
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            loop {
+                let (snap_id, purged, failed) = {
+                    let st = learner3_re.store.state.0.lock().await;
+                    (
+                        st.current_snapshot.as_ref().and_then(|m| m.last_log_id),
+                        st.last_purged_log_id,
+                        st.apply_failed,
+                    )
+                };
+                assert!(
+                    !failed,
+                    "re-added learner 3 must survive post-install purge"
+                );
+                if let (Some(snap_id), Some(purged)) = (snap_id, purged)
+                    && purged.index >= snap_id.index
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("re-added learner 3 installs snapshot and survives purge");
+
+        // Hold latch write locks again: re-promoting ID 3 MUST trigger
+        // `membership-unconfirmed` again until fresh confirmation is persisted.
+        let mut latch_guards_2 = Vec::with_capacity(3);
+        for node in &nodes {
+            latch_guards_2.push(node.snapshot_latch_write_lock.lock().await);
+        }
+        nodes[0]
+            .change_membership(BTreeSet::from([0, 1, 2, 3]), false)
+            .await
+            .expect("re-promote learner 3");
+
+        for (idx, node) in nodes.iter().enumerate() {
+            wait_for_harness_condition_09g(
+                node,
+                std::time::Duration::from_secs(15),
+                &format!("voter {idx} reports membership-unconfirmed on re-added ID 3"),
+                |h| {
+                    let st = h.snapshot_cluster_status();
+                    st.finalized
+                        && !st.build_active
+                        && st.build_inactive_reason == Some("membership-unconfirmed")
+                },
+            )
+            .await;
+        }
+        drop(latch_guards_2);
+        for (idx, node) in nodes.iter().enumerate() {
+            wait_for_harness_condition_09g(
+                node,
+                std::time::Duration::from_secs(15),
+                &format!("voter {idx} confirms re-added voter 3"),
+                |h| {
+                    let st = h.snapshot_cluster_status();
+                    st.finalized
+                        && st.build_active
+                        && st.build_inactive_reason.is_none()
+                        && st.confirmed_voters == vec![0, 1, 2, 3]
+                },
+            )
+            .await;
+        }
+
+        server3_re.abort();
+        let _ = server3_re.await;
+        learner3_re.shutdown().await.unwrap();
+        for s in servers {
+            s.abort();
+            let _ = s.await;
+        }
+        for n in nodes {
+            n.shutdown().await.unwrap();
+        }
+    }
+
+    /// [09g] Acceptance: a capability-0 learner fixture is NEVER sent a
+    /// snapshot and NEVER promoted, and the voters remain unaffected (still
+    /// finalized, building/purging, D-3 unset). Once the learner advertises
+    /// capability `1`, snapshot catch-up and promotion succeed.
+    #[tokio::test]
+    async fn capability_zero_learner_never_sent_snapshot_or_promoted_voters_unaffected_09g() {
+        let dir = tempfile::tempdir().expect("09g cap0 learner tempdir");
+        let (_node_dirs, _addrs, members, nodes, servers, mut next_tx) =
+            start_purged_three_voter_cluster_09g(dir.path(), 4, 2, 16).await;
+
+        // Start learner 3 with snapshots_permitted = false -> advertises capability 0.
+        let mut cap0_cfg = SnapshotConfig::default_for_build();
+        cap0_cfg.snapshots_permitted = false;
+        cap0_cfg.build_configured = false;
+        cap0_cfg.min_free_bytes = 0;
+
+        let learner_dir = dir.path().join("n3_cap0");
+        let (addr3, learner3, server3) =
+            start_join_node_09g(3, &learner_dir, members.clone(), cap0_cfg).await;
+
+        let leader_sent_before = nodes[0].snapshot_transfer_bytes_sent();
+        nodes[0]
+            .add_learner(3, addr3.to_string(), false)
+            .await
+            .expect("add capability-0 learner 3");
+
+        // Wait for all 3 voters to reconcile the learner-added membership and
+        // stay build_active; write more entries so openraft repeatedly attempts
+        // to replicate to lagging learner 3.
+        for (idx, node) in nodes.iter().enumerate() {
+            wait_for_harness_condition_09g(
+                node,
+                std::time::Duration::from_secs(15),
+                &format!("voter {idx} remains finalized/build_active with cap0 learner"),
+                |h| {
+                    let st = h.snapshot_cluster_status();
+                    st.finalized
+                        && st.build_active
+                        && st.build_inactive_reason.is_none()
+                        && st.confirmed_voters == vec![0, 1, 2]
+                },
+            )
+            .await;
+        }
+        let gen_before = nodes[0]
+            .store
+            .state
+            .0
+            .lock()
+            .await
+            .current_snapshot_index
+            .unwrap_or(0);
+        for row in 0..8 {
+            submit_record_with_retry_09g(
+                &nodes[0],
+                snapshot_insert_record(next_tx, next_tx * 10, 500 + row),
+                std::time::Duration::from_secs(15),
+            )
+            .await;
+            next_tx += 1;
+        }
+        // Wait for the voters to complete another snapshot cycle unaffected.
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            loop {
+                let gen_now = nodes[0]
+                    .store
+                    .state
+                    .0
+                    .lock()
+                    .await
+                    .current_snapshot_index
+                    .unwrap_or(0);
+                if gen_now > gen_before {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("voters continue building snapshots unaffected by cap-0 learner");
+
+        // Assert capability-0 learner NEVER received a snapshot and leader NEVER
+        // sent snapshot bytes to it.
+        assert_eq!(
+            learner3.snapshot_transfer_bytes_received(),
+            0,
+            "capability-0 learner must never receive snapshot bytes"
+        );
+        assert_eq!(
+            learner3.install_snapshot_call_count(),
+            0,
+            "capability-0 learner must never run install_snapshot"
+        );
+        assert_eq!(
+            nodes[0].snapshot_transfer_bytes_sent(),
+            leader_sent_before,
+            "leader must never send snapshot bytes to a capability-0 learner"
+        );
+
+        // Promotion of the capability-0 learner MUST be refused.
+        let promote_err = nodes[0]
+            .change_membership(BTreeSet::from([0, 1, 2, 3]), false)
+            .await
+            .expect_err("promoting capability-0 learner must be refused");
+        assert!(
+            promote_err
+                .to_string()
+                .contains("advertised snapshot receive version 0"),
+            "unexpected promotion refusal: {promote_err}"
+        );
+
+        // Voters remain completely unaffected: still {0, 1, 2}, D-3 unset,
+        // finalized, build_active, and learner 3 is not listed in peers.
+        for (idx, node) in nodes.iter().enumerate() {
+            let st = node.snapshot_cluster_status();
+            assert!(st.finalized, "voter {idx} must stay finalized");
+            assert!(st.build_active, "voter {idx} must stay build_active");
+            assert_eq!(st.confirmed_voters, vec![0, 1, 2]);
+            assert!(
+                !st.peers.iter().any(|p| p.node_id == 3),
+                "learner 3 must not appear in voter peers"
+            );
+            assert!(
+                node.policy.lock_cluster().d3_incapable_voters.is_empty(),
+                "capability-0 learner must never set D-3 on voter {idx}"
+            );
+        }
+
+        // Flip learner 3 to capability 1 (`OPENDB_TEST_RAFT_SNAPSHOTS=on`,
+        // `OPENDB_RAFT_SNAPSHOTS=off`): now snapshot catch-up and promotion succeed.
+        learner3.set_snapshot_build_configured(true, false);
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            loop {
+                let (snap_id, purged) = {
+                    let st = learner3.store.state.0.lock().await;
+                    (
+                        st.current_snapshot.as_ref().and_then(|m| m.last_log_id),
+                        st.last_purged_log_id,
+                    )
+                };
+                if let (Some(snap_id), Some(purged)) = (snap_id, purged)
+                    && purged.index >= snap_id.index
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("learner 3 catches up by snapshot once advertising 1");
+        nodes[0]
+            .change_membership(BTreeSet::from([0, 1, 2, 3]), false)
+            .await
+            .expect("promotion succeeds once learner 3 advertises 1");
+
+        server3.abort();
+        let _ = server3.await;
+        learner3.shutdown().await.unwrap();
+        for s in servers {
+            s.abort();
+            let _ = s.await;
+        }
+        for n in nodes {
+            n.shutdown().await.unwrap();
+        }
+    }
+
+    /// [09g] Acceptance: an armed joiner with no effective voters CANNOT latch
+    /// even when every peer in `--initial-peers` is live and advertising `1`
+    /// (never substitutes `initial_peers` or inserts self); with a pre-existing
+    /// latch on disk it stays inactive (`membership-unconfirmed`).
+    #[tokio::test]
+    async fn armed_joiner_with_no_effective_voters_cannot_latch_09g() {
+        let dir = tempfile::tempdir().expect("09g armed joiner tempdir");
+        let (_node_dirs, _addrs, members, nodes, servers, _next_tx) =
+            start_purged_three_voter_cluster_09g(dir.path(), 4, 2, 8).await;
+
+        let mut armed_cfg = SnapshotConfig::default_for_build();
+        armed_cfg.snapshots_permitted = true;
+        armed_cfg.build_configured = true;
+        armed_cfg.min_free_bytes = 0;
+
+        // Case A: empty armed joiner pointing at the live, finalized 3-voter cluster.
+        let joiner_dir = dir.path().join("armed_joiner_empty");
+        let (_addr3, joiner, server3) =
+            start_join_node_09g(3, &joiner_dir, members.clone(), armed_cfg.clone()).await;
+
+        // Allow several prober ticks to elapse.
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        let st = joiner.snapshot_cluster_status();
+        assert!(!st.finalized, "armed joiner with no voters must not latch");
+        assert!(!st.build_active);
+        assert!(st.confirmed_voters.is_empty());
+        assert!(st.peers.is_empty());
+        assert_eq!(
+            st.build_inactive_reason,
+            Some("awaiting-voter-confirmation")
+        );
+        assert!(
+            !joiner_dir
+                .join("root-range")
+                .join(SNAPSHOT_CLUSTER_VERSION_FILE)
+                .exists(),
+            "no latch file may be written while effective voters are empty"
+        );
+
+        server3.abort();
+        let _ = server3.await;
+        joiner.shutdown().await.unwrap();
+
+        // Case B: armed joiner with a pre-existing valid latch on disk but still
+        // no effective voters stays inactive (`membership-unconfirmed`) and
+        // preserves the file.
+        let joiner_latched_dir = dir.path().join("armed_joiner_latched");
+        let latch_dir = joiner_latched_dir.join("root-range");
+        std::fs::create_dir_all(&latch_dir).unwrap();
+        let pre_latch = SnapshotClusterVersionLatch {
+            finalized: true,
+            receive_version: SNAPSHOT_CAPABILITY_RECEIVE_VERSION,
+            membership_log_id: test_log_id(1, 0, 1),
+            confirmed_voters: BTreeSet::from([0, 1, 2]),
+            revoked_voters: BTreeSet::new(),
+        };
+        persist_snapshot_cluster_latch(&latch_dir, &pre_latch, LATCH_CRASH_NONE)
+            .await
+            .unwrap();
+        let latch_bytes_before =
+            std::fs::read(latch_dir.join(SNAPSHOT_CLUSTER_VERSION_FILE)).unwrap();
+
+        let (_addr4, joiner2, server4) =
+            start_join_node_09g(4, &joiner_latched_dir, members.clone(), armed_cfg).await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let st2 = joiner2.snapshot_cluster_status();
+        assert!(st2.finalized);
+        assert!(!st2.build_active);
+        assert!(st2.confirmed_voters.is_empty());
+        assert!(st2.peers.is_empty());
+        assert_eq!(st2.build_inactive_reason, Some("membership-unconfirmed"));
+        assert_eq!(
+            std::fs::read(latch_dir.join(SNAPSHOT_CLUSTER_VERSION_FILE)).unwrap(),
+            latch_bytes_before,
+            "pre-existing latch file must be preserved while effective voters are empty"
+        );
+
+        server4.abort();
+        let _ = server4.await;
+        joiner2.shutdown().await.unwrap();
+        for s in servers {
+            s.abort();
+            let _ = s.await;
+        }
+        for n in nodes {
+            n.shutdown().await.unwrap();
+        }
+    }
+
+    /// [09g] Acceptance: wrong-cluster refusal tested in BOTH directions:
+    /// 1. Cluster `{0, 1, 2}` sends its snapshot to a learner configured with
+    ///    wrong `--initial-peers` (`{0, 1, 99}` and `{0, 1, 2, 3}`): rejected at
+    ///    receiver before `install_full_snapshot`, learner stays alive and empty.
+    /// 2. Cluster B `{10, 11, 12}` sends its snapshot to a learner configured
+    ///    for Cluster A `{0, 1, 2}`: rejected at receiver before
+    ///    `install_full_snapshot`, learner stays alive and empty.
+    #[tokio::test]
+    async fn wrong_cluster_learner_refused_at_install_both_directions_09g() {
+        let dir = tempfile::tempdir().expect("09g wrong-cluster tempdir");
+
+        // --- Direction 1: Cluster A {0, 1, 2} -> learner with wrong initial-peers ---
+        let (_dirs_a, _addrs_a, members_a, nodes_a, servers_a, _next_tx_a) =
+            start_purged_three_voter_cluster_09g(&dir.path().join("cluster_a"), 4, 2, 16).await;
+
+        let mut learner_cfg = SnapshotConfig::default_for_build();
+        learner_cfg.snapshots_permitted = true;
+        learner_cfg.build_configured = false;
+        learner_cfg.min_free_bytes = 0;
+
+        // Wrong peer set {0, 1, 99}.
+        let wrong_peers_1 = BTreeMap::from([
+            (0, BasicNode::new("127.0.0.1:1")),
+            (1, BasicNode::new("127.0.0.1:2")),
+            (99, BasicNode::new("127.0.0.1:3")),
+        ]);
+        let wrong_dir_1 = dir.path().join("learner_wrong_99");
+        let (addr_w1, learner_w1, srv_w1) =
+            start_join_node_09g(3, &wrong_dir_1, wrong_peers_1, learner_cfg.clone()).await;
+
+        // Also test the classic mistake: learner including self in initial-peers {0, 1, 2, 3}.
+        let mut wrong_peers_self = members_a.clone();
+        wrong_peers_self.insert(4, BasicNode::new("127.0.0.1:4"));
+        let wrong_dir_self = dir.path().join("learner_wrong_self");
+        let (addr_wself, learner_wself, srv_wself) =
+            start_join_node_09g(4, &wrong_dir_self, wrong_peers_self, learner_cfg.clone()).await;
+
+        nodes_a[0]
+            .add_learner(3, addr_w1.to_string(), false)
+            .await
+            .expect("add wrong-cluster learner 3");
+        nodes_a[0]
+            .add_learner(4, addr_wself.to_string(), false)
+            .await
+            .expect("add self-included-peers learner 4");
+
+        // Wait until the leader actually sends snapshot bytes to both learners
+        // so we prove the receiver rejected the real snapshot (not a timeout).
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                if learner_w1.snapshot_transfer_bytes_received() > 0
+                    && learner_wself.snapshot_transfer_bytes_received() > 0
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("leader streamed snapshot bytes to both wrong-cluster learners");
+
+        // Allow receiver validation to settle, then assert both refused BEFORE
+        // `install_full_snapshot` and stayed alive with empty state.
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        for (label, learner, ldir) in [
+            ("wrong_peers_99", &learner_w1, &wrong_dir_1),
+            ("wrong_peers_with_self", &learner_wself, &wrong_dir_self),
+        ] {
+            assert_eq!(
+                learner.install_snapshot_call_count(),
+                0,
+                "{label}: wrong-cluster snapshot must be rejected before install_full_snapshot"
+            );
+            let st = learner.store.state.0.lock().await;
+            assert!(!st.apply_failed, "{label}: node must stay alive (Rule S-8)");
+            assert_eq!(st.current_snapshot, None, "{label}: no snapshot selected");
+            assert_eq!(st.last_applied, None, "{label}: nothing applied");
+            assert_eq!(st.last_purged_log_id, None, "{label}: nothing purged");
+            drop(st);
+            let snap_dir = ldir.join("root-range");
+            if snap_dir.exists() {
+                for entry in std::fs::read_dir(&snap_dir).unwrap() {
+                    let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+                    assert!(
+                        !name.ends_with(".odsn"),
+                        "{label}: rejected snapshot must not leave durable generation {name}"
+                    );
+                }
+            }
+        }
+
+        // --- Direction 2: Cluster B {10, 11, 12} -> learner configured for Cluster A {0, 1, 2} ---
+        let mut listeners_b = Vec::with_capacity(3);
+        let mut addrs_b = Vec::with_capacity(3);
+        for _ in 0..3 {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            addrs_b.push(l.local_addr().unwrap());
+            listeners_b.push(l);
+        }
+        let ids_b = [10_u64, 11, 12];
+        let members_b: BTreeMap<OpenDbRaftNodeId, BasicNode> = ids_b
+            .iter()
+            .zip(addrs_b.iter())
+            .map(|(&id, addr)| (id, BasicNode::new(addr.to_string())))
+            .collect();
+        let mut cfg_b = SnapshotConfig::default_for_build();
+        cfg_b.snapshots_permitted = true;
+        cfg_b.build_configured = true;
+        cfg_b.log_threshold = 4;
+        cfg_b.keep_logs = 2;
+        cfg_b.min_free_bytes = 0;
+
+        let mut nodes_b = Vec::with_capacity(3);
+        let mut servers_b = Vec::with_capacity(3);
+        for (i, listener) in listeners_b.into_iter().enumerate() {
+            let node_id = ids_b[i];
+            let h = Arc::new(
+                RootRangeRaftHarness::new_with_snapshot_config(
+                    node_id,
+                    dir.path().join("cluster_b").join(format!("b{node_id}")),
+                    members_b.clone(),
+                    cfg_b.clone(),
+                )
+                .await
+                .unwrap(),
+            );
+            if i != 0 {
+                h.raft.runtime_config().elect(false);
+            }
+            let serve_node = Arc::clone(&h);
+            servers_b.push(tokio::spawn(async move {
+                let _ = serve_node.serve_peer_rpc_with_listener(listener).await;
+            }));
+            nodes_b.push(h);
+        }
+        nodes_b[0].initialize_cluster().await.unwrap();
+        nodes_b[0]
+            .wait_for_leader(10, std::time::Duration::from_secs(15))
+            .await
+            .unwrap();
+        for node in &nodes_b {
+            wait_for_harness_condition_09g(
+                node,
+                std::time::Duration::from_secs(15),
+                "cluster B voter finalized",
+                |h| {
+                    let st = h.snapshot_cluster_status();
+                    st.finalized && st.build_active && st.confirmed_voters == vec![10, 11, 12]
+                },
+            )
+            .await;
+        }
+        submit_record_with_retry_09g(
+            &nodes_b[0],
+            CommitRecord::root_bootstrap(vec![10, 11, 12]),
+            std::time::Duration::from_secs(15),
+        )
+        .await;
+        submit_record_with_retry_09g(
+            &nodes_b[0],
+            snapshot_create_record(1, 10),
+            std::time::Duration::from_secs(15),
+        )
+        .await;
+        for row in 1..=14_u64 {
+            submit_record_with_retry_09g(
+                &nodes_b[0],
+                snapshot_insert_record(row + 1, (row + 1) * 10, row as i64),
+                std::time::Duration::from_secs(15),
+            )
+            .await;
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            loop {
+                let st = nodes_b[0].store.state.0.lock().await;
+                if st.last_purged_log_id.is_some() && st.current_snapshot.is_some() {
+                    break;
+                }
+                drop(st);
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("cluster B purges prefix");
+
+        // Learner 13 is configured for Cluster A ({0, 1, 2}), NOT Cluster B ({10, 11, 12}).
+        let dir_b_learner = dir.path().join("learner_configured_for_a");
+        let (addr_13, learner_13, srv_13) =
+            start_join_node_09g(13, &dir_b_learner, members_a.clone(), learner_cfg).await;
+        nodes_b[0]
+            .add_learner(13, addr_13.to_string(), false)
+            .await
+            .expect("cluster B adds learner 13");
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                if learner_13.snapshot_transfer_bytes_received() > 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("cluster B streamed snapshot bytes to learner configured for cluster A");
+
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert_eq!(
+            learner_13.install_snapshot_call_count(),
+            0,
+            "direction 2: cluster B snapshot must be rejected by cluster-A learner before install_full_snapshot"
+        );
+        {
+            let st = learner_13.store.state.0.lock().await;
+            assert!(!st.apply_failed);
+            assert_eq!(st.current_snapshot, None);
+            assert_eq!(st.last_applied, None);
+        }
+
+        // Shutdown all tasks cleanly.
+        for srv in [srv_w1, srv_wself, srv_13] {
+            srv.abort();
+            let _ = srv.await;
+        }
+        for l in [learner_w1, learner_wself, learner_13] {
+            l.shutdown().await.unwrap();
+        }
+        for s in servers_a.into_iter().chain(servers_b.into_iter()) {
+            s.abort();
+            let _ = s.await;
+        }
+        for n in nodes_a.into_iter().chain(nodes_b.into_iter()) {
+            n.shutdown().await.unwrap();
+        }
+    }
 }

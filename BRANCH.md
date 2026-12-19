@@ -58,13 +58,13 @@ Build lot 09g of `docs/specs/2026-12-16-raft-snapshots-design.md` (r5c): add `ad
   - [x] Enforce D-9 learner capability gating: never send a snapshot to a learner without a fresh `SnapshotCapability` `1`, and refuse `change_membership` promotion without a fresh `1`.
   - [x] Add join mode (`--join` / `OPENDB_JOIN`) in `config.rs`, `main.rs`, `root_range.rs`, and `raft.rs` (self not required in `initial_peers`, `bootstrap_replica_node_ids` = existing set verbatim, `initialize_cluster()` skipped, never substitute `initial_peers` or insert self).
   - [x] Add `config.rs` and `main.rs` join-mode unit tests.
-- [ ] **Lot 2 — Rust in-process 09g acceptance tests**
-  - [ ] 3 voters with purge history + empty 4th node (`OPENDB_TEST_RAFT_SNAPSHOTS=on`, `OPENDB_RAFT_SNAPSHOTS=off`) joins via snapshot (I4 empty-WAL shortcut), survives queued post-install `purge(L_s)`, promotes only after advertising `1`, serves linearizable reads only after promotion.
-  - [ ] Capability-0 learner fixture is never sent a snapshot and never promoted; voters remain unaffected.
-  - [ ] `membership-unconfirmed` holds on armed voters until the promoted voter's confirmation is persisted.
-  - [ ] Repeat after removal and re-addition of the same node ID.
-  - [ ] Armed joiner with no effective voters cannot latch before receiving membership.
-  - [ ] Wrong-cluster refusal tested in both directions (wrong `--initial-peers` learner rejected at install; mismatched snapshot rejected at install).
+- [x] **Lot 2 — Rust in-process 09g acceptance tests**
+  - [x] 3 voters with purge history + empty 4th node (`OPENDB_TEST_RAFT_SNAPSHOTS=on`, `OPENDB_RAFT_SNAPSHOTS=off`) joins via snapshot (I4 empty-WAL shortcut), survives queued post-install `purge(L_s)`, promotes only after advertising `1`, serves linearizable reads only after promotion.
+  - [x] Capability-0 learner fixture is never sent a snapshot and never promoted; voters remain unaffected.
+  - [x] `membership-unconfirmed` holds on armed voters until the promoted voter's confirmation is persisted.
+  - [x] Repeat after removal and re-addition of the same node ID.
+  - [x] Armed joiner with no effective voters cannot latch before receiving membership.
+  - [x] Wrong-cluster refusal tested in both directions (wrong `--initial-peers` learner rejected at install; mismatched snapshot rejected at install).
 - [ ] **Lot 3 — Rolling upgrade drill**
   - [ ] Pre-lot cluster -> phase 1 (lazy v3, v2 rollback intact) -> arm -> finalize (assert no build or purge before last voter's advertisement, D-9) -> purge -> old-binary node cannot start on new data dir (asserted failure, no mutation, documented door).
 - [ ] **Lot 4 — TypeScript cluster test and isolated k3s snapshot lab**
