@@ -1,12 +1,13 @@
 import { execFile, spawn, type ChildProcessByStdio } from "node:child_process";
 import { createHash } from "node:crypto";
-import { access, chmod, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { access, chmod, copyFile, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import net from "node:net";
 import os from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import type { Readable } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { Client } from "pg";
 
 import { kubeContextIsAllowed, portForwardOutputShowsReady } from "./k3s-smoke.js";
 import {
@@ -17,13 +18,6 @@ import {
 
 const execFileAsync = promisify(execFile);
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const tsxBin = join(
-  repoRoot,
-  "node_modules",
-  ".bin",
-  process.platform === "win32" ? "tsx.cmd" : "tsx"
-);
-const pgwireExecPath = join(repoRoot, "tools", "pgwire-exec.ts");
 
 export const LAB_NAMESPACE = "opendb-snap-lab";
 export const LAB_CLUSTER_PREFIX = "opendb-snap-lab-";
@@ -619,23 +613,106 @@ async function pollUntil<T>(
   );
 }
 
-async function pgwireRun(
-  port: number,
+async function findReadyLeaderPod(
+  kubectl: string,
+  kubeEnv: NodeJS.ProcessEnv,
+  namespace: string
+): Promise<string> {
+  return await pollUntil("a Ready leader pod", 60_000, 1_000, async () => {
+    const podsJson = await runCmd(
+      kubectl,
+      ["get", "pods", "-n", namespace, "-l", "app.kubernetes.io/name=opendb", "-o", "json"],
+      { env: kubeEnv }
+    );
+    const list = JSON.parse(podsJson.stdout) as {
+      items: Array<{
+        metadata?: { name?: string };
+        status?: { conditions?: Array<{ type?: string; status?: string }> };
+      }>;
+    };
+    const leader = list.items.find((p) =>
+      p.status?.conditions?.some((c) => c.type === "Ready" && c.status === "True")
+    )?.metadata?.name;
+    if (!leader) {
+      throw new Error("no Ready leader pod yet");
+    }
+    return leader;
+  });
+}
+
+/**
+ * Execute an ordered list of idempotent SQL statements against the current
+ * Ready leader pod over an ephemeral port-forward, automatically reconnecting
+ * to the new Ready leader if a Raft election occurs mid-batch.
+ */
+async function execSqlOnLeaderWithRetry(
+  kubectl: string,
+  kubeEnv: NodeJS.ProcessEnv,
+  namespace: string,
   user: string,
   password: string,
   statements: string[]
-): Promise<unknown[]> {
-  const { stdout } = await runCmd(tsxBin, [pgwireExecPath, ...statements], {
-    env: {
-      ...process.env,
-      OPENDB_PGWIRE_HOST: "127.0.0.1",
-      OPENDB_PGWIRE_PORT: String(port),
-      OPENDB_PGWIRE_USER: user,
-      OPENDB_PGWIRE_PASSWORD: password
-    },
-    timeoutMs: 60_000
-  });
-  return JSON.parse(stdout) as unknown[];
+): Promise<Array<{ rows: Record<string, unknown>[] }>> {
+  const results: Array<{ rows: Record<string, unknown>[] }> = [];
+  let index = 0;
+  const deadline = Date.now() + 180_000;
+
+  while (index < statements.length) {
+    if (Date.now() >= deadline) {
+      throw new Error(`timed out executing SQL statements (completed ${index}/${statements.length})`);
+    }
+    const leaderPod = await findReadyLeaderPod(kubectl, kubeEnv, namespace);
+    const pf = await startLabPortForward(kubectl, kubeEnv, namespace, `pod/${leaderPod}`, 5432);
+    const client = new Client({
+      host: "127.0.0.1",
+      port: pf.port,
+      user,
+      password,
+      database: "postgres",
+      connectionTimeoutMillis: 10_000,
+      query_timeout: 20_000
+    });
+    try {
+      await client.connect();
+      while (index < statements.length) {
+        const res = await client.query(statements[index]!);
+        results.push({ rows: res.rows as Record<string, unknown>[] });
+        index += 1;
+      }
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      const code = (error as { code?: string }).code ?? "";
+      const retryable =
+        code === "57P03" ||
+        code === "08007" ||
+        code === "08006" ||
+        code === "57P01" ||
+        msg.includes("leader") ||
+        msg.includes("outcome unknown") ||
+        msg.includes("Connection terminated") ||
+        msg.includes("ECONNRESET") ||
+        msg.includes("ECONNREFUSED") ||
+        msg.includes("already exists") ||
+        msg.includes("duplicate key");
+      if (msg.includes("already exists") || msg.includes("duplicate key")) {
+        // Statement committed before an `outcome unknown` leader step-down.
+        results.push({ rows: [] });
+        index += 1;
+        continue;
+      }
+      if (!retryable) {
+        throw error;
+      }
+      console.log(
+        `k3s-snapshot-lab: retrying SQL at statement ${index}/${statements.length} after leader/conn transition (${code || msg.slice(0, 80)})`
+      );
+      await new Promise((r) => setTimeout(r, 1_000));
+    } finally {
+      await client.end().catch(() => {});
+      await stopLabPortForward(pf);
+    }
+  }
+  return results;
 }
 
 export async function runK3sSnapshotLab(): Promise<void> {
@@ -658,20 +735,32 @@ export async function runK3sSnapshotLab(): Promise<void> {
   try {
     // Build disposable lab container image from the pre-built `test-forward-auth`
     // debug binary on top of the pinned Wolfi nodedev image (exact glibc match).
+    // Stage only the binary inside `labDir` and point `BUILDX_CONFIG` into
+    // `labDir` so the build context stays small and never touches `~/.docker`.
+    const stagedBin = join(labDir, "opendb-node");
+    await copyFile(binaryPath, stagedBin);
     const labDockerfile = [
       `FROM ${baseImage}`,
-      "COPY target/debug/opendb-node /usr/local/bin/opendb-node",
+      "COPY opendb-node /usr/local/bin/opendb-node",
       "USER 65532:65532",
       "EXPOSE 5432 8080 7000",
       'ENTRYPOINT ["/usr/local/bin/opendb-node"]'
     ].join("\n");
     const dockerfilePath = join(labDir, "Dockerfile.lab");
     await writeFile(dockerfilePath, `${labDockerfile}\n`, "utf8");
+    const buildxDir = join(labDir, "buildx");
+    await mkdir(buildxDir, { recursive: true });
     console.log(`k3s-snapshot-lab: building disposable image ${LAB_IMAGE_TAG} from ${baseImage}`);
     await runCmd(
       "docker",
-      ["build", "-t", LAB_IMAGE_TAG, "-f", dockerfilePath, "."],
-      { timeoutMs: 180_000 }
+      ["build", "-t", LAB_IMAGE_TAG, "-f", dockerfilePath, labDir],
+      {
+        env: {
+          ...process.env,
+          BUILDX_CONFIG: buildxDir
+        },
+        timeoutMs: 180_000
+      }
     );
     imageBuilt = true;
 
@@ -703,7 +792,14 @@ export async function runK3sSnapshotLab(): Promise<void> {
     }
     console.log(`k3s-snapshot-lab: verified isolated kube context ${currentContext} (${kubeconfigPath})`);
 
-    await runCmd(k3d, ["image", "import", LAB_IMAGE_TAG, "-c", clusterName], {
+    // Save to a local tarball inside `labDir` and import the archive so
+    // `k3d-tools` does not need direct access to an alternate Docker socket
+    // (such as Kiri's `/run/kiri/docker.sock`).
+    const imageTar = join(labDir, "opendb-node-lab.tar");
+    await runCmd("docker", ["save", "-o", imageTar, LAB_IMAGE_TAG], {
+      timeoutMs: 120_000
+    });
+    await runCmd(k3d, ["image", "import", imageTar, "-c", clusterName], {
       timeoutMs: 180_000
     });
 
@@ -821,28 +917,24 @@ export async function runK3sSnapshotLab(): Promise<void> {
       });
       console.log("k3s-snapshot-lab: all 3 pods finalized and buildActive=true");
 
-      // Write Cycle 1 through pgwire port-forward to trigger initial snapshots & purge.
+      // Write Cycle 1 through pgwire to trigger initial snapshots & purge.
       const payloadA = "A".repeat(4096);
       const payloadB = "B".repeat(4096);
-      const pf1 = await startLabPortForward(
+      const cycle1Statements = [
+        "CREATE TABLE snap_lab (id INT PRIMARY KEY, payload TEXT)",
+        ...Array.from({ length: 24 }, (_, idx) => {
+          const id = idx + 1;
+          return `INSERT INTO snap_lab VALUES (${id}, '${payloadA}-${id}')`;
+        })
+      ];
+      await execSqlOnLeaderWithRetry(
         kubectl,
         kubeEnv,
         LAB_NAMESPACE,
-        "service/opendb-pgwire",
-        5432
+        pgRun.user,
+        pgRun.password,
+        cycle1Statements
       );
-      try {
-        await pgwireRun(pf1.port, pgRun.user, pgRun.password, [
-          "CREATE TABLE snap_lab (id INT PRIMARY KEY, payload TEXT)"
-        ]);
-        for (let i = 1; i <= 24; i += 1) {
-          await pgwireRun(pf1.port, pgRun.user, pgRun.password, [
-            `INSERT INTO snap_lab VALUES (${i}, '${payloadA}-${i}')`
-          ]);
-        }
-      } finally {
-        await stopLabPortForward(pf1);
-      }
 
       // Wait for Cycle 1 snapshot + purge on all 3 pods and record baseline PVC bytes.
       const cycle1Gens: Record<string, number> = {};
@@ -866,24 +958,22 @@ export async function runK3sSnapshotLab(): Promise<void> {
 
       // Write Cycles 2..4 (60 overwrites = ~240 KiB of WAL across ~7+ snapshot cycles
       // while live table state remains bounded at 24 rows).
-      const pf2 = await startLabPortForward(
+      const cycle2to4Statements: string[] = [];
+      for (let round = 0; round < 3; round += 1) {
+        for (let i = 1; i <= 20; i += 1) {
+          cycle2to4Statements.push(
+            `UPDATE snap_lab SET payload = '${payloadB}-r${round}-${i}' WHERE id = ${i}`
+          );
+        }
+      }
+      await execSqlOnLeaderWithRetry(
         kubectl,
         kubeEnv,
         LAB_NAMESPACE,
-        "service/opendb-pgwire",
-        5432
+        pgRun.user,
+        pgRun.password,
+        cycle2to4Statements
       );
-      try {
-        for (let round = 0; round < 3; round += 1) {
-          for (let i = 1; i <= 20; i += 1) {
-            await pgwireRun(pf2.port, pgRun.user, pgRun.password, [
-              `UPDATE snap_lab SET payload = '${payloadB}-r${round}-${i}' WHERE id = ${i}`
-            ]);
-          }
-        }
-      } finally {
-        await stopLabPortForward(pf2);
-      }
 
       // Assert multiple snapshot cycles completed and PVC usage stayed bounded.
       const cycle4Gens: Record<string, number> = {};
@@ -999,24 +1089,22 @@ export async function runK3sSnapshotLab(): Promise<void> {
       });
 
       // Verify post-catchup writes and row count through pgwire.
-      const pf3 = await startLabPortForward(
+      const queryOut = await execSqlOnLeaderWithRetry(
         kubectl,
         kubeEnv,
         LAB_NAMESPACE,
-        "service/opendb-pgwire",
-        5432
-      );
-      try {
-        await pgwireRun(pf3.port, pgRun.user, pgRun.password, [
-          "INSERT INTO snap_lab VALUES (25, 'post-wipe-ok')"
-        ]);
-        const queryOut = await pgwireRun(pf3.port, pgRun.user, pgRun.password, [
+        pgRun.user,
+        pgRun.password,
+        [
+          "INSERT INTO snap_lab VALUES (25, 'post-wipe-ok')",
           "SELECT COUNT(*) AS cnt FROM snap_lab"
-        ]);
-        console.log("k3s-snapshot-lab: post-catchup SQL verification", JSON.stringify(queryOut));
-      } finally {
-        await stopLabPortForward(pf3);
+        ]
+      );
+      const rowCount = Number(queryOut[1]?.rows[0]?.cnt ?? 0);
+      if (rowCount !== 25) {
+        throw new Error(`expected 25 rows in snap_lab after wipe catch-up, got ${rowCount}`);
       }
+      console.log("k3s-snapshot-lab: post-catchup SQL verification passed", { rowCount });
     } finally {
       pgRun.cleanup();
     }
