@@ -122,8 +122,8 @@ Build lot 11a of `docs/specs/2026-12-19-raft-peer-mtls-design.md` (ODB-RAFT-11, 
   - [x] Run locked gates sequentially: `make lint`, `make test`, `make check`, `make sbom`, `make check-admission`, `make scope-check`, `make check-no-python`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`.
   - [x] Write `.h2a/RAFT11A-REPORT.md` (copy to `/home/antoinefa/src/sentbase/tmp/packets/RAFT11A-REPORT.md` blocked by sandbox read-only filesystem outside worktree; noted in report).
   - [x] Run `make clean-target`.
-- [ ] **Lot 6 — Review r1 fixes (Sonnet cross-family review)**
+- [x] **Lot 6 — Review r1 fixes (Sonnet cross-family review)**
   - [x] Remove unused direct `ring` edge from `crates/opendb-consensus/Cargo.toml` and refresh `Cargo.lock` + `admission/sbom/cargo.cdx.json`.
   - [x] Add P1-1 loopback handshake tests exercising `PeerServerCertVerifier::verify_server_cert`, server `WebPkiClientVerifier`, expired leaves on both sides (`AFTER_LEAF_WINDOW_SECS`), and identity mismatch (dialed node N vs presented node M); verify each fails when its verifier is temporarily stubbed to `Ok`.
   - [x] Wire loopback dispatch counters to the real post-handshake dispatch harness with a positive control; add positive control for URI name-constraint refusal; document non-`opendb` malformed URI SAN refusal against spec §6.2/§6.3 with tests; clarify fixture recipe non-byte-identical regeneration in `README.md` and wall-clock comment on `build_*_config`.
-  - [ ] Re-run all locked gates sequentially, append "Review r1 fixes" to `.h2a/RAFT11A-REPORT.md`, copy to packets, and run `make clean-target`.
+  - [x] Re-run all locked gates sequentially, append "Review r1 fixes" to `.h2a/RAFT11A-REPORT.md`, copy to packets, and run `make clean-target`.
