@@ -25836,13 +25836,14 @@ mod tests {
             node.raft.runtime_config().elect(false);
         }
         learner3.raft.runtime_config().elect(true);
-        // Trigger election on promoted voter 3 until it wins leadership.
+        // Trigger election on promoted voter 3 until it wins leadership AND
+        // commits its leader blank entry (`as_leader_id().is_ok()`).
         tokio::time::timeout(std::time::Duration::from_secs(15), async {
             loop {
-                let _ = learner3.raft.trigger().elect(false).await;
-                if learner3.is_leader(3).await {
+                if learner3.as_leader_id().is_ok() {
                     break;
                 }
+                let _ = learner3.raft.trigger().elect(false).await;
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
         })
@@ -25883,15 +25884,16 @@ mod tests {
         );
 
         // Repeat after removal and re-addition of the SAME node ID (3):
-        // Transfer leadership back to node 0 first.
+        // Transfer leadership back to node 0 first and wait until node 0's
+        // leader blank entry is committed (`as_leader_id().is_ok()`).
         learner3.raft.runtime_config().elect(false);
         nodes[0].raft.runtime_config().elect(true);
         tokio::time::timeout(std::time::Duration::from_secs(15), async {
             loop {
-                let _ = nodes[0].raft.trigger().elect(false).await;
-                if nodes[0].is_leader(0).await {
+                if nodes[0].as_leader_id().is_ok() {
                     break;
                 }
+                let _ = nodes[0].raft.trigger().elect(false).await;
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
         })
