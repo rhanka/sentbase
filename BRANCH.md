@@ -116,9 +116,9 @@ Build lot 11a of `docs/specs/2026-12-19-raft-peer-mtls-design.md` (ODB-RAFT-11, 
   - [x] Implement canonical identity parser (`opendb://<cluster>/node/<n>` and exact configured prefix) and all refusal classes in `crates/opendb-consensus/src/peer_tls.rs`.
   - [x] Implement strict §6.3 certificate profile (dual leaf EKU, keyUsage digitalSignature, <=90-day lifetime, strict SAN, anchor cA+keyCertSign+validity at `now`, intermediate `notAfter`, positive `keys_match()` treating unknown as refusal, local material check in both roles).
   - [x] Implement custom `ServerCertVerifier` (no hostname verification, SNI disabled), mutual client verifier, TLS 1.3-only `ring` provider builders with explicit ALPN (`opendb-peer/1`, `opendb-forward/1`), resumption/tickets/early-data disabled, `authorize_peer()`, and T-10 stream records.
-- [ ] **Lot 4 — Unit and loopback mutual TLS 1.3 handshake tests**
-  - [ ] Unit tests for identity canonical forms and every refusal case, chain cases, leaf EKU and 90-day refusal, `keys_match()` (including unknown -> refusal), local material dual-role validation, malformed DER fuzz/negative inputs (never panics).
-  - [ ] Loopback mutual TLS 1.3 handshake tests: happy path with ALPN asserted on both ends; refusals for missing/wrong ALPN, TLS 1.2 only, no client certificate, forged `CertificateVerify` (both directions); rejecting side dispatches nothing; resumption, tickets, and early data disabled.
+- [x] **Lot 4 — Unit and loopback mutual TLS 1.3 handshake tests**
+  - [x] Unit tests for identity canonical forms and every refusal case, chain cases, leaf EKU and 90-day refusal, `keys_match()` (including unknown -> refusal), local material dual-role validation, malformed DER fuzz/negative inputs (never panics).
+  - [x] Loopback mutual TLS 1.3 handshake tests: happy path with ALPN asserted on both ends; refusals for missing/wrong ALPN, TLS 1.2 only, no client certificate, forged `CertificateVerify` (both directions); rejecting side dispatches nothing; resumption, tickets, and early data disabled.
 - [ ] **Lot 5 — Final validation & report**
   - [ ] Run locked gates sequentially: `make lint`, `make test`, `make check`, `make sbom`, `make check-admission`, `make scope-check`, `make check-no-python`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`.
   - [ ] Write `.h2a/RAFT11A-REPORT.md` and copy to `/home/antoinefa/src/sentbase/tmp/packets/RAFT11A-REPORT.md`.
