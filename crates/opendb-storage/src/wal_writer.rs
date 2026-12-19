@@ -97,7 +97,11 @@ impl WalWriter {
         Self::spawn_with_shutdown(wal, commit_delay, WriterShutdown::default())
     }
 
-    fn spawn_with_shutdown(wal: Wal, commit_delay: WalCommitDelay, shutdown: WriterShutdown) -> Self {
+    fn spawn_with_shutdown(
+        wal: Wal,
+        commit_delay: WalCommitDelay,
+        shutdown: WriterShutdown,
+    ) -> Self {
         let (sender, receiver) = mpsc::channel(DEFAULT_QUEUE_DEPTH);
         let handle = tokio::spawn(writer_loop_with_shutdown(
             wal.clone(),
@@ -118,10 +122,7 @@ impl WalWriter {
     /// writer task starts, so the loop cannot pass the hook point before the
     /// test arms it (a post-spawn install would race the loop's first pass).
     #[cfg(test)]
-    fn spawn_with_shutdown_race_hook(
-        wal: Wal,
-        hook: std::sync::Arc<ShutdownRaceHook>,
-    ) -> Self {
+    fn spawn_with_shutdown_race_hook(wal: Wal, hook: std::sync::Arc<ShutdownRaceHook>) -> Self {
         let shutdown = WriterShutdown {
             race_hook: std::sync::Arc::new(std::sync::Mutex::new(Some(hook))),
             ..WriterShutdown::default()
@@ -250,9 +251,7 @@ struct WriterShutdown {
     /// the notify registration so a test can force the lost-wakeup
     /// interleaving deterministically. `None` in production.
     #[cfg(test)]
-    race_hook: std::sync::Arc<
-        std::sync::Mutex<Option<std::sync::Arc<ShutdownRaceHook>>>,
-    >,
+    race_hook: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<ShutdownRaceHook>>>>,
 }
 
 #[cfg(test)]
