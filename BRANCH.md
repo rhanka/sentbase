@@ -50,10 +50,10 @@ Build lot 11b of `docs/specs/2026-12-19-raft-peer-mtls-design.md` (ODB-RAFT-11, 
 - [x] **Lot 0 — Baseline & constraints**
   - [x] Confirm worktree `tmp/raft11b`, hooks, and `BRANCH.md` scope boundaries (`make scope-check`).
   - [x] Inspect pinned `openraft 0.10.2` `RPCOption` and `append_entries` / `vote` timeout behavior from the locked cargo registry.
-- [ ] **Lot 1 — Exchange budget, stall-aware stream I/O & admission pools (`peer_tls.rs`)**
-  - [ ] Implement `PEER_MIN_THROUGHPUT_BYTES_PER_SEC` (8 MiB/s), `PeerExchangeBudget`, and stall-aware bounded async read/write/flush/peek helpers.
-  - [ ] Implement `PeerAdmissionConfig` (fixed pending, serving, retained-byte limits and timeouts), `PeerAdmission`, RAII permits (`PendingPermit`, `ServingPermit`, `BytePermit`), high-water marks, and event-driven waiters.
-  - [ ] Add unit tests in `peer_tls.rs` for budget math, stall limit, buffered short-write flush, failed flush, admission bounds, saturation, and cancellation.
+- [x] **Lot 1 — Exchange budget, stall-aware stream I/O & admission pools (`peer_tls.rs`)**
+  - [x] Implement `PEER_MIN_THROUGHPUT_BYTES_PER_SEC` (8 MiB/s), `PeerExchangeBudget`, and stall-aware bounded async read/write/flush/peek helpers.
+  - [x] Implement `PeerAdmissionConfig` (fixed pending, serving, retained-byte limits and timeouts), `PeerAdmission`, RAII permits (`PendingPermit`, `ServingPermit`, `BytePermit`), high-water marks, and event-driven waiters.
+  - [x] Add unit tests in `peer_tls.rs` for budget math, stall limit, buffered short-write flush, failed flush, admission bounds, saturation, and cancellation.
 - [ ] **Lot 2 — Generic framing, explicit flush & exchange budget (`raft.rs`)**
   - [ ] Make JSON and binary snapshot frame helpers generic over `AsyncRead`/`AsyncWrite` with explicit flush and deadline/stall bounds; preserve byte-identical wire encoding.
   - [ ] Wire `PeerExchangeBudget` into `TcpRaftNetwork::append_entries`, `TcpRaftNetwork::vote`, and `TcpRaftNetwork::call`, covering batch measurement, encoding, connect, write, flush, read and decode.
