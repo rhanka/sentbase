@@ -19,6 +19,7 @@ const MAX_LEGACY_ENTRY_LEN: u64 = MAX_LEGACY_RECORD_LEN + MAX_RAFT_RPC_FRAME_LEN
 pub(super) struct RetainedLog {
     file: Option<Arc<File>>,
     entries: Arc<BTreeMap<u64, RetainedEntry>>,
+    total_bytes: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -28,7 +29,10 @@ enum RetainedEntry {
         len: u64,
         log_id: RootRangeLogId,
     },
-    Pending(Arc<RootRangeEntry>),
+    Pending {
+        entry: Arc<RootRangeEntry>,
+        encoded_len: u64,
+    },
 }
 
 impl RetainedLog {
@@ -44,6 +48,7 @@ impl RetainedLog {
                     return Err(invalid("duplicate retained log"));
                 }
                 let mut entries = BTreeMap::new();
+                let mut total_bytes = 0u64;
                 read_object(reader, |reader, key| {
                     let index = key.parse::<u64>().map_err(invalid)?;
                     let offset = reader.stream_position()?;
@@ -75,11 +80,13 @@ impl RetainedLog {
                     {
                         return Err(invalid("duplicate retained log index"));
                     }
+                    total_bytes = total_bytes.saturating_add(len);
                     Ok(())
                 })?;
                 logs = Some(Self {
                     file: Some(Arc::clone(&file)),
                     entries: Arc::new(entries),
+                    total_bytes,
                 });
                 return Ok(());
             }
@@ -133,18 +140,17 @@ impl RetainedLog {
 
     /// Sum of retained-entry encoded lengths for indices strictly after
     /// `index` (design §6.1 watchdog byte accounting: retained-log bytes
-    /// since `L_s`). On-disk entries contribute their recorded `len`;
-    /// pending entries contribute a serde_json encoded-length estimate.
+    /// since `L_s`). Both on-disk and pending entries cache their encoded
+    /// length on insert/load, so this never re-serializes entries on apply.
     pub(super) fn bytes_after(&self, index: u64) -> u64 {
+        if self.first_index().is_none_or(|first| first > index) {
+            return self.total_bytes;
+        }
         self.entries
             .range((std::ops::Bound::Excluded(index), std::ops::Bound::Unbounded))
-            .map(|(_, entry)| match entry {
-                RetainedEntry::OnDisk { len, .. } => *len,
-                RetainedEntry::Pending(entry) => serde_json::to_vec(entry.as_ref())
-                    .map(|v| v.len() as u64)
-                    .unwrap_or(0),
+            .fold(0u64, |acc, (_, entry)| {
+                acc.saturating_add(entry.encoded_len())
             })
-            .sum()
     }
 
     pub(super) fn read_range(
@@ -164,11 +170,30 @@ impl RetainedLog {
     }
 
     pub(super) fn insert(&mut self, index: u64, entry: RootRangeEntry) {
-        Arc::make_mut(&mut self.entries).insert(index, RetainedEntry::Pending(Arc::new(entry)));
+        let encoded_len = encoded_entry_len(&entry);
+        let replaced = Arc::make_mut(&mut self.entries).insert(
+            index,
+            RetainedEntry::Pending {
+                entry: Arc::new(entry),
+                encoded_len,
+            },
+        );
+        if let Some(previous) = replaced {
+            self.total_bytes = self.total_bytes.saturating_sub(previous.encoded_len());
+        }
+        self.total_bytes = self.total_bytes.saturating_add(encoded_len);
     }
 
     pub(super) fn retain(&mut self, mut retain: impl FnMut(u64) -> bool) {
-        Arc::make_mut(&mut self.entries).retain(|&index, _| retain(index));
+        let mut total_bytes = 0u64;
+        Arc::make_mut(&mut self.entries).retain(|&index, entry| {
+            let keep = retain(index);
+            if keep {
+                total_bytes = total_bytes.saturating_add(entry.encoded_len());
+            }
+            keep
+        });
+        self.total_bytes = total_bytes;
     }
 
     /// Prefix-drop for purge (design section 7.2 P2): remove every
@@ -184,15 +209,19 @@ impl RetainedLog {
             .copied()
             .take_while(|index| *index <= upto_index)
             .collect();
-        dropped
+        let mut dropped_bytes = 0u64;
+        let ids = dropped
             .into_iter()
             .map(|index| {
-                entries
+                let removed = entries
                     .remove(&index)
-                    .expect("dropped index was just enumerated")
-                    .id()
+                    .expect("dropped index was just enumerated");
+                dropped_bytes = dropped_bytes.saturating_add(removed.encoded_len());
+                removed.id()
             })
-            .collect()
+            .collect();
+        self.total_bytes = self.total_bytes.saturating_sub(dropped_bytes);
+        ids
     }
 
     pub(super) fn first_index(&self) -> Option<u64> {
@@ -204,7 +233,7 @@ impl RetainedLog {
             RetainedEntry::OnDisk { offset, len, .. } => {
                 decode_entry(self.file.as_ref().expect("indexed log file"), *offset, *len)
             }
-            RetainedEntry::Pending(entry) => Ok((**entry).clone()),
+            RetainedEntry::Pending { entry, .. } => Ok((**entry).clone()),
         }
     }
 
@@ -226,6 +255,7 @@ impl RetainedLog {
         writer.write_all(&metadata[..metadata.len() - 1])?;
         writer.write_all(b",\"logs\":{")?;
         let mut entries = BTreeMap::new();
+        let mut total_bytes = 0u64;
         for (index, entry) in logs.entries.iter() {
             if !entries.is_empty() {
                 writer.write_all(b",")?;
@@ -233,7 +263,7 @@ impl RetainedLog {
             write!(writer, "\"{index}\":")?;
             let offset = writer.bytes;
             match entry {
-                RetainedEntry::Pending(entry) => {
+                RetainedEntry::Pending { entry, .. } => {
                     serde_json::to_writer(&mut writer, entry.as_ref()).map_err(invalid)?;
                     if writer.bytes - offset > MAX_RAFT_RPC_FRAME_LEN as u64 {
                         return Err(invalid("retained state value exceeds decoding bound"));
@@ -251,6 +281,7 @@ impl RetainedLog {
                 }
             }
             let len = writer.bytes - offset;
+            total_bytes = total_bytes.saturating_add(len);
             entries.insert(
                 *index,
                 RetainedEntry::OnDisk {
@@ -266,6 +297,7 @@ impl RetainedLog {
         Ok(Self {
             file: Some(file),
             entries: Arc::new(entries),
+            total_bytes,
         })
     }
 }
@@ -316,8 +348,27 @@ impl RetainedEntry {
     fn id(&self) -> RootRangeLogId {
         match self {
             Self::OnDisk { log_id, .. } => *log_id,
-            Self::Pending(entry) => entry.log_id,
+            Self::Pending { entry, .. } => entry.log_id,
         }
+    }
+
+    fn encoded_len(&self) -> u64 {
+        match self {
+            Self::OnDisk { len, .. } => *len,
+            Self::Pending { encoded_len, .. } => *encoded_len,
+        }
+    }
+}
+
+fn encoded_entry_len(entry: &RootRangeEntry) -> u64 {
+    let mut counter = CountBytes {
+        inner: io::sink(),
+        bytes: 0,
+    };
+    if serde_json::to_writer(&mut counter, entry).is_ok() {
+        counter.bytes
+    } else {
+        0
     }
 }
 
