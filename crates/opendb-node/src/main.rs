@@ -414,4 +414,90 @@ mod wal_commit_delay_tests {
             parse_wal_commit_delay(Err(std::env::VarError::NotUnicode("bad".into()))).unwrap_err();
         assert!(error.to_string().contains(WAL_COMMIT_DELAY_ENV));
     }
+
+    #[tokio::test]
+    async fn main_wires_set_snapshot_status_on_startup_and_refresh_for_raft_and_standalone() {
+        use opendb_consensus::root_range::{RootRangeAuthority, RootRangePeer};
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        // 1. Standalone root range: `publish_initial_health_status` leaves
+        // `snapshot_status` as `None` (no snapshot blocks emitted on `/status`).
+        let standalone_dir = tempfile::tempdir().expect("standalone tempdir");
+        let standalone_rr = RootRange::new_with_commit_delay(
+            standalone_dir.path(),
+            RootRangeAuthority::Standalone,
+            WalCommitDelay::default(),
+        );
+        let standalone_db = SharedDatabase::open_with_root_range(standalone_rr)
+            .await
+            .expect("open standalone db");
+        let standalone_health = HealthState::new(true);
+        publish_initial_health_status(&standalone_db, &standalone_health, false)
+            .await
+            .expect("publish standalone health status");
+        assert!(
+            standalone_health.snapshot_status().is_none(),
+            "standalone mode must leave snapshot_status as None"
+        );
+
+        // 2. Raft-backed root range: `publish_initial_health_status` AND
+        // `maintain_recovery_status` both wire `set_snapshot_status(Some(...))`.
+        let raft_dir = tempfile::tempdir().expect("raft tempdir");
+        let peer_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
+        let mut snap_cfg = SnapshotConfig::default_for_build();
+        snap_cfg.snapshots_permitted = true;
+        snap_cfg.build_configured = true;
+        let (raft_rr, peer_server) = RootRange::new_raft_backed_with_commit_delay(
+            raft_dir.path(),
+            0,
+            vec![RootRangePeer {
+                node_id: 0,
+                addr: peer_addr.to_string(),
+            }],
+            WalCommitDelay::default(),
+            snap_cfg,
+        )
+        .await
+        .expect("open raft-backed root range");
+        peer_server
+            .initialize_cluster()
+            .await
+            .expect("initialize single-node raft cluster");
+        let raft_db = Arc::new(
+            SharedDatabase::open_with_root_range_peer_server(raft_rr, Arc::new(peer_server))
+                .await
+                .expect("open raft db"),
+        );
+        let raft_health = HealthState::new(false);
+        publish_initial_health_status(&raft_db, &raft_health, true)
+            .await
+            .expect("publish initial raft health status");
+        assert!(raft_health.snapshot_test_mode());
+        let (initial_snap, initial_cluster) = raft_health
+            .snapshot_status()
+            .expect("startup publish must wire set_snapshot_status(Some(...))");
+        assert_eq!(initial_snap.build_failures, 0);
+        assert_eq!(initial_cluster.receive_version, 1);
+
+        // Verify `maintain_recovery_status` refreshes `set_snapshot_status` on ticks.
+        raft_health.set_snapshot_status(None);
+        assert!(raft_health.snapshot_status().is_none());
+        let refresh_task = tokio::spawn(maintain_recovery_status(
+            Arc::clone(&raft_db),
+            raft_health.clone(),
+            std::time::Duration::from_millis(15),
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if raft_health.snapshot_status().is_some() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("maintain_recovery_status must refresh set_snapshot_status");
+        refresh_task.abort();
+        let _ = refresh_task.await;
+    }
 }

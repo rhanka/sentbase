@@ -365,4 +365,148 @@ mod tests {
         assert_eq!(response_for_path("/status", &state, true).status_code, 200);
         assert_eq!(response_for_path("/ready", &state, true).status_code, 503);
     }
+
+    #[test]
+    fn status_emits_snapshot_and_snapshot_cluster_blocks_golden_json() {
+        use opendb_consensus::root_range::{SnapshotClusterPeerStatus, SnapshotTransferProgress};
+
+        let state = HealthState::new(false);
+        state.set_snapshot_test_mode(true);
+        state.set_recovery_status(RecoveryStatus {
+            root_descriptor_known: true,
+            wal_replay_completed: true,
+            last_replayed_tx_id: Some(10),
+            last_replayed_ts: Some(100),
+            archive_metadata_replayed: true,
+            latest_recovery_artifact: None,
+            forward_test_mode: false,
+            snapshot_test_mode: false,
+            range_catalog: RangeCatalogStatus {
+                active_range_count: 1,
+                last_split_tx_id: None,
+                last_merge_tx_id: None,
+            },
+        });
+        state.set_snapshot_status(Some((
+            SnapshotStatus {
+                last_log_id: Some("1:0:42".to_owned()),
+                generation_index: Some(42),
+                bytes: 8192,
+                built_duration_ms: Some(17),
+                last_error: Some("F-1 prior encode error".to_owned()),
+                build_failures: 1,
+                purged_log_id: Some("1:0:40".to_owned()),
+                retained_log_entries: 3,
+                wal_suffix_bytes: 512,
+                rotation_failures: 0,
+                rotation_last_error: None,
+                transfer_bytes_sent: 4096,
+                transfer_bytes_received: 0,
+                sending_to: vec![SnapshotTransferProgress {
+                    peer_id: 1,
+                    bytes_done: 4096,
+                    bytes_total: 8192,
+                }],
+                receiving_from: None,
+            },
+            SnapshotClusterStatus {
+                receive_version: 1,
+                binary_version: "0.1.0".to_owned(),
+                finalized: true,
+                confirmed_voters: vec![0, 1],
+                build_eligible: false,
+                build_active: false,
+                build_inactive_reason: Some("membership-unconfirmed"),
+                latch_error: Some("latch sync fault".to_owned()),
+                peers: vec![
+                    SnapshotClusterPeerStatus {
+                        node_id: 1,
+                        receive_version: Some(1),
+                        binary_version: Some("0.1.0".to_owned()),
+                        state: "confirmed",
+                        observed_age_ms: Some(250),
+                    },
+                    SnapshotClusterPeerStatus {
+                        node_id: 2,
+                        receive_version: None,
+                        binary_version: None,
+                        state: "unknown",
+                        observed_age_ms: None,
+                    },
+                ],
+            },
+        )));
+
+        let response = response_for_path("/status", &state, true);
+        assert_eq!(response.status_code, 200);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&response.body).expect("status json"),
+            serde_json::json!({
+                "walHealthy": true,
+                "rootDescriptorKnown": true,
+                "walReplayCompleted": true,
+                "lastReplayedTxId": 10,
+                "lastReplayedTs": 100,
+                "archiveMetadataReplayed": true,
+                "latestRecoveryArtifact": null,
+                "forwardTestMode": false,
+                "snapshotTestMode": true,
+                "rangeCatalog": {
+                    "activeRangeCount": 1,
+                    "lastSplitTxId": null,
+                    "lastMergeTxId": null,
+                },
+                "snapshot": {
+                    "lastLogId": "1:0:42",
+                    "generationIndex": 42,
+                    "bytes": 8192,
+                    "builtDurationMs": 17,
+                    "lastError": "F-1 prior encode error",
+                    "buildFailures": 1,
+                    "purgedLogId": "1:0:40",
+                    "retainedLogEntries": 3,
+                    "walSuffixBytes": 512,
+                    "rotationFailures": 0,
+                    "rotationLastError": null,
+                    "transferBytesSent": 4096,
+                    "transferBytesReceived": 0,
+                    "sendingTo": [
+                        {
+                            "peerId": 1,
+                            "bytesDone": 4096,
+                            "bytesTotal": 8192,
+                        }
+                    ],
+                    "receivingFrom": null,
+                },
+                "snapshotCluster": {
+                    "receiveVersion": 1,
+                    "binaryVersion": "0.1.0",
+                    "finalized": true,
+                    "confirmedVoters": [0, 1],
+                    "buildActive": false,
+                    "buildInactiveReason": "membership-unconfirmed",
+                    "latchError": "latch sync fault",
+                    "peers": [
+                        {
+                            "nodeId": 1,
+                            "receiveVersion": 1,
+                            "binaryVersion": "0.1.0",
+                            "state": "confirmed",
+                            "observedAgeMs": 250,
+                        },
+                        {
+                            "nodeId": 2,
+                            "receiveVersion": null,
+                            "binaryVersion": null,
+                            "state": "unknown",
+                            "observedAgeMs": null,
+                        },
+                    ],
+                },
+            })
+        );
+        // `/ready` remains unaffected by `/status` snapshot blocks.
+        assert_eq!(response_for_path("/ready", &state, true).status_code, 503);
+    }
 }
