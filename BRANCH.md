@@ -71,7 +71,7 @@ Build lot 09g of `docs/specs/2026-12-16-raft-snapshots-design.md` (r5c): add `ad
   - [x] Add `tools/k3s-snapshot-lab.ts` (strict worktree `KUBECONFIG` isolation, `~/.kube/config` unchanged guard, `kubeContextIsAllowed` guard, 3-node StatefulSet snapshot cycles + PVC growth bound + pod wipe catch-up, cleanup in `finally`).
   - [x] Add `tests/cluster/snapshot-join.test.ts` (join-mode CLI/HTTP/status subprocess tests, non-destructive `make smoke-k3s` default check, kube isolation & lab guard tests).
   - [x] Run disposable k3s lab under the Kiri fleet lock and delete lab cluster on completion.
-- [ ] **Lot 5 — Final validation & report**
-  - [ ] Run all serialized locked gates (`make lint`, `make test`, `make test-test-forward`, `make test-node`, `make check`, `make scope-check`, `make check-no-python`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`).
-  - [ ] Write `.h2a/RAFT09G-REPORT.md` and copy to `/home/antoinefa/src/sentbase/tmp/packets/RAFT09G-REPORT.md`.
-  - [ ] Run `make clean-target`.
+- [x] **Lot 5 — Final validation & report**
+  - [x] Run all serialized locked gates (`make lint`, `make test`, `make test-test-forward`, `make test-node`, `make check`, `make scope-check`, `make check-no-python`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`).
+  - [x] Write `.h2a/RAFT09G-REPORT.md` and copy to `/home/antoinefa/src/sentbase/tmp/packets/RAFT09G-REPORT.md`.
+  - [x] Run `make clean-target`.
