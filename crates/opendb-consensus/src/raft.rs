@@ -398,6 +398,7 @@ pub struct SnapshotClusterStatus {
     pub binary_version: String,
     pub finalized: bool,
     pub confirmed_voters: Vec<OpenDbRaftNodeId>,
+    #[serde(skip_serializing)]
     pub build_eligible: bool,
     pub build_active: bool,
     pub build_inactive_reason: Option<&'static str>,
@@ -405,12 +406,22 @@ pub struct SnapshotClusterStatus {
     pub peers: Vec<SnapshotClusterPeerStatus>,
 }
 
+/// Active per-peer snapshot transfer progress (design §10.3 `/status`
+/// `snapshot.sendingTo` / `snapshot.receivingFrom`).
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotTransferProgress {
+    pub peer_id: OpenDbRaftNodeId,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+}
+
 /// §10.3 `/status` `snapshot` block (09f-2): the local build, rotation
 /// and transfer state for one node. Emitted beside the separate
 /// `snapshotCluster` block (`SnapshotClusterStatus`). `last_log_id` and
 /// `purged_log_id` are formatted `"<term>:<node>:<index>"` strings;
 /// `bytes` is the selected generation file size.
-#[derive(Clone, Debug, Default, serde::Serialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SnapshotStatus {
     pub last_log_id: Option<String>,
@@ -426,6 +437,201 @@ pub struct SnapshotStatus {
     pub rotation_last_error: Option<String>,
     pub transfer_bytes_sent: u64,
     pub transfer_bytes_received: u64,
+    pub sending_to: Vec<SnapshotTransferProgress>,
+    pub receiving_from: Option<SnapshotTransferProgress>,
+}
+
+fn format_snapshot_log_id(id: RootRangeLogId) -> String {
+    format!(
+        "{}:{}:{}",
+        id.leader_id.term, id.leader_id.node_id, id.index
+    )
+}
+
+#[derive(Clone, Debug, Default)]
+struct ActiveTransferTelemetry {
+    sending_to: BTreeMap<OpenDbRaftNodeId, (u64, u64)>,
+    receiving_from: Option<SnapshotTransferProgress>,
+}
+
+struct OutgoingTransferGuard {
+    policy: Arc<SnapshotRuntimePolicy>,
+    peer_id: OpenDbRaftNodeId,
+    generation_index: u64,
+    last_log_id: String,
+    bytes_done: u64,
+    bytes_total: u64,
+    started: Instant,
+    finished: bool,
+}
+
+impl OutgoingTransferGuard {
+    fn start(
+        policy: Arc<SnapshotRuntimePolicy>,
+        peer_id: OpenDbRaftNodeId,
+        last_log_id: RootRangeLogId,
+        bytes_total: u64,
+        transfer_id: &str,
+    ) -> Self {
+        let formatted_id = format_snapshot_log_id(last_log_id);
+        {
+            let mut active = policy.lock_active_transfers();
+            active.sending_to.insert(peer_id, (0, bytes_total));
+        }
+        tracing::info!(
+            peer_id,
+            generation_index = last_log_id.index,
+            last_log_id = %formatted_id,
+            bytes_total,
+            transfer_id,
+            "raft.snapshot transfer send start"
+        );
+        Self {
+            policy,
+            peer_id,
+            generation_index: last_log_id.index,
+            last_log_id: formatted_id,
+            bytes_done: 0,
+            bytes_total,
+            started: Instant::now(),
+            finished: false,
+        }
+    }
+
+    fn update(&mut self, bytes_done: u64) {
+        self.bytes_done = bytes_done;
+        let mut active = self.policy.lock_active_transfers();
+        active
+            .sending_to
+            .insert(self.peer_id, (bytes_done, self.bytes_total));
+    }
+
+    fn finish(mut self, bytes_sent: u64) {
+        self.bytes_done = bytes_sent;
+        self.finished = true;
+        tracing::info!(
+            peer_id = self.peer_id,
+            generation_index = self.generation_index,
+            last_log_id = %self.last_log_id,
+            bytes_sent,
+            bytes_total = self.bytes_total,
+            elapsed_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "raft.snapshot transfer send done"
+        );
+    }
+}
+
+impl Drop for OutgoingTransferGuard {
+    fn drop(&mut self) {
+        {
+            let mut active = self.policy.lock_active_transfers();
+            active.sending_to.remove(&self.peer_id);
+        }
+        if !self.finished {
+            tracing::warn!(
+                peer_id = self.peer_id,
+                generation_index = self.generation_index,
+                last_log_id = %self.last_log_id,
+                bytes_sent = self.bytes_done,
+                bytes_total = self.bytes_total,
+                elapsed_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                "raft.snapshot transfer send aborted"
+            );
+        }
+    }
+}
+
+struct IncomingTransferGuard {
+    policy: Arc<SnapshotRuntimePolicy>,
+    peer_id: OpenDbRaftNodeId,
+    generation_index: u64,
+    last_log_id: String,
+    bytes_done: u64,
+    bytes_total: u64,
+    started: Instant,
+    finished: bool,
+}
+
+impl IncomingTransferGuard {
+    fn start(
+        policy: Arc<SnapshotRuntimePolicy>,
+        peer_id: OpenDbRaftNodeId,
+        last_log_id: RootRangeLogId,
+        bytes_total: u64,
+        transfer_id: &str,
+    ) -> Self {
+        let formatted_id = format_snapshot_log_id(last_log_id);
+        {
+            let mut active = policy.lock_active_transfers();
+            active.receiving_from = Some(SnapshotTransferProgress {
+                peer_id,
+                bytes_done: 0,
+                bytes_total,
+            });
+        }
+        tracing::info!(
+            peer_id,
+            generation_index = last_log_id.index,
+            last_log_id = %formatted_id,
+            bytes_total,
+            transfer_id,
+            "raft.snapshot transfer receive start"
+        );
+        Self {
+            policy,
+            peer_id,
+            generation_index: last_log_id.index,
+            last_log_id: formatted_id,
+            bytes_done: 0,
+            bytes_total,
+            started: Instant::now(),
+            finished: false,
+        }
+    }
+
+    fn update(&mut self, bytes_done: u64) {
+        self.bytes_done = bytes_done;
+        let mut active = self.policy.lock_active_transfers();
+        active.receiving_from = Some(SnapshotTransferProgress {
+            peer_id: self.peer_id,
+            bytes_done,
+            bytes_total: self.bytes_total,
+        });
+    }
+
+    fn finish(mut self, bytes_received: u64) {
+        self.bytes_done = bytes_received;
+        self.finished = true;
+        tracing::info!(
+            peer_id = self.peer_id,
+            generation_index = self.generation_index,
+            last_log_id = %self.last_log_id,
+            bytes_received,
+            bytes_total = self.bytes_total,
+            elapsed_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "raft.snapshot transfer receive done"
+        );
+    }
+}
+
+impl Drop for IncomingTransferGuard {
+    fn drop(&mut self) {
+        {
+            let mut active = self.policy.lock_active_transfers();
+            active.receiving_from = None;
+        }
+        if !self.finished {
+            tracing::warn!(
+                peer_id = self.peer_id,
+                generation_index = self.generation_index,
+                last_log_id = %self.last_log_id,
+                bytes_received = self.bytes_done,
+                bytes_total = self.bytes_total,
+                elapsed_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                "raft.snapshot transfer receive aborted"
+            );
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -527,7 +733,6 @@ impl SnapshotClusterPolicyState {
                 .is_some_and(|l| Some(l.membership_log_id) == applied_membership_id)
     }
 
-    #[allow(dead_code)] // used by snapshot_cluster_status (test/fixture-gated) and Lot 3 /status wiring
     fn build_inactive_reason(
         &self,
         permitted: bool,
@@ -598,6 +803,7 @@ struct SnapshotRuntimePolicy {
     cluster: std::sync::Mutex<SnapshotClusterPolicyState>,
     transfer_bytes_sent: AtomicU64,
     transfer_bytes_received: AtomicU64,
+    active_transfers: std::sync::Mutex<ActiveTransferTelemetry>,
 }
 
 impl SnapshotRuntimePolicy {
@@ -622,6 +828,7 @@ impl SnapshotRuntimePolicy {
             cluster: std::sync::Mutex::new(SnapshotClusterPolicyState::default()),
             transfer_bytes_sent: AtomicU64::new(0),
             transfer_bytes_received: AtomicU64::new(0),
+            active_transfers: std::sync::Mutex::new(ActiveTransferTelemetry::default()),
         };
         if build {
             let mut st = policy.lock_cluster();
@@ -656,6 +863,7 @@ impl SnapshotRuntimePolicy {
             cluster: std::sync::Mutex::new(SnapshotClusterPolicyState::default()),
             transfer_bytes_sent: AtomicU64::new(0),
             transfer_bytes_received: AtomicU64::new(0),
+            active_transfers: std::sync::Mutex::new(ActiveTransferTelemetry::default()),
         }
     }
 
@@ -664,6 +872,34 @@ impl SnapshotRuntimePolicy {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         }
+    }
+
+    fn lock_active_transfers(&self) -> std::sync::MutexGuard<'_, ActiveTransferTelemetry> {
+        match self.active_transfers.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    fn active_transfer_snapshot(
+        &self,
+    ) -> (
+        Vec<SnapshotTransferProgress>,
+        Option<SnapshotTransferProgress>,
+    ) {
+        let active = self.lock_active_transfers();
+        let sending_to = active
+            .sending_to
+            .iter()
+            .map(
+                |(&peer_id, &(bytes_done, bytes_total))| SnapshotTransferProgress {
+                    peer_id,
+                    bytes_done,
+                    bytes_total,
+                },
+            )
+            .collect();
+        (sending_to, active.receiving_from.clone())
     }
 
     fn initialize_from_startup(
@@ -732,6 +968,26 @@ impl SnapshotRuntimePolicy {
         let configured = self.snapshot_build_configured();
         let st = self.lock_cluster();
         st.effective_snapshot_build_enabled(permitted, configured, st.applied_membership_id)
+    }
+
+    /// Case 3 direct membership check (design §§6.3, 10.1): compares the
+    /// latch membership log ID directly against `*state.last_membership.log_id()`
+    /// read under the store mutex rather than the mirrored field.
+    fn snapshot_build_enabled_for_applied_membership(
+        &self,
+        applied_membership_id: Option<RootRangeLogId>,
+    ) -> bool {
+        let permitted = self.snapshots_permitted();
+        if !permitted {
+            return false;
+        }
+        #[cfg(any(test, feature = "test-forward-auth"))]
+        if self.fixture_build_override.load(Ordering::SeqCst) {
+            return true;
+        }
+        let configured = self.snapshot_build_configured();
+        let st = self.lock_cluster();
+        st.effective_snapshot_build_enabled(permitted, configured, applied_membership_id)
     }
 
     #[cfg(any(test, feature = "test-forward-auth"))]
@@ -1833,6 +2089,7 @@ impl RootRangeRaftHarness {
         self.policy
             .set_snapshot_build_configured(snapshots_permitted, build_configured);
         self.snapshot_prober_notify.notify_waiters();
+        self.store.watchdog_notify.notify_waiters();
     }
 
     #[cfg(any(test, feature = "test-forward-auth"))]
@@ -1882,27 +2139,28 @@ impl RootRangeRaftHarness {
             .as_ref()
             .map(|b| b.wal_abs_offset)
             .unwrap_or(0);
+        let wal_unrotated = selected_wal_abs.saturating_sub(state.wal_base_abs_offset());
         let wal_suffix_bytes = state
             .applied_wal_len
             .unwrap_or(0)
-            .saturating_sub(selected_wal_abs);
+            .saturating_sub(wal_unrotated);
         let retained_log_entries = state.logs.len() as u64;
         let last_log_id = selected
             .and_then(|m| m.last_log_id)
-            .map(|id| format!("{}:{}", id.leader_id, id.index));
-        let purged_log_id = state
-            .last_purged_log_id
-            .map(|id| format!("{}:{}", id.leader_id, id.index));
+            .map(format_snapshot_log_id);
+        let purged_log_id = state.last_purged_log_id.map(format_snapshot_log_id);
+        let built_duration_ms = state.last_built_duration_ms;
         let snapshot_last_error = state.snapshot_last_error.clone();
         let snapshot_build_failures = state.snapshot_build_failures;
         let rotation_failures = state.rotation_failures;
         let rotation_last_error = state.rotation_last_error.clone();
         drop(state);
+        let (sending_to, receiving_from) = self.policy.active_transfer_snapshot();
         let status = SnapshotStatus {
             last_log_id,
             generation_index: selected_index,
             bytes: generation_bytes,
-            built_duration_ms: None,
+            built_duration_ms,
             last_error: snapshot_last_error,
             build_failures: snapshot_build_failures,
             purged_log_id,
@@ -1912,6 +2170,8 @@ impl RootRangeRaftHarness {
             rotation_last_error,
             transfer_bytes_sent: self.policy.transfer_bytes_sent.load(Ordering::SeqCst),
             transfer_bytes_received: self.policy.transfer_bytes_received.load(Ordering::SeqCst),
+            sending_to,
+            receiving_from,
         };
         (status, cluster)
     }
@@ -1950,6 +2210,13 @@ impl RootRangeRaftHarness {
     #[cfg(test)]
     pub(crate) fn set_snapshot_max_bytes(&self, max_bytes: u64) {
         self.policy.max_bytes.store(max_bytes, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_snapshot_min_free_bytes(&self, min_free_bytes: u64) {
+        self.policy
+            .min_free_bytes
+            .store(min_free_bytes, Ordering::SeqCst);
     }
 
     #[cfg(test)]
@@ -2385,6 +2652,41 @@ impl RootRangeRaftHarness {
                 state.root_range.bootstrap_replica_node_ids.clone(),
             )
         };
+        // §10.1 MIN_FREE_BYTES enforcement on receive: measure available
+        // free space on the data-dir filesystem before creating any staging
+        // file and refuse non-fatally when available space is below the
+        // floor (or when staging this snapshot would drop free space below
+        // the floor).
+        let min_free_bytes = self.policy.min_free_bytes();
+        if min_free_bytes > 0 {
+            let free_bytes = match available_disk_bytes_for_dir(&snapshot_dir) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    let message = format!(
+                        "snapshot receive refused: measure free space on {}: {err}",
+                        snapshot_dir.display()
+                    );
+                    tracing::warn!(%message);
+                    self.store.state.0.lock().await.snapshot_last_error = Some(message.clone());
+                    return Err(OpenDbError::Storage(message));
+                }
+            };
+            let required_free = min_free_bytes.saturating_add(header.total_len);
+            if free_bytes < required_free {
+                let message = format!(
+                    "snapshot receive refused: available free space {free_bytes} bytes is below required {required_free} bytes (MIN_FREE_BYTES={min_free_bytes}, snapshot_len={})",
+                    header.total_len
+                );
+                tracing::warn!(
+                    free_bytes,
+                    min_free_bytes,
+                    snapshot_len = header.total_len,
+                    "{message}"
+                );
+                self.store.state.0.lock().await.snapshot_last_error = Some(message.clone());
+                return Err(OpenDbError::Storage(message));
+            }
+        }
         let staging_path =
             temp_state_path(&snapshot_generation_path(&snapshot_dir, snap_log_id.index));
         fs::create_dir_all(&snapshot_dir).await.map_err(|err| {
@@ -2448,6 +2750,14 @@ impl RootRangeRaftHarness {
                 installing: false,
             });
         }
+
+        let mut incoming_guard = IncomingTransferGuard::start(
+            Arc::clone(&self.policy),
+            header.vote.leader_id.node_id,
+            snap_log_id,
+            header.total_len,
+            &header.transfer_id,
+        );
 
         // Send header acceptance ack (not yet installed).
         if let Err(err) = write_binary_snapshot_ack(
@@ -2540,6 +2850,7 @@ impl RootRangeRaftHarness {
                     )));
                 }
                 active.next_offset = next_offset.expect("checked above");
+                incoming_guard.update(active.next_offset);
                 self.policy
                     .transfer_bytes_received
                     .fetch_add(data.len() as u64, Ordering::SeqCst);
@@ -2582,6 +2893,9 @@ impl RootRangeRaftHarness {
             )
             .await;
         self.clear_receiver_transfer(&header.transfer_id).await;
+        if install_result.is_ok() {
+            incoming_guard.finish(header.total_len);
+        }
         install_result
     }
 
@@ -3429,6 +3743,13 @@ struct RootRangeRaftStore {
     install_sm_entered: Arc<Notify>,
     #[cfg(any(test, feature = "test-forward-auth"))]
     apply_gate: Arc<tokio::sync::Mutex<()>>,
+    /// Event-driven notification fired when the capability prober updates
+    /// peer probe results or commits a latch update.
+    prober_state_notify: Arc<Notify>,
+    #[cfg(test)]
+    try_create_snapshot_builder_calls: Arc<AtomicU64>,
+    #[cfg(test)]
+    snapshot_build_spawns: Arc<AtomicU64>,
 }
 
 // openraft 0.10 removed `RaftStorage` and its `Adaptor`: an application implements the log
@@ -3491,6 +3812,7 @@ struct RootRangeRaftStoreState {
     /// covered log index, the current pointer, and build failures.
     snapshot_generations: BTreeMap<u64, SnapshotGeneration>,
     current_snapshot_index: Option<u64>,
+    last_built_duration_ms: Option<u64>,
     snapshot_build_failures: u64,
     snapshot_last_error: Option<String>,
     /// WAL rotation alarm (design section 7.2 P3 / F-9): pre-rename
@@ -3525,6 +3847,14 @@ struct RootRangeRaftStoreState {
     /// a doomed encode is not respawned by every subsequent `apply()`.
     /// `0` means "armed at the selection point" (no failure re-arm active).
     watchdog_armed_level: u64,
+    /// Arm-fired marker for `watchdog_armed_level` (design §§6.1, 6.3):
+    /// set once when the armed level crosses or when a build spawns so
+    /// subsequent `apply()` calls during an encode do not re-set
+    /// `watchdog_pending` on every entry. Cleared on failure re-arm (once
+    /// `watchdog_armed_level` advances one threshold past the failure
+    /// point), on B5 settle when bytes since the new `L_s` are below the
+    /// threshold, on install, or when `already_covered` consumes a request.
+    watchdog_arm_fired: bool,
     /// Log-count activation request (design §9.2 Activation, 09f-2): set on
     /// each false→true transition of `snapshot_build_enabled()` when
     /// `next(last_applied) >= next(selected.last_log_id) + N`; consumed on
@@ -3532,6 +3862,11 @@ struct RootRangeRaftStoreState {
     /// entries. Survives a dropped trigger while `BuildSnapshotDone(None)`
     /// is queued; B6 retries until the store consumes it.
     activation_pending: bool,
+    /// Apply-lag recheck flag (design §9.2 Activation): set on a
+    /// false→true activation edge when only the committed prefix meets
+    /// `next(committed) >= next(selected) + N` while `last_applied` still
+    /// lags; `apply()` rechecks on publish until apply catches up.
+    activation_recheck_on_publish: bool,
     /// Entry-count threshold `N` from `SnapshotPolicy::LogsSinceLast(N)`
     /// (design §10.1), mirrored into the store for the §9.2 activation
     /// check. `0` when the policy is `Never`.
@@ -3734,6 +4069,11 @@ impl RootRangeRaftStore {
             install_sm_entered: Arc::new(Notify::new()),
             #[cfg(any(test, feature = "test-forward-auth"))]
             apply_gate: Arc::new(tokio::sync::Mutex::new(())),
+            prober_state_notify: Arc::new(Notify::new()),
+            #[cfg(test)]
+            try_create_snapshot_builder_calls: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            snapshot_build_spawns: Arc::new(AtomicU64::new(0)),
         };
         // 09f-2 (design §6.1, §9.2, §10.1): arm the byte watchdog and the
         // log-count activation threshold from the operator-armed
@@ -3760,16 +4100,11 @@ impl RootRangeRaftStore {
             // (§9.2 Activation): if the bytes since the current selection
             // already reach the armed level, the watchdog request is due.
             if state.snapshot_byte_threshold > 0 {
-                let selected_wal_abs = state
-                    .snapshot_base
-                    .as_ref()
-                    .map(|b| b.wal_abs_offset)
-                    .unwrap_or(0);
-                let bytes_since = state.snapshot_bytes_since(selected_wal_abs);
+                let bytes_since = state.snapshot_bytes_since_selected();
                 state.watchdog_armed_level = state.snapshot_byte_threshold;
-                if bytes_since >= state.watchdog_armed_level {
-                    state.watchdog_pending = true;
-                }
+                let crossed = bytes_since >= state.watchdog_armed_level;
+                state.watchdog_pending = crossed;
+                state.watchdog_arm_fired = crossed;
             }
             // Reconstruct the log-count activation request on startup
             // (§9.2 Activation): set `activation_pending` if
@@ -3777,14 +4112,18 @@ impl RootRangeRaftStore {
             if state.snapshot_log_threshold > 0 {
                 let n = state.snapshot_log_threshold;
                 let next_last_applied = state.last_applied.map(|id| id.index + 1).unwrap_or(0);
+                let next_committed = state.committed.map(|id| id.index + 1).unwrap_or(0);
                 let next_selected = state
                     .current_snapshot
                     .as_ref()
                     .and_then(|m| m.last_log_id)
                     .map(|id| id.index + 1)
                     .unwrap_or(0);
-                if next_last_applied >= next_selected.saturating_add(n) {
+                let target_next = next_selected.saturating_add(n);
+                if next_last_applied >= target_next {
                     state.activation_pending = true;
+                } else if next_committed >= target_next {
+                    state.activation_recheck_on_publish = true;
                 }
             }
         }
@@ -3817,6 +4156,9 @@ impl RootRangeRaftStore {
             return false;
         }
         let state = self.state.0.lock().await;
+        if state.snapshot_build_running {
+            return false;
+        }
         state.activation_pending || state.watchdog_pending_actionable()
     }
 
@@ -3828,8 +4170,8 @@ impl RootRangeRaftStore {
     /// arm/disarm is reflected in the store state within one backoff
     /// cycle. When the byte threshold arms from 0, the armed level
     /// starts at one threshold past the current selection (design
-    /// §6.1); a disarm clears the pending flags so the forwarder
-    /// cannot spin on stale requests.
+    /// §6.1); a disarm clears only the corresponding pending flags so
+    /// `byte_threshold == 0` never drops a log-count activation request.
     async fn sync_watchdog_thresholds(&self) {
         let armed = self.policy.snapshot_build_configured();
         let byte_threshold = if armed {
@@ -3848,18 +4190,23 @@ impl RootRangeRaftStore {
         {
             return;
         }
-        let was_armed = state.snapshot_byte_threshold > 0;
+        let byte_changed = state.snapshot_byte_threshold != byte_threshold;
         state.snapshot_byte_threshold = byte_threshold;
         state.snapshot_log_threshold = log_threshold;
-        if byte_threshold > 0 && !was_armed {
-            // Fresh arm: the watchdog level starts at one threshold
-            // past the current selection (design §6.1). Reconstruct
-            // the pending flag from retained bytes below.
-            state.watchdog_armed_level = byte_threshold;
-        } else if byte_threshold == 0 {
+        if byte_threshold == 0 {
             state.watchdog_pending = false;
-            state.activation_pending = false;
             state.watchdog_armed_level = 0;
+            state.watchdog_arm_fired = false;
+        } else if byte_changed {
+            // Fresh arm or threshold update: arm at one threshold past
+            // the current selection (design §6.1). `reconstruct_activation_pending`
+            // below sets the pending flag if bytes already cross it.
+            state.watchdog_armed_level = byte_threshold;
+            state.watchdog_arm_fired = false;
+        }
+        if log_threshold == 0 {
+            state.activation_pending = false;
+            state.activation_recheck_on_publish = false;
         }
         drop(state);
         if byte_threshold > 0 || log_threshold > 0 {
@@ -3870,45 +4217,46 @@ impl RootRangeRaftStore {
     /// §9.2 Activation (09f-2): on a false→true transition of
     /// `snapshot_build_enabled()`, reconstruct the pending work under
     /// the store mutex — the byte flag from retained bytes and the
-    /// log-count `activation_pending` request — then wake the watchdog
+    /// log-count `activation_pending` request (or mark apply-lag recheck
+    /// if only the committed prefix qualifies) — then wake the watchdog
     /// Notify so the B6 forwarder re-issues the trigger. Called by the
     /// forwarder loop on each detected edge; also mirrors the startup
     /// reconstruction in `open_with_policy`.
     async fn reconstruct_activation_pending(&self) {
         let mut state = self.state.0.lock().await;
-        let mut woke = false;
-        if state.snapshot_byte_threshold > 0 && !state.watchdog_pending {
-            let selected_wal_abs = state
-                .snapshot_base
-                .as_ref()
-                .map(|b| b.wal_abs_offset)
-                .unwrap_or(0);
+        if state.snapshot_byte_threshold > 0 && !state.watchdog_pending && !state.watchdog_arm_fired
+        {
             let armed = if state.watchdog_armed_level > 0 {
                 state.watchdog_armed_level
             } else {
                 state.snapshot_byte_threshold
             };
-            if state.snapshot_bytes_since(selected_wal_abs) >= armed {
+            if state.snapshot_bytes_since_selected() >= armed {
+                state.watchdog_arm_fired = true;
                 state.watchdog_pending = true;
-                woke = true;
             }
         }
         if state.snapshot_log_threshold > 0 && !state.activation_pending {
             let n = state.snapshot_log_threshold;
             let next_last_applied = state.last_applied.map(|id| id.index + 1).unwrap_or(0);
+            let next_committed = state.committed.map(|id| id.index + 1).unwrap_or(0);
             let next_selected = state
                 .current_snapshot
                 .as_ref()
                 .and_then(|m| m.last_log_id)
                 .map(|id| id.index + 1)
                 .unwrap_or(0);
-            if next_last_applied >= next_selected.saturating_add(n) {
+            let target_next = next_selected.saturating_add(n);
+            if next_last_applied >= target_next {
                 state.activation_pending = true;
-                woke = true;
+                state.activation_recheck_on_publish = false;
+            } else if next_committed >= target_next {
+                state.activation_recheck_on_publish = true;
             }
         }
+        let woke = state.watchdog_pending || state.activation_pending;
+        drop(state);
         if woke {
-            drop(state);
             self.watchdog_notify.notify_waiters();
         }
     }
@@ -3921,6 +4269,16 @@ impl RootRangeRaftStore {
         #[cfg(not(any(test, feature = "test-forward-auth")))]
         {
             0
+        }
+    }
+
+    fn effective_snapshot_max_bytes(&self) -> u64 {
+        let policy_max = self.policy.max_bytes();
+        let test_max = self.snapshot_test_max_bytes_value();
+        match (policy_max, test_max) {
+            (0, t) => t,
+            (p, 0) => p,
+            (p, t) => p.min(t),
         }
     }
 
@@ -4016,20 +4374,21 @@ impl RootRangeRaftStore {
         state.snapshot_build_failures += 1;
         state.snapshot_last_error = Some(message);
         state.snapshot_build_running = false;
-        // §6.1 failure re-arm: move the watchdog's armed level one
-        // threshold past the failure-point byte count. The flag was
-        // already consumed when the doomed build spawned (Case 3), so
-        // it stays clear until the next armed crossing.
+        // §6.1/§6.3 failure re-arm: clear pending flags and move the
+        // watchdog's armed level one threshold past the failure-point
+        // byte count, clearing `watchdog_arm_fired` so the flag stays
+        // clear until the next armed crossing (no ENOSPC retry storm).
+        state.watchdog_pending = false;
+        state.activation_pending = false;
+        state.activation_recheck_on_publish = false;
         if state.snapshot_byte_threshold > 0 {
-            let selected_wal_abs = state
-                .snapshot_base
-                .as_ref()
-                .map(|b| b.wal_abs_offset)
-                .unwrap_or(0);
-            let failure_point_bytes = state.snapshot_bytes_since(selected_wal_abs);
+            let failure_point_bytes = state.snapshot_bytes_since_selected();
             state.watchdog_armed_level =
                 failure_point_bytes.saturating_add(state.snapshot_byte_threshold);
+            state.watchdog_arm_fired = false;
         }
+        drop(state);
+        self.watchdog_notify.notify_waiters();
     }
 
     /// Lend the currently selected in-memory generation, if any.
@@ -4222,6 +4581,7 @@ impl RootRangeRaftStoreState {
             wal_generation: resolved_generation,
             snapshot_generations: BTreeMap::new(),
             current_snapshot_index: None,
+            last_built_duration_ms: None,
             snapshot_build_failures: 0,
             snapshot_last_error: None,
             rotation_failures: 0,
@@ -4231,7 +4591,9 @@ impl RootRangeRaftStoreState {
             watchdog_pending: false,
             snapshot_byte_threshold: 0,
             watchdog_armed_level: 0,
+            watchdog_arm_fired: false,
             activation_pending: false,
+            activation_recheck_on_publish: false,
             snapshot_log_threshold: 0,
             last_purged_log_id,
             applied_normal_count,
@@ -4306,6 +4668,7 @@ impl RootRangeRaftStoreState {
             wal_generation: 1,
             snapshot_generations: BTreeMap::new(),
             current_snapshot_index: None,
+            last_built_duration_ms: None,
             snapshot_build_failures: 0,
             snapshot_last_error: None,
             rotation_failures: 0,
@@ -4315,7 +4678,9 @@ impl RootRangeRaftStoreState {
             watchdog_pending: false,
             snapshot_byte_threshold: 0,
             watchdog_armed_level: 0,
+            watchdog_arm_fired: false,
             activation_pending: false,
+            activation_recheck_on_publish: false,
             snapshot_log_threshold: 0,
             last_purged_log_id: None,
             applied_normal_count: 0,
@@ -4447,15 +4812,17 @@ impl RootRangeRaftStoreState {
         self.rotation_last_error = Some(message);
     }
 
-    /// Bytes since the snapshot pinned at `wal_len_at_snapshot`:
-    /// retained-log bytes plus the WAL suffix (design §6.1 — "the store
-    /// tracks retained-log bytes plus WAL suffix bytes since `L_s`").
-    /// With the threshold disabled (`0`) the count is unused.
-    fn snapshot_bytes_since(&self, wal_len_at_snapshot: u64) -> u64 {
+    /// Bytes since the snapshot pinned at `wal_abs_at_snapshot`:
+    /// retained-log bytes plus the WAL suffix (`applied_wal_len - wal_unrotated`,
+    /// design §§6.1, 7.1). Uses `wal_unrotated = wal_abs_at_snapshot - wal_base_abs_offset`
+    /// so WAL suffix accounting stays accurate after WAL rotation resets
+    /// `applied_wal_len` to file-relative offsets.
+    fn snapshot_bytes_since(&self, wal_abs_at_snapshot: u64) -> u64 {
+        let wal_unrotated = wal_abs_at_snapshot.saturating_sub(self.wal_base_abs_offset());
         let wal_suffix = self
             .applied_wal_len
             .unwrap_or(0)
-            .saturating_sub(wal_len_at_snapshot);
+            .saturating_sub(wal_unrotated);
         let covered_index = self
             .current_snapshot
             .as_ref()
@@ -4464,6 +4831,15 @@ impl RootRangeRaftStoreState {
             .unwrap_or(0);
         let retained_bytes = self.logs.bytes_after(covered_index);
         wal_suffix.saturating_add(retained_bytes)
+    }
+
+    fn snapshot_bytes_since_selected(&self) -> u64 {
+        let selected_wal_abs = self
+            .snapshot_base
+            .as_ref()
+            .map(|b| b.wal_abs_offset)
+            .unwrap_or(0);
+        self.snapshot_bytes_since(selected_wal_abs)
     }
 
     fn already_applied(&self, log_id: RootRangeLogId) -> bool {
@@ -5561,6 +5937,7 @@ async fn attempt_wal_rotation(
     state: &mut RootRangeRaftStoreState,
 ) -> RotationOutcome {
     let _rotate_span = opendb_common::perf_timing::Span::start(&PERF_SNAPSHOT_WAL_ROTATE);
+    let rotation_started = Instant::now();
     let Some(snapshot_base) = state.snapshot_base.clone() else {
         return RotationOutcome::NotDue;
     };
@@ -5723,6 +6100,14 @@ async fn attempt_wal_rotation(
     match written {
         Ok(new_logs) => {
             state.logs = new_logs;
+            tracing::info!(
+                generation_index = selected.index,
+                last_log_id = %format_snapshot_log_id(selected),
+                from_wal_len = applied_wal_len,
+                suffix_len,
+                elapsed_ms = u64::try_from(rotation_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                "raft.snapshot W3 rotation intent persisted"
+            );
         }
         Err(failure) if failure.renamed => {
             state.apply_failed = true;
@@ -5819,6 +6204,15 @@ async fn attempt_wal_rotation(
         }
     }
     state.publish();
+    tracing::info!(
+        generation_index = selected.index,
+        last_log_id = %format_snapshot_log_id(selected),
+        from_wal_len = applied_wal_len,
+        suffix_len,
+        wal_generation = new_generation,
+        elapsed_ms = u64::try_from(rotation_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        "raft.snapshot W4 WAL rotated"
+    );
     RotationOutcome::Rotated
 }
 
@@ -5943,6 +6337,7 @@ impl RaftLogStorage<RootRangeTypeConfig> for RootRangeRaftLogStore {
     /// returned from here (P3).
     async fn purge(&mut self, log_id: RootRangeLogId) -> Result<(), std::io::Error> {
         let _purge_span = opendb_common::perf_timing::Span::start(&PERF_SNAPSHOT_PURGE);
+        let purge_started = Instant::now();
         let mut state = self.store.state.0.lock().await;
         if state.apply_failed {
             return Err(storage_io_error(
@@ -6009,6 +6404,14 @@ impl RaftLogStorage<RootRangeTypeConfig> for RootRangeRaftLogStore {
                     state.logs = new_logs;
                     state.rejections = candidate_rejections;
                     state.last_purged_log_id = new_purged;
+                    tracing::info!(
+                        generation_index = log_id.index,
+                        last_log_id = %format_snapshot_log_id(log_id),
+                        dropped_entries = dropped.len(),
+                        retained_entries = state.logs.len(),
+                        elapsed_ms = u64::try_from(purge_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                        "raft.snapshot P2 log prefix purged"
+                    );
                 }
                 Err(failure) if failure.renamed => {
                     // Ambiguous: disk may already hold the purged
@@ -6106,6 +6509,9 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
                                 Some((prev_membership_id, entry.log_id));
                             self.policy.set_applied_membership_id(Some(entry.log_id));
                             self.membership_applied_notify.notify_waiters();
+                            if self.policy.snapshot_build_enabled() {
+                                self.watchdog_notify.notify_waiters();
+                            }
                             RootRangeResponse::Noop
                         }
                         EntryPayload::Normal(command) => {
@@ -6119,23 +6525,42 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
                 // §6.1 byte watchdog (09f-2): edge-triggered check inside
                 // `apply()` after publish, never inside the proposal lane.
                 // A positive threshold signals once on crossing the armed
-                // level; the flag is coalesced under the store mutex and
-                // the B6 forwarder performs the trigger. The store never
-                // clears the flag here — Case 3 spawn, active preflight
-                // failure, or B5's selection consume it (§6.3).
-                if state.snapshot_byte_threshold > 0 && !state.watchdog_pending {
-                    let selected_wal_abs = state
-                        .snapshot_base
-                        .as_ref()
-                        .map(|b| b.wal_abs_offset)
-                        .unwrap_or(0);
+                // level (`watchdog_arm_fired` prevents refiring on every
+                // following apply while a build runs); the flag is coalesced
+                // under the store mutex and the B6 forwarder performs the
+                // trigger. The store never clears the flag here — Case 3
+                // spawn, active preflight failure, B5's selection, or
+                // install consume it (§6.3).
+                if state.snapshot_byte_threshold > 0 && !state.watchdog_arm_fired {
                     let armed = if state.watchdog_armed_level > 0 {
                         state.watchdog_armed_level
                     } else {
                         state.snapshot_byte_threshold
                     };
-                    if state.snapshot_bytes_since(selected_wal_abs) >= armed {
+                    if state.snapshot_bytes_since_selected() >= armed {
+                        state.watchdog_arm_fired = true;
                         state.watchdog_pending = true;
+                        self.watchdog_notify.notify_waiters();
+                    }
+                }
+                // §9.2 Activation apply-lag recheck on publish: if an
+                // activation edge saw only the committed prefix qualifying
+                // while apply lagged, trigger once apply reaches `next(L_s) + N`.
+                if state.activation_recheck_on_publish
+                    && state.snapshot_log_threshold > 0
+                    && !state.activation_pending
+                {
+                    let n = state.snapshot_log_threshold;
+                    let next_last_applied = state.last_applied.map(|id| id.index + 1).unwrap_or(0);
+                    let next_selected = state
+                        .current_snapshot
+                        .as_ref()
+                        .and_then(|m| m.last_log_id)
+                        .map(|id| id.index + 1)
+                        .unwrap_or(0);
+                    if next_last_applied >= next_selected.saturating_add(n) {
+                        state.activation_pending = true;
+                        state.activation_recheck_on_publish = false;
                         self.watchdog_notify.notify_waiters();
                     }
                 }
@@ -6169,7 +6594,7 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
                 let job = SnapshotBuildJob::from_pin(
                     &pin,
                     self.builder_node_id,
-                    self.snapshot_test_max_bytes_value(),
+                    self.effective_snapshot_max_bytes(),
                 );
                 RootRangeRaftSnapshotBuilder::Synchronous(SynchronousSnapshotBuilder {
                     store: self.clone(),
@@ -6195,6 +6620,9 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
     /// background B2-B5 task and returns `None`. The `force = true`
     /// startup path is section 6.4 (`force_snapshot_builder`).
     async fn try_create_snapshot_builder(&mut self, force: bool) -> Option<Self::SnapshotBuilder> {
+        #[cfg(test)]
+        self.try_create_snapshot_builder_calls
+            .fetch_add(1, Ordering::SeqCst);
         if force {
             return Some(force_snapshot_builder(self).await);
         }
@@ -6242,12 +6670,15 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
         }
 
         // Case 3 preflight (design §6.3, §§9.2/10.1): builds require
-        // `snapshot_build_enabled()` — the §10.1 effective predicate
-        // activated in 09f-2 — or a single one-shot fixture trigger
-        // permit in test/fixture builds. Peek the one-shot permit here
-        // and spend it ONLY when committing to spawn below so Case-3
-        // preflight refusals never consume it (ODB-RAFT-16 item 4).
-        let ordinary_allowed = self.policy.snapshot_build_enabled();
+        // `snapshot_build_enabled()` — comparing the latch membership log
+        // ID directly against `*state.last_membership.log_id()` under the
+        // store mutex — or a single one-shot fixture trigger permit in
+        // test/fixture builds. Peek the one-shot permit here and spend it
+        // ONLY when committing to spawn below so Case-3 preflight refusals
+        // never consume it (ODB-RAFT-16 item 4).
+        let ordinary_allowed = self
+            .policy
+            .snapshot_build_enabled_for_applied_membership(*state.last_membership.log_id());
         let has_one_shot_permit = {
             #[cfg(any(test, feature = "test-forward-auth"))]
             {
@@ -6284,6 +6715,7 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
                 Some("Raft apply failed and the store requires recovery".to_owned());
             state.watchdog_pending = false;
             state.activation_pending = false;
+            state.activation_recheck_on_publish = false;
             drop(state);
             self.watchdog_notify.notify_waiters();
             return None;
@@ -6292,6 +6724,7 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
             state.snapshot_last_error = Some("no applied log entry to snapshot".to_owned());
             state.watchdog_pending = false;
             state.activation_pending = false;
+            state.activation_recheck_on_publish = false;
             drop(state);
             self.watchdog_notify.notify_waiters();
             return None;
@@ -6308,50 +6741,45 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
             // forwarder cannot spin on an already-covered prefix.
             state.watchdog_pending = false;
             state.activation_pending = false;
+            state.activation_recheck_on_publish = false;
+            state.watchdog_armed_level = state.snapshot_byte_threshold;
+            state.watchdog_arm_fired = false;
             drop(state);
             self.watchdog_notify.notify_waiters();
             return None;
         }
 
-        // §10.1 MIN_FREE_BYTES enforcement (09f-2, UNVERIFIED-6
-        // decision): refuse to start a build when the staging-bytes
-        // budget is below the configured floor. Decision recorded:
-        // a filesystem free-space query (statvfs) would need a new
-        // `libc`/`nix` dependency, which this lot's Cargo.toml scope
-        // does not permit; the spec explicitly allows downgrading to
-        // a staging-bytes budget check ("checked via file length
-        // budgeting, not `statvfs` guesswork where unavailable").
-        // The budget check compares the configured floor against the
-        // estimated staging size (the pinned applied view's encoded
-        // size upper bound) plus the existing WAL/retained-log bytes —
-        // a conservative preflight only (§6.3); a wrong answer cannot
-        // break safety because every mid-encode failure stays on the
-        // background path (F-1).
+        // §10.1 / §6.3 MIN_FREE_BYTES enforcement (UNVERIFIED-6 resolved
+        // via POSIX `libc::statvfs`, BR09f-EX2): measure actual available
+        // free space on the data-dir filesystem and refuse non-fatally when
+        // available space is below the configured floor. On refusal, record
+        // `snapshot_last_error` and `snapshot_build_failures`, consume both
+        // pending requests with the §6.1 failure re-arm, and return `None`.
         let min_free_bytes = self.policy.min_free_bytes();
         if min_free_bytes > 0 {
-            let selected_wal_abs = state
-                .snapshot_base
-                .as_ref()
-                .map(|b| b.wal_abs_offset)
-                .unwrap_or(0);
-            let resident_bytes = state.snapshot_bytes_since(selected_wal_abs);
-            // Staging budget: the snapshot file itself is bounded by
-            // `max_bytes` when nonzero; the estimate uses the resident
-            // bytes as the lower bound of the encode size.
-            let staging_estimate = resident_bytes.max(1);
-            if staging_estimate > min_free_bytes {
-                // The estimated staging size alone exceeds the floor:
-                // refuse before spawning, consume the pending requests
-                // with the §6.1 failure re-arm, and record lastError.
+            let snapshot_dir = containing_dir(&state.state_path);
+            let refusal = match available_disk_bytes_for_dir(&snapshot_dir) {
+                Ok(free_bytes) if free_bytes < min_free_bytes => Some(format!(
+                    "snapshot build refused: available free space {free_bytes} bytes is below MIN_FREE_BYTES floor {min_free_bytes}"
+                )),
+                Ok(_) => None,
+                Err(err) => Some(format!(
+                    "snapshot build refused: measure free space on {}: {err}",
+                    snapshot_dir.display()
+                )),
+            };
+            if let Some(message) = refusal {
+                tracing::warn!("{message}");
                 state.snapshot_build_failures += 1;
-                state.snapshot_last_error = Some(format!(
-                    "snapshot build refused: estimated staging bytes {staging_estimate} exceed MIN_FREE_BYTES floor {min_free_bytes}"
-                ));
+                state.snapshot_last_error = Some(message);
                 state.watchdog_pending = false;
                 state.activation_pending = false;
+                state.activation_recheck_on_publish = false;
                 if state.snapshot_byte_threshold > 0 {
+                    let failure_point_bytes = state.snapshot_bytes_since_selected();
                     state.watchdog_armed_level =
-                        staging_estimate.saturating_add(state.snapshot_byte_threshold);
+                        failure_point_bytes.saturating_add(state.snapshot_byte_threshold);
+                    state.watchdog_arm_fired = false;
                 }
                 drop(state);
                 self.watchdog_notify.notify_waiters();
@@ -6365,13 +6793,20 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
             Ok(pin) => SnapshotBuildJob::from_pin(
                 &pin,
                 self.builder_node_id,
-                self.snapshot_test_max_bytes_value(),
+                self.effective_snapshot_max_bytes(),
             ),
             Err(error) => {
                 state.snapshot_build_failures += 1;
                 state.snapshot_last_error = Some(error.to_string());
                 state.watchdog_pending = false;
                 state.activation_pending = false;
+                state.activation_recheck_on_publish = false;
+                if state.snapshot_byte_threshold > 0 {
+                    let failure_point_bytes = state.snapshot_bytes_since_selected();
+                    state.watchdog_armed_level =
+                        failure_point_bytes.saturating_add(state.snapshot_byte_threshold);
+                    state.watchdog_arm_fired = false;
+                }
                 drop(state);
                 self.watchdog_notify.notify_waiters();
                 return None;
@@ -6389,17 +6824,23 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
             if !consumed {
                 state.watchdog_pending = false;
                 state.activation_pending = false;
+                state.activation_recheck_on_publish = false;
                 drop(state);
                 self.watchdog_notify.notify_waiters();
                 return None;
             }
         }
 
-        // Spawn consumed any pending request (design §6.3 case 3):
-        // clearing lives here and at B5, never in the forwarder.
+        // Spawn consumed any pending request (design §6.3 case 3) and marks
+        // the current armed level fired so subsequent `apply()` calls during
+        // the encode do not re-set `watchdog_pending` on every entry.
         state.snapshot_build_running = true;
         state.watchdog_pending = false;
         state.activation_pending = false;
+        state.activation_recheck_on_publish = false;
+        state.watchdog_arm_fired = true;
+        #[cfg(test)]
+        self.snapshot_build_spawns.fetch_add(1, Ordering::SeqCst);
         drop(state);
         self.watchdog_notify.notify_waiters();
 
@@ -6455,6 +6896,7 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
             let _sm_pause = self.install_sm_pause.lock().await;
         }
 
+        let install_started = Instant::now();
         let last_log_id = meta
             .last_log_id
             .ok_or_else(|| storage_io_error("install snapshot meta has no last_log_id"))?;
@@ -6613,6 +7055,13 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
                     .await
                     .map_err(apply_io_error)?;
             }
+            tracing::info!(
+                generation_index = index,
+                last_log_id = %format_snapshot_log_id(last_log_id),
+                kept_existing = kept_existing_file,
+                elapsed_ms = u64::try_from(install_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                "raft.snapshot I2 generation durable"
+            );
             if crash_stage == 1 {
                 return Err(storage_io_error(
                     "injected crash after install_snapshot I2 (generation durable, state untouched)",
@@ -6687,6 +7136,13 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
                 match written {
                     Ok(updated_logs) => {
                         state.logs = updated_logs;
+                        tracing::info!(
+                            generation_index = index,
+                            last_log_id = %format_snapshot_log_id(last_log_id),
+                            old_wal_len,
+                            elapsed_ms = u64::try_from(install_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                            "raft.snapshot I4.1 install intent persisted"
+                        );
                     }
                     Err(failure) if failure.renamed => {
                         state.apply_failed = true;
@@ -6812,9 +7268,11 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
             state.applied_normal_count = decoded.replay.count;
             state.applied_wal_len = Some(0);
             state.rejections.clear();
-            if kept_existing_file && let Some(existing) = state.snapshot_generations.get_mut(&index)
+            let generation_bytes = if kept_existing_file
+                && let Some(existing) = state.snapshot_generations.get_mut(&index)
             {
                 existing.meta = meta.clone();
+                existing.bytes
             } else {
                 let generation_bytes = fs::metadata(&generation_path)
                     .await
@@ -6829,17 +7287,31 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
                         bytes: generation_bytes,
                     },
                 );
-            }
+                generation_bytes
+            };
             state.current_snapshot_index = Some(index);
+            state.last_built_duration_ms = None;
             retired = reap_retired_generations(&mut state);
             drained_slot = state.completed_snapshot.take().is_some();
-            cleared_watchdog = state.watchdog_pending;
+            cleared_watchdog = state.watchdog_pending || state.activation_pending;
             state.watchdog_pending = false;
+            state.activation_pending = false;
+            state.activation_recheck_on_publish = false;
+            state.watchdog_armed_level = state.snapshot_byte_threshold;
+            state.watchdog_arm_fired = false;
             state
                 .root_range
                 .install_recovered_projection(decoded.replay, new_generation, 0)
                 .await;
             state.publish();
+            tracing::info!(
+                generation_index = index,
+                last_log_id = %format_snapshot_log_id(last_log_id),
+                bytes = generation_bytes,
+                wal_generation = new_generation,
+                elapsed_ms = u64::try_from(install_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                "raft.snapshot I4 install committed"
+            );
         }
         unlink_retired_generations(retired).await;
         if drained_slot {
@@ -6987,6 +7459,7 @@ async fn build_snapshot_generation(
     register_completed: bool,
 ) -> Result<SnapshotBuildOutcome, std::io::Error> {
     let _encode_span = opendb_common::perf_timing::Span::start(&PERF_SNAPSHOT_ENCODE);
+    let build_started = Instant::now();
     let last_log_id = job
         .meta
         .last_log_id
@@ -7083,6 +7556,17 @@ async fn build_snapshot_generation(
     if let Err(error) = sync_directory(&job.generation_path, job.snapshot_dir.clone()).await {
         return Err(storage_io_error(error.to_string()));
     }
+    let durable_bytes = fs::metadata(&job.generation_path)
+        .await
+        .map(|m| m.len())
+        .unwrap_or(0);
+    tracing::info!(
+        generation_index = index,
+        last_log_id = %format_snapshot_log_id(last_log_id),
+        bytes = durable_bytes,
+        elapsed_ms = u64::try_from(build_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        "raft.snapshot B4 generation durable"
+    );
 
     // B5 (design §6.3): supersede check against the persisted
     // selection, candidate-first persist, then publish in memory under
@@ -7147,10 +7631,16 @@ async fn build_snapshot_generation(
                 .current_snapshot_index
                 .and_then(|current| state.snapshot_generations.get(&current))
                 .map(|generation| generation.path.clone());
-            if register_completed {
+            let wake_pending = if register_completed {
                 state.snapshot_build_running = false;
-            }
+                state.watchdog_pending || state.activation_pending
+            } else {
+                false
+            };
             drop(state);
+            if wake_pending {
+                store.watchdog_notify.notify_waiters();
+            }
             // Unless the new file *is* the selected generation's path
             // (same index; B4's rename already swapped in an equivalent
             // encoding of the same prefix), unlink the loser silently.
@@ -7242,10 +7732,9 @@ async fn build_snapshot_generation(
         state.snapshot_base = Some(base);
         state.store_version = RAFT_STORE_VERSION_V3;
         state.rejections = pruned_rejections;
-        let generation_bytes = fs::metadata(&job.generation_path)
-            .await
-            .map(|m| m.len())
-            .unwrap_or(0);
+        let generation_bytes = durable_bytes;
+        let built_duration_ms =
+            u64::try_from(build_started.elapsed().as_millis()).unwrap_or(u64::MAX);
         state.snapshot_generations.insert(
             index,
             SnapshotGeneration {
@@ -7256,6 +7745,14 @@ async fn build_snapshot_generation(
             },
         );
         state.current_snapshot_index = Some(index);
+        state.last_built_duration_ms = Some(built_duration_ms);
+        tracing::info!(
+            generation_index = index,
+            last_log_id = %format_snapshot_log_id(last_log_id),
+            bytes = generation_bytes,
+            elapsed_ms = built_duration_ms,
+            "raft.snapshot B5 generation selected"
+        );
         if register_completed {
             state.completed_snapshot = Some(CompletedSnapshot {
                 meta: job.meta.clone(),
@@ -7266,23 +7763,30 @@ async fn build_snapshot_generation(
         // Watchdog settle (design §6.3 B5 step 3, §6.1): re-arm one
         // threshold past the new `L_s` and *assign*, never a conditional
         // clear — a full threshold accrued during the encode sets the
-        // flag for an immediate next build (r4 review P2-1). Also settle
-        // the §9.2 log-count activation request: keep it only if the new
-        // selection still leaves `N` entries.
+        // flag and marks the new arm fired for an immediate next build
+        // (r4 review P2-1). Also settle the §9.2 log-count activation
+        // request: keep it only if the new selection still leaves `N`
+        // entries.
         let watchdog_threshold = state.snapshot_byte_threshold;
         state.watchdog_armed_level = watchdog_threshold;
-        state.watchdog_pending = watchdog_threshold > 0
+        let crossed = watchdog_threshold > 0
             && state.snapshot_bytes_since(job.wal_abs_offset) >= watchdog_threshold;
-        watchdog_fired = state.watchdog_pending;
+        state.watchdog_pending = crossed;
+        state.watchdog_arm_fired = crossed;
+        watchdog_fired = crossed;
         // §9.2 Activation: at B5 keep a pending log request only if the
         // new selection still leaves `N` entries.
-        if state.activation_pending && state.snapshot_log_threshold > 0 {
+        if state.snapshot_log_threshold > 0 {
             let n = state.snapshot_log_threshold;
             let next_last_applied = state.last_applied.map(|id| id.index + 1).unwrap_or(0);
             let next_selected = job.meta.last_log_id.map(|id| id.index + 1).unwrap_or(0);
             if next_last_applied < next_selected.saturating_add(n) {
                 state.activation_pending = false;
             }
+            state.activation_recheck_on_publish = false;
+        } else {
+            state.activation_pending = false;
+            state.activation_recheck_on_publish = false;
         }
         retired = reap_retired_generations(&mut state);
         // Lend for the synchronous caller only, under the same lock
@@ -7336,7 +7840,7 @@ async fn run_background_snapshot_build(store: RootRangeRaftStore, job: SnapshotB
     let generation_index = job.meta.last_log_id.map(|id| id.index).unwrap_or(0);
     tracing::debug!(
         generation_index,
-        last_log_id = %job.meta.last_log_id.map(|id| format!("{}:{}", id.leader_id, id.index)).unwrap_or_default(),
+        last_log_id = %job.meta.last_log_id.map(format_snapshot_log_id).unwrap_or_default(),
         "raft.snapshot build start (B2-B5)"
     );
     #[cfg(any(test, feature = "test-forward-auth"))]
@@ -7643,6 +8147,49 @@ async fn snapshot_forwarder_loop(
             }
         }
     }
+}
+
+/// Measure available free bytes on the filesystem containing `path`
+/// (design §10.1 `OPENDB_RAFT_SNAPSHOT_MIN_FREE_BYTES`, BR09f-EX2).
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)]
+fn available_disk_bytes(path: &Path) -> Result<u64, std::io::Error> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "data directory path contains a NUL byte",
+        )
+    })?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let block_size = if stat.f_frsize > 0 {
+        stat.f_frsize as u64
+    } else {
+        stat.f_bsize as u64
+    };
+    Ok((stat.f_bavail as u64).saturating_mul(block_size))
+}
+
+#[cfg(not(unix))]
+fn available_disk_bytes(_path: &Path) -> Result<u64, std::io::Error> {
+    Ok(u64::MAX)
+}
+
+fn available_disk_bytes_for_dir(dir: &Path) -> Result<u64, std::io::Error> {
+    let mut probe = dir;
+    while !probe.exists() {
+        match probe.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => probe = parent,
+            _ => break,
+        }
+    }
+    available_disk_bytes(probe)
 }
 
 /// Generation file name (design section 5.1): the covered log index for
@@ -8011,6 +8558,13 @@ impl RaftNetworkV2<RootRangeTypeConfig> for TcpRaftNetwork {
 
         let transfer_seq = NEXT_SNAPSHOT_TRANSFER_SEQ.fetch_add(1, Ordering::Relaxed);
         let transfer_id = format!("tx-{transfer_seq}-{}-{}", self.target, last_log_id.index);
+        let mut outgoing_guard = OutgoingTransferGuard::start(
+            Arc::clone(&self.policy),
+            self.target,
+            last_log_id,
+            total_len,
+            &transfer_id,
+        );
 
         tokio::pin!(cancel);
 
@@ -8200,6 +8754,7 @@ impl RaftNetworkV2<RootRangeTypeConfig> for TcpRaftNetwork {
                 return Ok(SnapshotResponse { vote: ack.vote });
             }
             offset += to_read as u64;
+            outgoing_guard.update(offset);
             if offset < total_len {
                 if ack.installed {
                     return Err(StreamingError::Unreachable(Unreachable::from_string(
@@ -8213,6 +8768,7 @@ impl RaftNetworkV2<RootRangeTypeConfig> for TcpRaftNetwork {
                 // Only the final `installed: true` ack — sent after
                 // `install_full_snapshot` returned on the target —
                 // reports success to openraft (design §§2.5, 8.1).
+                outgoing_guard.finish(offset);
                 return Ok(SnapshotResponse { vote: ack.vote });
             } else {
                 return Err(StreamingError::Unreachable(Unreachable::from_string(
@@ -9145,6 +9701,7 @@ async fn reconcile_snapshot_cluster_pass(
                 policy, peer_id, curr_id, outcome, now_after, config,
             );
         }
+        store.prober_state_notify.notify_waiters();
     }
 
     // Read `(applied_id, applied_pair)` under the store mutex ONLY when a
@@ -9190,6 +9747,10 @@ async fn reconcile_snapshot_cluster_pass(
             crash_point,
         )
         .await;
+        store.prober_state_notify.notify_waiters();
+        if policy.snapshot_build_enabled() {
+            store.watchdog_notify.notify_waiters();
+        }
     }
 }
 
@@ -14426,16 +14987,19 @@ mod tests {
     }
 
     async fn wait_for_applied_index(node: &RootRangeRaftHarness, target_index: u64) {
-        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        let mut rx = node.published.clone();
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
             loop {
-                if node
-                    .published_prefix()
+                if rx
+                    .borrow_and_update()
                     .last_applied
                     .is_some_and(|id| id.index >= target_index)
                 {
                     return;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                if rx.changed().await.is_err() {
+                    return;
+                }
             }
         })
         .await
@@ -19719,7 +20283,7 @@ mod tests {
         }
         nodes[0].initialize_cluster().await.unwrap();
         nodes[0]
-            .wait_for_leader(0, std::time::Duration::from_secs(15))
+            .wait_for_leader(0, std::time::Duration::from_secs(30))
             .await
             .unwrap();
 
@@ -19731,7 +20295,7 @@ mod tests {
             snapshot_create_record(1, 10),
             snapshot_insert_record(2, 11, 1),
         ] {
-            let deadline = Instant::now() + std::time::Duration::from_secs(15);
+            let deadline = Instant::now() + std::time::Duration::from_secs(30);
             loop {
                 match nodes[0]
                     .submit(RootRangeCommand {
@@ -19755,9 +20319,20 @@ mod tests {
         wait_for_applied_index(&nodes[1], idx).await;
         wait_for_applied_index(&nodes[2], idx).await;
 
-        // Wait until nodes 0 and 1 observe node 2 advertising `0` (`not-capable`).
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        // Wait (event-driven on `prober_state_notify`, with a generous
+        // bounded timeout for loaded CI hosts) until nodes 0 and 1 observe
+        // node 2 advertising `0` (`not-capable`).
+        for n in &nodes[0..2] {
+            n.snapshot_prober_notify.notify_waiters();
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
             loop {
+                let n0 = nodes[0].store.prober_state_notify.notified();
+                let n1 = nodes[1].store.prober_state_notify.notified();
+                tokio::pin!(n0, n1);
+                n0.as_mut().enable();
+                n1.as_mut().enable();
+
                 let s0 = nodes[0].snapshot_cluster_status();
                 let s1 = nodes[1].snapshot_cluster_status();
                 let p0_2 = s0.peers.iter().find(|p| p.node_id == 2);
@@ -19768,7 +20343,11 @@ mod tests {
                 {
                     break;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                tokio::select! {
+                    _ = n0 => {}
+                    _ = n1 => {}
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(200)) => {}
+                }
             }
         })
         .await
@@ -19805,21 +20384,48 @@ mod tests {
         // Now make node 2 capable and armed. All 3 voters must latch, and
         // 09f-2 activates the final §10.1 AND: once every voter is
         // confirmed and the latch membership matches the applied
-        // membership, `snapshot_build_enabled()` becomes true.
+        // membership, `snapshot_build_enabled()` becomes true and the
+        // forwarder syncs `snapshot_byte_threshold > 0` on all 3 nodes.
         nodes[2].set_snapshot_build_configured(true, true);
         for n in &nodes {
             n.snapshot_prober_notify.notify_waiters();
+            n.store.watchdog_notify.notify_waiters();
         }
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
             loop {
-                if nodes.iter().all(|n| n.snapshot_build_eligible()) {
+                let p0 = nodes[0].store.prober_state_notify.notified();
+                let p1 = nodes[1].store.prober_state_notify.notified();
+                let p2 = nodes[2].store.prober_state_notify.notified();
+                let w2 = nodes[2].store.watchdog_notify.notified();
+                tokio::pin!(p0, p1, p2, w2);
+                p0.as_mut().enable();
+                p1.as_mut().enable();
+                p2.as_mut().enable();
+                w2.as_mut().enable();
+
+                let mut all_ready = true;
+                for n in &nodes {
+                    if !n.snapshot_build_enabled()
+                        || n.store.state.0.lock().await.snapshot_byte_threshold == 0
+                    {
+                        all_ready = false;
+                        break;
+                    }
+                }
+                if all_ready {
                     break;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                tokio::select! {
+                    _ = p0 => {}
+                    _ = p1 => {}
+                    _ = p2 => {}
+                    _ = w2 => {}
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(200)) => {}
+                }
             }
         })
         .await
-        .expect("all 3 voters latch once node 2 advertises 1");
+        .expect("all 3 voters latch and activate once node 2 advertises 1");
 
         // Verify durable latch on disk + 09f-2 invariant: the final AND
         // is active — `snapshot_build_enabled()` reflects the §10.1
@@ -21251,8 +21857,8 @@ mod tests {
 
     /// [09f-2] §12 Acceptance watchdog: fires once on one large entry
     /// when the byte threshold is below it (proves count-only policy was
-    /// insufficient), and does not refire on every following apply while
-    /// the build runs.
+    /// insufficient), does not refire on every following apply while the
+    /// build runs, and does not busy-poll `try_create_snapshot_builder`.
     #[tokio::test]
     async fn watchdog_fires_once_on_large_entry_and_does_not_refire_while_building_09f2() {
         let dir = tempfile::tempdir().expect("09f-2 watchdog tempdir");
@@ -21273,12 +21879,20 @@ mod tests {
         .expect("start watchdog harness");
         harness.initialize_single_node().await.expect("init");
         harness
-            .wait_for_leader(0, std::time::Duration::from_secs(10))
+            .wait_for_leader(0, std::time::Duration::from_secs(15))
             .await
             .expect("leader");
-        // Use the fixture gate path so builds are enabled immediately
-        // (the prober finalization flow is exercised elsewhere).
-        harness.set_snapshot_gates(SnapshotGates::enabled());
+        // Exercise the real §10.1 self-finalized predicate (no fixture override).
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                if harness.snapshot_build_enabled() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("single node self-finalizes");
 
         submit_snapshot_record(&harness, CommitRecord::root_bootstrap(vec![0])).await;
         submit_snapshot_record(&harness, snapshot_create_record(14, 18)).await;
@@ -21288,8 +21902,7 @@ mod tests {
         // proves the watchdog does not refire while a build runs.
         let build_gate = harness.pause_snapshot_build().await;
 
-        // Submit one large record (> 1 MiB encoded, but below the
-        // 15 MiB MAX_RAFT_COMMAND_LEN proposal cap).
+        // Submit one large record (> 1 MiB encoded, below the 15 MiB cap).
         let large_value = "x".repeat(2 * 1024 * 1024);
         submit_snapshot_record(
             &harness,
@@ -21297,24 +21910,19 @@ mod tests {
         )
         .await;
 
-        // The watchdog edge fires on the crossing; the B6 forwarder
-        // consumes the flag and spawns a build (Case 3), which parks on
-        // the held build gate. Verify the build was spawned and parked —
-        // the flag itself is consumed by the spawn (§6.3 Case 3).
         harness
-            .wait_snapshot_build_parked(std::time::Duration::from_secs(10))
+            .wait_snapshot_build_parked(std::time::Duration::from_secs(15))
             .await
             .expect("watchdog crossing spawns a build that parks on the gate");
-        {
-            let state = harness.store.state.0.lock().await;
-            assert!(
-                state.snapshot_build_running,
-                "build running after the watchdog crossing"
-            );
-        }
+        assert_eq!(
+            harness.store.snapshot_build_spawns.load(Ordering::SeqCst),
+            1,
+            "exactly one build spawned on crossing"
+        );
 
-        // Submit more records while the build is parked; no second build
-        // spawns because the build slot is occupied (Case 2 deferral).
+        // Submit more records while the build is parked; the arm-fired
+        // marker must prevent `apply()` from re-setting `watchdog_pending`
+        // and must prevent the B6 forwarder from polling `trigger()`.
         for i in 0..5u64 {
             submit_snapshot_record(
                 &harness,
@@ -21322,28 +21930,59 @@ mod tests {
             )
             .await;
         }
+        {
+            let state = harness.store.state.0.lock().await;
+            assert!(state.snapshot_build_running, "build still parked");
+            assert!(
+                !state.watchdog_pending,
+                "subsequent apply() calls during an encode must NOT re-set watchdog_pending"
+            );
+            assert!(
+                state.watchdog_arm_fired,
+                "arm-fired marker stays set during encode"
+            );
+        }
+        assert!(
+            !harness.store.has_watchdog_pending().await,
+            "has_watchdog_pending() must be false while parked"
+        );
+        let calls_before = harness
+            .store
+            .try_create_snapshot_builder_calls
+            .load(Ordering::SeqCst);
         let failures_before = harness.store.state.0.lock().await.snapshot_build_failures;
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let calls_after = harness
+            .store
+            .try_create_snapshot_builder_calls
+            .load(Ordering::SeqCst);
         let failures_after = harness.store.state.0.lock().await.snapshot_build_failures;
         assert_eq!(
-            failures_before, failures_after,
-            "no build failure spam while the build is parked"
+            calls_before, calls_after,
+            "forwarder must NOT busy-poll try_create_snapshot_builder while build runs"
+        );
+        assert_eq!(failures_before, failures_after);
+        assert_eq!(
+            harness.store.snapshot_build_spawns.load(Ordering::SeqCst),
+            1
         );
 
         drop(build_gate);
         harness.shutdown().await.expect("shutdown");
     }
 
-    /// [09f-2] §12 Acceptance watchdog: after an injected build failure,
-    /// the watchdog refires only after another threshold of growth (the
-    /// failure re-arm one threshold past the failure point).
+    /// [09f-2] §12 Acceptance watchdog: after an injected build failure
+    /// (including with writes landing during the doomed encode), no
+    /// immediate respawn storm occurs, `watchdog_pending` stays clear,
+    /// and the watchdog refires ONLY after another threshold of growth
+    /// past the failure point.
     #[tokio::test]
     async fn watchdog_refires_only_after_another_threshold_following_failure_09f2() {
         let dir = tempfile::tempdir().expect("09f-2 watchdog re-arm tempdir");
         let mut cfg = SnapshotConfig::default_for_build();
         cfg.snapshots_permitted = true;
         cfg.build_configured = true;
-        cfg.byte_threshold = 1024 * 1024; // 1 MiB
+        cfg.byte_threshold = 512 * 1024; // 512 KiB
         cfg.log_threshold = 100_000;
         let harness = RootRangeRaftHarness::new_with_snapshot_config(
             0,
@@ -21355,52 +21994,120 @@ mod tests {
         .expect("start watchdog re-arm harness");
         harness.initialize_single_node().await.expect("init");
         harness
-            .wait_for_leader(0, std::time::Duration::from_secs(10))
+            .wait_for_leader(0, std::time::Duration::from_secs(15))
             .await
             .expect("leader");
-        harness.set_snapshot_gates(SnapshotGates::enabled());
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                if harness.snapshot_build_enabled() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("single node self-finalizes");
 
         submit_snapshot_record(&harness, CommitRecord::root_bootstrap(vec![0])).await;
         submit_snapshot_record(&harness, snapshot_create_record(14, 18)).await;
         submit_snapshot_record(&harness, snapshot_create_large_table_record(15, 19)).await;
 
-        // Inject a B5 persist failure so the first build fails.
-        harness
-            .store
-            .snapshot_test_persist_fail_mode
-            .store(1, Ordering::SeqCst);
-
-        // Cross the byte threshold with a large record.
-        let large_value = "y".repeat(2 * 1024 * 1024);
+        // Park the first build, apply entries DURING the encode (the
+        // exact condition that caused the P1-1 retry storm), then fail
+        // the encode at B5.
+        let build_gate = harness.pause_snapshot_build().await;
+        let large_value = "y".repeat(600 * 1024);
         submit_snapshot_record(
             &harness,
             snapshot_insert_large_record(200, 3000, 1, &large_value),
         )
         .await;
-
-        // The build fails (injected), recording a failure and re-arming
-        // the watchdog one threshold past the failure point.
-        wait_for_snapshot_build_failures(&harness, 1).await;
-        let armed_level = harness.store.state.0.lock().await.watchdog_armed_level;
-        assert!(
-            armed_level > cfg.byte_threshold,
-            "watchdog re-armed past the failure point: armed={armed_level} threshold={}",
-            cfg.byte_threshold
-        );
-
-        // Small appends below the re-armed level must not refire.
+        harness
+            .wait_snapshot_build_parked(std::time::Duration::from_secs(15))
+            .await
+            .expect("doomed build parked");
         for i in 0..3u64 {
             submit_snapshot_record(
                 &harness,
-                snapshot_insert_record(300 + i, 4000 + i, i as i64),
+                snapshot_insert_record(250 + i, 3500 + i, i as i64),
+            )
+            .await;
+        }
+        assert!(
+            !harness.store.state.0.lock().await.watchdog_pending,
+            "writes during encode must not re-set watchdog_pending"
+        );
+        let failure_point_bytes = harness
+            .store
+            .state
+            .0
+            .lock()
+            .await
+            .snapshot_bytes_since_selected();
+        harness
+            .store
+            .snapshot_test_persist_fail_mode
+            .store(1, Ordering::SeqCst);
+        drop(build_gate);
+
+        // Build fails once, clears pending, and re-arms at exactly
+        // `failure_point_bytes + byte_threshold`.
+        wait_for_snapshot_build_failures(&harness, 1).await;
+        let spawns_after_fail = harness.store.snapshot_build_spawns.load(Ordering::SeqCst);
+        assert_eq!(spawns_after_fail, 1, "no respawn storm after failure");
+        let armed_level = {
+            let state = harness.store.state.0.lock().await;
+            assert!(!state.watchdog_pending, "flag stays clear after failure");
+            assert!(
+                !state.watchdog_arm_fired,
+                "arm-fired cleared for next crossing"
+            );
+            assert!(
+                !state.snapshot_build_running,
+                "no second build spawned immediately"
+            );
+            state.watchdog_armed_level
+        };
+        assert_eq!(
+            armed_level,
+            failure_point_bytes.saturating_add(cfg.byte_threshold),
+            "watchdog re-armed at exactly failure_point + byte_threshold"
+        );
+
+        // Small appends below the re-armed level must NOT refire.
+        for i in 0..3u64 {
+            submit_snapshot_record(
+                &harness,
+                snapshot_insert_record(300 + i, 4000 + i, 10 + i as i64),
             )
             .await;
         }
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        let failures_mid = harness.store.state.0.lock().await.snapshot_build_failures;
         assert_eq!(
-            failures_mid, 1,
-            "no refire below the re-armed level (failures={failures_mid})"
+            harness.store.state.0.lock().await.snapshot_build_failures,
+            1
+        );
+        assert_eq!(
+            harness.store.snapshot_build_spawns.load(Ordering::SeqCst),
+            1,
+            "no refire below the exact re-armed level"
+        );
+        assert!(!harness.store.state.0.lock().await.watchdog_pending);
+
+        // Now cross the exact re-armed level with another threshold of growth
+        // (> 512 KiB) and assert the watchdog DOES refire and selects a snapshot.
+        let second_large = "z".repeat(600 * 1024);
+        submit_snapshot_record(
+            &harness,
+            snapshot_insert_large_record(400, 5000, 2, &second_large),
+        )
+        .await;
+        let target_applied = harness.published_prefix().last_applied.unwrap();
+        wait_for_snapshot_generation(&harness, target_applied).await;
+        assert_eq!(
+            harness.store.snapshot_build_spawns.load(Ordering::SeqCst),
+            2,
+            "watchdog refired once after crossing failure_point + byte_threshold"
         );
 
         harness.shutdown().await.expect("shutdown");
@@ -21491,67 +22198,106 @@ mod tests {
     #[tokio::test]
     async fn watchdog_crossing_covered_by_inflight_b5_spawns_no_redundant_rebuild_09f2() {
         let dir = tempfile::tempdir().expect("09f-2 B5-cover tempdir");
-        let harness = start_single_node_snapshot_harness(dir.path()).await;
-        submit_snapshot_record(&harness, CommitRecord::root_bootstrap(vec![0])).await;
-        submit_snapshot_record(&harness, snapshot_create_record(14, 18)).await;
-
-        // Arm a small byte threshold at the POLICY level so
-        // `sync_watchdog_thresholds()` (which runs every forwarder pass)
-        // propagates it into the store state instead of clobbering a
-        // manually-set store value with the 256 MiB default.
-        harness.policy.byte_threshold.store(1, Ordering::SeqCst);
-
-        // Park the build gate so the first build pins its applied view
-        // and then waits before encoding.
-        let build_gate = harness.pause_snapshot_build().await;
-        let pin_applied = harness.published_prefix().last_applied.unwrap();
-        harness.trigger_snapshot().await.expect("trigger build");
+        let mut cfg = SnapshotConfig::default_for_build();
+        cfg.snapshots_permitted = true;
+        cfg.build_configured = true;
+        cfg.byte_threshold = 200 * 1024; // 200 KiB
+        cfg.log_threshold = 100_000;
+        let harness = RootRangeRaftHarness::new_with_snapshot_config(
+            0,
+            dir.path(),
+            BTreeMap::from([(0, BasicNode::new("in-process-root-range-0"))]),
+            cfg,
+        )
+        .await
+        .expect("start B5-cover harness");
+        harness.initialize_single_node().await.expect("init");
         harness
-            .wait_snapshot_build_parked(std::time::Duration::from_secs(10))
+            .wait_for_leader(0, std::time::Duration::from_secs(15))
             .await
-            .expect("build parked");
-
-        // Appends during the encode accrue past the pin. The watchdog
-        // edge fires (bytes since the last selection exceed the armed
-        // level), but the build slot is occupied so no second build
-        // spawns yet.
-        submit_snapshot_record(&harness, snapshot_insert_record(15, 19, 1)).await;
-        submit_snapshot_record(&harness, snapshot_insert_record(16, 20, 2)).await;
-        let post_encode_applied = harness.published_prefix().last_applied.unwrap();
-        assert!(
-            post_encode_applied.index > pin_applied.index,
-            "appends landed during the parked encode"
-        );
-
-        // Release the build. B5 selects the PINNED prefix (pin_applied),
-        // then re-arms one threshold past the new L_s and assigns the
-        // flag from `snapshot_bytes_since(new L_s)`. The appends during
-        // the encode accrued past the pin, so the flag is set and the
-        // forwarder spawns exactly one more build — which then selects
-        // the post-encode prefix. No spin, no zero.
-        drop(build_gate);
-
-        // First: the pinned build completes and its generation is selected.
-        wait_for_snapshot_generation(&harness, pin_applied).await;
-
-        // Then: exactly one more build covers the post-encode appends.
+            .expect("leader");
         tokio::time::timeout(std::time::Duration::from_secs(15), async {
             loop {
-                let state = harness.store.state.0.lock().await;
-                if state
-                    .current_snapshot
-                    .as_ref()
-                    .and_then(|m| m.last_log_id)
-                    .is_some_and(|id| id.index >= post_encode_applied.index)
-                {
+                if harness.snapshot_build_enabled() {
                     break;
                 }
-                drop(state);
                 tokio::time::sleep(std::time::Duration::from_millis(15)).await;
             }
         })
         .await
-        .expect("post-encode accrual spawns exactly one more build");
+        .expect("single node self-finalizes");
+
+        submit_snapshot_record(&harness, CommitRecord::root_bootstrap(vec![0])).await;
+        submit_snapshot_record(&harness, snapshot_create_record(14, 18)).await;
+        submit_snapshot_record(&harness, snapshot_create_large_table_record(15, 19)).await;
+
+        // Half A: crossing already covered by the in-flight build's B5
+        // selection spawns NO redundant immediate rebuild.
+        let build_gate_a = harness.pause_snapshot_build().await;
+        let payload_a = "a".repeat(250 * 1024);
+        submit_snapshot_record(
+            &harness,
+            snapshot_insert_large_record(100, 1000, 1, &payload_a),
+        )
+        .await;
+        let pin_a = harness.published_prefix().last_applied.unwrap();
+        harness
+            .wait_snapshot_build_parked(std::time::Duration::from_secs(15))
+            .await
+            .expect("build A parked");
+        // Small append far below 200 KiB while build A is parked.
+        submit_snapshot_record(&harness, snapshot_insert_record(101, 1001, 1)).await;
+        drop(build_gate_a);
+        wait_for_snapshot_generation(&harness, pin_a).await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        {
+            let state = harness.store.state.0.lock().await;
+            assert!(
+                !state.watchdog_pending,
+                "covered crossing must clear watchdog_pending at B5"
+            );
+            assert!(
+                !state.watchdog_arm_fired,
+                "arm-fired resets when bytes since new L_s are below threshold"
+            );
+        }
+        assert_eq!(
+            harness.store.snapshot_build_spawns.load(Ordering::SeqCst),
+            1,
+            "no redundant immediate rebuild for a crossing already covered by B5"
+        );
+
+        // Half B: a full threshold accrued DURING the encode spawns
+        // exactly one immediate follow-up rebuild at B5.
+        let build_gate_b = harness.pause_snapshot_build().await;
+        let payload_b1 = "b".repeat(250 * 1024);
+        submit_snapshot_record(
+            &harness,
+            snapshot_insert_large_record(200, 2000, 2, &payload_b1),
+        )
+        .await;
+        let pin_b = harness.published_prefix().last_applied.unwrap();
+        harness
+            .wait_snapshot_build_parked(std::time::Duration::from_secs(15))
+            .await
+            .expect("build B parked");
+        // Accrue a full threshold (> 200 KiB) during build B's encode.
+        let payload_b2 = "c".repeat(250 * 1024);
+        submit_snapshot_record(
+            &harness,
+            snapshot_insert_large_record(201, 2001, 3, &payload_b2),
+        )
+        .await;
+        let post_encode_applied = harness.published_prefix().last_applied.unwrap();
+        assert!(post_encode_applied.index > pin_b.index);
+
+        drop(build_gate_b);
+        wait_for_snapshot_generation(&harness, post_encode_applied).await;
+        assert_eq!(
+            harness.store.snapshot_build_spawns.load(Ordering::SeqCst),
+            3,
+            "build B plus exactly one follow-up build for the post-encode accrual"
+        );
 
         harness.shutdown().await.expect("shutdown");
     }
@@ -21763,7 +22509,7 @@ mod tests {
         let mut cfg = SnapshotConfig::default_for_build();
         cfg.snapshots_permitted = true;
         cfg.build_configured = true;
-        cfg.log_threshold = 5;
+        cfg.log_threshold = 10;
 
         let mut nodes = Vec::with_capacity(3);
         let mut servers = Vec::with_capacity(3);
@@ -21807,16 +22553,28 @@ mod tests {
 
         submit_snapshot_record(&nodes[0], CommitRecord::root_bootstrap(vec![0, 1, 2])).await;
         submit_snapshot_record(&nodes[0], snapshot_create_record(14, 18)).await;
-        for i in 0..10u64 {
-            submit_snapshot_record(
-                &nodes[0],
-                snapshot_insert_record(100 + i, 2000 + i, i as i64),
-            )
-            .await;
+        let pre_kill_idx = nodes[0].published_prefix().last_applied.unwrap().index;
+        wait_for_applied_index(&nodes[1], pre_kill_idx).await;
+        wait_for_applied_index(&nodes[2], pre_kill_idx).await;
+        // Verify neither potential successor has selected a snapshot yet
+        // (below `log_threshold = 5`), so the post-failover build is
+        // genuinely produced by the new leader from its own latch.
+        for id in [1usize, 2] {
+            assert!(
+                nodes[id]
+                    .store
+                    .state
+                    .0
+                    .lock()
+                    .await
+                    .current_snapshot_index
+                    .is_none(),
+                "successor candidate {id} must have no snapshot before failover"
+            );
         }
 
         // Kill the leader (node 0); a successor must be elected and
-        // build from its own latch.
+        // build from its own latch once new writes cross `log_threshold`.
         servers[0].abort();
         let _ = servers.remove(0).await;
         nodes[0].shutdown().await.unwrap();
@@ -21824,11 +22582,11 @@ mod tests {
         nodes[2].raft.runtime_config().elect(true);
 
         let new_leader = {
-            let deadline = Instant::now() + std::time::Duration::from_secs(15);
+            let deadline = Instant::now() + std::time::Duration::from_secs(30);
             loop {
                 let m1 = nodes[1].raft.metrics().borrow_watched().current_leader;
                 let m2 = nodes[2].raft.metrics().borrow_watched().current_leader;
-                if m1.is_some() && m1 == m2 {
+                if m1.is_some() && m1 == m2 && m1 != Some(0) {
                     break m1.unwrap();
                 }
                 assert!(Instant::now() < deadline, "no new leader elected");
@@ -21837,12 +22595,48 @@ mod tests {
         };
         let leader_node = &nodes[new_leader as usize];
         assert!(
-            leader_node.snapshot_build_eligible(),
+            leader_node.snapshot_build_enabled(),
             "successor uses its own latch"
         );
+        assert!(
+            leader_node
+                .store
+                .state
+                .0
+                .lock()
+                .await
+                .current_snapshot_index
+                .is_none(),
+            "successor still has no snapshot before post-failover writes"
+        );
 
-        // The new leader builds from its own finalized state.
-        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        // Submit enough writes on the new leader to cross `log_threshold = 10`.
+        for i in 0..10u64 {
+            let record = snapshot_insert_record(100 + i, 2000 + i, i as i64);
+            let deadline = Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                match leader_node
+                    .submit(RootRangeCommand {
+                        records: vec![record.clone()],
+                        base_records: None,
+                    })
+                    .await
+                {
+                    Ok(response) => {
+                        assert_eq!(response, RootRangeResponse::Applied);
+                        break;
+                    }
+                    Err(OpenDbError::NotLeader { .. }) if Instant::now() < deadline => {
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                    Err(err) => panic!("submit post-failover record: {err}"),
+                }
+            }
+        }
+
+        // The new leader builds a fresh snapshot beyond `pre_kill_idx`
+        // from its own finalized latch.
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
             loop {
                 if leader_node
                     .store
@@ -21851,7 +22645,7 @@ mod tests {
                     .lock()
                     .await
                     .current_snapshot_index
-                    .is_some()
+                    .is_some_and(|idx| idx > pre_kill_idx)
                 {
                     break;
                 }
@@ -21859,7 +22653,7 @@ mod tests {
             }
         })
         .await
-        .expect("new leader builds from its own latch");
+        .expect("new leader builds a fresh snapshot from its own latch");
 
         for srv in servers {
             srv.abort();
@@ -21878,7 +22672,7 @@ mod tests {
         let mut cfg = SnapshotConfig::default_for_build();
         cfg.snapshots_permitted = true;
         cfg.build_configured = true;
-        cfg.log_threshold = 5;
+        cfg.log_threshold = 10;
 
         // Phase 1: single node finalizes and writes its latch.
         let harness = RootRangeRaftHarness::new_with_snapshot_config(
@@ -22128,5 +22922,446 @@ mod tests {
         );
 
         harness.shutdown().await.expect("shutdown");
+    }
+
+    /// [P1-2] `OPENDB_RAFT_SNAPSHOT_MIN_FREE_BYTES` build preflight:
+    /// refuses non-fatally when available free space on the data volume is
+    /// below the floor (recording `lastError`, incrementing failures,
+    /// consuming pending requests with failure re-arm, leaving apply green),
+    /// and DOES NOT refuse a large database whose WAL exceeds `min_free_bytes`
+    /// when the filesystem has plenty of free space.
+    #[tokio::test]
+    async fn min_free_bytes_refuses_build_non_fatally_and_allows_large_db_when_disk_has_space_09f2()
+    {
+        let dir = tempfile::tempdir().expect("09f-2 min_free build tempdir");
+        let mut cfg = SnapshotConfig::default_for_build();
+        cfg.snapshots_permitted = true;
+        cfg.build_configured = true;
+        cfg.byte_threshold = 128 * 1024; // 128 KiB
+        cfg.log_threshold = 100_000;
+        cfg.min_free_bytes = u64::MAX; // guaranteed above real `statvfs` free space
+        let harness = RootRangeRaftHarness::new_with_snapshot_config(
+            0,
+            dir.path(),
+            BTreeMap::from([(0, BasicNode::new("in-process-root-range-0"))]),
+            cfg,
+        )
+        .await
+        .expect("start min_free build harness");
+        harness.initialize_single_node().await.expect("init");
+        harness
+            .wait_for_leader(0, std::time::Duration::from_secs(15))
+            .await
+            .expect("leader");
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                if harness.snapshot_build_enabled() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("self-finalizes");
+
+        submit_snapshot_record(&harness, CommitRecord::root_bootstrap(vec![0])).await;
+        submit_snapshot_record(&harness, snapshot_create_record(14, 18)).await;
+        submit_snapshot_record(&harness, snapshot_create_large_table_record(15, 19)).await;
+
+        let large = "m".repeat(256 * 1024);
+        submit_snapshot_record(&harness, snapshot_insert_large_record(100, 1000, 1, &large)).await;
+
+        wait_for_snapshot_build_failures(&harness, 1).await;
+        {
+            let state = harness.store.state.0.lock().await;
+            assert!(
+                state.current_snapshot_index.is_none(),
+                "build refused when free space < MIN_FREE_BYTES"
+            );
+            assert!(
+                state
+                    .snapshot_last_error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("MIN_FREE_BYTES")),
+                "lastError records MIN_FREE_BYTES refusal: {:?}",
+                state.snapshot_last_error
+            );
+            assert!(!state.watchdog_pending, "pending consumed on refusal");
+            assert!(
+                !state.watchdog_arm_fired,
+                "arm-fired cleared on failure re-arm"
+            );
+            assert!(!state.apply_failed, "refusal is non-fatal");
+        }
+        // Apply stays green and no respawn storm occurs on small writes.
+        submit_snapshot_record(&harness, snapshot_insert_record(101, 1001, 2)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert_eq!(
+            harness.store.state.0.lock().await.snapshot_build_failures,
+            1
+        );
+
+        // Now set `min_free_bytes` to 4 KiB — far smaller than the > 256 KiB
+        // WAL/database — and prove the large database builds cleanly when
+        // real free space exceeds the floor (proving the check is NOT inverted).
+        harness.set_snapshot_min_free_bytes(4096);
+        let large2 = "n".repeat(256 * 1024);
+        submit_snapshot_record(
+            &harness,
+            snapshot_insert_large_record(200, 2000, 3, &large2),
+        )
+        .await;
+        let applied = harness.published_prefix().last_applied.unwrap();
+        wait_for_snapshot_generation(&harness, applied).await;
+
+        harness.shutdown().await.expect("shutdown");
+    }
+
+    /// [P1-2] `OPENDB_RAFT_SNAPSHOT_MIN_FREE_BYTES` receive preflight:
+    /// refuses non-fatally before staging when available free space is
+    /// below the floor, keeping `RaftCore` alive, and succeeds once the
+    /// floor is satisfied.
+    #[tokio::test]
+    async fn min_free_bytes_refuses_receive_non_fatally_when_disk_below_floor_09f2() {
+        let dir = tempfile::tempdir().expect("09f-2 min_free receive tempdir");
+        let leader_dir = dir.path().join("leader");
+        let follower_dir = dir.path().join("follower");
+
+        let leader = start_single_node_snapshot_harness(&leader_dir).await;
+        submit_snapshot_record(&leader, CommitRecord::root_bootstrap(vec![0])).await;
+        submit_snapshot_record(&leader, snapshot_create_record(14, 18)).await;
+        let snap_applied = leader.published_prefix().last_applied.unwrap();
+        leader.trigger_snapshot().await.expect("trigger snapshot");
+        wait_for_snapshot_generation(&leader, snap_applied).await;
+        let snap = leader
+            .store
+            .clone()
+            .get_current_snapshot()
+            .await
+            .expect("get snapshot")
+            .expect("snapshot present");
+
+        let mut follower_cfg = SnapshotConfig::default_for_build();
+        follower_cfg.snapshots_permitted = true;
+        follower_cfg.build_configured = false;
+        follower_cfg.min_free_bytes = u64::MAX; // guaranteed above real free space
+        let follower = Arc::new(
+            RootRangeRaftHarness::new_with_snapshot_config(
+                1,
+                &follower_dir,
+                BTreeMap::from([(0, BasicNode::new("127.0.0.1:1"))]),
+                follower_cfg,
+            )
+            .await
+            .expect("start follower"),
+        );
+        follower.raft.runtime_config().elect(false);
+        let follower_addr = serve_follower_on_free_port(Arc::clone(&follower)).await;
+
+        let mut net = TcpRaftNetwork {
+            target: 1,
+            node: BasicNode::new(follower_addr.to_string()),
+            policy: Arc::clone(&leader.policy),
+        };
+        let err = net
+            .full_snapshot(
+                RootRangeVote::new_committed(1, 0),
+                snap,
+                futures::future::pending(),
+                RPCOption::new(std::time::Duration::from_secs(5)),
+            )
+            .await
+            .expect_err("receive must refuse when free space < MIN_FREE_BYTES");
+        assert!(matches!(err, StreamingError::Unreachable(_)));
+        {
+            let state = follower.store.state.0.lock().await;
+            assert!(state.current_snapshot_index.is_none());
+            assert!(!state.apply_failed, "receive refusal is non-fatal");
+            assert!(
+                state.snapshot_last_error.as_deref().is_some_and(|e| e
+                    .contains("snapshot receive refused")
+                    && e.contains("MIN_FREE_BYTES")),
+                "follower lastError records receive MIN_FREE_BYTES refusal: {:?}",
+                state.snapshot_last_error
+            );
+        }
+        // No staging `.odsn.tmp` file left behind on refusal.
+        let staging_path = temp_state_path(&snapshot_generation_path(
+            &follower_dir.join("root-range"),
+            snap_applied.index,
+        ));
+        assert!(!staging_path.exists(), "no staging file created on refusal");
+
+        // Lower follower floor to 4 KiB: receive must now succeed cleanly.
+        follower.set_snapshot_min_free_bytes(4096);
+        let snap2 = leader
+            .store
+            .clone()
+            .get_current_snapshot()
+            .await
+            .expect("get snapshot 2")
+            .expect("snapshot present 2");
+        let resp = net
+            .full_snapshot(
+                RootRangeVote::new_committed(1, 0),
+                snap2,
+                futures::future::pending(),
+                RPCOption::new(std::time::Duration::from_secs(10)),
+            )
+            .await
+            .expect("receive succeeds when disk free space >= MIN_FREE_BYTES");
+        assert_eq!(resp.vote, RootRangeVote::new_committed(1, 0));
+        assert_eq!(
+            follower.store.state.0.lock().await.current_snapshot_index,
+            Some(snap_applied.index)
+        );
+
+        follower.shutdown().await.expect("shutdown follower");
+        leader.shutdown().await.expect("shutdown leader");
+    }
+
+    /// [P1-6 / ODB-RAFT-18] Consecutive latch write failures drive
+    /// exponential backoff in `next_prober_sleep_duration` (capped at
+    /// `unknown_backoff_max`) and reset to the steady-state interval after
+    /// a durable write succeeds.
+    #[tokio::test]
+    async fn latch_write_failure_triggers_exponential_backoff_and_resets_on_recovery_odb_raft_18() {
+        let dir = tempfile::tempdir().expect("odb-raft-18 latch backoff tempdir");
+        let blocked_path = dir.path().join("not-a-directory");
+        std::fs::write(&blocked_path, b"blocker").expect("create blocking file");
+        let good_dir = dir.path().join("root-range");
+        std::fs::create_dir_all(&good_dir).expect("create good dir");
+
+        let mut cfg = SnapshotConfig::default_for_build();
+        cfg.snapshots_permitted = true;
+        cfg.build_configured = true;
+        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg));
+        let clock = ManualProberClock::new(1_000);
+        let prober_cfg = SnapshotProberConfig {
+            probe_interval: std::time::Duration::from_millis(50),
+            confirmed_probe_interval: std::time::Duration::from_secs(5),
+            freshness_window: std::time::Duration::from_secs(20),
+            probe_timeout: std::time::Duration::from_secs(2),
+            unknown_backoff_base: std::time::Duration::from_millis(100),
+            unknown_backoff_max: std::time::Duration::from_millis(800),
+        };
+        let write_lock = tokio::sync::Mutex::new(());
+
+        let m1 = test_log_id(1, 0, 1);
+        let mem1 = test_stored_membership(Some(m1), &[0], &[], &[]);
+        observe_effective_membership(&policy, &mem1, clock.now());
+        policy.set_applied_membership_id(Some(m1));
+
+        let candidate = SnapshotClusterVersionLatch {
+            finalized: true,
+            receive_version: SNAPSHOT_CAPABILITY_RECEIVE_VERSION,
+            membership_log_id: m1,
+            confirmed_voters: BTreeSet::from([0]),
+            revoked_voters: BTreeSet::new(),
+        };
+
+        let expected_ms = [100_u64, 200, 400, 800, 800];
+        for (i, &want_ms) in expected_ms.iter().enumerate() {
+            commit_snapshot_cluster_latch_update(
+                &policy,
+                &blocked_path,
+                &write_lock,
+                candidate.clone(),
+                || Some(m1),
+                LATCH_CRASH_NONE,
+            )
+            .await;
+            assert!(policy.latch_error().is_some());
+            assert_eq!(
+                policy.lock_cluster().consecutive_latch_failures,
+                (i + 1) as u32
+            );
+            assert_eq!(
+                next_prober_sleep_duration(0, &policy, clock.now(), &prober_cfg),
+                std::time::Duration::from_millis(want_ms),
+                "backoff mismatch after failure {}",
+                i + 1
+            );
+        }
+
+        // Durable write succeeds: clears latchError, resets streak to 0,
+        // and returns to steady-state confirmed interval (no backoff).
+        commit_snapshot_cluster_latch_update(
+            &policy,
+            &good_dir,
+            &write_lock,
+            candidate,
+            || Some(m1),
+            LATCH_CRASH_NONE,
+        )
+        .await;
+        assert_eq!(policy.latch_error(), None);
+        assert_eq!(policy.lock_cluster().consecutive_latch_failures, 0);
+        assert_eq!(
+            next_prober_sleep_duration(0, &policy, clock.now(), &prober_cfg),
+            prober_cfg.effective_confirmed_interval()
+        );
+    }
+
+    /// [P1-6 / ODB-RAFT-18] A non-EOF header-ack error (garbage/corrupt
+    /// ack frame or invalid frame length) returns `Unreachable` directly
+    /// WITHOUT issuing a second connection for the legacy `InstallSnapshot`
+    /// fallback probe and WITHOUT setting D-3.
+    #[tokio::test]
+    async fn d3_full_snapshot_non_eof_header_ack_error_skips_legacy_fallback_probe_odb_raft_18() {
+        let dir = tempfile::tempdir().expect("odb-raft-18 non-eof ack tempdir");
+        let dummy_snap_path = dir.path().join("dummy.odsn");
+        std::fs::write(&dummy_snap_path, vec![0_u8; 64]).expect("write dummy snapshot");
+
+        let m1 = test_log_id(1, 0, 1);
+        let mem1 = test_stored_membership(Some(m1), &[0, 1], &[], &[]);
+
+        for (label, bad_reply) in [
+            (
+                "corrupt_ack_frame",
+                vec![0, 0, 0, 5, b'X', b'b', b'a', b'd', b'!'],
+            ),
+            ("zero_length_frame", vec![0, 0, 0, 0]),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let conn_count = Arc::new(AtomicUsize::new(0));
+            let conn_count_srv = Arc::clone(&conn_count);
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    conn_count_srv.fetch_add(1, Ordering::SeqCst);
+                    let mut prologue = [0_u8; 2];
+                    if stream.read_exact(&mut prologue).await.is_ok()
+                        && prologue == [BINARY_SNAPSHOT_MAGIC, BINARY_SNAPSHOT_PROTOCOL_VERSION]
+                    {
+                        let _ = read_binary_snapshot_frame(&mut stream, MAX_RAFT_RPC_FRAME_LEN - 4)
+                            .await;
+                        let _ = stream.write_all(&bad_reply).await;
+                        let _ = stream.flush().await;
+                        // Keep the socket open briefly so the client reads the
+                        // corrupt frame rather than racing an EOF.
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                }
+            });
+
+            let mut cfg = SnapshotConfig::default_for_build();
+            cfg.snapshots_permitted = true;
+            cfg.build_configured = true;
+            let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg));
+            observe_effective_membership(&policy, &mem1, std::time::Duration::from_secs(1));
+            policy.set_applied_membership_id(Some(m1));
+            {
+                let mut st = policy.lock_cluster();
+                st.latch = Some(SnapshotClusterVersionLatch {
+                    finalized: true,
+                    receive_version: SNAPSHOT_CAPABILITY_RECEIVE_VERSION,
+                    membership_log_id: m1,
+                    confirmed_voters: BTreeSet::from([0, 1]),
+                    revoked_voters: BTreeSet::new(),
+                });
+                st.update_pending = false;
+                st.recompute_build_eligible(true, true);
+            }
+            let mut net = TcpRaftNetwork {
+                target: 1,
+                node: BasicNode::new(addr.to_string()),
+                policy: Arc::clone(&policy),
+            };
+            let err = net
+                .full_snapshot(
+                    RootRangeVote::new_committed(1, 0),
+                    openraft::storage::Snapshot {
+                        meta: RootRangeSnapshotMeta {
+                            last_log_id: Some(m1),
+                            last_membership: mem1.clone(),
+                        },
+                        snapshot: SnapshotFile::from_file(
+                            fs::File::open(&dummy_snap_path).await.unwrap(),
+                        ),
+                    },
+                    futures::future::pending(),
+                    RPCOption::new(std::time::Duration::from_secs(2)),
+                )
+                .await
+                .expect_err("non-EOF header-ack error must fail with Unreachable");
+            assert!(
+                matches!(err, StreamingError::Unreachable(_)),
+                "{label}: expected Unreachable, got {err:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            assert_eq!(
+                conn_count.load(Ordering::SeqCst),
+                1,
+                "{label}: non-EOF header-ack error must NOT open a second connection for legacy fallback probe"
+            );
+            assert!(
+                policy.lock_cluster().d3_incapable_voters.is_empty(),
+                "{label}: non-EOF header-ack error must never set D-3"
+            );
+            srv.abort();
+            let _ = srv.await;
+        }
+    }
+
+    /// [P2-7] `RetainedLog::bytes_after` tracks cached encoded lengths
+    /// accurately across `insert`, overwrite, `retain`, `drop_prefix`, and
+    /// `write_state` without re-serializing pending entries.
+    #[test]
+    fn retained_log_bytes_after_tracks_insert_overwrite_retain_and_drop_prefix() {
+        let mut logs = RetainedLog::default();
+        assert_eq!(logs.bytes_after(0), 0);
+
+        let e1 = RootRangeEntry {
+            log_id: test_log_id(1, 0, 1),
+            payload: EntryPayload::Blank,
+        };
+        let e2 = RootRangeEntry {
+            log_id: test_log_id(1, 0, 2),
+            payload: EntryPayload::Normal(RootRangeCommand::single(snapshot_insert_record(
+                10, 100, 1,
+            ))),
+        };
+        let e3 = RootRangeEntry {
+            log_id: test_log_id(1, 0, 3),
+            payload: EntryPayload::Normal(RootRangeCommand::single(snapshot_insert_record(
+                11, 101, 2,
+            ))),
+        };
+        let len1 = serde_json::to_vec(&e1).unwrap().len() as u64;
+        let len2 = serde_json::to_vec(&e2).unwrap().len() as u64;
+        let len3 = serde_json::to_vec(&e3).unwrap().len() as u64;
+
+        logs.insert(1, e1.clone());
+        logs.insert(2, e2.clone());
+        logs.insert(3, e3.clone());
+        assert_eq!(logs.bytes_after(0), len1 + len2 + len3);
+        assert_eq!(logs.bytes_after(1), len2 + len3);
+        assert_eq!(logs.bytes_after(2), len3);
+        assert_eq!(logs.bytes_after(3), 0);
+
+        // Overwrite entry 2 with a Blank entry: cached total updates.
+        let e2_new = RootRangeEntry {
+            log_id: test_log_id(2, 0, 2),
+            payload: EntryPayload::Blank,
+        };
+        let len2_new = serde_json::to_vec(&e2_new).unwrap().len() as u64;
+        logs.insert(2, e2_new);
+        assert_eq!(logs.bytes_after(0), len1 + len2_new + len3);
+        assert_eq!(logs.bytes_after(1), len2_new + len3);
+
+        // drop_prefix through 1: cached total drops len1.
+        let dropped = logs.drop_prefix(1);
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(logs.bytes_after(0), len2_new + len3);
+        assert_eq!(logs.bytes_after(1), len2_new + len3);
+
+        // retain <= 2: cached total drops len3.
+        logs.retain(|idx| idx <= 2);
+        assert_eq!(logs.bytes_after(0), len2_new);
+        assert_eq!(logs.bytes_after(2), 0);
     }
 }

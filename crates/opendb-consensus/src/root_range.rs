@@ -2,7 +2,8 @@ pub use crate::raft::{
     DEFAULT_SNAPSHOT_BYTE_THRESHOLD, DEFAULT_SNAPSHOT_CHUNK_BYTES, DEFAULT_SNAPSHOT_KEEP_LOGS,
     DEFAULT_SNAPSHOT_LOG_THRESHOLD, DEFAULT_SNAPSHOT_MAX_BYTES, DEFAULT_SNAPSHOT_MIN_FREE_BYTES,
     DEFAULT_SNAPSHOT_TRANSFER_TIMEOUT_SECS, MAX_SNAPSHOT_CHUNK_BYTES, RootRangeLogId,
-    SnapshotClusterStatus, SnapshotConfig, SnapshotStatus,
+    SnapshotClusterPeerStatus, SnapshotClusterStatus, SnapshotConfig, SnapshotStatus,
+    SnapshotTransferProgress,
 };
 use crate::raft::{
     RaftWriteFence, RootRangeCommittedLeaderId, RootRangeRaftHarness, RootRangeResponse,
