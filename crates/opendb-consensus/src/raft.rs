@@ -27436,7 +27436,8 @@ mod tests {
         // entry because each submit returned only after commit.
         let leader_committed = {
             let st = nodes[0].store.state.0.lock().await;
-            st.committed.expect("leader has committed entries before drill shutdown")
+            st.committed
+                .expect("leader has committed entries before drill shutdown")
         };
         for (idx, node) in nodes.iter().enumerate() {
             wait_for_harness_condition_09g(
