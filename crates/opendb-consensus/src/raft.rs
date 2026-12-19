@@ -25837,14 +25837,20 @@ mod tests {
         }
         learner3.raft.runtime_config().elect(true);
         // Trigger election on promoted voter 3 until it wins leadership AND
-        // commits its leader blank entry (`as_leader_id().is_ok()`).
+        // confirms linearizable leadership, without flooding queued elections.
         tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            let mut last_elect = Instant::now() - std::time::Duration::from_secs(1);
             loop {
-                if learner3.as_leader_id().is_ok() {
+                if learner3.is_leader(3).await
+                    && learner3.ensure_linearizable_leader().await.is_ok()
+                {
                     break;
                 }
-                let _ = learner3.raft.trigger().elect(false).await;
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                if last_elect.elapsed() >= std::time::Duration::from_millis(300) {
+                    let _ = learner3.raft.trigger().elect(false).await;
+                    last_elect = Instant::now();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
             }
         })
         .await
@@ -25884,17 +25890,23 @@ mod tests {
         );
 
         // Repeat after removal and re-addition of the SAME node ID (3):
-        // Transfer leadership back to node 0 first and wait until node 0's
-        // leader blank entry is committed (`as_leader_id().is_ok()`).
+        // Transfer leadership back to node 0 first and wait until node 0
+        // confirms linearizable leadership without flooding queued elections.
         learner3.raft.runtime_config().elect(false);
         nodes[0].raft.runtime_config().elect(true);
         tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            let mut last_elect = Instant::now() - std::time::Duration::from_secs(1);
             loop {
-                if nodes[0].as_leader_id().is_ok() {
+                if nodes[0].is_leader(0).await
+                    && nodes[0].ensure_linearizable_leader().await.is_ok()
+                {
                     break;
                 }
-                let _ = nodes[0].raft.trigger().elect(false).await;
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                if last_elect.elapsed() >= std::time::Duration::from_millis(300) {
+                    let _ = nodes[0].raft.trigger().elect(false).await;
+                    last_elect = Instant::now();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
             }
         })
         .await
@@ -25902,10 +25914,22 @@ mod tests {
 
         // Remove voter 3 (retain = false): voters {0, 1, 2} must prune ID 3
         // from their durable latch and confirmed_voters.
-        nodes[0]
-            .change_membership(BTreeSet::from([0, 1, 2]), false)
-            .await
-            .expect("remove voter 3");
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                match nodes[0]
+                    .change_membership(BTreeSet::from([0, 1, 2]), false)
+                    .await
+                {
+                    Ok(()) => break,
+                    Err(OpenDbError::NotLeader { .. }) => {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
+                    Err(err) => panic!("remove voter 3 failed: {err}"),
+                }
+            }
+        })
+        .await
+        .expect("remove voter 3");
         for (idx, node) in nodes.iter().enumerate() {
             wait_for_harness_condition_09g(
                 node,
