@@ -55,7 +55,8 @@ decision D-10 is lifted. Documentation only: no code, manifest or dependency cha
   - [x] Cross-family design review of r1 (2 P0, 9 P1, 4 P2) folded in as revision r2, with a disposition section.
   - [x] Round-2 review of r2 folded in as revision r3, with owner decisions of 2026-12-19 recorded.
   - [x] Round-3 review of r3 folded in as revision r4.
-  - [ ] Round-4 review of r4.
+  - [x] Round-4 review of r4 folded in as revision r5.
+  - [ ] Round-5 review of r5.
   - [ ] `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`
   - [ ] PR body = this `BRANCH.md`; CI green on the PR.
   - [ ] Owner answers the open questions of spec §18; remove `BRANCH.md` in the last commit before merge.

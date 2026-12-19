@@ -1,7 +1,7 @@
 # Authenticated, encrypted peer transport (ODB-RAFT-11)
 
-Date: 2026-12-19 (revision r4, 2026-12-19; see [Review r3 disposition](#21-review-r3-disposition))
-Status: Design proposal, revision r4. No lot is built. Owner decisions of
+Date: 2026-12-19 (revision r5, 2026-12-19; see [Review r4 disposition](#22-review-r4-disposition))
+Status: Design proposal, revision r5. No lot is built. Owner decisions of
 2026-12-19 are recorded in §17 (identity, parser crate, leaf lifetime and
 revocation, migration policy). Decisions D-1..D-22 not marked "decided by
 the owner" are the author's recommendations. OQ-1, OQ-3, OQ-4, OQ-6, OQ-9,
@@ -17,8 +17,9 @@ snapshot spec"; its decisions are "snapshot D-n", its rules "Rule S-n") and
 note").
 
 Revision history. r1 (`460ef03`), r2 (`0bea051`) and r3 (`7e20a8e`) were
-each reviewed cross-family with verdict CHANGES; r4 folds the third review
-in. §19-§21 give the dispositions. Every finding was checked against the
+each reviewed cross-family with verdict CHANGES, as was r4 (`65af19e`, one
+residual P1); r5 folds that in. §19-§22 give the dispositions. Every
+finding was checked against the
 repository and the pinned sources before it changed this text.
 
 Rules are T-1..T-11. §16 lists what was verified by reading sources and
@@ -92,7 +93,7 @@ In scope once the fleet enforces:
 | A-3 | Unauthorized process that can reach a peer port | Client certificate before any application byte is dispatched (T-1, T-2) |
 | A-4 | Node of another opendb cluster | Cluster name in the certificate, checked on both sides, never bypassed by a plaintext retry (D-2, T-3, D-7) |
 | A-5 | Member speaking as another member | Sender consistency (T-4); one canonical identity per node |
-| A-6 | Holder of a superseded credential | **Bounded, not immediate** (D-9): trusted until expiry or removal of every trust path, plus the supported clock skew |
+| A-6 | Holder of a superseded credential | **Bounded, not immediate** (D-9): trusted until expiry or removal of every trust path; the supported clock skew (60 s) is the uncertainty of that instant in real time |
 | A-7 | Unauthenticated resource exhaustion | Admission bounded from `accept` (T-2) |
 
 Out of scope: a compromised member (Raft is crash-fault tolerant); a
@@ -274,8 +275,10 @@ Interactions:
   evidence is keyed by (ID, address), kept apart from fleet evidence, and
   authorizes nothing but this admission. After admission both sides
   refresh it under the new membership by the same route until the learner
-  has installed state; that refreshed evidence is what §10.4 needs before a
-  snapshot is sent to it. No reverse path, no admission. The existing
+  has installed state, even if the candidate evidence is still fresh; that
+  refreshed evidence is what §10.4 needs before a snapshot is sent to it.
+  Reverse probes are rate-bounded and deduplicated per caller. No reverse
+  path, no admission. The existing
   capability checks before a learner send and before promotion stay.
 - *Identity reuse (D-20).* Reusing the node ID of a voter whose data was
   lost is **not supported in v1**. A wiped voter is removed and a new node
@@ -297,8 +300,10 @@ the validity field is not public.
 **Decision (parser decided by the owner, 2026-12-19).** The `x509-parser`
 crate is admitted for strict decoding. Its version, full dependency tree
 and licenses are reviewed in lot 11a before the edge is added
-(`UNVERIFIED-7`). It parses only local material and remote leaves that
-webpki has already verified. `authorize_peer()` runs on both sides after
+(`UNVERIFIED-7`). It parses only local material and the presented
+certificates of a remote chain that webpki has already verified (the leaf
+for the profile, the intermediates for their `notAfter` only, which webpki
+keeps private). `authorize_peer()` runs on both sides after
 the handshake, and the same checks run on local material at load:
 
 | Check | Applies to | Mechanism |
@@ -657,8 +662,10 @@ once and then durably. Only a fresh confirmation of the full configuration
 restores it. A fleet rewrite computed for an older view is discarded under
 the latch's serialization.
 
-*Regression.* A fresh authenticated `PeerHello` reporting `enforced: false`
-from a member is negative evidence and is kept: the node records
+*Regression.* Once the fleet is confirmed (not during a first roll, where
+permissive peers are expected), a fresh authenticated `PeerHello`
+reporting `enforced: false` from a member is negative evidence and is
+kept: the node records
 `suspended`, and features stay off. Later silence, a later
 `enforced: true`, the member's removal and a restart of this node do not
 clear it. Resuming requires fresh positive evidence from every member
@@ -697,7 +704,8 @@ Rolling path, isolated network, membership frozen:
    read after the restart (a new leader report, not cached state; the
    procedure's write load supplies the entries), it has applied through
    that position, and the position advances again afterwards. A leader
-   change restarts the wait.
+   change, a new term or a restart of the sampled process restarts the
+   wait.
 3. After the last restart, and before any `strict`: every edge is mutual
    TLS in both directions on every node.
 4. Restart each node to `strict`, one at a time under the same catch-up
@@ -849,7 +857,8 @@ shipping binary cannot precede the gate edit. The order is:
   is not met is OQ-13 (recommended: yes; the two switches are independent
   in the code).
 
-In a shipping build after lot 11k:
+In a shipping build after lot 11k (if OQ-13 lets snapshots ship alone, the
+forwarding rows stay refused until the forwarding candidate):
 
 | Capability | `off` / `permissive` | `strict`, not enforcing | Enforcing | Fleet confirmed |
 |---|---|---|---|---|
@@ -897,7 +906,10 @@ generation is admitted no new work. And a certificate check at the
 handshake says nothing about later use: the stream record (T-10) keeps the
 earliest `notAfter` of the presented chain and of the local leaf, and each
 admission of work on the stream (a frame, a snapshot chunk, a forwarded
-unit) is refused once the clock passes it plus the supported skew (60 s).
+unit) is refused once the verifier's clock passes it, compared directly
+as webpki does at the handshake, with no allowance added. The supported
+skew (60 s) is not a grace period: it is only the uncertainty of the bound
+in real time, counted once.
 
 **The bound.** With no CRL, a leaked key is cut off:
 
@@ -911,11 +923,13 @@ unit) is refused once the clock passes it plus the supported skew (60 s).
   (unknown) while polling is disabled or the last reload attempt failed;
   otherwise the reload period is added. For the fleet, the cutoff exists
   only once every member shows the expected bundle fingerprint;
-- otherwise at the leaf's expiry, at most 90 days away, plus the skew.
+- otherwise at the earliest expiry in the chain, at most 90 days away for
+  the leaf: in real time, no later than that instant plus 60 s on a
+  verifier within the supported skew.
 
 A reload failure is an alarm, and a rotation step is not finished until
-`/status` on **every** node shows the expected fingerprints. A lifetime limits one leaf, not a key that is reused
-across renewals, so the documentation requires a new key at each renewal.
+`/status` on **every** node shows the expected fingerprints. A lifetime
+limits one leaf, not a key that is reused across renewals, so the documentation requires a new key at each renewal.
 Issuers should backdate `notBefore` by the supported skew and renew at two
 thirds of the lifetime.
 
@@ -1050,14 +1064,14 @@ cases.
 |---|---|---|---|
 | 11a | Owner decisions on identity, parser, lifetime (given) | Parser admission; then identity, profile and verifiers | Unit and loopback-handshake tests |
 | 11b | OQ-4 (link and payload envelope) | Framing, flush, exchange budget, admission; plaintext only | Existing suites plus the large-entry gate |
-| 11c | OQ-3, OQ-4, OQ-9, OQ-12 (who may adopt) | TLS listener and dialer, `permissive`, identity file, startup classification for `off` and `permissive`, measurement target | In-process and old-binary interop; measurements |
+| 11c | OQ-3, OQ-4, OQ-9, OQ-12a (legacy adoption) | TLS listener and dialer, `permissive`, identity file, startup classification for `off` and `permissive`, measurement target | In-process and old-binary interop; measurements |
 | 11d | — | Operator status envelope | Contract test against the node's real body |
 | 11e | — | Reload, time tick, `PeerHello`, status blocks | In-process tests; internal authenticated transfer test |
-| 11f | — | Latch file and the `strict` rows of §10.6, through an internal harness; `strict` startup stays refused | Disk-image and crash tests |
-| 11g | OQ-12 (restore procedure, operational limits) | Cutover barrier; then fleet state; lifts the `strict` refusal | Race suite; in-process migration |
+| 11f | OQ-12a (restore procedure) | Latch file and the `strict` rows of §10.6, through an internal harness; `strict` startup stays refused | Disk-image and crash tests |
+| 11g | OQ-12a (restore procedure); OQ-12b limits its claims | Cutover barrier; then fleet state; lifts the `strict` refusal | Race suite; in-process migration |
 | 11h | — | Snapshot production path; startup stays closed | Release-profile internal tests; negative binary tests |
 | 11i | OQ-11 | Forwarding production path and clock contract; startup stays closed | Same, plus clock tests |
-| 11j | OQ-12 | Manifests, stager, NetworkPolicy, operator condition, lab infrastructure and `make` target | Operator tests; lab run with features off |
+| 11j | — (OQ-12b limits its claims) | Manifests, stager, NetworkPolicy, operator condition, lab infrastructure and `make` target | Operator tests; lab run with features off |
 | 11k | OQ-13; OQ-11 if forwarding is enabled | Enablement candidate | Executable matrices, joint test, lab on the candidate |
 
 Order: 11a, 11b, 11c; 11d before 11e; 11e, 11f, 11g; then 11h, 11i and
@@ -1145,8 +1159,12 @@ the steady-state soak, using full leader IDs.
   unsupported, per §12.1. An unchanged bundle crossing expiry, a future
   anchor becoming valid, a failed replacement, recovery while isolated
   after every leaf expired. A node with polling disabled and a replacement
-  waiting reports an unknown cutoff; a stream crossing its peer's expiry
-  is admitted no further work. CA removal during an authenticated transfer
+  waiting reports an unknown cutoff. Expiry on a live stream: with an
+  accurate verifier and with one 50 s slow, a remote leaf expires at T
+  during an active transfer with no local material change; a chunk at
+  T + 70 s is refused by both, and an install admitted before the cutoff
+  still finishes; the same with an intermediate expiring first. CA removal
+  during an authenticated transfer
   (internal test): the admitted install completes, no new work on the old
   generation. `PeerHello` both directions, process and material
   generations, late results, a plaintext `PeerHello` closed. Status blocks
@@ -1414,13 +1432,13 @@ Author's recommendations:
   supported? Engineering then supplies the evidence. Blocks 11i, and 11k
   if forwarding is enabled there.
 - **OQ-12 Adoption authority and membership administration.** Two parts.
-  (a) Who may vouch for a legacy directory and for a restored one, and by
+  (12a) Who may vouch for a legacy directory and for a restored one, and by
   what procedure: blocks legacy adoption in 11c and the restore procedures
-  of 11f and 11g. (b) No shipping control path removes a member, adds a
+  of 11f and 11g. (12b) No shipping control path removes a member, adds a
   learner or promotes one. Recommended: a separate lot after 11k, with the
   operator kept status-only; until then operational claims stop at
   migration, rotation and snapshot catch-up of a retained-state follower.
-  Part (b) blocks no lot of this plan but bounds what 11g and 11j may
+  Part 12b blocks no lot of this plan but bounds what 11g and 11j may
   claim.
 - **OQ-13 Shipping the two features together.** May snapshots be enabled
   alone if the forwarding clock contract is not met (recommended: yes)?
@@ -1467,3 +1485,13 @@ administration after 11k, the retained-state lab).
 | P1-N3 Learner admission cycle | Accepted | `add_learner` holds ID and address before openraft; join start has bootstrap peers only | D-22: candidate evidence by reverse probe to the caller's advertised address, separate from fleet evidence, refreshed until install (§6.2, 11g, 11h) |
 | Lot checks | Accepted | `keys_match()` can return unknown; 100 Mbit/s is 11.9 MiB/s | Envelope and `B_min` corrected with headroom and a stall limit (§8.4); acceptance additions in 11a, 11b, 11c, 11g, 11h, 11i, 11k; paired restore (§11.1); F-5 halts |
 | Owner questions | Accepted | — | Each OQ names the lot it blocks; OQ-12 split into adoption authority and administration (§14, §18) |
+
+## 22. Review r4 disposition
+
+Review of r4 at `65af19e`: no P0, one residual P1; P0-2, P1-9 and P1-N3
+closed.
+
+| Finding | Verdict | What changed, where |
+|---|---|---|
+| P1-5 Count verifier clock error once | Accepted (webpki compares the instant directly with validity) | Admission compares the verifier's clock with the earliest `notAfter`, no allowance; the 60 s is only real-time uncertainty; generation check and core-work exclusion kept; two-verifier test in 11e (§3, §12.1) |
+| P2 and lot checks | Accepted where cheap | OQ-12a / 12b in the lot table; intermediate expiry source and test (§6.3, 11e); regression only after confirmation (§10.4); reverse probes bounded and refreshed (§6.2); catch-up sample reset (§10.5); snapshots-only note (§11.3) |
