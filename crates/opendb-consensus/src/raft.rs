@@ -833,6 +833,7 @@ struct SnapshotRuntimePolicy {
     cluster: std::sync::Mutex<SnapshotClusterPolicyState>,
     transfer_bytes_sent: AtomicU64,
     transfer_bytes_received: AtomicU64,
+    learner_snapshot_probe_refusals: AtomicU64,
     active_transfers: std::sync::Mutex<ActiveTransferTelemetry>,
 }
 
@@ -861,6 +862,7 @@ impl SnapshotRuntimePolicy {
             cluster: std::sync::Mutex::new(SnapshotClusterPolicyState::default()),
             transfer_bytes_sent: AtomicU64::new(0),
             transfer_bytes_received: AtomicU64::new(0),
+            learner_snapshot_probe_refusals: AtomicU64::new(0),
             active_transfers: std::sync::Mutex::new(ActiveTransferTelemetry::default()),
         };
         if build {
@@ -899,6 +901,7 @@ impl SnapshotRuntimePolicy {
             cluster: std::sync::Mutex::new(SnapshotClusterPolicyState::default()),
             transfer_bytes_sent: AtomicU64::new(0),
             transfer_bytes_received: AtomicU64::new(0),
+            learner_snapshot_probe_refusals: AtomicU64::new(0),
             active_transfers: std::sync::Mutex::new(ActiveTransferTelemetry::default()),
         }
     }
@@ -996,9 +999,13 @@ impl SnapshotRuntimePolicy {
             .retain(|id| !voters.contains(id) && !learners.contains(id));
     }
 
-    /// True when `target` is a learner (or non-voter outside legacy
-    /// fixture-override tests) that MUST confirm a fresh `SnapshotCapability`
-    /// `1` before the leader sends it a snapshot (design §§9.2, 12 09g).
+    /// True when `target` is a non-voter learner that MUST confirm a fresh
+    /// `SnapshotCapability` `1` before the leader sends it a snapshot (design
+    /// §§9.2, 12 09g). In production builds (`fixture_build_override` absent),
+    /// `!st.effective_voters.contains(&target)` already matches every non-voter;
+    /// `effective_learners` and `pending_learners` additionally ensure explicit
+    /// `add_learner` targets remain gated under the test/fixture-only
+    /// `fixture_build_override`.
     fn is_learner_target(&self, target: OpenDbRaftNodeId) -> bool {
         let st = self.lock_cluster();
         if st.effective_learners.contains(&target) || st.pending_learners.contains(&target) {
@@ -1533,6 +1540,10 @@ pub(crate) struct RootRangeRaftHarness {
     #[cfg(test)]
     #[allow(dead_code)]
     latch_test_crash_point: Arc<AtomicU8>,
+    #[cfg(test)]
+    prober_passes: Arc<AtomicU64>,
+    #[cfg(test)]
+    last_receive_rejection: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl RootRangeRaftHarness {
@@ -1658,31 +1669,6 @@ impl RootRangeRaftHarness {
         .await
     }
 
-    #[cfg(test)]
-    #[allow(dead_code)]
-    async fn new_join_with_snapshot_config_and_prober(
-        node_id: OpenDbRaftNodeId,
-        data_dir: impl AsRef<Path>,
-        existing_members: BTreeMap<OpenDbRaftNodeId, BasicNode>,
-        snapshot_config: SnapshotConfig,
-        prober_clock: Arc<dyn ProberClock>,
-        prober_config: SnapshotProberConfig,
-    ) -> OpenDbResult<Self> {
-        snapshot_config.validate()?;
-        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&snapshot_config));
-        Self::new_with_policy_config_and_prober(
-            node_id,
-            true,
-            data_dir,
-            existing_members,
-            policy,
-            &snapshot_config,
-            prober_clock,
-            prober_config,
-        )
-        .await
-    }
-
     #[allow(clippy::too_many_arguments)]
     async fn new_with_policy_config_and_prober(
         node_id: OpenDbRaftNodeId,
@@ -1745,6 +1731,8 @@ impl RootRangeRaftHarness {
         let snapshot_latch_write_lock = Arc::new(tokio::sync::Mutex::new(()));
         #[cfg(test)]
         let latch_test_crash_point = Arc::new(AtomicU8::new(LATCH_CRASH_NONE));
+        #[cfg(test)]
+        let prober_passes = Arc::new(AtomicU64::new(0));
         let snapshot_prober_handle =
             tokio::spawn(snapshot_capability_prober_loop(SnapshotProberTaskArgs {
                 self_id: node_id,
@@ -1759,6 +1747,8 @@ impl RootRangeRaftHarness {
                 notify: Arc::clone(&snapshot_prober_notify),
                 #[cfg(test)]
                 crash_point: Arc::clone(&latch_test_crash_point),
+                #[cfg(test)]
+                prober_passes: Arc::clone(&prober_passes),
             }));
 
         Ok(Self {
@@ -1801,6 +1791,10 @@ impl RootRangeRaftHarness {
             snapshot_latch_write_lock,
             #[cfg(test)]
             latch_test_crash_point,
+            #[cfg(test)]
+            prober_passes,
+            #[cfg(test)]
+            last_receive_rejection: Arc::new(std::sync::Mutex::new(None)),
         })
     }
 
@@ -1865,10 +1859,15 @@ impl RootRangeRaftHarness {
     }
 
     /// Change the voting membership of the root-range Raft group (design
-    /// §§8.4, 9.2, lot 09g). When snapshots are permitted or finalized on
-    /// this node, every candidate not already in the effective voter set
-    /// MUST confirm a fresh `SnapshotCapability` `1` before
-    /// `raft.change_membership` is invoked.
+    /// §§8.4, 9.2, lot 09g).
+    ///
+    /// Whenever `snapshots_permitted` or `durable_latch_finalized` is true on
+    /// this node, every promotion candidate (`voters \ current_voters`) MUST
+    /// confirm a fresh `SnapshotCapability` `1` before `raft.change_membership`
+    /// is invoked. When both are false (shipping / pre-snapshot builds where
+    /// every responder advertises `0` and snapshots can never be built or
+    /// sent), the capability check is intentionally skipped so normal voter
+    /// membership changes remain usable prior to snapshot activation.
     pub(crate) async fn change_membership(
         &self,
         voters: BTreeSet<OpenDbRaftNodeId>,
@@ -2496,6 +2495,26 @@ impl RootRangeRaftHarness {
     #[cfg(test)]
     pub(crate) fn snapshot_transfer_bytes_sent(&self) -> u64 {
         self.policy.transfer_bytes_sent.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn learner_snapshot_probe_refusals(&self) -> u64 {
+        self.policy
+            .learner_snapshot_probe_refusals
+            .load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prober_passes(&self) -> u64 {
+        self.prober_passes.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_receive_rejection(&self) -> Option<String> {
+        self.last_receive_rejection
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     #[cfg(any(test, feature = "test-forward-auth"))]
@@ -3261,6 +3280,13 @@ impl RootRangeRaftHarness {
         match validation {
             Ok(Ok(())) => {}
             Ok(Err(err)) => {
+                #[cfg(test)]
+                {
+                    *self
+                        .last_receive_rejection
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(err.to_string());
+                }
                 drop(file);
                 cleanup_staging(staging_path).await;
                 return Err(err);
@@ -8855,6 +8881,9 @@ impl RaftNetworkV2<RootRangeTypeConfig> for TcpRaftNetwork {
                 Ok(resp)
                     if resp.snapshot_receive_version == SNAPSHOT_CAPABILITY_RECEIVE_VERSION => {}
                 Ok(resp) => {
+                    self.policy
+                        .learner_snapshot_probe_refusals
+                        .fetch_add(1, Ordering::SeqCst);
                     return Err(StreamingError::Unreachable(Unreachable::from_string(
                         format!(
                             "learner {} at {} advertised snapshot receive version {}, refusing snapshot send",
@@ -8863,6 +8892,9 @@ impl RaftNetworkV2<RootRangeTypeConfig> for TcpRaftNetwork {
                     )));
                 }
                 Err(err) => {
+                    self.policy
+                        .learner_snapshot_probe_refusals
+                        .fetch_add(1, Ordering::SeqCst);
                     return Err(StreamingError::Unreachable(Unreachable::from_string(
                         format!(
                             "learner {} at {} did not confirm snapshot capability 1 before send: {err}",
@@ -9485,6 +9517,8 @@ struct SnapshotProberTaskArgs {
     notify: Arc<Notify>,
     #[cfg(test)]
     crash_point: Arc<AtomicU8>,
+    #[cfg(test)]
+    prober_passes: Arc<AtomicU64>,
 }
 
 enum CarryoverCheck {
@@ -10187,6 +10221,8 @@ async fn snapshot_capability_prober_loop(args: SnapshotProberTaskArgs) {
             crash_point,
         )
         .await;
+        #[cfg(test)]
+        args.prober_passes.fetch_add(1, Ordering::SeqCst);
 
         if args.shutdown_flag.load(Ordering::SeqCst) {
             return;
@@ -25771,7 +25807,20 @@ mod tests {
             "learner must refuse linearizable reads before promotion"
         );
         let _ = learner3.raft.trigger().elect(false).await;
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        // Commit one entry on leader 0 to synchronize with the cluster and
+        // prove the learner's election trigger caused no leadership disruption.
+        submit_record_with_retry_09g(
+            &nodes[0],
+            snapshot_insert_record(next_tx, next_tx * 10, 1002),
+            std::time::Duration::from_secs(15),
+        )
+        .await;
+        next_tx += 1;
+        assert_eq!(
+            learner3.raft.metrics().borrow_watched().state,
+            openraft::ServerState::Learner,
+            "learner must remain in Learner state before promotion"
+        );
         assert!(
             !learner3.is_leader(3).await,
             "learner must not become leader before promotion"
@@ -26106,6 +26155,7 @@ mod tests {
             start_join_node_09g(3, &learner_dir, members.clone(), cap0_cfg).await;
 
         let leader_sent_before = nodes[0].snapshot_transfer_bytes_sent();
+        let probe_refusals_before = nodes[0].learner_snapshot_probe_refusals();
         nodes[0]
             .add_learner(3, addr3.to_string(), false)
             .await
@@ -26166,8 +26216,24 @@ mod tests {
         .await
         .expect("voters continue building snapshots unaffected by cap-0 learner");
 
-        // Assert capability-0 learner NEVER received a snapshot and leader NEVER
-        // sent snapshot bytes to it.
+        // Wait directly for the leader's pre-send capability probe to intercept
+        // and refuse at least one `full_snapshot` attempt for capability-0
+        // learner 3 (proving the refusal came from the probe, not from a closed
+        // receiver stream).
+        wait_for_harness_condition_09g(
+            &nodes[0],
+            std::time::Duration::from_secs(15),
+            "leader pre-send capability probe refuses snapshot send to cap-0 learner",
+            |h| h.learner_snapshot_probe_refusals() > probe_refusals_before,
+        )
+        .await;
+
+        // Assert capability-0 learner NEVER received a snapshot, leader NEVER
+        // sent snapshot bytes to it, and the pre-send probe directly refused it.
+        assert!(
+            nodes[0].learner_snapshot_probe_refusals() > probe_refusals_before,
+            "leader pre-send capability probe must directly refuse capability-0 learner sends"
+        );
         assert_eq!(
             learner3.snapshot_transfer_bytes_received(),
             0,
@@ -26272,8 +26338,16 @@ mod tests {
         let (_addr3, joiner, server3) =
             start_join_node_09g(3, &joiner_dir, members.clone(), armed_cfg.clone()).await;
 
-        // Allow several prober ticks to elapse.
-        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        // Wait deterministically for at least 3 completed prober reconciliation
+        // passes (instead of a fixed sleep).
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while joiner.prober_passes() < 3 {
+                joiner.snapshot_prober_notify.notify_one();
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("empty armed joiner completes prober passes");
         let st = joiner.snapshot_cluster_status();
         assert!(!st.finalized, "armed joiner with no voters must not latch");
         assert!(!st.build_active);
@@ -26316,7 +26390,14 @@ mod tests {
 
         let (_addr4, joiner2, server4) =
             start_join_node_09g(4, &joiner_latched_dir, members.clone(), armed_cfg).await;
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while joiner2.prober_passes() < 3 {
+                joiner2.snapshot_prober_notify.notify_one();
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("pre-latched armed joiner completes prober passes");
         let st2 = joiner2.snapshot_cluster_status();
         assert!(st2.finalized);
         assert!(!st2.build_active);
@@ -26387,12 +26468,21 @@ mod tests {
             .await
             .expect("add self-included-peers learner 4");
 
-        // Wait until the leader actually sends snapshot bytes to both learners
-        // so we prove the receiver rejected the real snapshot (not a timeout).
+        // Wait deterministically until both learners have streamed bytes AND
+        // recorded the bootstrap-set mismatch rejection before
+        // `install_full_snapshot`.
         tokio::time::timeout(std::time::Duration::from_secs(15), async {
             loop {
+                let r1 = learner_w1.last_receive_rejection();
+                let r2 = learner_wself.last_receive_rejection();
                 if learner_w1.snapshot_transfer_bytes_received() > 0
                     && learner_wself.snapshot_transfer_bytes_received() > 0
+                    && r1
+                        .as_deref()
+                        .is_some_and(|m| m.contains("bootstrap_replica_node_ids"))
+                    && r2
+                        .as_deref()
+                        .is_some_and(|m| m.contains("bootstrap_replica_node_ids"))
                 {
                     break;
                 }
@@ -26400,15 +26490,19 @@ mod tests {
             }
         })
         .await
-        .expect("leader streamed snapshot bytes to both wrong-cluster learners");
+        .expect("both wrong-cluster learners rejected snapshot on bootstrap_replica_node_ids");
 
-        // Allow receiver validation to settle, then assert both refused BEFORE
-        // `install_full_snapshot` and stayed alive with empty state.
-        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         for (label, learner, ldir) in [
             ("wrong_peers_99", &learner_w1, &wrong_dir_1),
             ("wrong_peers_with_self", &learner_wself, &wrong_dir_self),
         ] {
+            let reason = learner
+                .last_receive_rejection()
+                .expect("wrong-cluster learner must record rejection reason");
+            assert!(
+                reason.contains("bootstrap_replica_node_ids"),
+                "{label}: unexpected rejection reason: {reason}"
+            );
             assert_eq!(
                 learner.install_snapshot_call_count(),
                 0,
@@ -26536,16 +26630,27 @@ mod tests {
             .expect("cluster B adds learner 13");
         tokio::time::timeout(std::time::Duration::from_secs(15), async {
             loop {
-                if learner_13.snapshot_transfer_bytes_received() > 0 {
+                if learner_13.snapshot_transfer_bytes_received() > 0
+                    && learner_13
+                        .last_receive_rejection()
+                        .as_deref()
+                        .is_some_and(|m| m.contains("bootstrap_replica_node_ids"))
+                {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             }
         })
         .await
-        .expect("cluster B streamed snapshot bytes to learner configured for cluster A");
+        .expect("cluster-A learner rejected cluster-B snapshot on bootstrap_replica_node_ids");
 
-        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        let reason_13 = learner_13
+            .last_receive_rejection()
+            .expect("direction 2 learner must record rejection reason");
+        assert!(
+            reason_13.contains("bootstrap_replica_node_ids"),
+            "direction 2: unexpected rejection reason: {reason_13}"
+        );
         assert_eq!(
             learner_13.install_snapshot_call_count(),
             0,
@@ -26575,12 +26680,16 @@ mod tests {
         }
     }
 
-    /// Pre-lot (v2 binary) startup compatibility check mirroring the documented
-    /// §9.1 / pre-ODB-RAFT-09 `validate_persisted_state_matches_wal()` contract:
-    /// a pre-lot binary refuses `version > 2`, refuses any `current_snapshot`,
-    /// refuses any `last_purged_log_id`, and refuses a rotated suffix WAL
-    /// missing the root bootstrap record at offset 0. Returns every violated
-    /// invariant without mutating disk.
+    /// Test-local oracle for the pre-lot (v2 binary) startup compatibility
+    /// contract (design §9.1 / pre-ODB-RAFT-09 `from_persisted` and
+    /// `validate_persisted_state_matches_wal` at `c9e8b50^`): refuses
+    /// `version > 2`, any `current_snapshot`, any `last_purged_log_id`, and a
+    /// rotated suffix WAL missing the root bootstrap record at offset 0.
+    /// Returns every violated invariant without mutating disk.
+    ///
+    /// Scope note: this is a test-local oracle rather than a compiled pre-lot
+    /// binary artifact; it verifies the documented v2 on-disk rejection
+    /// invariants directly against the persisted files.
     fn pre_lot_v2_startup_rejections(data_dir: &Path) -> Vec<String> {
         let root_dir = data_dir.join("root-range");
         let state_bytes = std::fs::read(root_dir.join(RAFT_STORE_FILE))
@@ -26617,10 +26726,13 @@ mod tests {
     }
 
     /// [09g] Rolling upgrade drill (design §§9.1, 9.2, 12 09g):
-    /// pre-lot cluster -> phase 1 (lazy v3, v2 rollback intact) -> arm ->
-    /// finalize (assert no build or purge before the last voter's
-    /// advertisement, D-9) -> purge -> old-binary node cannot start on the new
-    /// data dir (asserted failure, no file mutation, documented one-way door).
+    /// gate-off capability-0 baseline -> phase 1 (lazy v3, v2 rollback intact)
+    /// -> arm voters 0 & 1 while voter 2 is first a non-responding (`unknown`)
+    /// pre-lot peer and then a capability-0 (`not-capable`) gate-off voter
+    /// (asserting zero latches, builds, or purges before the last voter
+    /// advertises `1`, D-9) -> finalize -> purge -> pre-lot v2 startup oracle
+    /// rejects the new data dir without file mutation (documented one-way
+    /// door), while the new binary still recovers with the gate off.
     #[tokio::test]
     async fn rolling_upgrade_drill_pre_lot_to_finalized_purge_and_one_way_door_09g() {
         let dir = tempfile::tempdir().expect("09g rolling upgrade drill tempdir");
@@ -26636,10 +26748,12 @@ mod tests {
             .collect();
         let node_dirs: Vec<PathBuf> = (0..3).map(|id| dir.path().join(format!("u{id}"))).collect();
 
-        let mut pre_lot_cfg = SnapshotConfig::default_for_build();
-        pre_lot_cfg.snapshots_permitted = false;
-        pre_lot_cfg.build_configured = false;
-        pre_lot_cfg.min_free_bytes = 0;
+        // Gate-off (capability 0) config: new binary with `snapshots_permitted = false`
+        // answering `SnapshotCapability` with `0` (`not-capable`).
+        let mut gate_off_cfg = SnapshotConfig::default_for_build();
+        gate_off_cfg.snapshots_permitted = false;
+        gate_off_cfg.build_configured = false;
+        gate_off_cfg.min_free_bytes = 0;
 
         let mut phase1_cfg = SnapshotConfig::default_for_build();
         phase1_cfg.snapshots_permitted = true;
@@ -26652,6 +26766,19 @@ mod tests {
         armed_cfg.log_threshold = 4;
         armed_cfg.keep_logs = 2;
         armed_cfg.min_free_bytes = 0;
+
+        async fn bind_with_retry(addr: SocketAddr) -> TcpListener {
+            for attempt in 0..40_u32 {
+                match TcpListener::bind(addr).await {
+                    Ok(listener) => return listener,
+                    Err(err) if err.kind() == ErrorKind::AddrInUse && attempt < 39 => {
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                    Err(err) => panic!("rebind voter addr {addr}: {err}"),
+                }
+            }
+            unreachable!("bounded retry loop returns or panics")
+        }
 
         // Helper: rolling restart a single voter on its existing address and data dir.
         #[allow(clippy::too_many_arguments)]
@@ -26668,7 +26795,7 @@ mod tests {
             servers[id].abort();
             let _ = (&mut servers[id]).await;
             nodes[id].shutdown().await.expect("shutdown voter");
-            let listener = TcpListener::bind(addr).await.expect("rebind voter addr");
+            let listener = bind_with_retry(addr).await;
             let harness = Arc::new(
                 RootRangeRaftHarness::new_with_snapshot_config(
                     id as u64,
@@ -26687,7 +26814,7 @@ mod tests {
             nodes[id] = harness;
         }
 
-        // --- Stage 1: Pre-lot cluster (snapshots unpermitted, v2 state) ---
+        // --- Stage 1: Gate-off capability-0 baseline cluster (v2 on-disk state) ---
         let mut nodes = Vec::with_capacity(3);
         let mut servers = Vec::with_capacity(3);
         for (id, listener) in listeners.into_iter().enumerate() {
@@ -26696,7 +26823,7 @@ mod tests {
                     id as u64,
                     &node_dirs[id],
                     members.clone(),
-                    pre_lot_cfg.clone(),
+                    gate_off_cfg.clone(),
                 )
                 .await
                 .unwrap(),
@@ -26814,19 +26941,21 @@ mod tests {
             );
         }
 
-        // --- Stage 3: Arm voters 0 & 1 while voter 2 still advertises 0 ---
-        // (Proves D-9: NO build or purge occurs before the last voter's advertisement.)
-        restart_voter(
-            2,
-            addrs[2],
-            &node_dirs[2],
-            &members,
-            pre_lot_cfg.clone(),
-            &mut nodes,
-            &mut servers,
-            false,
-        )
-        .await;
+        // --- Stage 3a: Arm voters 0 & 1 while voter 2 behaves as a non-responding
+        // pre-lot peer (closes incoming connections -> prober sees `unknown`) ---
+        // (Proves D-9: NO build or purge occurs before the last voter advertises 1.)
+        servers[2].abort();
+        let _ = (&mut servers[2]).await;
+        nodes[2]
+            .shutdown()
+            .await
+            .expect("stop voter 2 for unknown-peer check");
+        let close_listener = bind_with_retry(addrs[2]).await;
+        let close_peer_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = close_listener.accept().await {
+                drop(stream);
+            }
+        });
         for id in [1usize, 0] {
             restart_voter(
                 id,
@@ -26845,9 +26974,9 @@ mod tests {
             .await
             .unwrap();
 
-        // Write well past `log_threshold = 4` + `keep_logs = 2` while voter 2
-        // still advertises capability 0.
-        for _ in 0..10 {
+        // Write past `log_threshold = 4` + `keep_logs = 2` with 2-of-3 quorum
+        // `{0, 1}` while voter 2 closes capability probes (`unknown`).
+        for _ in 0..8 {
             submit_record_with_retry_09g(
                 &nodes[0],
                 snapshot_insert_record(next_tx, next_tx * 10, next_tx as i64),
@@ -26860,7 +26989,82 @@ mod tests {
             wait_for_harness_condition_09g(
                 &nodes[idx],
                 std::time::Duration::from_secs(15),
-                &format!("armed voter {idx} observes voter 2 as not-capable"),
+                &format!("armed voter {idx} observes non-responding voter 2 as unknown"),
+                |h| {
+                    let st = h.snapshot_cluster_status();
+                    !st.finalized
+                        && !st.build_active
+                        && st.build_inactive_reason == Some("awaiting-voter-confirmation")
+                        && st
+                            .peers
+                            .iter()
+                            .any(|p| p.node_id == 2 && p.state == "unknown")
+                },
+            )
+            .await;
+            let st = nodes[idx].store.state.0.lock().await;
+            assert_eq!(
+                st.current_snapshot, None,
+                "D-9 (unknown peer): no snapshot build on voter {idx}"
+            );
+            assert_eq!(
+                st.last_purged_log_id, None,
+                "D-9 (unknown peer): no log purge on voter {idx}"
+            );
+            drop(st);
+            assert_eq!(
+                nodes[idx]
+                    .store
+                    .snapshot_build_spawns
+                    .load(Ordering::SeqCst),
+                0,
+                "D-9 (unknown peer): zero build spawns on voter {idx}"
+            );
+            assert!(
+                !node_dirs[idx]
+                    .join("root-range")
+                    .join(SNAPSHOT_CLUSTER_VERSION_FILE)
+                    .exists(),
+                "D-9 (unknown peer): no latch on voter {idx}"
+            );
+        }
+
+        // --- Stage 3b: Voter 2 responds with capability 0 (`not-capable`) ---
+        close_peer_task.abort();
+        let _ = close_peer_task.await;
+        let listener2_cap0 = bind_with_retry(addrs[2]).await;
+        let voter2_cap0 = Arc::new(
+            RootRangeRaftHarness::new_with_snapshot_config(
+                2,
+                &node_dirs[2],
+                members.clone(),
+                gate_off_cfg.clone(),
+            )
+            .await
+            .expect("restart voter 2 with capability 0"),
+        );
+        voter2_cap0.raft.runtime_config().elect(false);
+        let serve_v2 = Arc::clone(&voter2_cap0);
+        servers[2] = tokio::spawn(async move {
+            let _ = serve_v2.serve_peer_rpc_with_listener(listener2_cap0).await;
+        });
+        nodes[2] = voter2_cap0;
+
+        // Write more rows while voter 2 advertises capability 0 (`not-capable`).
+        for _ in 0..6 {
+            submit_record_with_retry_09g(
+                &nodes[0],
+                snapshot_insert_record(next_tx, next_tx * 10, next_tx as i64),
+                std::time::Duration::from_secs(15),
+            )
+            .await;
+            next_tx += 1;
+        }
+        for idx in [0usize, 1] {
+            wait_for_harness_condition_09g(
+                &nodes[idx],
+                std::time::Duration::from_secs(15),
+                &format!("armed voter {idx} observes capability-0 voter 2 as not-capable"),
                 |h| {
                     let st = h.snapshot_cluster_status();
                     !st.finalized
@@ -26879,24 +27083,24 @@ mod tests {
             let st = node.store.state.0.lock().await;
             assert_eq!(
                 st.current_snapshot, None,
-                "D-9: no snapshot build before last voter advertises 1 (voter {idx})"
+                "D-9 (cap-0 peer): no snapshot build before last voter advertises 1 (voter {idx})"
             );
             assert_eq!(
                 st.last_purged_log_id, None,
-                "D-9: no log purge before last voter advertises 1 (voter {idx})"
+                "D-9 (cap-0 peer): no log purge before last voter advertises 1 (voter {idx})"
             );
             drop(st);
             assert_eq!(
                 node.store.snapshot_build_spawns.load(Ordering::SeqCst),
                 0,
-                "D-9: zero build spawns before last voter advertises 1 (voter {idx})"
+                "D-9 (cap-0 peer): zero build spawns before last voter advertises 1 (voter {idx})"
             );
             assert!(
                 !node_dirs[idx]
                     .join("root-range")
                     .join(SNAPSHOT_CLUSTER_VERSION_FILE)
                     .exists(),
-                "D-9: no latch before last voter advertises 1 (voter {idx})"
+                "D-9 (cap-0 peer): no latch before last voter advertises 1 (voter {idx})"
             );
         }
 
@@ -27015,7 +27219,7 @@ mod tests {
             2,
             &node_dirs[2],
             members.clone(),
-            pre_lot_cfg,
+            gate_off_cfg,
         )
         .await
         .expect("new binary recovers v3/purged data dir even with gate off");
