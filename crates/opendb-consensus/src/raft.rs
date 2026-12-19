@@ -22628,6 +22628,10 @@ mod tests {
             }
         };
         let leader_node = &nodes[new_leader as usize];
+        // Stabilize leadership on the elected successor under heavy parallel
+        // test load so post-failover submissions target it cleanly.
+        let other_follower = if new_leader == 1 { 2 } else { 1 };
+        nodes[other_follower].raft.runtime_config().elect(false);
         assert!(
             leader_node.snapshot_build_enabled(),
             "successor uses its own latch"
@@ -22645,11 +22649,12 @@ mod tests {
         );
 
         // Submit enough writes on the new leader to cross `log_threshold = 10`.
+        let mut active_leader = new_leader as usize;
         for i in 0..10u64 {
             let record = snapshot_insert_record(100 + i, 2000 + i, i as i64);
             let deadline = Instant::now() + std::time::Duration::from_secs(30);
             loop {
-                match leader_node
+                match nodes[active_leader]
                     .submit(RootRangeCommand {
                         records: vec![record.clone()],
                         base_records: None,
@@ -22660,13 +22665,19 @@ mod tests {
                         assert_eq!(response, RootRangeResponse::Applied);
                         break;
                     }
-                    Err(OpenDbError::NotLeader { .. }) if Instant::now() < deadline => {
+                    Err(OpenDbError::NotLeader { leader_id, .. }) if Instant::now() < deadline => {
+                        if let Some(id) = leader_id
+                            && (id == 1 || id == 2)
+                        {
+                            active_leader = id as usize;
+                        }
                         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                     }
                     Err(err) => panic!("submit post-failover record: {err}"),
                 }
             }
         }
+        let leader_node = &nodes[active_leader];
 
         // The new leader builds a fresh snapshot beyond `pre_kill_idx`
         // from its own finalized latch.
@@ -22869,9 +22880,10 @@ mod tests {
         .await
         .expect("leader builds initial snapshot L1");
 
-        // Replace node 2 with a real gated-off listener answering binary `S`
-        // with EOF and legacy JSON `InstallSnapshot` with the exact pre-lot
-        // `Fatal` carrying `"disabled in milestone 1"`.
+        // Stop node 2 (quorum {0, 1} keeps leader 0 stable) and stand up a
+        // real gated-off peer listener on a dedicated port answering binary
+        // `S` with EOF and legacy JSON `InstallSnapshot` with the exact
+        // pre-lot `Fatal` carrying `"disabled in milestone 1"`.
         servers[2].abort();
         let _ = servers.remove(2).await;
         nodes[2].shutdown().await.unwrap();
@@ -22880,7 +22892,7 @@ mod tests {
             RootRangeRaftHarness::new_with_snapshot_gates(
                 2,
                 &gated_dir,
-                BTreeMap::from([(2, BasicNode::new(addrs[2].to_string()))]),
+                BTreeMap::from([(2, BasicNode::new("in-process-root-range-2"))]),
                 SnapshotGates::disabled(),
             )
             .await
@@ -22891,10 +22903,13 @@ mod tests {
             .initialize_single_node()
             .await
             .expect("init gated peer 2");
-        let listener2 = TcpListener::bind(addrs[2]).await.unwrap();
+        let gated_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gated_addr = gated_listener.local_addr().unwrap();
         let serve_gated = Arc::clone(&gated_peer);
         servers.push(tokio::spawn(async move {
-            let _ = serve_gated.serve_peer_rpc_with_listener(listener2).await;
+            let _ = serve_gated
+                .serve_peer_rpc_with_listener(gated_listener)
+                .await;
         }));
 
         // Drive `full_snapshot` from leader 0 to peer 2 through the real
@@ -22909,7 +22924,7 @@ mod tests {
             .expect("L1 present");
         let mut net_to_2 = TcpRaftNetwork {
             target: 2,
-            node: BasicNode::new(addrs[2].to_string()),
+            node: BasicNode::new(gated_addr.to_string()),
             policy: Arc::clone(&nodes[0].policy),
         };
         let send_err = net_to_2
