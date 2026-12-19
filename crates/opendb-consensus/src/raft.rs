@@ -1,3 +1,7 @@
+use crate::peer_tls::{
+    PeerExchangeBudget, flush_bounded, read_exact_bounded, read_first_byte_then_exact_bounded,
+    write_all_bounded,
+};
 use crate::root_range::{
     OpenDbRaftNodeId, RootRange, RootRangeCommand, SemanticAppendSnapshot, SemanticReplay,
 };
@@ -2711,7 +2715,7 @@ impl RootRangeRaftHarness {
             }
             return self.handle_binary_snapshot_stream(&mut stream).await;
         }
-        match read_json_frame_after_first_byte::<RootRangeRaftRpcRequest>(&mut stream, first[0])
+        match read_json_frame_after_first_byte::<RootRangeRaftRpcRequest, _>(&mut stream, first[0])
             .await?
         {
             RootRangeRaftRpcRequest::AppendEntries(rpc) => {
@@ -8776,19 +8780,86 @@ struct TcpRaftNetwork {
 }
 
 impl TcpRaftNetwork {
+    #[cfg(test)]
     async fn call(
         &self,
         request: RootRangeRaftRpcRequest,
     ) -> Result<RootRangeRaftRpcResponse, RPCError<RootRangeTypeConfig>> {
-        let mut stream = TcpStream::connect(&self.node.addr)
+        self.call_with_budget(request, std::time::Duration::from_secs(5))
             .await
-            .map_err(|err| self.network_error(err))?;
-        write_json_frame(&mut stream, &request)
+    }
+
+    async fn call_with_budget(
+        &self,
+        request: RootRangeRaftRpcRequest,
+        soft_ttl: std::time::Duration,
+    ) -> Result<RootRangeRaftRpcResponse, RPCError<RootRangeTypeConfig>> {
+        let entry = Instant::now();
+        let payload = encode_json_frame_bounded(&request, MAX_RAFT_RPC_FRAME_LEN)
+            .map_err(|err| self.network_error(err))?
+            .ok_or_else(|| {
+                self.network_error(std::io::Error::other(format!(
+                    "root range raft RPC frame exceeds {MAX_RAFT_RPC_FRAME_LEN} bytes"
+                )))
+            })?;
+        let budget = PeerExchangeBudget::from_entry(entry, soft_ttl, 4 + payload.len());
+        self.call_encoded_with_budget(&payload, budget).await
+    }
+
+    async fn call_encoded_with_budget(
+        &self,
+        payload: &[u8],
+        budget: PeerExchangeBudget,
+    ) -> Result<RootRangeRaftRpcResponse, RPCError<RootRangeTypeConfig>> {
+        let now = Instant::now();
+        if budget.is_expired_at(now) {
+            return Err(self.network_error(std::io::Error::new(
+                ErrorKind::TimedOut,
+                format!(
+                    "root range raft exchange to {} at {} expired before connect",
+                    self.target, self.node.addr
+                ),
+            )));
+        }
+        let connect_deadline = budget.step_deadline_at(now);
+        let mut stream =
+            tokio::time::timeout_at(connect_deadline, TcpStream::connect(&self.node.addr))
+                .await
+                .map_err(|_| {
+                    self.network_error(std::io::Error::new(
+                        ErrorKind::TimedOut,
+                        format!(
+                            "connect root range raft peer {} at {} timed out",
+                            self.target, self.node.addr
+                        ),
+                    ))
+                })?
+                .map_err(|err| self.network_error(err))?;
+        self.exchange_encoded_on_stream(&mut stream, payload, budget)
+            .await
+    }
+
+    async fn exchange_encoded_on_stream<S>(
+        &self,
+        stream: &mut S,
+        payload: &[u8],
+        budget: PeerExchangeBudget,
+    ) -> Result<RootRangeRaftRpcResponse, RPCError<RootRangeTypeConfig>>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        write_encoded_json_frame_bounded(stream, payload, budget.deadline(), budget.stall_limit())
             .await
             .map_err(|err| self.network_error(std::io::Error::other(err.to_string())))?;
-        let response: RootRangeRaftRpcResponse = read_json_frame(&mut stream)
-            .await
-            .map_err(|err| self.network_error(std::io::Error::other(err.to_string())))?;
+        let response: RootRangeRaftRpcResponse = read_json_frame_bounded_with_deadline(
+            stream,
+            MAX_RAFT_RPC_FRAME_LEN,
+            budget.deadline(),
+            budget.deadline(),
+            budget.stall_limit(),
+        )
+        .await
+        .map_err(|err| self.network_error(std::io::Error::other(err.to_string())))?;
         // Design §9.2 D-3 runtime classifier: inspect decoded JSON responses
         // only after a full response frame was received from the peer. Connect
         // errors, EOF, decode failures, and non-Fatal replies never reach this
@@ -8854,63 +8925,88 @@ impl RaftNetworkV2<RootRangeTypeConfig> for TcpRaftNetwork {
     async fn append_entries(
         &mut self,
         rpc: AppendEntriesRequest<RootRangeTypeConfig>,
-        _option: RPCOption,
+        option: RPCOption,
     ) -> Result<AppendResult<RootRangeTypeConfig>, RPCError<RootRangeTypeConfig>> {
+        // Rule T-11 / §8.4: take entry timestamp once before batch measurement
+        // and encoding so one size-aware deadline covers the entire exchange.
+        let entry = Instant::now();
+        let soft_ttl = option.soft_ttl();
         let prev_log_id = rpc.prev_log_id;
-        // Build the frame first and measure it; the batch is only truncated (re-boxed) when it
-        // does not fit. The sub-frame hot path therefore moves the request instead of cloning
-        // every entry payload just to measure a copy.
         let mut request = RootRangeRaftRpcRequest::AppendEntries(Box::new(rpc));
-        let full_len = encoded_json_len(&request).map_err(|err| self.network_error(err))?;
 
-        if full_len > MAX_RAFT_RPC_FRAME_LEN {
-            let RootRangeRaftRpcRequest::AppendEntries(rpc) = &mut request else {
-                unreachable!("append_entries builds an AppendEntries frame");
-            };
-            if rpc.entries.is_empty() {
-                return Err(self.append_payload_too_large(full_len));
-            }
-            // If even a single entry does not fit, the batch is unreplicable.
-            let single = RootRangeRaftRpcRequest::AppendEntries(Box::new(AppendEntriesRequest {
-                vote: rpc.vote,
-                prev_log_id: rpc.prev_log_id,
-                entries: vec![rpc.entries[0].clone()],
-                leader_commit: rpc.leader_commit,
-            }));
-            let single_len = encoded_json_len(&single).map_err(|err| self.network_error(err))?;
-            if single_len > MAX_RAFT_RPC_FRAME_LEN {
-                return Err(self.append_payload_too_large(single_len));
-            }
-            // Binary search the longest fitting prefix.
-            let mut lo = 1usize;
-            let mut hi = rpc.entries.len() + 1;
-            let mut best = 1usize;
-            while lo < hi {
-                let mid = lo + (hi - lo) / 2;
-                let truncated =
+        let payload = match encode_json_frame_bounded(&request, MAX_RAFT_RPC_FRAME_LEN)
+            .map_err(|err| self.network_error(err))?
+        {
+            Some(payload) => payload,
+            None => {
+                let RootRangeRaftRpcRequest::AppendEntries(rpc) = &mut request else {
+                    unreachable!("append_entries builds an AppendEntries frame");
+                };
+                if rpc.entries.is_empty() {
+                    let full_len =
+                        encoded_json_len(&request).map_err(|err| self.network_error(err))?;
+                    return Err(self.append_payload_too_large(full_len));
+                }
+                // If even a single entry does not fit, the batch is unreplicable.
+                let single =
                     RootRangeRaftRpcRequest::AppendEntries(Box::new(AppendEntriesRequest {
                         vote: rpc.vote,
                         prev_log_id: rpc.prev_log_id,
-                        entries: rpc.entries.iter().take(mid).cloned().collect(),
+                        entries: vec![rpc.entries[0].clone()],
                         leader_commit: rpc.leader_commit,
                     }));
-                let len = encoded_json_len(&truncated).map_err(|err| self.network_error(err))?;
-                if len <= MAX_RAFT_RPC_FRAME_LEN {
-                    best = mid;
-                    lo = mid + 1;
-                } else {
-                    hi = mid;
+                if encoded_json_len_within(&single, MAX_RAFT_RPC_FRAME_LEN)
+                    .map_err(|err| self.network_error(err))?
+                    .is_none()
+                {
+                    let single_len =
+                        encoded_json_len(&single).map_err(|err| self.network_error(err))?;
+                    return Err(self.append_payload_too_large(single_len));
                 }
+                // Binary search the longest fitting prefix without allocating per probe.
+                let mut lo = 1usize;
+                let mut hi = rpc.entries.len() + 1;
+                let mut best = 1usize;
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let truncated =
+                        RootRangeRaftRpcRequest::AppendEntries(Box::new(AppendEntriesRequest {
+                            vote: rpc.vote,
+                            prev_log_id: rpc.prev_log_id,
+                            entries: rpc.entries.iter().take(mid).cloned().collect(),
+                            leader_commit: rpc.leader_commit,
+                        }));
+                    if encoded_json_len_within(&truncated, MAX_RAFT_RPC_FRAME_LEN)
+                        .map_err(|err| self.network_error(err))?
+                        .is_some()
+                    {
+                        best = mid;
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                rpc.entries.truncate(best);
+                encode_json_frame_bounded(&request, MAX_RAFT_RPC_FRAME_LEN)
+                    .map_err(|err| self.network_error(err))?
+                    .ok_or_else(|| self.append_payload_too_large(MAX_RAFT_RPC_FRAME_LEN + 1))?
             }
-            rpc.entries.truncate(best);
-        }
+        };
 
         let RootRangeRaftRpcRequest::AppendEntries(rpc) = &request else {
             unreachable!("append_entries builds an AppendEntries frame");
         };
         let last_log_id = rpc.last_log_id();
+        // §8.4: a heartbeat (empty entries) is bound by soft_ttl alone;
+        // non-empty appends add ceil(request_bytes / B_min).
+        let budget_bytes = if rpc.entries.is_empty() {
+            0
+        } else {
+            4 + payload.len()
+        };
+        let budget = PeerExchangeBudget::from_entry(entry, soft_ttl, budget_bytes);
 
-        match self.call(request).await? {
+        match self.call_encoded_with_budget(&payload, budget).await? {
             // The frame carries the 0.9 `AppendEntriesResponse` layout; convert it back with the
             // log ids of the request that was sent (prefix last when truncated).
             RootRangeRaftRpcResponse::AppendEntries(Ok(response)) => {
@@ -9199,10 +9295,11 @@ impl RaftNetworkV2<RootRangeTypeConfig> for TcpRaftNetwork {
                         },
                     ));
                     let probe_deadline = (Instant::now() + step_ttl).min(overall_deadline);
+                    let probe_ttl = probe_deadline.saturating_duration_since(Instant::now());
                     tokio::select! {
                         biased;
                         closed = &mut cancel => return Err(StreamingError::Closed(closed)),
-                        probe_res = tokio::time::timeout_at(probe_deadline, self.call(legacy_req)) => {
+                        probe_res = tokio::time::timeout_at(probe_deadline, self.call_with_budget(legacy_req, probe_ttl)) => {
                             if let Ok(Ok(RootRangeRaftRpcResponse::InstallSnapshot(Ok(resp)))) = probe_res
                                 && resp.vote > vote
                             {
@@ -9314,10 +9411,13 @@ impl RaftNetworkV2<RootRangeTypeConfig> for TcpRaftNetwork {
     async fn vote(
         &mut self,
         rpc: VoteRequest<RootRangeTypeConfig>,
-        _option: RPCOption,
+        option: RPCOption,
     ) -> Result<VoteResponse<RootRangeTypeConfig>, RPCError<RootRangeTypeConfig>> {
         match self
-            .call(RootRangeRaftRpcRequest::Vote(Box::new(rpc)))
+            .call_with_budget(
+                RootRangeRaftRpcRequest::Vote(Box::new(rpc)),
+                option.soft_ttl(),
+            )
             .await?
         {
             RootRangeRaftRpcResponse::Vote(Ok(response)) => Ok(response),
@@ -9723,7 +9823,7 @@ async fn probe_peer_snapshot_capability(
                 "flush snapshot capability request to {addr}: {err}"
             ))
         })?;
-        match read_json_frame_bounded::<RootRangeRaftRpcResponse>(
+        match read_json_frame_bounded::<RootRangeRaftRpcResponse, _>(
             &mut stream,
             MAX_SNAPSHOT_CAPABILITY_FRAME_LEN,
         )
@@ -10458,15 +10558,18 @@ pub(crate) fn validate_proposal_size(command: &RootRangeCommand) -> OpenDbResult
     validate_group_frame_size(&command.records)
 }
 
-async fn read_json_frame<T>(stream: &mut TcpStream) -> OpenDbResult<T>
+#[cfg(test)]
+async fn read_json_frame<T, S>(stream: &mut S) -> OpenDbResult<T>
 where
+    S: AsyncRead + Unpin,
     T: serde::de::DeserializeOwned,
 {
     read_json_frame_bounded(stream, MAX_RAFT_RPC_FRAME_LEN).await
 }
 
-async fn read_json_frame_bounded<T>(stream: &mut TcpStream, max_len: usize) -> OpenDbResult<T>
+async fn read_json_frame_bounded<T, S>(stream: &mut S, max_len: usize) -> OpenDbResult<T>
 where
+    S: AsyncRead + Unpin,
     T: serde::de::DeserializeOwned,
 {
     let mut first = [0_u8; 1];
@@ -10476,22 +10579,58 @@ where
     read_json_frame_after_first_byte_bounded(stream, first[0], max_len).await
 }
 
-async fn read_json_frame_after_first_byte<T>(
-    stream: &mut TcpStream,
-    first_byte: u8,
+async fn read_json_frame_bounded_with_deadline<T, S>(
+    stream: &mut S,
+    max_len: usize,
+    first_byte_deadline: Instant,
+    total_deadline: Instant,
+    stall_limit: std::time::Duration,
 ) -> OpenDbResult<T>
 where
+    S: AsyncRead + Unpin,
+    T: serde::de::DeserializeOwned,
+{
+    let mut len_bytes = [0_u8; 4];
+    read_first_byte_then_exact_bounded(
+        stream,
+        &mut len_bytes,
+        first_byte_deadline,
+        total_deadline,
+        stall_limit,
+    )
+    .await
+    .map_err(|err| OpenDbError::Storage(format!("read root range raft RPC frame length: {err}")))?;
+    let len = usize::try_from(u32::from_be_bytes(len_bytes)).map_err(|err| {
+        OpenDbError::Storage(format!("root range raft RPC frame length overflow: {err}"))
+    })?;
+    if len > max_len {
+        return Err(OpenDbError::Storage(format!(
+            "root range raft RPC frame too large: {len}"
+        )));
+    }
+    let mut payload = vec![0_u8; len];
+    read_exact_bounded(stream, &mut payload, total_deadline, stall_limit)
+        .await
+        .map_err(|err| OpenDbError::Storage(format!("read root range raft RPC frame: {err}")))?;
+    serde_json::from_slice(&payload)
+        .map_err(|err| OpenDbError::Storage(format!("decode root range raft RPC frame: {err}")))
+}
+
+async fn read_json_frame_after_first_byte<T, S>(stream: &mut S, first_byte: u8) -> OpenDbResult<T>
+where
+    S: AsyncRead + Unpin,
     T: serde::de::DeserializeOwned,
 {
     read_json_frame_after_first_byte_bounded(stream, first_byte, MAX_RAFT_RPC_FRAME_LEN).await
 }
 
-async fn read_json_frame_after_first_byte_bounded<T>(
-    stream: &mut TcpStream,
+async fn read_json_frame_after_first_byte_bounded<T, S>(
+    stream: &mut S,
     first_byte: u8,
     max_len: usize,
 ) -> OpenDbResult<T>
 where
+    S: AsyncRead + Unpin,
     T: serde::de::DeserializeOwned,
 {
     let mut rest = [0_u8; 3];
@@ -10517,10 +10656,13 @@ where
         .map_err(|err| OpenDbError::Storage(format!("decode root range raft RPC frame: {err}")))
 }
 
-async fn read_binary_snapshot_frame(
-    stream: &mut TcpStream,
+async fn read_binary_snapshot_frame<S>(
+    stream: &mut S,
     max_body_len: usize,
-) -> OpenDbResult<(u8, Vec<u8>)> {
+) -> OpenDbResult<(u8, Vec<u8>)>
+where
+    S: AsyncRead + Unpin,
+{
     let mut len_bytes = [0_u8; 4];
     stream
         .read_exact(&mut len_bytes)
@@ -10579,11 +10721,14 @@ fn snapshot_header_ack_error_is_peer_close(err: &OpenDbError) -> bool {
     matches!(err, OpenDbError::Storage(message) if message.starts_with("snapshot-peer-closed:"))
 }
 
-async fn write_binary_snapshot_frame(
-    stream: &mut TcpStream,
+async fn write_binary_snapshot_frame<S>(
+    stream: &mut S,
     kind: u8,
     payload: &[u8],
-) -> OpenDbResult<()> {
+) -> OpenDbResult<()>
+where
+    S: AsyncWrite + Unpin,
+{
     let body_len = payload
         .len()
         .checked_add(1)
@@ -10608,11 +10753,14 @@ async fn write_binary_snapshot_frame(
         .map_err(|err| OpenDbError::Storage(format!("write binary snapshot frame payload: {err}")))
 }
 
-async fn write_binary_snapshot_chunk(
-    stream: &mut TcpStream,
+async fn write_binary_snapshot_chunk<S>(
+    stream: &mut S,
     offset: u64,
     data: &[u8],
-) -> OpenDbResult<()> {
+) -> OpenDbResult<()>
+where
+    S: AsyncWrite + Unpin,
+{
     if data.is_empty() || data.len() > MAX_BINARY_SNAPSHOT_CHUNK_LEN {
         return Err(OpenDbError::Storage(format!(
             "binary snapshot chunk size {} outside 1..={MAX_BINARY_SNAPSHOT_CHUNK_LEN}",
@@ -10643,10 +10791,10 @@ async fn write_binary_snapshot_chunk(
         .map_err(|err| OpenDbError::Storage(format!("write binary snapshot chunk data: {err}")))
 }
 
-async fn write_binary_snapshot_ack(
-    stream: &mut TcpStream,
-    ack: &BinarySnapshotAck,
-) -> OpenDbResult<()> {
+async fn write_binary_snapshot_ack<S>(stream: &mut S, ack: &BinarySnapshotAck) -> OpenDbResult<()>
+where
+    S: AsyncWrite + Unpin,
+{
     let payload = serde_json::to_vec(ack)
         .map_err(|err| OpenDbError::Storage(format!("encode binary snapshot ack: {err}")))?;
     write_binary_snapshot_frame(stream, BINARY_SNAPSHOT_KIND_ACK, &payload).await?;
@@ -10656,7 +10804,10 @@ async fn write_binary_snapshot_ack(
         .map_err(|err| OpenDbError::Storage(format!("flush binary snapshot ack: {err}")))
 }
 
-async fn read_binary_snapshot_ack(stream: &mut TcpStream) -> OpenDbResult<BinarySnapshotAck> {
+async fn read_binary_snapshot_ack<S>(stream: &mut S) -> OpenDbResult<BinarySnapshotAck>
+where
+    S: AsyncRead + Unpin,
+{
     let (kind, payload) = read_binary_snapshot_frame(stream, MAX_RAFT_RPC_FRAME_LEN - 4).await?;
     if kind != BINARY_SNAPSHOT_KIND_ACK {
         return Err(OpenDbError::Storage(format!(
@@ -10667,8 +10818,40 @@ async fn read_binary_snapshot_ack(stream: &mut TcpStream) -> OpenDbResult<Binary
         .map_err(|err| OpenDbError::Storage(format!("decode binary snapshot ack: {err}")))
 }
 
-async fn write_json_frame<T>(stream: &mut TcpStream, value: &T) -> OpenDbResult<()>
+async fn write_encoded_json_frame_bounded<S>(
+    stream: &mut S,
+    payload: &[u8],
+    deadline: Instant,
+    stall_limit: std::time::Duration,
+) -> OpenDbResult<()>
 where
+    S: AsyncWrite + Unpin,
+{
+    if payload.len() > MAX_RAFT_RPC_FRAME_LEN {
+        return Err(OpenDbError::Storage(format!(
+            "root range raft RPC frame too large: {}",
+            payload.len()
+        )));
+    }
+    let len = u32::try_from(payload.len()).map_err(|err| {
+        OpenDbError::Storage(format!("root range raft RPC frame length overflow: {err}"))
+    })?;
+    write_all_bounded(stream, &len.to_be_bytes(), deadline, stall_limit)
+        .await
+        .map_err(|err| {
+            OpenDbError::Storage(format!("write root range raft RPC frame length: {err}"))
+        })?;
+    write_all_bounded(stream, payload, deadline, stall_limit)
+        .await
+        .map_err(|err| OpenDbError::Storage(format!("write root range raft RPC frame: {err}")))?;
+    flush_bounded(stream, deadline, stall_limit)
+        .await
+        .map_err(|err| OpenDbError::Storage(format!("flush root range raft RPC frame: {err}")))
+}
+
+async fn write_json_frame<S, T>(stream: &mut S, value: &T) -> OpenDbResult<()>
+where
+    S: AsyncWrite + Unpin,
     T: serde::Serialize,
 {
     let payload = serde_json::to_vec(value)
@@ -10688,15 +10871,139 @@ where
     stream
         .write_all(&payload)
         .await
-        .map_err(|err| OpenDbError::Storage(format!("write root range raft RPC frame: {err}")))
+        .map_err(|err| OpenDbError::Storage(format!("write root range raft RPC frame: {err}")))?;
+    stream
+        .flush()
+        .await
+        .map_err(|err| OpenDbError::Storage(format!("flush root range raft RPC frame: {err}")))
+}
+
+struct BoundedJsonVecWriter {
+    buf: Vec<u8>,
+    max_len: usize,
+    overflowed: bool,
+}
+
+impl std::io::Write for BoundedJsonVecWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let Some(next_len) = self.buf.len().checked_add(data.len()) else {
+            self.overflowed = true;
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidData,
+                "json frame exceeded max_len",
+            ));
+        };
+        if next_len > self.max_len {
+            self.overflowed = true;
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidData,
+                "json frame exceeded max_len",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct BoundedJsonCountWriter {
+    len: usize,
+    max_len: usize,
+    overflowed: bool,
+}
+
+impl std::io::Write for BoundedJsonCountWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let Some(next_len) = self.len.checked_add(data.len()) else {
+            self.overflowed = true;
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidData,
+                "json frame exceeded max_len",
+            ));
+        };
+        if next_len > self.max_len {
+            self.overflowed = true;
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidData,
+                "json frame exceeded max_len",
+            ));
+        }
+        self.len = next_len;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct CountingJsonWriter {
+    len: usize,
+}
+
+impl std::io::Write for CountingJsonWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.len = self
+            .len
+            .checked_add(data.len())
+            .ok_or_else(|| std::io::Error::other("json frame length overflow"))?;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn encode_json_frame_bounded<T>(
+    value: &T,
+    max_len: usize,
+) -> Result<Option<Vec<u8>>, std::io::Error>
+where
+    T: serde::Serialize,
+{
+    let mut writer = BoundedJsonVecWriter {
+        buf: Vec::with_capacity(256),
+        max_len,
+        overflowed: false,
+    };
+    match serde_json::to_writer(&mut writer, value) {
+        Ok(()) => Ok(Some(writer.buf)),
+        Err(_) if writer.overflowed => Ok(None),
+        Err(err) => Err(std::io::Error::other(format!(
+            "encode root range raft RPC frame: {err}"
+        ))),
+    }
+}
+
+fn encoded_json_len_within<T>(value: &T, max_len: usize) -> Result<Option<usize>, std::io::Error>
+where
+    T: serde::Serialize,
+{
+    let mut writer = BoundedJsonCountWriter {
+        len: 0,
+        max_len,
+        overflowed: false,
+    };
+    match serde_json::to_writer(&mut writer, value) {
+        Ok(()) => Ok(Some(writer.len)),
+        Err(_) if writer.overflowed => Ok(None),
+        Err(err) => Err(std::io::Error::other(format!(
+            "encode root range raft RPC frame: {err}"
+        ))),
+    }
 }
 
 fn encoded_json_len<T>(value: &T) -> Result<usize, std::io::Error>
 where
     T: serde::Serialize,
 {
-    serde_json::to_vec(value)
-        .map(|payload| payload.len())
+    let mut writer = CountingJsonWriter { len: 0 };
+    serde_json::to_writer(&mut writer, value)
+        .map(|()| writer.len)
         .map_err(|err| std::io::Error::other(format!("encode root range raft RPC frame: {err}")))
 }
 
@@ -11477,7 +11784,7 @@ mod tests {
         tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.expect("accept");
             // Drain the request frame.
-            let _ = read_json_frame::<RootRangeRaftRpcRequest>(&mut stream).await;
+            let _ = read_json_frame::<RootRangeRaftRpcRequest, _>(&mut stream).await;
             let resp = RootRangeRaftRpcResponse::AppendEntries(Ok(AppendEntriesResponse::Conflict));
             let _ = write_json_frame(&mut stream, &resp).await;
         });
@@ -17659,7 +17966,7 @@ mod tests {
                 )
                 .await
                 .expect("write append");
-                read_json_frame::<RootRangeRaftRpcResponse>(&mut stream).await
+                read_json_frame::<RootRangeRaftRpcResponse, _>(&mut stream).await
             }));
         }
 
@@ -18190,7 +18497,7 @@ mod tests {
                     )
                     .await
                     .expect("write append");
-                    read_json_frame::<RootRangeRaftRpcResponse>(&mut stream).await
+                    read_json_frame::<RootRangeRaftRpcResponse, _>(&mut stream).await
                 }));
             }
 
@@ -18330,7 +18637,7 @@ mod tests {
             .unwrap();
             let reply = tokio::time::timeout(
                 std::time::Duration::from_millis(800),
-                read_json_frame::<RootRangeRaftRpcResponse>(&mut stream),
+                read_json_frame::<RootRangeRaftRpcResponse, _>(&mut stream),
             )
             .await
             .expect("waiting AppendEntries must time out promptly while gate is still held");
@@ -19025,7 +19332,7 @@ mod tests {
         bad_req_stream.write_all(&bad_len).await.unwrap();
         bad_req_stream.write_all(bad_req).await.unwrap();
         assert!(
-            read_json_frame_bounded::<RootRangeRaftRpcResponse>(
+            read_json_frame_bounded::<RootRangeRaftRpcResponse, _>(
                 &mut bad_req_stream,
                 MAX_SNAPSHOT_CAPABILITY_FRAME_LEN
             )
@@ -19057,7 +19364,7 @@ mod tests {
             let _ = sock.write_all(&oversized_resp_len).await;
         });
         let mut client_stream = TcpStream::connect(cap_addr).await.unwrap();
-        let err = read_json_frame_bounded::<RootRangeRaftRpcResponse>(
+        let err = read_json_frame_bounded::<RootRangeRaftRpcResponse, _>(
             &mut client_stream,
             MAX_SNAPSHOT_CAPABILITY_FRAME_LEN,
         )
