@@ -10,9 +10,16 @@
 //! committed fixtures.
 
 use std::fmt;
+use std::io::ErrorKind;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::watch;
+use tokio::time::Instant;
 use tokio_rustls::rustls;
 use tokio_rustls::rustls::client::danger::{
     HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
@@ -978,6 +985,641 @@ pub fn build_server_config_with_time_provider(
     config.max_early_data_size = 0;
     config.alpn_protocols = vec![channel.alpn().to_vec()];
     Ok(Arc::new(config))
+}
+
+// ---------------------------------------------------------------------------
+// Exchange budget, stall-aware bounded I/O and admission pools (ODB-RAFT-11b)
+// ---------------------------------------------------------------------------
+
+/// Minimum sustained application throughput `B_min` on a supported peer link
+/// (>= 100 Mbit/s): 8 MiB/s (owner decision OQ-4, §8.4).
+pub const PEER_MIN_THROUGHPUT_BYTES_PER_SEC: u64 = 8 * 1024 * 1024;
+
+/// Fixed production default for the bounded pending admission pool (§8.2, 11b).
+pub const DEFAULT_PEER_MAX_PENDING: usize = 64;
+
+/// Fixed production default for the bounded serving admission pool (§8.2, 11b).
+pub const DEFAULT_PEER_MAX_SERVING: usize = 64;
+
+/// Fixed production default for aggregate frame bytes retained from read
+/// through dispatch (64 MiB: accommodates four max-size 16 MiB frames; §8.2, 11b).
+pub const DEFAULT_PEER_MAX_RETAINED_BYTES: usize = 64 * 1024 * 1024;
+
+/// Fixed production default deadline from `accept` through first-byte
+/// classification (and handshake/authorization in 11c; §8.2, T-2).
+pub const DEFAULT_PEER_ADMISSION_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Fixed production default bound for receiving the first frame header after
+/// admission to serving (§8.2).
+pub const DEFAULT_PEER_FIRST_FRAME_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Fixed production default base bound for server response writes and flushes (T-11).
+pub const DEFAULT_PEER_SERVER_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Computes `ceil(request_bytes / B_min)` at nanosecond precision (§8.4, OQ-4).
+///
+/// A zero-byte transfer adds `0`; a 16 MiB batch adds exactly `2 s` at `8 MiB/s`.
+pub fn exchange_transfer_allowance(request_bytes: usize) -> Duration {
+    if request_bytes == 0 {
+        return Duration::ZERO;
+    }
+    let bytes = request_bytes as u128;
+    let b_min = PEER_MIN_THROUGHPUT_BYTES_PER_SEC as u128;
+    let nanos = bytes.saturating_mul(1_000_000_000).div_ceil(b_min);
+    Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX))
+}
+
+/// One absolute deadline and stall limit for a peer RPC exchange (§8.4, Rule T-11).
+///
+/// Taken once at call entry so batch measurement, encoding, resolve, connect,
+/// write, flush, read and decode all share the single bound:
+/// `deadline = entry + soft_ttl + ceil(request_bytes / B_min)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeerExchangeBudget {
+    entry: Instant,
+    soft_ttl: Duration,
+    request_bytes: usize,
+    deadline: Instant,
+}
+
+impl PeerExchangeBudget {
+    /// Builds an exchange budget anchored at `entry` for `request_bytes`.
+    pub fn from_entry(entry: Instant, soft_ttl: Duration, request_bytes: usize) -> Self {
+        let total = soft_ttl.saturating_add(exchange_transfer_allowance(request_bytes));
+        let deadline = entry
+            .checked_add(total)
+            .unwrap_or_else(|| entry + Duration::from_secs(3_600));
+        Self {
+            entry,
+            soft_ttl,
+            request_bytes,
+            deadline,
+        }
+    }
+
+    /// Instant at which the exchange began.
+    pub const fn entry(&self) -> Instant {
+        self.entry
+    }
+
+    /// Base openraft `soft_ttl` (also the per-step stall bound).
+    pub const fn soft_ttl(&self) -> Duration {
+        self.soft_ttl
+    }
+
+    /// Maximum interval with zero bytes moved before an active transfer stalls (§8.4).
+    pub const fn stall_limit(&self) -> Duration {
+        self.soft_ttl
+    }
+
+    /// Encoded request byte count used to derive the transfer allowance.
+    pub const fn request_bytes(&self) -> usize {
+        self.request_bytes
+    }
+
+    /// Absolute exchange deadline.
+    pub const fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
+    /// Returns `true` if `now` has reached or passed the exchange deadline.
+    pub fn is_expired_at(&self, now: Instant) -> bool {
+        now >= self.deadline
+    }
+
+    /// Returns the tighter of `now + stall_limit` and `self.deadline`.
+    pub fn step_deadline_at(&self, now: Instant) -> Instant {
+        bounded_step_deadline(now, self.deadline, self.soft_ttl)
+    }
+}
+
+fn bounded_step_deadline(now: Instant, deadline: Instant, stall_limit: Duration) -> Instant {
+    match now.checked_add(stall_limit) {
+        Some(stall_at) => stall_at.min(deadline),
+        None => deadline,
+    }
+}
+
+fn timeout_error(deadline: Instant, phase: &str) -> std::io::Error {
+    if Instant::now() >= deadline {
+        std::io::Error::new(
+            ErrorKind::TimedOut,
+            format!("peer {phase} exchange deadline expired"),
+        )
+    } else {
+        std::io::Error::new(
+            ErrorKind::TimedOut,
+            format!("peer {phase} stalled without progress"),
+        )
+    }
+}
+
+/// Writes every byte of `buf` to `stream`, aborting if either the absolute
+/// `deadline` expires or a write step makes no progress for `stall_limit`
+/// (§8.4, Rule T-11).
+pub async fn write_all_bounded<S>(
+    stream: &mut S,
+    buf: &[u8],
+    deadline: Instant,
+    stall_limit: Duration,
+) -> std::io::Result<()>
+where
+    S: AsyncWrite + Unpin + ?Sized,
+{
+    let mut offset = 0usize;
+    while offset < buf.len() {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(std::io::Error::new(
+                ErrorKind::TimedOut,
+                "peer write exchange deadline expired",
+            ));
+        }
+        let step_deadline = bounded_step_deadline(now, deadline, stall_limit);
+        let written = tokio::time::timeout_at(step_deadline, stream.write(&buf[offset..]))
+            .await
+            .map_err(|_| timeout_error(deadline, "write"))??;
+        if written == 0 {
+            return Err(std::io::Error::new(
+                ErrorKind::WriteZero,
+                "peer stream wrote zero bytes",
+            ));
+        }
+        offset += written;
+    }
+    Ok(())
+}
+
+/// Flushes `stream` under both the absolute `deadline` and `stall_limit`
+/// (Rule T-11).
+pub async fn flush_bounded<S>(
+    stream: &mut S,
+    deadline: Instant,
+    stall_limit: Duration,
+) -> std::io::Result<()>
+where
+    S: AsyncWrite + Unpin + ?Sized,
+{
+    let now = Instant::now();
+    if now >= deadline {
+        return Err(std::io::Error::new(
+            ErrorKind::TimedOut,
+            "peer flush exchange deadline expired",
+        ));
+    }
+    let step_deadline = bounded_step_deadline(now, deadline, stall_limit);
+    tokio::time::timeout_at(step_deadline, stream.flush())
+        .await
+        .map_err(|_| timeout_error(deadline, "flush"))?
+}
+
+/// Reads exactly `buf.len()` bytes from `stream`, aborting if either the
+/// absolute `deadline` expires or a read step moves zero bytes for `stall_limit`
+/// (§8.4, Rule T-11).
+pub async fn read_exact_bounded<S>(
+    stream: &mut S,
+    buf: &mut [u8],
+    deadline: Instant,
+    stall_limit: Duration,
+) -> std::io::Result<()>
+where
+    S: AsyncRead + Unpin + ?Sized,
+{
+    let mut offset = 0usize;
+    while offset < buf.len() {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(std::io::Error::new(
+                ErrorKind::TimedOut,
+                "peer read exchange deadline expired",
+            ));
+        }
+        let step_deadline = bounded_step_deadline(now, deadline, stall_limit);
+        let read = tokio::time::timeout_at(step_deadline, stream.read(&mut buf[offset..]))
+            .await
+            .map_err(|_| timeout_error(deadline, "read"))??;
+        if read == 0 {
+            return Err(std::io::Error::new(
+                ErrorKind::UnexpectedEof,
+                "unexpected EOF while reading peer frame",
+            ));
+        }
+        offset += read;
+    }
+    Ok(())
+}
+
+/// Reads the first chunk of `buf` under `first_byte_deadline` (clamped by
+/// `total_deadline`), then completes any remaining bytes of `buf` under
+/// `stall_limit` and `total_deadline`.
+///
+/// On a client waiting for a reply to a large request, `first_byte_deadline`
+/// equals the exchange `total_deadline` (covering the peer's decode + disk
+/// sync budgeted by `request_bytes / B_min`), while any partial reply that
+/// stops moving bytes after the first byte stalls out at `stall_limit`.
+pub async fn read_first_byte_then_exact_bounded<S>(
+    stream: &mut S,
+    buf: &mut [u8],
+    first_byte_deadline: Instant,
+    total_deadline: Instant,
+    stall_limit: Duration,
+) -> std::io::Result<()>
+where
+    S: AsyncRead + Unpin + ?Sized,
+{
+    if buf.is_empty() {
+        return Ok(());
+    }
+    let first_deadline = first_byte_deadline.min(total_deadline);
+    if Instant::now() >= first_deadline {
+        return Err(timeout_error(total_deadline, "read"));
+    }
+    let first_read = tokio::time::timeout_at(first_deadline, stream.read(buf))
+        .await
+        .map_err(|_| timeout_error(total_deadline, "read"))??;
+    if first_read == 0 {
+        return Err(std::io::Error::new(
+            ErrorKind::UnexpectedEof,
+            "unexpected EOF before first byte of peer frame",
+        ));
+    }
+    if first_read < buf.len() {
+        read_exact_bounded(stream, &mut buf[first_read..], total_deadline, stall_limit).await?;
+    }
+    Ok(())
+}
+
+/// Peeks the first byte of a peer TCP stream without consuming it, bounded by
+/// `deadline` (§8.2, Rule T-2).
+pub async fn peek_first_byte_bounded(stream: &TcpStream, deadline: Instant) -> std::io::Result<u8> {
+    if Instant::now() >= deadline {
+        return Err(std::io::Error::new(
+            ErrorKind::TimedOut,
+            "peer admission deadline expired before first byte",
+        ));
+    }
+    let mut byte = [0_u8; 1];
+    let n = tokio::time::timeout_at(deadline, stream.peek(&mut byte))
+        .await
+        .map_err(|_| {
+            std::io::Error::new(
+                ErrorKind::TimedOut,
+                "peer admission deadline expired before first byte",
+            )
+        })??;
+    if n == 0 {
+        return Err(std::io::Error::new(
+            ErrorKind::UnexpectedEof,
+            "peer closed connection before first byte",
+        ));
+    }
+    Ok(byte[0])
+}
+
+/// Protocol classification of the first peer byte without consuming it (§8.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeerFirstByteClass {
+    /// TLS ClientHello record (`0x16`).
+    TlsHandshake,
+    /// Length-prefixed JSON RPC frame (`0x00` or `0x01`, length <= 16 MiB).
+    JsonRpc,
+    /// Binary snapshot transfer prologue (`0x53` = `'S'`).
+    BinarySnapshot,
+    /// Any other leading byte (closed immediately).
+    Invalid(u8),
+}
+
+/// Classifies the leading byte of an incoming peer connection per §8.2.
+pub const fn classify_peer_first_byte(first: u8) -> PeerFirstByteClass {
+    match first {
+        0x16 => PeerFirstByteClass::TlsHandshake,
+        0x00 | 0x01 => PeerFirstByteClass::JsonRpc,
+        0x53 => PeerFirstByteClass::BinarySnapshot,
+        other => PeerFirstByteClass::Invalid(other),
+    }
+}
+
+/// Fixed resource bounds and timeouts for the Raft peer listener (§8.2, T-2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeerAdmissionConfig {
+    /// Maximum concurrent connections awaiting classification/handshake.
+    pub pending_max: usize,
+    /// Maximum concurrent admitted connections serving requests.
+    pub serving_max: usize,
+    /// Maximum aggregate frame bytes retained across all serving connections
+    /// from frame read through dispatch.
+    pub max_retained_bytes: usize,
+    /// Single deadline from `accept` through first-byte classification
+    /// (and handshake/authorization in 11c).
+    pub admission_timeout: Duration,
+    /// Idle bound for receiving the first frame header after entering serving.
+    pub first_frame_idle_timeout: Duration,
+    /// Base bound for server response writes and flushes.
+    pub server_write_timeout: Duration,
+}
+
+impl Default for PeerAdmissionConfig {
+    fn default() -> Self {
+        Self {
+            pending_max: DEFAULT_PEER_MAX_PENDING,
+            serving_max: DEFAULT_PEER_MAX_SERVING,
+            max_retained_bytes: DEFAULT_PEER_MAX_RETAINED_BYTES,
+            admission_timeout: DEFAULT_PEER_ADMISSION_TIMEOUT,
+            first_frame_idle_timeout: DEFAULT_PEER_FIRST_FRAME_IDLE_TIMEOUT,
+            server_write_timeout: DEFAULT_PEER_SERVER_WRITE_TIMEOUT,
+        }
+    }
+}
+
+/// Point-in-time snapshot of peer listener admission counters and high-water marks (§13).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PeerAdmissionSnapshot {
+    pub pending_in_use: usize,
+    pub pending_max: usize,
+    pub pending_high_water: usize,
+    pub serving_in_use: usize,
+    pub serving_max: usize,
+    pub serving_high_water: usize,
+    pub bytes_in_use: usize,
+    pub bytes_max: usize,
+    pub bytes_high_water: usize,
+    pub rejected: u64,
+    pub pending_rejected: u64,
+    pub serving_rejected: u64,
+    pub bytes_rejected: u64,
+    pub deadline_expired: u64,
+}
+
+/// Lock-free bounded admission controller for the Raft peer listener (§8.2, T-2).
+///
+/// Tracks pending connections, serving connections, and aggregate retained
+/// frame bytes with RAII permits that always release on normal return, error,
+/// or task cancellation.
+#[derive(Debug)]
+pub struct PeerAdmission {
+    config: PeerAdmissionConfig,
+    pending_in_use: AtomicUsize,
+    pending_high_water: AtomicUsize,
+    serving_in_use: AtomicUsize,
+    serving_high_water: AtomicUsize,
+    bytes_in_use: AtomicUsize,
+    bytes_high_water: AtomicUsize,
+    rejected: AtomicU64,
+    pending_rejected: AtomicU64,
+    serving_rejected: AtomicU64,
+    bytes_rejected: AtomicU64,
+    deadline_expired: AtomicU64,
+    event_seq: AtomicU64,
+    event_tx: watch::Sender<u64>,
+}
+
+impl PeerAdmission {
+    /// Creates an admission controller with the provided bounds.
+    pub fn new(config: PeerAdmissionConfig) -> Arc<Self> {
+        let (event_tx, _rx) = watch::channel(0_u64);
+        Arc::new(Self {
+            config,
+            pending_in_use: AtomicUsize::new(0),
+            pending_high_water: AtomicUsize::new(0),
+            serving_in_use: AtomicUsize::new(0),
+            serving_high_water: AtomicUsize::new(0),
+            bytes_in_use: AtomicUsize::new(0),
+            bytes_high_water: AtomicUsize::new(0),
+            rejected: AtomicU64::new(0),
+            pending_rejected: AtomicU64::new(0),
+            serving_rejected: AtomicU64::new(0),
+            bytes_rejected: AtomicU64::new(0),
+            deadline_expired: AtomicU64::new(0),
+            event_seq: AtomicU64::new(0),
+            event_tx,
+        })
+    }
+
+    /// Creates an admission controller with the fixed production defaults.
+    pub fn with_defaults() -> Arc<Self> {
+        Self::new(PeerAdmissionConfig::default())
+    }
+
+    /// Returns the configured limits and timeouts.
+    pub const fn config(&self) -> PeerAdmissionConfig {
+        self.config
+    }
+
+    /// Returns a point-in-time snapshot of live usage, high-water marks, and rejections.
+    pub fn snapshot(&self) -> PeerAdmissionSnapshot {
+        PeerAdmissionSnapshot {
+            pending_in_use: self.pending_in_use.load(Ordering::Acquire),
+            pending_max: self.config.pending_max,
+            pending_high_water: self.pending_high_water.load(Ordering::Acquire),
+            serving_in_use: self.serving_in_use.load(Ordering::Acquire),
+            serving_max: self.config.serving_max,
+            serving_high_water: self.serving_high_water.load(Ordering::Acquire),
+            bytes_in_use: self.bytes_in_use.load(Ordering::Acquire),
+            bytes_max: self.config.max_retained_bytes,
+            bytes_high_water: self.bytes_high_water.load(Ordering::Acquire),
+            rejected: self.rejected.load(Ordering::Acquire),
+            pending_rejected: self.pending_rejected.load(Ordering::Acquire),
+            serving_rejected: self.serving_rejected.load(Ordering::Acquire),
+            bytes_rejected: self.bytes_rejected.load(Ordering::Acquire),
+            deadline_expired: self.deadline_expired.load(Ordering::Acquire),
+        }
+    }
+
+    /// Subscribes to admission state-change notifications (for event-driven waits).
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.event_tx.subscribe()
+    }
+
+    /// Event-driven wait until `predicate` holds on `self.snapshot()` or `timeout` elapses.
+    pub async fn wait_until(
+        &self,
+        predicate: impl Fn(PeerAdmissionSnapshot) -> bool,
+        timeout: Duration,
+    ) -> Result<PeerAdmissionSnapshot, PeerAdmissionSnapshot> {
+        let mut rx = self.subscribe();
+        let deadline = Instant::now() + timeout;
+        loop {
+            rx.borrow_and_update();
+            let snap = self.snapshot();
+            if predicate(snap) {
+                return Ok(snap);
+            }
+            match tokio::time::timeout_at(deadline, rx.changed()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) | Err(_) => {
+                    let final_snap = self.snapshot();
+                    return if predicate(final_snap) {
+                        Ok(final_snap)
+                    } else {
+                        Err(final_snap)
+                    };
+                }
+            }
+        }
+    }
+
+    fn notify_change(&self) {
+        let seq = self.event_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let _ = self.event_tx.send(seq);
+    }
+
+    fn try_reserve(
+        in_use: &AtomicUsize,
+        high_water: &AtomicUsize,
+        max: usize,
+        amount: usize,
+    ) -> bool {
+        if amount == 0 {
+            return true;
+        }
+        let mut current = in_use.load(Ordering::Acquire);
+        loop {
+            let Some(next) = current.checked_add(amount) else {
+                return false;
+            };
+            if next > max {
+                return false;
+            }
+            match in_use.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    high_water.fetch_max(next, Ordering::AcqRel);
+                    return true;
+                }
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    /// Tries to acquire one permit from the pending pool before spawning a task (§8.2).
+    pub fn try_acquire_pending(self: &Arc<Self>) -> Option<PendingPermit> {
+        if Self::try_reserve(
+            &self.pending_in_use,
+            &self.pending_high_water,
+            self.config.pending_max,
+            1,
+        ) {
+            self.notify_change();
+            Some(PendingPermit {
+                admission: Arc::clone(self),
+            })
+        } else {
+            self.pending_rejected.fetch_add(1, Ordering::AcqRel);
+            self.rejected.fetch_add(1, Ordering::AcqRel);
+            self.notify_change();
+            None
+        }
+    }
+
+    /// Tries to acquire one permit from the serving pool directly.
+    pub fn try_acquire_serving(self: &Arc<Self>) -> Option<ServingPermit> {
+        if Self::try_reserve(
+            &self.serving_in_use,
+            &self.serving_high_water,
+            self.config.serving_max,
+            1,
+        ) {
+            self.notify_change();
+            Some(ServingPermit {
+                admission: Arc::clone(self),
+            })
+        } else {
+            self.serving_rejected.fetch_add(1, Ordering::AcqRel);
+            self.rejected.fetch_add(1, Ordering::AcqRel);
+            self.notify_change();
+            None
+        }
+    }
+
+    /// Atomically transitions a connection from pending to serving: acquires a
+    /// serving permit before dropping the pending permit (§8.2).
+    pub fn transition_to_serving(
+        self: &Arc<Self>,
+        pending: PendingPermit,
+    ) -> Option<ServingPermit> {
+        let serving = self.try_acquire_serving();
+        drop(pending);
+        serving
+    }
+
+    /// Tries to reserve `bytes` from the aggregate retained-frame byte budget
+    /// before allocating a frame buffer (§8.2).
+    pub fn try_acquire_bytes(self: &Arc<Self>, bytes: usize) -> Option<BytePermit> {
+        if Self::try_reserve(
+            &self.bytes_in_use,
+            &self.bytes_high_water,
+            self.config.max_retained_bytes,
+            bytes,
+        ) {
+            self.notify_change();
+            Some(BytePermit {
+                admission: Arc::clone(self),
+                bytes,
+            })
+        } else {
+            self.bytes_rejected.fetch_add(1, Ordering::AcqRel);
+            self.rejected.fetch_add(1, Ordering::AcqRel);
+            self.notify_change();
+            None
+        }
+    }
+
+    /// Records that a connection closed because an admission or first-frame deadline expired.
+    pub fn record_deadline_expired(&self) {
+        self.deadline_expired.fetch_add(1, Ordering::AcqRel);
+        self.notify_change();
+    }
+}
+
+/// RAII permit for one slot in the pending pool; releases automatically on drop.
+#[derive(Debug)]
+pub struct PendingPermit {
+    admission: Arc<PeerAdmission>,
+}
+
+impl Drop for PendingPermit {
+    fn drop(&mut self) {
+        self.admission.pending_in_use.fetch_sub(1, Ordering::AcqRel);
+        self.admission.notify_change();
+    }
+}
+
+/// RAII permit for one slot in the serving pool; releases automatically on drop.
+#[derive(Debug)]
+pub struct ServingPermit {
+    admission: Arc<PeerAdmission>,
+}
+
+impl Drop for ServingPermit {
+    fn drop(&mut self) {
+        self.admission.serving_in_use.fetch_sub(1, Ordering::AcqRel);
+        self.admission.notify_change();
+    }
+}
+
+/// RAII permit for `bytes` of aggregate retained frame memory held from read
+/// through dispatch; releases automatically on drop.
+#[derive(Debug)]
+pub struct BytePermit {
+    admission: Arc<PeerAdmission>,
+    bytes: usize,
+}
+
+impl BytePermit {
+    /// Returns the number of retained bytes charged to this permit.
+    pub const fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+impl Drop for BytePermit {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.admission
+                .bytes_in_use
+                .fetch_sub(self.bytes, Ordering::AcqRel);
+            self.admission.notify_change();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3436,5 +4078,304 @@ mod tests {
             assert_eq!(client_dispatched.load(Ordering::SeqCst), 0);
             assert_eq!(server_dispatched.load(Ordering::SeqCst), 0);
         }
+    }
+
+    // -------------------------------------------------------------------
+    // ODB-RAFT-11b unit tests: exchange budget, bounded I/O, admission
+    // -------------------------------------------------------------------
+
+    struct ShortWriteBufferedStream<S> {
+        inner: S,
+        write_buf: Vec<u8>,
+        max_write_chunk: usize,
+        fail_flush: bool,
+        stall_flush: bool,
+        flush_count: Arc<AtomicUsize>,
+    }
+
+    impl<S> ShortWriteBufferedStream<S> {
+        fn new(inner: S, max_write_chunk: usize, flush_count: Arc<AtomicUsize>) -> Self {
+            Self {
+                inner,
+                write_buf: Vec::new(),
+                max_write_chunk: max_write_chunk.max(1),
+                fail_flush: false,
+                stall_flush: false,
+                flush_count,
+            }
+        }
+    }
+
+    impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for ShortWriteBufferedStream<S> {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for ShortWriteBufferedStream<S> {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            let take = buf.len().min(self.max_write_chunk);
+            self.write_buf.extend_from_slice(&buf[..take]);
+            std::task::Poll::Ready(Ok(take))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            self.flush_count.fetch_add(1, Ordering::SeqCst);
+            if self.fail_flush {
+                return std::task::Poll::Ready(Err(std::io::Error::new(
+                    ErrorKind::BrokenPipe,
+                    "injected flush failure",
+                )));
+            }
+            if self.stall_flush {
+                return std::task::Poll::Pending;
+            }
+            let this = self.get_mut();
+            while !this.write_buf.is_empty() {
+                match std::pin::Pin::new(&mut this.inner).poll_write(cx, &this.write_buf) {
+                    std::task::Poll::Pending => return std::task::Poll::Pending,
+                    std::task::Poll::Ready(Err(err)) => {
+                        return std::task::Poll::Ready(Err(err));
+                    }
+                    std::task::Poll::Ready(Ok(0)) => {
+                        return std::task::Poll::Ready(Err(std::io::Error::new(
+                            ErrorKind::WriteZero,
+                            "inner stream wrote zero bytes during flush",
+                        )));
+                    }
+                    std::task::Poll::Ready(Ok(n)) => {
+                        this.write_buf.drain(..n);
+                    }
+                }
+            }
+            std::pin::Pin::new(&mut this.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    #[test]
+    fn exchange_budget_matches_oq4_formula() {
+        assert_eq!(PEER_MIN_THROUGHPUT_BYTES_PER_SEC, 8 * 1024 * 1024);
+        assert_eq!(exchange_transfer_allowance(0), Duration::ZERO);
+        assert_eq!(
+            exchange_transfer_allowance(16 * 1024 * 1024),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            exchange_transfer_allowance(15 * 1024 * 1024),
+            Duration::from_millis(1_875)
+        );
+        assert!(exchange_transfer_allowance(1) > Duration::ZERO);
+
+        let entry = Instant::now();
+        let soft = Duration::from_micros(37_500);
+        let hb = PeerExchangeBudget::from_entry(entry, soft, 0);
+        assert_eq!(hb.deadline().duration_since(entry), soft);
+        assert_eq!(hb.stall_limit(), soft);
+
+        let max_batch = PeerExchangeBudget::from_entry(entry, soft, 16 * 1024 * 1024);
+        assert_eq!(
+            max_batch.deadline().duration_since(entry),
+            soft + Duration::from_secs(2)
+        );
+        assert_eq!(max_batch.stall_limit(), soft);
+    }
+
+    #[test]
+    fn classify_first_byte_matches_section_8_2() {
+        assert_eq!(
+            classify_peer_first_byte(0x16),
+            PeerFirstByteClass::TlsHandshake
+        );
+        assert_eq!(classify_peer_first_byte(0x00), PeerFirstByteClass::JsonRpc);
+        assert_eq!(classify_peer_first_byte(0x01), PeerFirstByteClass::JsonRpc);
+        assert_eq!(
+            classify_peer_first_byte(0x53),
+            PeerFirstByteClass::BinarySnapshot
+        );
+        assert_eq!(
+            classify_peer_first_byte(0x02),
+            PeerFirstByteClass::Invalid(0x02)
+        );
+        assert_eq!(
+            classify_peer_first_byte(0xff),
+            PeerFirstByteClass::Invalid(0xff)
+        );
+    }
+
+    #[tokio::test]
+    async fn short_writing_buffered_stream_delivers_only_after_flush() {
+        let (mut client_raw, mut server_raw) = tokio::io::duplex(256);
+        let flush_count = Arc::new(AtomicUsize::new(0));
+        let mut client =
+            ShortWriteBufferedStream::new(&mut client_raw, 3, Arc::clone(&flush_count));
+        let payload = b"hello-buffered-raft-frame";
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let stall = Duration::from_secs(1);
+
+        write_all_bounded(&mut client, payload, deadline, stall)
+            .await
+            .unwrap();
+        assert_eq!(flush_count.load(Ordering::SeqCst), 0);
+        // Nothing reached the peer before flush.
+        let mut probe = [0_u8; 1];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), server_raw.read(&mut probe))
+                .await
+                .is_err(),
+            "bytes must stay buffered until explicit flush"
+        );
+
+        flush_bounded(&mut client, deadline, stall).await.unwrap();
+        assert_eq!(flush_count.load(Ordering::SeqCst), 1);
+        let mut got = vec![0_u8; payload.len()];
+        read_exact_bounded(&mut server_raw, &mut got, deadline, stall)
+            .await
+            .unwrap();
+        assert_eq!(got, payload);
+    }
+
+    #[tokio::test]
+    async fn failed_flush_and_stalled_read_report_io_errors_within_budget() {
+        let (mut client_raw, _server_raw) = tokio::io::duplex(256);
+        let flush_count = Arc::new(AtomicUsize::new(0));
+        let mut client =
+            ShortWriteBufferedStream::new(&mut client_raw, 4, Arc::clone(&flush_count));
+        client.fail_flush = true;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        write_all_bounded(&mut client, b"payload", deadline, Duration::from_secs(1))
+            .await
+            .unwrap();
+        let err = flush_bounded(&mut client, deadline, Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::BrokenPipe);
+
+        // Stalled flush ends inside stall_limit even when total deadline is long.
+        client.fail_flush = false;
+        client.stall_flush = true;
+        let start = Instant::now();
+        let err = flush_bounded(
+            &mut client,
+            start + Duration::from_secs(10),
+            Duration::from_millis(50),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::TimedOut);
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "stalled flush must terminate at stall_limit, not total deadline"
+        );
+
+        // Stalled read after partial byte ends inside stall_limit, not total deadline.
+        let (mut writer, mut reader) = tokio::io::duplex(64);
+        writer.write_all(&[0x00]).await.unwrap();
+        let start = Instant::now();
+        let mut header = [0_u8; 4];
+        let err = read_first_byte_then_exact_bounded(
+            &mut reader,
+            &mut header,
+            start + Duration::from_secs(10),
+            start + Duration::from_secs(10),
+            Duration::from_millis(50),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::TimedOut);
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "partial read stall must terminate at stall_limit"
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_admission_tracks_permits_high_water_saturation_and_cancellation() {
+        let admission = PeerAdmission::new(PeerAdmissionConfig {
+            pending_max: 2,
+            serving_max: 2,
+            max_retained_bytes: 100,
+            admission_timeout: Duration::from_secs(1),
+            first_frame_idle_timeout: Duration::from_secs(1),
+            server_write_timeout: Duration::from_secs(1),
+        });
+
+        let p1 = admission.try_acquire_pending().unwrap();
+        let p2 = admission.try_acquire_pending().unwrap();
+        assert!(admission.try_acquire_pending().is_none());
+
+        let snap = admission.snapshot();
+        assert_eq!(snap.pending_in_use, 2);
+        assert_eq!(snap.pending_high_water, 2);
+        assert_eq!(snap.pending_rejected, 1);
+        assert_eq!(snap.rejected, 1);
+
+        let s1 = admission.transition_to_serving(p1).unwrap();
+        let s2 = admission.transition_to_serving(p2).unwrap();
+        assert_eq!(admission.snapshot().pending_in_use, 0);
+        assert_eq!(admission.snapshot().serving_in_use, 2);
+        assert_eq!(admission.snapshot().serving_high_water, 2);
+
+        let p3 = admission.try_acquire_pending().unwrap();
+        assert!(admission.transition_to_serving(p3).is_none());
+        assert_eq!(admission.snapshot().pending_in_use, 0);
+        assert_eq!(admission.snapshot().serving_rejected, 1);
+
+        let b1 = admission.try_acquire_bytes(60).unwrap();
+        assert!(admission.try_acquire_bytes(41).is_none());
+        let b2 = admission.try_acquire_bytes(40).unwrap();
+        assert_eq!(b1.bytes() + b2.bytes(), 100);
+        assert_eq!(admission.snapshot().bytes_in_use, 100);
+        assert_eq!(admission.snapshot().bytes_high_water, 100);
+        assert_eq!(admission.snapshot().bytes_rejected, 1);
+
+        // Spawn a task holding permits and cancel it; permits must release cleanly.
+        drop(s1);
+        drop(b1);
+        let adm_task = Arc::clone(&admission);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let entered_task = Arc::clone(&entered);
+        let handle = tokio::spawn(async move {
+            let _s = adm_task.try_acquire_serving().unwrap();
+            let _b = adm_task.try_acquire_bytes(50).unwrap();
+            entered_task.notify_one();
+            std::future::pending::<()>().await;
+        });
+        entered.notified().await;
+        assert_eq!(admission.snapshot().serving_in_use, 2);
+        assert_eq!(admission.snapshot().bytes_in_use, 90);
+        handle.abort();
+        let _ = handle.await;
+
+        drop(s2);
+        drop(b2);
+        let final_snap = admission
+            .wait_until(
+                |s| s.pending_in_use == 0 && s.serving_in_use == 0 && s.bytes_in_use == 0,
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+        assert_eq!(final_snap.pending_high_water, 2);
+        assert_eq!(final_snap.serving_high_water, 2);
+        assert_eq!(final_snap.bytes_high_water, 100);
+        assert_eq!(final_snap.rejected, 3);
     }
 }
