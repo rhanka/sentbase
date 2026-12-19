@@ -67,10 +67,10 @@ Build lot 09g of `docs/specs/2026-12-16-raft-snapshots-design.md` (r5c): add `ad
   - [x] Wrong-cluster refusal tested in both directions (wrong `--initial-peers` learner rejected at install; mismatched snapshot rejected at install).
 - [x] **Lot 3 — Rolling upgrade drill**
   - [x] Pre-lot cluster -> phase 1 (lazy v3, v2 rollback intact) -> arm -> finalize (assert no build or purge before last voter's advertisement, D-9) -> purge -> old-binary node cannot start on new data dir (asserted failure, no mutation, documented door).
-- [ ] **Lot 4 — TypeScript cluster test and isolated k3s snapshot lab**
+- [x] **Lot 4 — TypeScript cluster test and isolated k3s snapshot lab**
   - [x] Add `tools/k3s-snapshot-lab.ts` (strict worktree `KUBECONFIG` isolation, `~/.kube/config` unchanged guard, `kubeContextIsAllowed` guard, 3-node StatefulSet snapshot cycles + PVC growth bound + pod wipe catch-up, cleanup in `finally`).
   - [x] Add `tests/cluster/snapshot-join.test.ts` (join-mode CLI/HTTP/status subprocess tests, non-destructive `make smoke-k3s` default check, kube isolation & lab guard tests).
-  - [ ] Run disposable k3s lab under the Kiri fleet lock and delete lab cluster on completion.
+  - [x] Run disposable k3s lab under the Kiri fleet lock and delete lab cluster on completion.
 - [ ] **Lot 5 — Final validation & report**
   - [ ] Run all serialized locked gates (`make lint`, `make test`, `make test-test-forward`, `make test-node`, `make check`, `make scope-check`, `make check-no-python`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`).
   - [ ] Write `.h2a/RAFT09G-REPORT.md` and copy to `/home/antoinefa/src/sentbase/tmp/packets/RAFT09G-REPORT.md`.
