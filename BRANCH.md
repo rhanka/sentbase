@@ -1,0 +1,58 @@
+# Docs: Raft peer mTLS design (ODB-RAFT-11)
+
+## Objective
+Write the normative design spec for authenticated, encrypted peer transport between opendb nodes
+(Raft RPCs, snapshot transfer, follower write forwarding, capability RPC), including how snapshot
+decision D-10 is lifted. Documentation only: no code, manifest or dependency change.
+
+## Scope / Guardrails
+- Scope limited to one new spec file under `docs/specs/` and this `BRANCH.md`.
+- Make-only workflow; branch work in worktree `tmp/raft11-design`.
+- Commits via `make commit`; no AI/agent attribution (hook + CI).
+- Zero Python. All new text in English.
+- Clean-room: no pgrust source is read.
+
+## Branch Scope Boundaries (MANDATORY)
+- **Allowed Paths (implementation scope)**:
+  - `docs/specs/2026-12-19-raft-peer-mtls-design.md`
+  - `BRANCH.md`
+- **Forbidden Paths (must not change in this branch)**:
+  - `Makefile`
+  - `Cargo.toml`
+  - `Cargo.lock`
+  - `crates/**`
+  - `deploy/**`
+  - `tools/**`
+  - `tests/**`
+  - `packages/**`
+  - `.github/workflows/**`
+  - `.githooks/**`
+  - `LICENSE`
+- **Conditional Paths (allowed only with explicit exception when not already listed in Allowed Paths)**:
+  - `docs/specs/2026-12-16-raft-snapshots-design.md`
+  - `docs/roadmap/**`
+- **Exception process**:
+  - Declare exception ID `BRxx-EXn` in `## Feedback Loop` before touching any conditional/forbidden path.
+  - Include reason, impact, and rollback strategy.
+
+## Feedback Loop
+- subagent/agent: `blocked` / `deferred` / `cancelled` / `attention`
+- conductor/owner: `clarification` / `acknowledge` / `refuse`
+- `attention`: the spec records open questions OQ-1..OQ-7 for the owner; build lots 11a..11g do not
+  start on a decision's surface before the owner answers.
+
+## Plan / Todo (lot-based)
+- [x] **Lot 0 — Baseline & constraints**
+  - [x] Confirm worktree `tmp/raft11-design` on `docs/raft-peer-mtls-design` from `origin/main`.
+  - [x] Confirm scope boundaries; no exception needed.
+- [x] **Lot 1 — Design spec**
+  - [x] Read the snapshot spec (§1-§2, §8, §9.2, §10.1-§10.3, §14 D-10) and every ODB-RAFT-11 mention.
+  - [x] Read the peer transport, forwarding, node config and deploy/operator sources.
+  - [x] Write `docs/specs/2026-12-19-raft-peer-mtls-design.md`.
+  - [x] Lot gate: `make scope-check` before each commit (docs-only branch; `make lint` / `make test`
+        have no changed input).
+- [ ] **Lot N — Final validation**
+  - [ ] Cross-family design review of the spec; fold findings in as revision r2.
+  - [ ] `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`
+  - [ ] PR body = this `BRANCH.md`; CI green on the PR.
+  - [ ] Owner answers OQ-1..OQ-7; remove `BRANCH.md` in the last commit before merge.
