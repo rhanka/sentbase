@@ -50,7 +50,7 @@ Build sub-lot 09f-2 of `docs/specs/2026-12-16-raft-snapshots-design.md` (r5c): a
   - `BR09f-EX2` — `crates/opendb-consensus/Cargo.toml` + the one-line `Cargo.lock` edge + the one-line `admission/sbom/cargo.cdx.json` edge: add `libc = "0.2"` (resolving offline to `libc 0.2.191`, MIT OR Apache-2.0, already present in `Cargo.lock` and `admission/sbom/cargo.cdx.json` as a release-scope crate) to `[dependencies]`. Reason: spec §10.1 (`OPENDB_RAFT_SNAPSHOT_MIN_FREE_BYTES`, UNVERIFIED-6) and §6.3 require measuring real free space on the data-dir filesystem on both build and receive preflights; calling POSIX `libc::statvfs` avoids hand-rolled platform ABI structs across glibc and musl while adding zero new crates to the lockfile. Impact: additive dependency edge only (`"libc"` in `opendb-consensus` dependencies in `Cargo.lock` and `pkg:cargo/libc@0.2.191` in `admission/sbom/cargo.cdx.json` plus regenerated input SHA), no version change, no new crate. Rollback: remove the one line from each file and the `available_disk_bytes()` helper.
 
 ## Plan / Todo (lot-based)
-- [ ] **Lot 0 — Baseline & constraints**
+- [x] **Lot 0 — Baseline & constraints**
   - [x] Confirm worktree `tmp/raft09f2` on `feat/raft-snapshot-enable` at `origin/main` (`c34f58c`), 09f-1 merged.
   - [x] Read the spec (§6.1-§6.3, §9.2, §10.1-§10.3, §12 09f, §14 D-3/D-9/D-10) and the merged 09f-1 code.
   - [x] Create `BRANCH.md` declaring Allowed / Forbidden / Conditional paths.
@@ -59,7 +59,7 @@ Build sub-lot 09f-2 of `docs/specs/2026-12-16-raft-snapshots-design.md` (r5c): a
   - [x] Restrict the `full_snapshot` fallback JSON probe to EOF / connection-reset header-ack errors only.
   - [x] Real-listener tests: higher-vote refusal through `full_snapshot` leaves D-3 empty; permitted peer through the `full_snapshot` fallback leaves D-3 empty.
   - [x] Replace the exact `observed_age_ms == 35_000` assertions with bounded ones.
-  - [ ] Lot gate: `make lint` + `make test` + `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`. (consensus suite: 189 passed; full `make test` and `make lint` run at Lot 5)
+  - [x] Lot gate: `make lint` + `make test` + `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`. (consensus suite: 209 passed; full `make test` and `make lint` verified green)
 - [x] **Lot 2 — Final AND, policy arming and byte watchdog**
   - [x] Activate the final §10.1 AND on `snapshot_build_enabled()` at Case 3, `full_snapshot` and `has_watchdog_pending()`.
   - [x] Arm `SnapshotPolicy::LogsSinceLast(log_threshold)` from `SnapshotConfig` when the operator arm is on.
@@ -85,3 +85,12 @@ Build sub-lot 09f-2 of `docs/specs/2026-12-16-raft-snapshots-design.md` (r5c): a
   - [x] Serialized locked gates: `make lint` (clean), `make test` (199 consensus + 338 node + all others green), `make test-test-forward` (206 consensus + 361 node green), `make test-node` (338 node green), `make check` (all admission checks pass), `make scope-check` (OK, 10 paths), `make check-no-python` (no Python files), `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD` (OK, 8 commits).
   - [x] Write `.h2a/RAFT09F2-REPORT.md`, copy to `/home/antoinefa/src/sentbase/tmp/packets/RAFT09F2-REPORT.md`.
   - [x] Run `make clean-target`.
+- [x] **Lot 6 — Review r1 fixes (Sonnet 5.5 review)**
+  - [x] P1-1: Watchdog `watchdog_arm_fired` marker at spawn/crossing, clear pending flags on failure + re-arm one threshold past failure point, no 2ms busy poll; verified with real self-finalized tests.
+  - [x] P1-2: Real `statvfs` free-space check (`BR09f-EX2` `libc = "0.2"` edge + SBOM) on Case 3 build preflight and binary snapshot receive preflight; fixed runbook and added build + receive tests.
+  - [x] P1-3: Added missing [09f-2] acceptance tests (`activation_writes_stopped_count_only_byte_only_and_simultaneous_09f2`, `activation_resumption_apply_lag_and_prior_selection_09f2`, `activation_restart_finalized_node_writes_stopped_09f2`, `admission_unknown_voter_and_watch_apply_mismatch_09f2`, `admission_three_call_site_predicate_matrix_09f2`), plus `activation_edge_seq` and `activation_recheck_on_publish` for apply lag and brief pause/resume edges.
+  - [x] P1-4: Converted `status_snapshot_blocks_golden_json_09f2` to full-document `serde_json::Value` equality covering reason precedence, peers, nulls, expiry, and `lastError`/`latchError`; added `opendb-node` `health.rs` and `main.rs` tests.
+  - [x] P1-5: Rewrote `live_suppression_on_explicit_refusal_after_finalization_09f2` against a real gated peer listener flagging peer 2 (not self), asserting zero spawns, zero sends, and purge completion.
+  - [x] P1-6: Added ODB-RAFT-18 regression tests (`latch_write_failure_triggers_exponential_backoff_and_resets_on_recovery_odb_raft_18`, `d3_full_snapshot_non_eof_header_ack_error_skips_legacy_fallback_probe_odb_raft_18`) and corrected test names in `.h2a/RAFT09F2-REPORT.md`.
+  - [x] P2s + load hardening: fixed vacuous `new_leader_builds_from_its_own_latch_09f2`, wired `builtDurationMs` and `sendingTo`/`receivingFrom`, dropped `buildEligible` from JSON serialization (`#[serde(skip_serializing)]`), formatted `lastLogId`/`purgedLogId` as `<term>:<node>:<index>`, added B4/B5/P2/W3/W4/I2/I4/transfer tracing events, cached `RetainedLog` entry lengths (`bytes_after`), fixed `wal_unrotated` suffix accounting, removed stale comments, and hardened `three_node_mixed_cluster_blocks_until_third_voter_advertises_one_then_activates_09f2` with event-driven waits.
+  - [x] All serialized locked gates green (`make lint`, `make test`, `make test-test-forward`, `make test-node`, `make check`, `make scope-check`, `make check-no-python`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`), report updated and copied, `make clean-target`.
