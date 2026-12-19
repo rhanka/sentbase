@@ -62,6 +62,11 @@ impl FromStr for WalCommitDelay {
 pub struct WalWriter {
     sender: mpsc::Sender<WalAppendRequest>,
     wal: Wal,
+    /// Join handle of the single writer task, retained so shutdown can join
+    /// it (09g drill fix: shutdown() must not return while the writer can
+    /// still write commit.wal).
+    handle: std::sync::Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    shutdown: WriterShutdown,
 }
 
 struct WalAppendRequest {
@@ -90,13 +95,38 @@ impl WalWriter {
 
     pub fn spawn_with_commit_delay(wal: Wal, commit_delay: WalCommitDelay) -> Self {
         let (sender, receiver) = mpsc::channel(DEFAULT_QUEUE_DEPTH);
-        tokio::spawn(writer_loop(
+        let shutdown = WriterShutdown::default();
+        let handle = tokio::spawn(writer_loop_with_shutdown(
             wal.clone(),
             receiver,
             commit_delay,
             wait_for_commit_delay,
+            shutdown.clone(),
         ));
-        Self { sender, wal }
+        Self {
+            sender,
+            wal,
+            handle: std::sync::Arc::new(std::sync::Mutex::new(Some(handle))),
+            shutdown,
+        }
+    }
+
+    /// Quiesce and join the writer task (09g drill fix): signal the loop, let
+    /// it drain every queued append request, and await its join handle. After
+    /// this returns the task is finished and no further write to the WAL can
+    /// happen from it; new append requests fail with the closed error.
+    pub async fn shutdown(&self) {
+        self.shutdown
+            .flag
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.shutdown.notify.notify_waiters();
+        let handle = match self.handle.lock() {
+            Ok(mut guard) => guard.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        if let Some(handle) = handle {
+            let _ = handle.await;
+        }
     }
 
     /// Append one record. Returns the new WAL byte length after the
@@ -127,6 +157,9 @@ impl WalWriter {
         records: Vec<CommitRecord>,
         encoding: FrameEncoding,
     ) -> OpenDbResult<u64> {
+        if self.shutdown.flag.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(self.closed_error());
+        }
         if let Some(error) = self.wal.failure() {
             return Err(error.clone());
         }
@@ -181,13 +214,58 @@ struct PendingRequest {
     reply: oneshot::Sender<OpenDbResult<u64>>,
 }
 
+/// Shutdown signal shared between a `WalWriter` handle and its writer task:
+/// the flag is the source of truth (checked at the top of every loop pass),
+/// the notify only wakes a blocked `recv` so the flag is re-checked.
+#[derive(Clone, Debug, Default)]
+struct WriterShutdown {
+    flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    notify: std::sync::Arc<tokio::sync::Notify>,
+}
+
+/// Test-and-legacy entry with no shutdown signal: behaves exactly like the
+/// pre-quiescence loop (the flag is never set, so the notify branch never
+/// fires). Production spawns use `writer_loop_with_shutdown`.
+#[cfg(test)]
 async fn writer_loop(
+    wal: Wal,
+    rx: mpsc::Receiver<WalAppendRequest>,
+    commit_delay: WalCommitDelay,
+    wait: impl AsyncFnMut(Duration),
+) {
+    writer_loop_with_shutdown(wal, rx, commit_delay, wait, WriterShutdown::default()).await;
+}
+
+async fn writer_loop_with_shutdown(
     wal: Wal,
     mut rx: mpsc::Receiver<WalAppendRequest>,
     commit_delay: WalCommitDelay,
     mut wait: impl AsyncFnMut(Duration),
+    shutdown: WriterShutdown,
 ) {
-    while let Some(first) = rx.recv().await {
+    loop {
+        // Once shutdown is signalled, drain every request already queued
+        // without blocking and exit when the queue is empty; requests
+        // arriving after the flag was set are refused by
+        // `append_with_encoding`, and a request racing the flag either lands
+        // in the queue (and is drained here) or fails its send/reply against
+        // the dropped receiver, so no caller hangs. Before the flag is set,
+        // block on the next request, waking on the shutdown notify to
+        // re-check the flag.
+        let first = if shutdown.flag.load(std::sync::atomic::Ordering::SeqCst) {
+            match rx.try_recv() {
+                Ok(request) => request,
+                Err(_) => return,
+            }
+        } else {
+            tokio::select! {
+                request = rx.recv() => match request {
+                    Some(request) => request,
+                    None => return,
+                },
+                _ = shutdown.notify.notified() => continue,
+            }
+        };
         if wal.failure().is_none() && !commit_delay.0.is_zero() && !first.records.is_empty() {
             wait(commit_delay.0).await;
         }
@@ -604,6 +682,8 @@ mod tests {
         let writer = WalWriter {
             sender,
             wal: wal.clone(),
+            handle: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            shutdown: WriterShutdown::default(),
         };
         let replies = (2..=MAX_BATCH_REQUESTS as u64 + 2)
             .map(|i| {

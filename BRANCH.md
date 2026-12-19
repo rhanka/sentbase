@@ -64,8 +64,8 @@ in-flight background build.
         `run_background_snapshot_build` spawn discards its handle (raft.rs:7152)
         and its B5 step rotates commit.wal (raft.rs:8094 → 6233-6514).
   - [x] Classification: PRODUCTION defect (shutdown returns while data-dir writes continue).
-- [ ] **Lot 1 — Quiesce and join commit.wal writers in shutdown()**
-  - [ ] WalWriter: retain the writer JoinHandle; add a close+join that drains
+- [x] **Lot 1 — Quiesce and join commit.wal writers in shutdown()**
+  - [x] WalWriter: retain the writer JoinHandle; add a close+join that drains
         queued appends and awaits the task; wire it through RootRange.
   - [ ] Store/harness shutdown: after `raft.shutdown()` returns, wait for
         in-flight state-machine applies to drain (no new apply batches can
