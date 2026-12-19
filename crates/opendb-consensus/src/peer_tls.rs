@@ -480,6 +480,17 @@ pub fn build_root_cert_store(
 }
 
 /// Strictly validates a leaf certificate against the §6.2 and §6.3 peer profile at `now`.
+///
+/// Strict SAN decoding (§6.3 D-17: "`valid_uri_names()` drops entries that fail to parse";
+/// "Strict decoding of the SAN extension, errors reported") and §6.2 D-2 ("Other SAN types
+/// and the CN are ignored"):
+/// - Non-URI SAN types (DNS, IP, RFC822, DirectoryName, etc.) and CN are ignored.
+/// - Well-formed foreign-scheme URI SANs (7-bit ASCII IA5String, no control bytes, valid
+///   RFC 3986 scheme other than `opendb`) are ignored.
+/// - Any malformed URI SAN entry (invalid UTF-8 / `GeneralName::Invalid`, non-ASCII bytes
+///   violating ASN.1 IA5String, ASCII control bytes, or missing/invalid RFC 3986 scheme) is
+///   refused fail-closed regardless of scheme so unparseable SAN entries are never silently
+///   dropped.
 pub fn validate_leaf_profile(
     der: &CertificateDer<'_>,
     allowed_prefix: Option<&str>,
@@ -888,6 +899,11 @@ pub fn dummy_server_name() -> ServerName<'static> {
 
 /// Builds a mutual-TLS 1.3-only `ClientConfig` using the explicit `ring` provider and
 /// the system wall-clock `DefaultTimeProvider` (§6.4, §8.1, D-11, D-12).
+///
+/// Note for tests: the committed fixture leaves under `src/fixtures/peer_tls/` expire on
+/// `2026-04-01T00:00:00Z`, so fixture handshakes must use
+/// [`build_client_config_with_time_provider`] with a deterministic `TimeProvider` rather than
+/// running a wall-clock handshake through this constructor.
 pub fn build_client_config(
     material: &ValidatedLocalMaterial,
     channel: PeerChannel,
@@ -922,6 +938,11 @@ pub fn build_client_config_with_time_provider(
 
 /// Builds a mutual-TLS 1.3-only `ServerConfig` using the explicit `ring` provider and
 /// the system wall-clock `DefaultTimeProvider` (§6.4, §8.1, D-11, D-12).
+///
+/// Note for tests: the committed fixture leaves under `src/fixtures/peer_tls/` expire on
+/// `2026-04-01T00:00:00Z`, so fixture handshakes must use
+/// [`build_server_config_with_time_provider`] with a deterministic `TimeProvider` rather than
+/// running a wall-clock handshake through this constructor.
 pub fn build_server_config(
     material: &ValidatedLocalMaterial,
     channel: PeerChannel,
@@ -977,8 +998,7 @@ mod tests {
     use tokio_rustls::rustls::sign::{CertifiedKey, Signer, SigningKey};
     use tokio_rustls::rustls::time_provider::TimeProvider;
     use tokio_rustls::rustls::{
-        ClientConfig, HandshakeKind, NamedGroup, ProtocolVersion, ServerConfig, SignatureAlgorithm,
-        SignatureScheme,
+        ClientConfig, HandshakeKind, NamedGroup, ServerConfig, SignatureAlgorithm, SignatureScheme,
     };
     use tokio_rustls::{TlsAcceptor, TlsConnector};
 
@@ -1303,6 +1323,67 @@ mod tests {
             validate_leaf_profile(&CertificateDer::from(upper_scheme_der), None, fixture_now()),
             Err(PeerTlsError::InvalidIdentityUri)
         );
+
+        // Non-opendb URI SAN behavior (§6.2 D-2 & §6.3 D-17):
+        // Mutating the second URI SAN in leaf-duplicate-san.pem (same byte length, 6-byte scheme)
+        // proves that well-formed foreign-scheme URI SANs are ignored, while malformed non-opendb
+        // URI SANs (invalid RFC 3986 scheme, non-ASCII IA5String, control byte) are refused
+        // fail-closed.
+        let dup_der = load_cert("leaf-duplicate-san.pem").as_ref().to_vec();
+        let second_needle = b"opendb://prod-cluster/node/2";
+        let pos2 = dup_der
+            .windows(second_needle.len())
+            .position(|w| w == second_needle)
+            .expect("second URI SAN bytes present in leaf-duplicate-san.pem DER");
+
+        let mut foreign_valid_der = dup_der.clone();
+        foreign_valid_der[pos2..pos2 + 6].copy_from_slice(b"spiffe");
+        assert_eq!(
+            validate_leaf_profile(
+                &CertificateDer::from(foreign_valid_der),
+                None,
+                fixture_now()
+            )
+            .expect("well-formed foreign-scheme URI SAN must be ignored")
+            .identity,
+            PeerIdentity {
+                cluster: "prod-cluster".to_owned(),
+                node_id: 1,
+            }
+        );
+
+        let mut foreign_bad_scheme_der = dup_der.clone();
+        foreign_bad_scheme_der[pos2..pos2 + 6].copy_from_slice(b"123456");
+        assert_eq!(
+            validate_leaf_profile(
+                &CertificateDer::from(foreign_bad_scheme_der),
+                None,
+                fixture_now()
+            ),
+            Err(PeerTlsError::InvalidIdentityUri)
+        );
+
+        let mut foreign_non_ascii_der = dup_der.clone();
+        foreign_non_ascii_der[pos2..pos2 + 6].copy_from_slice(b"spif\xc3\xbc");
+        assert_eq!(
+            validate_leaf_profile(
+                &CertificateDer::from(foreign_non_ascii_der),
+                None,
+                fixture_now()
+            ),
+            Err(PeerTlsError::InvalidIdentityUri)
+        );
+
+        let mut foreign_control_der = dup_der;
+        foreign_control_der[pos2..pos2 + 6].copy_from_slice(b"spif\x07e");
+        assert_eq!(
+            validate_leaf_profile(
+                &CertificateDer::from(foreign_control_der),
+                None,
+                fixture_now()
+            ),
+            Err(PeerTlsError::InvalidIdentityUri)
+        );
     }
 
     // -------------------------------------------------------------------------
@@ -1391,9 +1472,14 @@ mod tests {
             Err(PeerTlsError::ChainVerificationFailed)
         );
 
-        // 4. CA with URI name constraint refused by webpki (negative test).
+        // 4. CA with URI name constraint refused by webpki (negative test + positive control).
         let uri_nc_ca = load_cert("ca-uri-name-constraint.pem");
         let leaf_via_uri_nc = load_cert("node-1-via-uri-nc-ca.pem");
+        validate_trust_anchor(&uri_nc_ca, fixture_now())
+            .expect("URI NC CA satisfies anchor profile");
+        validate_leaf_profile(&leaf_via_uri_nc, None, fixture_now())
+            .expect("leaf signed by URI NC CA satisfies leaf profile");
+
         assert_eq!(
             verify_chain_for_role(
                 std::slice::from_ref(&leaf_via_uri_nc),
@@ -1411,6 +1497,96 @@ mod tests {
                 fixture_now(),
             ),
             Err(PeerTlsError::ChainVerificationFailed)
+        );
+
+        // Positive control: the exact same leaf and exact same trust anchor key/subject pass
+        // webpki verification in both roles once `name_constraints` is stripped, while keeping
+        // `name_constraints` fails specifically with `NameConstraintViolation`.
+        let supported_algs =
+            rustls::crypto::ring::default_provider().signature_verification_algorithms;
+        let end_entity = webpki::EndEntityCert::try_from(&leaf_via_uri_nc).unwrap();
+        let nc_ta = webpki::anchor_from_trusted_cert(&uri_nc_ca)
+            .unwrap()
+            .to_owned();
+        assert!(
+            nc_ta.name_constraints.is_some(),
+            "ca-uri-name-constraint.pem must carry nameConstraints"
+        );
+        for usage in [
+            webpki::KeyUsage::server_auth(),
+            webpki::KeyUsage::client_auth(),
+        ] {
+            let err = end_entity
+                .verify_for_usage(
+                    supported_algs.all,
+                    std::slice::from_ref(&nc_ta),
+                    &[],
+                    fixture_now(),
+                    usage,
+                    None,
+                    None,
+                )
+                .err()
+                .expect("URI name constraint must fail");
+            assert_eq!(
+                err,
+                webpki::Error::NameConstraintViolation,
+                "URI name constraint must fail specifically with NameConstraintViolation"
+            );
+        }
+
+        let mut control_ta = nc_ta;
+        control_ta.name_constraints = None;
+        for usage in [
+            webpki::KeyUsage::server_auth(),
+            webpki::KeyUsage::client_auth(),
+        ] {
+            end_entity
+                .verify_for_usage(
+                    supported_algs.all,
+                    std::slice::from_ref(&control_ta),
+                    &[],
+                    fixture_now(),
+                    usage,
+                    None,
+                    None,
+                )
+                .expect("exact same leaf and CA without nameConstraints must pass");
+        }
+    }
+
+    #[test]
+    fn peer_server_cert_verifier_rejects_untrusted_and_expired_directly() {
+        let root = load_cert("root-ca.pem");
+        let other_root = load_cert("other-root-ca.pem");
+        let node1 = load_cert("node-1.pem");
+        let server_name = dummy_server_name();
+
+        let trusted_verifier = PeerServerCertVerifier::new(
+            build_root_cert_store(std::slice::from_ref(&root), fixture_now()).unwrap(),
+        );
+        trusted_verifier
+            .verify_server_cert(&node1, &[], &server_name, &[], fixture_now())
+            .expect("trusted root at valid time must succeed");
+
+        // Untrusted root must fail.
+        let untrusted_verifier = PeerServerCertVerifier::new(
+            build_root_cert_store(std::slice::from_ref(&other_root), fixture_now()).unwrap(),
+        );
+        assert!(
+            untrusted_verifier
+                .verify_server_cert(&node1, &[], &server_name, &[], fixture_now())
+                .is_err(),
+            "PeerServerCertVerifier must reject leaf signed by untrusted root"
+        );
+
+        // Expired leaf must fail even against the trusted root.
+        let expired_now = UnixTime::since_unix_epoch(Duration::from_secs(AFTER_LEAF_WINDOW_SECS));
+        assert!(
+            trusted_verifier
+                .verify_server_cert(&node1, &[], &server_name, &[], expired_now)
+                .is_err(),
+            "PeerServerCertVerifier must reject expired leaf"
         );
     }
 
@@ -1658,8 +1834,100 @@ mod tests {
     // Loopback mutual TLS 1.3 handshake tests (§8.1, §14 11a)
     // -------------------------------------------------------------------------
 
+    fn expired_time_provider() -> Arc<dyn TimeProvider> {
+        Arc::new(FixedTimeProvider(UnixTime::since_unix_epoch(
+            Duration::from_secs(AFTER_LEAF_WINDOW_SECS),
+        )))
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum HarnessError {
+        Handshake,
+        Authorize(PeerTlsError),
+        Io,
+    }
+
+    /// Runs the server side of a loopback test connection through TLS accept,
+    /// `authorize_tls_connection`, and—only when both succeed—post-handshake application
+    /// dispatch (`read_exact(4)` -> increment `dispatched` -> write `"pong"`).
+    #[allow(clippy::too_many_arguments)]
+    async fn run_server_dispatch_harness(
+        tcp: TcpStream,
+        server_cfg: Arc<ServerConfig>,
+        channel: PeerChannel,
+        expectation: PeerAuthExpectation,
+        material_generation: u64,
+        local_leaf_not_after: i64,
+        now: UnixTime,
+        dispatched: Arc<AtomicUsize>,
+    ) -> Result<(TlsStreamAuth, [u8; 4]), HarnessError> {
+        let mut tls = TlsAcceptor::from(server_cfg)
+            .accept(tcp)
+            .await
+            .map_err(|_| HarnessError::Handshake)?;
+        let auth = authorize_tls_connection(
+            tls.get_ref().1,
+            channel,
+            &expectation,
+            material_generation,
+            local_leaf_not_after,
+            now,
+        )
+        .map_err(HarnessError::Authorize)?;
+        let mut buf = [0u8; 4];
+        tls.read_exact(&mut buf)
+            .await
+            .map_err(|_| HarnessError::Io)?;
+        dispatched.fetch_add(1, Ordering::SeqCst);
+        tls.write_all(b"pong").await.map_err(|_| HarnessError::Io)?;
+        tls.flush().await.map_err(|_| HarnessError::Io)?;
+        Ok((auth, buf))
+    }
+
+    /// Runs the client side of a loopback test connection through TLS connect,
+    /// `authorize_tls_connection`, and—only when both succeed—post-handshake application
+    /// dispatch (increment `dispatched` -> write `"ping"` -> read `"pong"`).
+    #[allow(clippy::too_many_arguments)]
+    async fn run_client_dispatch_harness(
+        addr: std::net::SocketAddr,
+        client_cfg: Arc<ClientConfig>,
+        channel: PeerChannel,
+        expectation: PeerAuthExpectation,
+        material_generation: u64,
+        local_leaf_not_after: i64,
+        now: UnixTime,
+        dispatched: Arc<AtomicUsize>,
+    ) -> Result<(TlsStreamAuth, [u8; 4]), HarnessError> {
+        let tcp = TcpStream::connect(addr)
+            .await
+            .map_err(|_| HarnessError::Io)?;
+        let mut tls = TlsConnector::from(client_cfg)
+            .connect(dummy_server_name(), tcp)
+            .await
+            .map_err(|_| HarnessError::Handshake)?;
+        let auth = authorize_tls_connection(
+            tls.get_ref().1,
+            channel,
+            &expectation,
+            material_generation,
+            local_leaf_not_after,
+            now,
+        )
+        .map_err(HarnessError::Authorize)?;
+        dispatched.fetch_add(1, Ordering::SeqCst);
+        tls.write_all(b"ping").await.map_err(|_| HarnessError::Io)?;
+        tls.flush().await.map_err(|_| HarnessError::Io)?;
+        let mut reply = [0u8; 4];
+        tls.read_exact(&mut reply)
+            .await
+            .map_err(|_| HarnessError::Io)?;
+        Ok((auth, reply))
+    }
+
     #[tokio::test]
     async fn loopback_mtls13_happy_path_peer_and_forward_and_intermediate_chain() {
+        // Positive control for the loopback dispatch harness: both server_dispatched and
+        // client_dispatched must increment to 1 on every authorized handshake.
         for (channel, server_chain, server_key) in [
             (PeerChannel::Peer, &["node-1.pem"][..], "node-1-key.pem"),
             (PeerChannel::Forward, &["node-1.pem"][..], "node-1-key.pem"),
@@ -1689,15 +1957,20 @@ mod tests {
 
             let server_task = tokio::spawn(async move {
                 let (tcp, _) = listener.accept().await.unwrap();
-                let acceptor = TlsAcceptor::from(server_cfg);
-                let mut tls = acceptor.accept(tcp).await.expect("server TLS accept");
-                let conn = tls.get_ref().1;
-                assert_eq!(conn.protocol_version(), Some(ProtocolVersion::TLSv1_3));
-                assert_eq!(conn.alpn_protocol(), Some(channel.alpn()));
                 let exp = PeerAuthExpectation::same_cluster("prod-cluster", None).unwrap();
-                let auth =
-                    authorize_tls_connection(conn, channel, &exp, 7, server_leaf_na, fixture_now())
-                        .expect("server authorize_tls_connection");
+                let (auth, buf) = run_server_dispatch_harness(
+                    tcp,
+                    server_cfg,
+                    channel,
+                    exp,
+                    7,
+                    server_leaf_na,
+                    fixture_now(),
+                    server_dispatched_task,
+                )
+                .await
+                .expect("authorized server dispatch must succeed");
+                assert_eq!(&buf, b"ping");
                 assert_eq!(
                     StreamAuth::Tls(auth.clone()),
                     StreamAuth::Tls(TlsStreamAuth {
@@ -1710,45 +1983,389 @@ mod tests {
                         earliest_not_after_unix_secs: auth.earliest_not_after_unix_secs,
                     })
                 );
-                let mut buf = [0u8; 4];
-                tls.read_exact(&mut buf).await.unwrap();
-                assert_eq!(&buf, b"ping");
-                server_dispatched_task.fetch_add(1, Ordering::SeqCst);
-                tls.write_all(b"pong").await.unwrap();
-                tls.flush().await.unwrap();
             });
 
-            let tcp = TcpStream::connect(addr).await.unwrap();
-            let connector = TlsConnector::from(client_cfg);
-            let mut tls = connector
-                .connect(dummy_server_name(), tcp)
-                .await
-                .expect("client TLS connect");
-            let conn = tls.get_ref().1;
-            assert_eq!(conn.protocol_version(), Some(ProtocolVersion::TLSv1_3));
-            assert_eq!(conn.alpn_protocol(), Some(channel.alpn()));
+            let client_dispatched = Arc::new(AtomicUsize::new(0));
             let exp = PeerAuthExpectation::exact_node("prod-cluster", 1, None).unwrap();
-            let auth = authorize_tls_connection(
-                conn,
+            let (auth, reply) = run_client_dispatch_harness(
+                addr,
+                client_cfg,
                 channel,
-                &exp,
+                exp,
                 3,
                 client_mat.leaf_not_after_unix_secs,
                 fixture_now(),
+                Arc::clone(&client_dispatched),
             )
-            .expect("client authorize_tls_connection");
+            .await
+            .expect("authorized client dispatch must succeed");
             assert_eq!(auth.peer.node_id, 1);
             assert_eq!(auth.channel, channel);
-
-            tls.write_all(b"ping").await.unwrap();
-            tls.flush().await.unwrap();
-            let mut reply = [0u8; 4];
-            tls.read_exact(&mut reply).await.unwrap();
             assert_eq!(&reply, b"pong");
 
             server_task.await.unwrap();
             assert_eq!(server_dispatched.load(Ordering::SeqCst), 1);
+            assert_eq!(client_dispatched.load(Ordering::SeqCst), 1);
         }
+    }
+
+    #[tokio::test]
+    async fn loopback_untrusted_root_refused_both_directions_and_nothing_dispatched() {
+        let other_root_store =
+            build_root_cert_store(&[load_cert("other-root-ca.pem")], fixture_now()).unwrap();
+
+        // Direction 1: client verifier rooted only in other-root-ca -> server's root-ca leaf
+        // must be rejected by PeerServerCertVerifier::verify_server_cert during connect.
+        {
+            let server_mat =
+                load_material(&["node-1.pem"], "node-1-key.pem", "prod-cluster", 1, None);
+            let mut client_mat =
+                load_material(&["node-2.pem"], "node-2-key.pem", "prod-cluster", 2, None);
+            client_mat.roots = Arc::clone(&other_root_store);
+
+            let server_cfg = build_server_config_with_time_provider(
+                &server_mat,
+                PeerChannel::Peer,
+                fixed_time_provider(),
+            )
+            .unwrap();
+            let client_cfg = build_client_config_with_time_provider(
+                &client_mat,
+                PeerChannel::Peer,
+                fixed_time_provider(),
+            )
+            .unwrap();
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server_dispatched = Arc::new(AtomicUsize::new(0));
+            let server_dispatched_task = Arc::clone(&server_dispatched);
+            let server_leaf_na = server_mat.leaf_not_after_unix_secs;
+
+            let server_task = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let exp = PeerAuthExpectation::same_cluster("prod-cluster", None).unwrap();
+                let res = run_server_dispatch_harness(
+                    tcp,
+                    server_cfg,
+                    PeerChannel::Peer,
+                    exp,
+                    1,
+                    server_leaf_na,
+                    fixture_now(),
+                    server_dispatched_task,
+                )
+                .await;
+                assert!(
+                    res.is_err(),
+                    "server must not complete dispatch when client rejects untrusted server cert"
+                );
+            });
+
+            let client_dispatched = Arc::new(AtomicUsize::new(0));
+            let exp = PeerAuthExpectation::exact_node("prod-cluster", 1, None).unwrap();
+            let client_res = run_client_dispatch_harness(
+                addr,
+                client_cfg,
+                PeerChannel::Peer,
+                exp,
+                1,
+                client_mat.leaf_not_after_unix_secs,
+                fixture_now(),
+                Arc::clone(&client_dispatched),
+            )
+            .await;
+            assert_eq!(
+                client_res.unwrap_err(),
+                HarnessError::Handshake,
+                "client PeerServerCertVerifier must reject server leaf signed by untrusted root"
+            );
+
+            server_task.await.unwrap();
+            assert_eq!(client_dispatched.load(Ordering::SeqCst), 0);
+            assert_eq!(server_dispatched.load(Ordering::SeqCst), 0);
+        }
+
+        // Direction 2 (mirror): server client-verifier rooted only in other-root-ca -> client's
+        // root-ca leaf must be rejected by WebPkiClientVerifier during accept.
+        {
+            let mut server_mat =
+                load_material(&["node-1.pem"], "node-1-key.pem", "prod-cluster", 1, None);
+            server_mat.roots = other_root_store;
+            let client_mat =
+                load_material(&["node-2.pem"], "node-2-key.pem", "prod-cluster", 2, None);
+
+            let server_cfg = build_server_config_with_time_provider(
+                &server_mat,
+                PeerChannel::Peer,
+                fixed_time_provider(),
+            )
+            .unwrap();
+            let client_cfg = build_client_config_with_time_provider(
+                &client_mat,
+                PeerChannel::Peer,
+                fixed_time_provider(),
+            )
+            .unwrap();
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server_dispatched = Arc::new(AtomicUsize::new(0));
+            let server_dispatched_task = Arc::clone(&server_dispatched);
+            let server_leaf_na = server_mat.leaf_not_after_unix_secs;
+
+            let server_task = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let exp = PeerAuthExpectation::same_cluster("prod-cluster", None).unwrap();
+                let res = run_server_dispatch_harness(
+                    tcp,
+                    server_cfg,
+                    PeerChannel::Peer,
+                    exp,
+                    1,
+                    server_leaf_na,
+                    fixture_now(),
+                    server_dispatched_task,
+                )
+                .await;
+                assert_eq!(
+                    res.unwrap_err(),
+                    HarnessError::Handshake,
+                    "server WebPkiClientVerifier must reject client leaf signed by untrusted root"
+                );
+            });
+
+            // Even if client finishes its TLS 1.3 flight and writes bytes, server rejects at
+            // accept and discards them unread; client receives no reply.
+            let client_dispatched = Arc::new(AtomicUsize::new(0));
+            let exp = PeerAuthExpectation::exact_node("prod-cluster", 1, None).unwrap();
+            let client_res = run_client_dispatch_harness(
+                addr,
+                client_cfg,
+                PeerChannel::Peer,
+                exp,
+                1,
+                client_mat.leaf_not_after_unix_secs,
+                fixture_now(),
+                client_dispatched,
+            )
+            .await;
+            assert!(
+                client_res.is_err(),
+                "client must receive no reply when server rejects untrusted client cert"
+            );
+
+            server_task.await.unwrap();
+            assert_eq!(server_dispatched.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn loopback_expired_leaf_refused_both_sides_and_nothing_dispatched() {
+        let server_mat = load_material(&["node-1.pem"], "node-1-key.pem", "prod-cluster", 1, None);
+        let client_mat = load_material(&["node-2.pem"], "node-2-key.pem", "prod-cluster", 2, None);
+
+        // Side 1: client TimeProvider is AFTER_LEAF_WINDOW_SECS while server is in-window ->
+        // client PeerServerCertVerifier must reject the expired server leaf at handshake.
+        {
+            let server_cfg = build_server_config_with_time_provider(
+                &server_mat,
+                PeerChannel::Peer,
+                fixed_time_provider(),
+            )
+            .unwrap();
+            let client_cfg = build_client_config_with_time_provider(
+                &client_mat,
+                PeerChannel::Peer,
+                expired_time_provider(),
+            )
+            .unwrap();
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server_dispatched = Arc::new(AtomicUsize::new(0));
+            let server_dispatched_task = Arc::clone(&server_dispatched);
+            let server_leaf_na = server_mat.leaf_not_after_unix_secs;
+
+            let server_task = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let exp = PeerAuthExpectation::same_cluster("prod-cluster", None).unwrap();
+                let res = run_server_dispatch_harness(
+                    tcp,
+                    server_cfg,
+                    PeerChannel::Peer,
+                    exp,
+                    1,
+                    server_leaf_na,
+                    fixture_now(),
+                    server_dispatched_task,
+                )
+                .await;
+                assert!(
+                    res.is_err(),
+                    "server must not dispatch on expired-leaf refusal"
+                );
+            });
+
+            let client_dispatched = Arc::new(AtomicUsize::new(0));
+            let exp = PeerAuthExpectation::exact_node("prod-cluster", 1, None).unwrap();
+            let client_res = run_client_dispatch_harness(
+                addr,
+                client_cfg,
+                PeerChannel::Peer,
+                exp,
+                1,
+                client_mat.leaf_not_after_unix_secs,
+                fixture_now(),
+                Arc::clone(&client_dispatched),
+            )
+            .await;
+            assert_eq!(
+                client_res.unwrap_err(),
+                HarnessError::Handshake,
+                "client PeerServerCertVerifier must reject expired server leaf at handshake"
+            );
+
+            server_task.await.unwrap();
+            assert_eq!(client_dispatched.load(Ordering::SeqCst), 0);
+            assert_eq!(server_dispatched.load(Ordering::SeqCst), 0);
+        }
+
+        // Side 2: server TimeProvider is AFTER_LEAF_WINDOW_SECS while client is in-window ->
+        // server WebPkiClientVerifier must reject the expired client leaf at handshake.
+        {
+            let server_cfg = build_server_config_with_time_provider(
+                &server_mat,
+                PeerChannel::Peer,
+                expired_time_provider(),
+            )
+            .unwrap();
+            let client_cfg = build_client_config_with_time_provider(
+                &client_mat,
+                PeerChannel::Peer,
+                fixed_time_provider(),
+            )
+            .unwrap();
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server_dispatched = Arc::new(AtomicUsize::new(0));
+            let server_dispatched_task = Arc::clone(&server_dispatched);
+            let server_leaf_na = server_mat.leaf_not_after_unix_secs;
+
+            let server_task = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let exp = PeerAuthExpectation::same_cluster("prod-cluster", None).unwrap();
+                let res = run_server_dispatch_harness(
+                    tcp,
+                    server_cfg,
+                    PeerChannel::Peer,
+                    exp,
+                    1,
+                    server_leaf_na,
+                    fixture_now(),
+                    server_dispatched_task,
+                )
+                .await;
+                assert_eq!(
+                    res.unwrap_err(),
+                    HarnessError::Handshake,
+                    "server WebPkiClientVerifier must reject expired client leaf at handshake"
+                );
+            });
+
+            let client_dispatched = Arc::new(AtomicUsize::new(0));
+            let exp = PeerAuthExpectation::exact_node("prod-cluster", 1, None).unwrap();
+            let client_res = run_client_dispatch_harness(
+                addr,
+                client_cfg,
+                PeerChannel::Peer,
+                exp,
+                1,
+                client_mat.leaf_not_after_unix_secs,
+                fixture_now(),
+                client_dispatched,
+            )
+            .await;
+            assert!(
+                client_res.is_err(),
+                "client must receive no reply when server rejects expired client leaf"
+            );
+
+            server_task.await.unwrap();
+            assert_eq!(server_dispatched.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn loopback_identity_mismatch_dialed_node_n_server_presents_node_m() {
+        // Server presents valid node 1 (M = 1), client dials expecting node 3 (N = 3).
+        // Client must fail post-handshake authorization with NodeIdMismatch, write nothing,
+        // and neither side may dispatch.
+        let server_mat = load_material(&["node-1.pem"], "node-1-key.pem", "prod-cluster", 1, None);
+        let client_mat = load_material(&["node-2.pem"], "node-2-key.pem", "prod-cluster", 2, None);
+
+        let server_cfg = build_server_config_with_time_provider(
+            &server_mat,
+            PeerChannel::Peer,
+            fixed_time_provider(),
+        )
+        .unwrap();
+        let client_cfg = build_client_config_with_time_provider(
+            &client_mat,
+            PeerChannel::Peer,
+            fixed_time_provider(),
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_dispatched = Arc::new(AtomicUsize::new(0));
+        let server_dispatched_task = Arc::clone(&server_dispatched);
+        let server_leaf_na = server_mat.leaf_not_after_unix_secs;
+
+        let server_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let exp = PeerAuthExpectation::same_cluster("prod-cluster", None).unwrap();
+            let res = run_server_dispatch_harness(
+                tcp,
+                server_cfg,
+                PeerChannel::Peer,
+                exp,
+                1,
+                server_leaf_na,
+                fixture_now(),
+                server_dispatched_task,
+            )
+            .await;
+            assert_eq!(
+                res.unwrap_err(),
+                HarnessError::Io,
+                "server must observe EOF with zero application bytes when client rejects identity"
+            );
+        });
+
+        let client_dispatched = Arc::new(AtomicUsize::new(0));
+        let exp = PeerAuthExpectation::exact_node("prod-cluster", 3, None).unwrap();
+        let client_res = run_client_dispatch_harness(
+            addr,
+            client_cfg,
+            PeerChannel::Peer,
+            exp,
+            1,
+            client_mat.leaf_not_after_unix_secs,
+            fixture_now(),
+            Arc::clone(&client_dispatched),
+        )
+        .await;
+        assert_eq!(
+            client_res.unwrap_err(),
+            HarnessError::Authorize(PeerTlsError::NodeIdMismatch)
+        );
+
+        server_task.await.unwrap();
+        assert_eq!(client_dispatched.load(Ordering::SeqCst), 0);
+        assert_eq!(server_dispatched.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -1774,25 +2391,47 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let server_dispatched = Arc::new(AtomicUsize::new(0));
         let server_dispatched_task = Arc::clone(&server_dispatched);
+        let server_leaf_na = server_mat.leaf_not_after_unix_secs;
 
         let server_task = tokio::spawn(async move {
             let (tcp, _) = listener.accept().await.unwrap();
-            let acceptor = TlsAcceptor::from(server_cfg);
-            let res = acceptor.accept(tcp).await;
-            assert!(res.is_err(), "server must reject wrong ALPN");
-            if res.is_ok() {
-                server_dispatched_task.fetch_add(1, Ordering::SeqCst);
-            }
+            let exp = PeerAuthExpectation::same_cluster("prod-cluster", None).unwrap();
+            let res = run_server_dispatch_harness(
+                tcp,
+                server_cfg,
+                PeerChannel::Peer,
+                exp,
+                1,
+                server_leaf_na,
+                fixture_now(),
+                server_dispatched_task,
+            )
+            .await;
+            assert_eq!(
+                res.unwrap_err(),
+                HarnessError::Handshake,
+                "server must reject wrong ALPN"
+            );
         });
 
-        let tcp = TcpStream::connect(addr).await.unwrap();
-        let connector = TlsConnector::from(client_cfg);
-        let client_dispatched = AtomicUsize::new(0);
-        let res = connector.connect(dummy_server_name(), tcp).await;
-        assert!(res.is_err(), "client must see ALPN rejection");
-        if res.is_ok() {
-            client_dispatched.fetch_add(1, Ordering::SeqCst);
-        }
+        let client_dispatched = Arc::new(AtomicUsize::new(0));
+        let exp = PeerAuthExpectation::exact_node("prod-cluster", 1, None).unwrap();
+        let res = run_client_dispatch_harness(
+            addr,
+            client_cfg,
+            PeerChannel::Forward,
+            exp,
+            1,
+            client_mat.leaf_not_after_unix_secs,
+            fixture_now(),
+            Arc::clone(&client_dispatched),
+        )
+        .await;
+        assert_eq!(
+            res.unwrap_err(),
+            HarnessError::Handshake,
+            "client must see ALPN rejection"
+        );
 
         server_task.await.unwrap();
         assert_eq!(server_dispatched.load(Ordering::SeqCst), 0);
@@ -1830,29 +2469,29 @@ mod tests {
 
             let server_task = tokio::spawn(async move {
                 let (tcp, _) = listener.accept().await.unwrap();
-                let acceptor = TlsAcceptor::from(server_cfg);
-                let tls = acceptor.accept(tcp).await.expect("TLS layer finishes");
                 let exp = PeerAuthExpectation::same_cluster("prod-cluster", None).unwrap();
-                let err = authorize_tls_connection(
-                    tls.get_ref().1,
+                let res = run_server_dispatch_harness(
+                    tcp,
+                    server_cfg,
                     PeerChannel::Peer,
-                    &exp,
+                    exp,
                     1,
                     server_leaf_na,
                     fixture_now(),
+                    server_dispatched_task,
                 )
-                .unwrap_err();
-                assert_eq!(err, PeerTlsError::MissingAlpn);
-                // Connection dropped without reading or dispatching.
-                drop(tls);
-                let _ = server_dispatched_task;
+                .await;
+                assert_eq!(
+                    res.unwrap_err(),
+                    HarnessError::Authorize(PeerTlsError::MissingAlpn)
+                );
             });
 
             let tcp = TcpStream::connect(addr).await.unwrap();
             let connector = TlsConnector::from(client_cfg);
             if let Ok(mut tls) = connector.connect(dummy_server_name(), tcp).await {
                 // Even if the client writes bytes in TLS 1.3 before server drops, server dispatches nothing.
-                let _ = tls.write_all(b"unauth").await;
+                let _ = tls.write_all(b"ping").await;
                 let _ = tls.flush().await;
             }
             server_task.await.unwrap();
@@ -1879,33 +2518,38 @@ mod tests {
 
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
+            let server_dispatched = Arc::new(AtomicUsize::new(0));
+            let server_dispatched_task = Arc::clone(&server_dispatched);
             let server_task = tokio::spawn(async move {
                 let (tcp, _) = listener.accept().await.unwrap();
-                let acceptor = TlsAcceptor::from(server_cfg);
-                let _ = acceptor.accept(tcp).await;
+                if let Ok(mut tls) = TlsAcceptor::from(server_cfg).accept(tcp).await {
+                    let mut buf = [0u8; 4];
+                    if tls.read_exact(&mut buf).await.is_ok() {
+                        server_dispatched_task.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
             });
 
-            let tcp = TcpStream::connect(addr).await.unwrap();
-            let connector = TlsConnector::from(client_cfg);
-            let client_dispatched = AtomicUsize::new(0);
-            let tls = connector
-                .connect(dummy_server_name(), tcp)
-                .await
-                .expect("TLS layer finishes");
+            let client_dispatched = Arc::new(AtomicUsize::new(0));
             let exp = PeerAuthExpectation::exact_node("prod-cluster", 1, None).unwrap();
-            let err = authorize_tls_connection(
-                tls.get_ref().1,
+            let res = run_client_dispatch_harness(
+                addr,
+                client_cfg,
                 PeerChannel::Peer,
-                &exp,
+                exp,
                 1,
                 client_mat.leaf_not_after_unix_secs,
                 fixture_now(),
+                Arc::clone(&client_dispatched),
             )
-            .unwrap_err();
-            assert_eq!(err, PeerTlsError::MissingAlpn);
-            assert_eq!(client_dispatched.load(Ordering::SeqCst), 0);
-            drop(tls);
+            .await;
+            assert_eq!(
+                res.unwrap_err(),
+                HarnessError::Authorize(PeerTlsError::MissingAlpn)
+            );
             server_task.await.unwrap();
+            assert_eq!(client_dispatched.load(Ordering::SeqCst), 0);
+            assert_eq!(server_dispatched.load(Ordering::SeqCst), 0);
         }
     }
 
@@ -1990,14 +2634,26 @@ mod tests {
             let server_dispatched = Arc::new(AtomicUsize::new(0));
             let server_dispatched_task = Arc::clone(&server_dispatched);
 
+            let server_leaf_na = server_mat.leaf_not_after_unix_secs;
             let server_task = tokio::spawn(async move {
                 let (tcp, _) = listener.accept().await.unwrap();
-                let acceptor = TlsAcceptor::from(server_cfg);
-                let res = acceptor.accept(tcp).await;
-                assert!(res.is_err(), "server must refuse TLS 1.2-only ClientHello");
-                if res.is_ok() {
-                    server_dispatched_task.fetch_add(1, Ordering::SeqCst);
-                }
+                let exp = PeerAuthExpectation::same_cluster("prod-cluster", None).unwrap();
+                let res = run_server_dispatch_harness(
+                    tcp,
+                    server_cfg,
+                    PeerChannel::Peer,
+                    exp,
+                    1,
+                    server_leaf_na,
+                    fixture_now(),
+                    server_dispatched_task,
+                )
+                .await;
+                assert_eq!(
+                    res.unwrap_err(),
+                    HarnessError::Handshake,
+                    "server must refuse TLS 1.2-only ClientHello"
+                );
             });
 
             let mut client_tcp = TcpStream::connect(addr).await.unwrap();
@@ -2037,14 +2693,24 @@ mod tests {
                 let _ = tcp.flush().await;
             });
 
-            let tcp = TcpStream::connect(addr).await.unwrap();
-            let connector = TlsConnector::from(client_cfg);
-            let client_dispatched = AtomicUsize::new(0);
-            let res = connector.connect(dummy_server_name(), tcp).await;
-            assert!(res.is_err(), "client must refuse TLS 1.2-only ServerHello");
-            if res.is_ok() {
-                client_dispatched.fetch_add(1, Ordering::SeqCst);
-            }
+            let client_dispatched = Arc::new(AtomicUsize::new(0));
+            let exp = PeerAuthExpectation::exact_node("prod-cluster", 1, None).unwrap();
+            let res = run_client_dispatch_harness(
+                addr,
+                client_cfg,
+                PeerChannel::Peer,
+                exp,
+                1,
+                client_mat.leaf_not_after_unix_secs,
+                fixture_now(),
+                Arc::clone(&client_dispatched),
+            )
+            .await;
+            assert_eq!(
+                res.unwrap_err(),
+                HarnessError::Handshake,
+                "client must refuse TLS 1.2-only ServerHello"
+            );
             server_task.await.unwrap();
             assert_eq!(client_dispatched.load(Ordering::SeqCst), 0);
         }
@@ -2079,17 +2745,26 @@ mod tests {
         let server_dispatched = Arc::new(AtomicUsize::new(0));
         let server_dispatched_task = Arc::clone(&server_dispatched);
 
+        let server_leaf_na = server_mat.leaf_not_after_unix_secs;
         let server_task = tokio::spawn(async move {
             let (tcp, _) = listener.accept().await.unwrap();
-            let acceptor = TlsAcceptor::from(server_cfg);
-            let res = acceptor.accept(tcp).await;
-            assert!(
-                res.is_err(),
+            let exp = PeerAuthExpectation::same_cluster("prod-cluster", None).unwrap();
+            let res = run_server_dispatch_harness(
+                tcp,
+                server_cfg,
+                PeerChannel::Peer,
+                exp,
+                1,
+                server_leaf_na,
+                fixture_now(),
+                server_dispatched_task,
+            )
+            .await;
+            assert_eq!(
+                res.unwrap_err(),
+                HarnessError::Handshake,
                 "server must refuse client without certificate"
             );
-            if res.is_ok() {
-                server_dispatched_task.fetch_add(1, Ordering::SeqCst);
-            }
         });
 
         let tcp = TcpStream::connect(addr).await.unwrap();
@@ -2182,17 +2857,24 @@ mod tests {
                 let _ = acceptor.accept(tcp).await;
             });
 
-            let tcp = TcpStream::connect(addr).await.unwrap();
-            let connector = TlsConnector::from(client_cfg);
-            let client_dispatched = AtomicUsize::new(0);
-            let res = connector.connect(dummy_server_name(), tcp).await;
-            assert!(
-                res.is_err(),
+            let client_dispatched = Arc::new(AtomicUsize::new(0));
+            let exp = PeerAuthExpectation::exact_node("prod-cluster", 1, None).unwrap();
+            let res = run_client_dispatch_harness(
+                addr,
+                client_cfg,
+                PeerChannel::Peer,
+                exp,
+                1,
+                client_mat.leaf_not_after_unix_secs,
+                fixture_now(),
+                Arc::clone(&client_dispatched),
+            )
+            .await;
+            assert_eq!(
+                res.unwrap_err(),
+                HarnessError::Handshake,
                 "client must reject forged server CertificateVerify"
             );
-            if res.is_ok() {
-                client_dispatched.fetch_add(1, Ordering::SeqCst);
-            }
             server_task.await.unwrap();
             assert_eq!(client_dispatched.load(Ordering::SeqCst), 0);
         }
@@ -2224,17 +2906,26 @@ mod tests {
             let server_dispatched = Arc::new(AtomicUsize::new(0));
             let server_dispatched_task = Arc::clone(&server_dispatched);
 
+            let server_leaf_na = server_mat.leaf_not_after_unix_secs;
             let server_task = tokio::spawn(async move {
                 let (tcp, _) = listener.accept().await.unwrap();
-                let acceptor = TlsAcceptor::from(server_cfg);
-                let res = acceptor.accept(tcp).await;
-                assert!(
-                    res.is_err(),
+                let exp = PeerAuthExpectation::same_cluster("prod-cluster", None).unwrap();
+                let res = run_server_dispatch_harness(
+                    tcp,
+                    server_cfg,
+                    PeerChannel::Peer,
+                    exp,
+                    1,
+                    server_leaf_na,
+                    fixture_now(),
+                    server_dispatched_task,
+                )
+                .await;
+                assert_eq!(
+                    res.unwrap_err(),
+                    HarnessError::Handshake,
                     "server must reject forged client CertificateVerify"
                 );
-                if res.is_ok() {
-                    server_dispatched_task.fetch_add(1, Ordering::SeqCst);
-                }
             });
 
             let tcp = TcpStream::connect(addr).await.unwrap();
@@ -2282,27 +2973,28 @@ mod tests {
 
             let server_task = tokio::spawn(async move {
                 let (tcp, _) = listener.accept().await.unwrap();
-                let acceptor = TlsAcceptor::from(server_cfg);
-                let tls = acceptor.accept(tcp).await.expect("same CA passes webpki");
                 let exp = PeerAuthExpectation::same_cluster("prod-cluster", None).unwrap();
-                let res = authorize_tls_connection(
-                    tls.get_ref().1,
+                let res = run_server_dispatch_harness(
+                    tcp,
+                    server_cfg,
                     PeerChannel::Peer,
-                    &exp,
+                    exp,
                     1,
                     server_leaf_na,
                     fixture_now(),
+                    server_dispatched_task,
+                )
+                .await;
+                assert_eq!(
+                    res.unwrap_err(),
+                    HarnessError::Authorize(PeerTlsError::ClusterMismatch)
                 );
-                if res.is_ok() {
-                    server_dispatched_task.fetch_add(1, Ordering::SeqCst);
-                }
-                assert_eq!(res.unwrap_err(), PeerTlsError::ClusterMismatch);
             });
 
             let tcp = TcpStream::connect(addr).await.unwrap();
             let connector = TlsConnector::from(client_cfg);
             if let Ok(mut tls) = connector.connect(dummy_server_name(), tcp).await {
-                let _ = tls.write_all(b"wrong-cluster").await;
+                let _ = tls.write_all(b"ping").await;
                 let _ = tls.flush().await;
             }
             server_task.await.unwrap();
@@ -2328,33 +3020,46 @@ mod tests {
 
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
+            let server_dispatched = Arc::new(AtomicUsize::new(0));
+            let server_dispatched_task = Arc::clone(&server_dispatched);
+            let server_leaf_na = server_mat.leaf_not_after_unix_secs;
             let server_task = tokio::spawn(async move {
                 let (tcp, _) = listener.accept().await.unwrap();
-                let acceptor = TlsAcceptor::from(server_cfg);
-                let _ = acceptor.accept(tcp).await;
+                let exp = PeerAuthExpectation::same_cluster("prod-cluster", None).unwrap();
+                let res = run_server_dispatch_harness(
+                    tcp,
+                    server_cfg,
+                    PeerChannel::Peer,
+                    exp,
+                    1,
+                    server_leaf_na,
+                    fixture_now(),
+                    server_dispatched_task,
+                )
+                .await;
+                assert_eq!(res.unwrap_err(), HarnessError::Io);
             });
 
-            let tcp = TcpStream::connect(addr).await.unwrap();
-            let connector = TlsConnector::from(client_cfg);
-            let client_dispatched = AtomicUsize::new(0);
-            let tls = connector
-                .connect(dummy_server_name(), tcp)
-                .await
-                .expect("TLS layer succeeds");
+            let client_dispatched = Arc::new(AtomicUsize::new(0));
             let exp = PeerAuthExpectation::exact_node("prod-cluster", 99, None).unwrap();
-            let err = authorize_tls_connection(
-                tls.get_ref().1,
+            let res = run_client_dispatch_harness(
+                addr,
+                client_cfg,
                 PeerChannel::Peer,
-                &exp,
+                exp,
                 1,
                 client_mat.leaf_not_after_unix_secs,
                 fixture_now(),
+                Arc::clone(&client_dispatched),
             )
-            .unwrap_err();
-            assert_eq!(err, PeerTlsError::NodeIdMismatch);
-            assert_eq!(client_dispatched.load(Ordering::SeqCst), 0);
-            drop(tls);
+            .await;
+            assert_eq!(
+                res.unwrap_err(),
+                HarnessError::Authorize(PeerTlsError::NodeIdMismatch)
+            );
             server_task.await.unwrap();
+            assert_eq!(client_dispatched.load(Ordering::SeqCst), 0);
+            assert_eq!(server_dispatched.load(Ordering::SeqCst), 0);
         }
     }
 
@@ -2411,6 +3116,8 @@ mod tests {
         let client_mat = load_material(&["node-2.pem"], "node-2-key.pem", "prod-cluster", 2, None);
 
         // Verify default-time-provider constructors also disable everything.
+        // These configs are inspected structurally only — never handshake committed fixture leaves
+        // with DefaultTimeProvider because the fixture leaves expire on 2026-04-01T00:00:00Z.
         let default_server_cfg = build_server_config(&server_mat, PeerChannel::Peer).unwrap();
         let default_client_cfg = build_client_config(&client_mat, PeerChannel::Peer).unwrap();
 
@@ -2688,36 +3395,46 @@ mod tests {
             .unwrap();
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
+            let server_dispatched = Arc::new(AtomicUsize::new(0));
+            let server_dispatched_task = Arc::clone(&server_dispatched);
+            let server_leaf_na = server_mat.leaf_not_after_unix_secs;
             let server_task = tokio::spawn(async move {
                 let (tcp, _) = listener.accept().await.unwrap();
-                let _ = TlsAcceptor::from(srv_cfg).accept(tcp).await;
+                let exp = PeerAuthExpectation::same_cluster("prod-cluster", None).unwrap();
+                let res = run_server_dispatch_harness(
+                    tcp,
+                    srv_cfg,
+                    PeerChannel::Peer,
+                    exp,
+                    1,
+                    server_leaf_na,
+                    fixture_now(),
+                    server_dispatched_task,
+                )
+                .await;
+                assert_eq!(res.unwrap_err(), HarnessError::Io);
             });
 
-            let tcp = TcpStream::connect(addr).await.unwrap();
-            let tls = TlsConnector::from(client_cfg)
-                .connect(dummy_server_name(), tcp)
-                .await
-                .expect("webpki server check passes serverAuth leaf");
-            let client_dispatched = AtomicUsize::new(0);
+            let client_dispatched = Arc::new(AtomicUsize::new(0));
             let exp = PeerAuthExpectation::exact_node("prod-cluster", 1, None).unwrap();
-            let res = authorize_tls_connection(
-                tls.get_ref().1,
+            let res = run_client_dispatch_harness(
+                addr,
+                client_cfg,
                 PeerChannel::Peer,
-                &exp,
+                exp,
                 1,
                 client_mat.leaf_not_after_unix_secs,
                 fixture_now(),
-            );
-            if res.is_ok() {
-                client_dispatched.fetch_add(1, Ordering::SeqCst);
-            }
+                Arc::clone(&client_dispatched),
+            )
+            .await;
             assert_eq!(
                 res.unwrap_err(),
-                PeerTlsError::MissingRequiredExtendedKeyUsage
+                HarnessError::Authorize(PeerTlsError::MissingRequiredExtendedKeyUsage)
             );
-            assert_eq!(client_dispatched.load(Ordering::SeqCst), 0);
-            drop(tls);
             server_task.await.unwrap();
+            assert_eq!(client_dispatched.load(Ordering::SeqCst), 0);
+            assert_eq!(server_dispatched.load(Ordering::SeqCst), 0);
         }
     }
 }
