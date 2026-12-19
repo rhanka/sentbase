@@ -54,10 +54,10 @@ Build lot 11b of `docs/specs/2026-12-19-raft-peer-mtls-design.md` (ODB-RAFT-11, 
   - [x] Implement `PEER_MIN_THROUGHPUT_BYTES_PER_SEC` (8 MiB/s), `PeerExchangeBudget`, and stall-aware bounded async read/write/flush/peek helpers.
   - [x] Implement `PeerAdmissionConfig` (fixed pending, serving, retained-byte limits and timeouts), `PeerAdmission`, RAII permits (`PendingPermit`, `ServingPermit`, `BytePermit`), high-water marks, and event-driven waiters.
   - [x] Add unit tests in `peer_tls.rs` for budget math, stall limit, buffered short-write flush, failed flush, admission bounds, saturation, and cancellation.
-- [ ] **Lot 2 — Generic framing, explicit flush & exchange budget (`raft.rs`)**
-  - [ ] Make JSON and binary snapshot frame helpers generic over `AsyncRead`/`AsyncWrite` with explicit flush and deadline/stall bounds; preserve byte-identical wire encoding.
-  - [ ] Wire `PeerExchangeBudget` into `TcpRaftNetwork::append_entries`, `TcpRaftNetwork::vote`, and `TcpRaftNetwork::call`, covering batch measurement, encoding, connect, write, flush, read and decode.
-  - [ ] Verify Rule T-5 / Rule S-8: all transport/flush/stall/deadline errors map to `RPCError::Network` (or `StreamingError::Unreachable`/`Closed` for snapshots) and never reach `Fatal`.
+- [x] **Lot 2 — Generic framing, explicit flush & exchange budget (`raft.rs`)**
+  - [x] Make JSON and binary snapshot frame helpers generic over `AsyncRead`/`AsyncWrite` with explicit flush and deadline/stall bounds; preserve byte-identical wire encoding.
+  - [x] Wire `PeerExchangeBudget` into `TcpRaftNetwork::append_entries`, `TcpRaftNetwork::vote`, and `TcpRaftNetwork::call`, covering batch measurement, encoding, connect, write, flush, read and decode.
+  - [x] Verify Rule T-5 / Rule S-8: all transport/flush/stall/deadline errors map to `RPCError::Network` (or `StreamingError::Unreachable`/`Closed` for snapshots) and never reach `Fatal`.
 - [ ] **Lot 3 — Listener admission, peek dispatch & retained-frame byte cap (`raft.rs`)**
   - [ ] Acquire `PendingPermit` before spawning listener tasks; peek first byte without consuming under `admission_timeout` and dispatch per §8.2 `off` table.
   - [ ] Transition to `ServingPermit`, enforce `first_frame_idle_timeout` on header read, acquire `BytePermit` before frame allocation, hold `BytePermit` through dispatch, and bound server reads/writes.
