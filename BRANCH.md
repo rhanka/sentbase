@@ -112,10 +112,10 @@ Build lot 11a of `docs/specs/2026-12-19-raft-peer-mtls-design.md` (ODB-RAFT-11, 
 - [x] **Lot 2 — Committed certificate fixtures**
   - [x] Generate long-lived fixture certificates covering direct root, intermediate without EKU, role-restricted intermediate, URI name-constraint CA, leaf EKU variants, >90-day leaf, wrong-cluster, wrong-node, prefix identity, and mismatched key.
   - [x] Commit fixtures under `crates/opendb-consensus/src/fixtures/peer_tls/` with exact `openssl` commands in `README.md` (no script, no Python).
-- [ ] **Lot 3 — Identity, profile, verifiers and TLS 1.3 config builders**
-  - [ ] Implement canonical identity parser (`opendb://<cluster>/node/<n>` and exact configured prefix) and all refusal classes in `crates/opendb-consensus/src/peer_tls.rs`.
-  - [ ] Implement strict §6.3 certificate profile (dual leaf EKU, keyUsage digitalSignature, <=90-day lifetime, strict SAN, anchor cA+keyCertSign+validity at `now`, intermediate `notAfter`, positive `keys_match()` treating unknown as refusal, local material check in both roles).
-  - [ ] Implement custom `ServerCertVerifier` (no hostname verification, SNI disabled), mutual client verifier, TLS 1.3-only `ring` provider builders with explicit ALPN (`opendb-peer/1`, `opendb-forward/1`), resumption/tickets/early-data disabled, `authorize_peer()`, and T-10 stream records.
+- [x] **Lot 3 — Identity, profile, verifiers and TLS 1.3 config builders**
+  - [x] Implement canonical identity parser (`opendb://<cluster>/node/<n>` and exact configured prefix) and all refusal classes in `crates/opendb-consensus/src/peer_tls.rs`.
+  - [x] Implement strict §6.3 certificate profile (dual leaf EKU, keyUsage digitalSignature, <=90-day lifetime, strict SAN, anchor cA+keyCertSign+validity at `now`, intermediate `notAfter`, positive `keys_match()` treating unknown as refusal, local material check in both roles).
+  - [x] Implement custom `ServerCertVerifier` (no hostname verification, SNI disabled), mutual client verifier, TLS 1.3-only `ring` provider builders with explicit ALPN (`opendb-peer/1`, `opendb-forward/1`), resumption/tickets/early-data disabled, `authorize_peer()`, and T-10 stream records.
 - [ ] **Lot 4 — Unit and loopback mutual TLS 1.3 handshake tests**
   - [ ] Unit tests for identity canonical forms and every refusal case, chain cases, leaf EKU and 90-day refusal, `keys_match()` (including unknown -> refusal), local material dual-role validation, malformed DER fuzz/negative inputs (never panics).
   - [ ] Loopback mutual TLS 1.3 handshake tests: happy path with ALPN asserted on both ends; refusals for missing/wrong ALPN, TLS 1.2 only, no client certificate, forged `CertificateVerify` (both directions); rejecting side dispatches nothing; resumption, tickets, and early data disabled.
