@@ -109,9 +109,9 @@ Build lot 11a of `docs/specs/2026-12-19-raft-peer-mtls-design.md` (ODB-RAFT-11, 
   - [x] Add `x509-parser` and the locked TLS edges (`tokio-rustls`, `rustls-pki-types`, `rustls-webpki`, `ring`) to `crates/opendb-consensus/Cargo.toml`.
   - [x] Lock `Cargo.lock`, regenerate `admission/sbom/cargo.cdx.json`, `admission/verdicts.json`, and `admission/REPORT.md`.
   - [x] Verify full `x509-parser` dependency tree, licenses, and §6.3 field coverage; pass `make check-admission` and record the dependency/license table in the first commit.
-- [ ] **Lot 2 — Committed certificate fixtures**
-  - [ ] Generate long-lived fixture certificates covering direct root, intermediate without EKU, role-restricted intermediate, URI name-constraint CA, leaf EKU variants, >90-day leaf, wrong-cluster, wrong-node, prefix identity, and mismatched key.
-  - [ ] Commit fixtures under `crates/opendb-consensus/src/fixtures/peer_tls/` with exact `openssl` commands in `README.md` (no script, no Python).
+- [x] **Lot 2 — Committed certificate fixtures**
+  - [x] Generate long-lived fixture certificates covering direct root, intermediate without EKU, role-restricted intermediate, URI name-constraint CA, leaf EKU variants, >90-day leaf, wrong-cluster, wrong-node, prefix identity, and mismatched key.
+  - [x] Commit fixtures under `crates/opendb-consensus/src/fixtures/peer_tls/` with exact `openssl` commands in `README.md` (no script, no Python).
 - [ ] **Lot 3 — Identity, profile, verifiers and TLS 1.3 config builders**
   - [ ] Implement canonical identity parser (`opendb://<cluster>/node/<n>` and exact configured prefix) and all refusal classes in `crates/opendb-consensus/src/peer_tls.rs`.
   - [ ] Implement strict §6.3 certificate profile (dual leaf EKU, keyUsage digitalSignature, <=90-day lifetime, strict SAN, anchor cA+keyCertSign+validity at `now`, intermediate `notAfter`, positive `keys_match()` treating unknown as refusal, local material check in both roles).
