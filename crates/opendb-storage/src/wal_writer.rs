@@ -94,8 +94,11 @@ impl WalWriter {
     }
 
     pub fn spawn_with_commit_delay(wal: Wal, commit_delay: WalCommitDelay) -> Self {
+        Self::spawn_with_shutdown(wal, commit_delay, WriterShutdown::default())
+    }
+
+    fn spawn_with_shutdown(wal: Wal, commit_delay: WalCommitDelay, shutdown: WriterShutdown) -> Self {
         let (sender, receiver) = mpsc::channel(DEFAULT_QUEUE_DEPTH);
-        let shutdown = WriterShutdown::default();
         let handle = tokio::spawn(writer_loop_with_shutdown(
             wal.clone(),
             receiver,
@@ -111,10 +114,32 @@ impl WalWriter {
         }
     }
 
+    /// Test-only spawn with the review r1 P1 race hook installed before the
+    /// writer task starts, so the loop cannot pass the hook point before the
+    /// test arms it (a post-spawn install would race the loop's first pass).
+    #[cfg(test)]
+    fn spawn_with_shutdown_race_hook(
+        wal: Wal,
+        hook: std::sync::Arc<ShutdownRaceHook>,
+    ) -> Self {
+        let shutdown = WriterShutdown {
+            race_hook: std::sync::Arc::new(std::sync::Mutex::new(Some(hook))),
+            ..WriterShutdown::default()
+        };
+        Self::spawn_with_shutdown(wal, WalCommitDelay::default(), shutdown)
+    }
+
     /// Quiesce and join the writer task (09g drill fix): signal the loop, let
     /// it drain every queued append request, and await its join handle. After
     /// this returns the task is finished and no further write to the WAL can
     /// happen from it; new append requests fail with the closed error.
+    ///
+    /// The join is deliberately unbounded (review r1 P2-1): if the writer is
+    /// blocked in an fsync, shutdown waits for it, because no write may
+    /// outlive shutdown — aborting or timing out the join would re-open the
+    /// data-dir write window this fix closes. A stuck fsync is a storage
+    /// failure that surfaces through the WAL failure path, not something
+    /// shutdown may paper over.
     pub async fn shutdown(&self) {
         self.shutdown
             .flag
@@ -221,6 +246,48 @@ struct PendingRequest {
 struct WriterShutdown {
     flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
     notify: std::sync::Arc<tokio::sync::Notify>,
+    /// Review r1 P1 test hook: pauses the loop between its flag check and
+    /// the notify registration so a test can force the lost-wakeup
+    /// interleaving deterministically. `None` in production.
+    #[cfg(test)]
+    race_hook: std::sync::Arc<
+        std::sync::Mutex<Option<std::sync::Arc<ShutdownRaceHook>>>,
+    >,
+}
+
+#[cfg(test)]
+impl WriterShutdown {
+    fn race_hook(&self) -> Option<std::sync::Arc<ShutdownRaceHook>> {
+        self.race_hook.lock().expect("race hook lock").clone()
+    }
+}
+
+/// Test hook (review r1 P1) that pauses the writer loop exactly between its
+/// shutdown-flag check and the shutdown-notify registration, so a test can
+/// set the flag and fire `notify_waiters` in that window and prove the
+/// register-then-recheck pattern does not lose the wakeup.
+#[cfg(test)]
+#[derive(Debug)]
+struct ShutdownRaceHook {
+    at_hook: tokio::sync::Barrier,
+    release: tokio::sync::Barrier,
+}
+
+#[cfg(test)]
+impl ShutdownRaceHook {
+    fn new() -> Self {
+        Self {
+            at_hook: tokio::sync::Barrier::new(2),
+            release: tokio::sync::Barrier::new(2),
+        }
+    }
+
+    /// Block the loop until the test rendezvouses at `at_hook`, forces the
+    /// interleaving, and opens `release`.
+    async fn pause(&self) {
+        self.at_hook.wait().await;
+        self.release.wait().await;
+    }
 }
 
 /// Test-and-legacy entry with no shutdown signal: behaves exactly like the
@@ -252,18 +319,40 @@ async fn writer_loop_with_shutdown(
         // the dropped receiver, so no caller hangs. Before the flag is set,
         // block on the next request, waking on the shutdown notify to
         // re-check the flag.
+        //
+        // Review r1 P1 (lost wakeup): `notify_waiters` stores no permit, so
+        // the `Notified` future must be created, pinned and `enable()`d
+        // (registered in the wait list) BEFORE the flag is re-checked, and
+        // only then awaited in the `select!`. Checking the flag first and
+        // registering afterwards would let a store+notify landing in between
+        // be lost, leaving `rx.recv()` blocked forever (sender clones keep
+        // the channel open) and `WalWriter::shutdown` hanging on the join.
         let first = if shutdown.flag.load(std::sync::atomic::Ordering::SeqCst) {
             match rx.try_recv() {
                 Ok(request) => request,
                 Err(_) => return,
             }
         } else {
-            tokio::select! {
-                request = rx.recv() => match request {
-                    Some(request) => request,
-                    None => return,
-                },
-                _ = shutdown.notify.notified() => continue,
+            #[cfg(test)]
+            if let Some(hook) = shutdown.race_hook() {
+                hook.pause().await;
+            }
+            let notified = shutdown.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if shutdown.flag.load(std::sync::atomic::Ordering::SeqCst) {
+                match rx.try_recv() {
+                    Ok(request) => request,
+                    Err(_) => return,
+                }
+            } else {
+                tokio::select! {
+                    request = rx.recv() => match request {
+                        Some(request) => request,
+                        None => return,
+                    },
+                    _ = notified => continue,
+                }
             }
         };
         if wal.failure().is_none() && !commit_delay.0.is_zero() && !first.records.is_empty() {
@@ -1062,5 +1151,52 @@ mod tests {
             .await
             .expect("probe after");
         assert_eq!(probe_len, after);
+    }
+
+    /// Review r1 P1 regression: a shutdown signal landing between the loop's
+    /// flag check and its notify registration must not be lost.
+    /// `notify_waiters` stores no permit, so the pre-fix loop (flag check,
+    /// then `notified()` created inside `select!`) could miss the wakeup and
+    /// block in `rx.recv()` forever — sender clones keep the channel open —
+    /// hanging `WalWriter::shutdown` on the join. The hook pauses the loop
+    /// exactly in that window; the test fires the signal there and asserts
+    /// shutdown completes within a bounded timeout.
+    #[tokio::test]
+    async fn shutdown_wakeup_between_flag_check_and_registration_is_not_lost() {
+        let temp = tempfile::tempdir().expect("temp");
+        let wal = Wal::new(temp.path().join("commit.wal"));
+        let hook = std::sync::Arc::new(ShutdownRaceHook::new());
+        let writer = WalWriter::spawn_with_shutdown_race_hook(wal.clone(), hook.clone());
+
+        // The loop's first pass reaches the hook: it has checked the flag
+        // (false) and is paused before registering on the shutdown notify.
+        hook.at_hook.wait().await;
+
+        // Force the lost-wakeup interleaving: set the flag and fire
+        // notify_waiters while the loop is paused between its flag check and
+        // its notify registration — exactly the window the pre-fix code had.
+        writer
+            .shutdown
+            .flag
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        writer.shutdown.notify.notify_waiters();
+        hook.release.wait().await;
+
+        // The loop must observe the flag on its post-registration re-check
+        // and exit; shutdown must complete within a bounded timeout. Before
+        // the register-then-recheck fix this hung forever.
+        tokio::time::timeout(std::time::Duration::from_secs(5), writer.shutdown())
+            .await
+            .expect("shutdown completes despite the forced lost-wakeup interleaving");
+
+        // The writer task is joined: new appends are refused.
+        let err = writer
+            .append_with_len(insert_record(1, 10, "1", "Ada"))
+            .await
+            .expect_err("appends are refused after shutdown");
+        assert!(
+            err.to_string().contains("closed"),
+            "unexpected error: {err}"
+        );
     }
 }
