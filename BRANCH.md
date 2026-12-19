@@ -74,12 +74,18 @@ in-flight background build.
         forwarder/prober join pattern (raft.rs:3574-3604). No new Err path
         into openraft (Rule S-8).
   - [ ] Lot gate: `make lint` + `make test` + `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`
-- [ ] **Lot 2 — Regression test**
-  - [ ] Test asserting the data dir is byte-stable after shutdown() returns,
-        under a pending apply and an in-flight background build.
-  - [ ] Drill test loop: run
+- [x] **Lot 2 — Regression test**
+  - [x] Test asserting the data dir is byte-stable after shutdown() returns,
+        under a pending apply and an in-flight background build
+        (`shutdown_quiesces_all_data_dir_writers`).
+  - [x] Drill test loop: run
         `rolling_upgrade_drill_pre_lot_to_finalized_purge_and_one_way_door_09g`
-        at least 30 iterations; report the count.
+        at least 30 iterations; report the count. (30/30 PASS after also adding
+        a deterministic applied-index catch-up wait before Stage 5 — a separate
+        test-only replication-lag race proven by debug output: voter 2 could
+        build/purge/rotate on an early prefix while the final Stage-4 entries
+        were still replicating, so Stage 6 recovered fewer rows than
+        `final_tx - 4`.)
 - [ ] **Lot 3 — Final validation**
   - [ ] `make lint`, `make test`, `make test-test-forward`, `make check`,
         `make scope-check`, `make check-no-python`,
