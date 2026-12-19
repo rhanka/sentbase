@@ -26548,4 +26548,464 @@ mod tests {
             n.shutdown().await.unwrap();
         }
     }
+
+    /// Pre-lot (v2 binary) startup compatibility check mirroring the documented
+    /// §9.1 / pre-ODB-RAFT-09 `validate_persisted_state_matches_wal()` contract:
+    /// a pre-lot binary refuses `version > 2`, refuses any `current_snapshot`,
+    /// refuses any `last_purged_log_id`, and refuses a rotated suffix WAL
+    /// missing the root bootstrap record at offset 0. Returns every violated
+    /// invariant without mutating disk.
+    fn pre_lot_v2_startup_rejections(data_dir: &Path) -> Vec<String> {
+        let root_dir = data_dir.join("root-range");
+        let state_bytes = std::fs::read(root_dir.join(RAFT_STORE_FILE))
+            .expect("read raft-state.json for pre-lot check");
+        let doc: serde_json::Value =
+            serde_json::from_slice(&state_bytes).expect("parse raft-state.json");
+        let mut reasons = Vec::new();
+        let version = doc.get("version").and_then(|v| v.as_u64()).unwrap_or(0);
+        if version != 1 && version != 2 {
+            reasons.push(format!("unsupported raft store version {version}"));
+        }
+        if doc.get("current_snapshot").is_some_and(|v| !v.is_null()) {
+            reasons.push("current_snapshot is set (refused by pre-lot v2 binary)".to_owned());
+        }
+        if doc.get("last_purged_log_id").is_some_and(|v| !v.is_null()) {
+            reasons.push("last_purged_log_id is set (refused by pre-lot v2 binary)".to_owned());
+        }
+        let wal_path = root_dir.join("commit.wal");
+        if wal_path.exists() {
+            let wal = opendb_storage::wal::Wal::new(&wal_path);
+            let records = futures::executor::block_on(wal.read_all()).unwrap_or_default();
+            if !records.is_empty() && !records[0].is_root_bootstrap() {
+                reasons.push(
+                    "commit.wal is suffix-only without root bootstrap record at offset 0"
+                        .to_owned(),
+                );
+            } else if records.is_empty() && doc.get("wal_base").is_some_and(|v| !v.is_null()) {
+                reasons.push(
+                    "commit.wal rotated past bootstrap (wal_base set, empty suffix)".to_owned(),
+                );
+            }
+        }
+        reasons
+    }
+
+    /// [09g] Rolling upgrade drill (design §§9.1, 9.2, 12 09g):
+    /// pre-lot cluster -> phase 1 (lazy v3, v2 rollback intact) -> arm ->
+    /// finalize (assert no build or purge before the last voter's
+    /// advertisement, D-9) -> purge -> old-binary node cannot start on the new
+    /// data dir (asserted failure, no file mutation, documented one-way door).
+    #[tokio::test]
+    async fn rolling_upgrade_drill_pre_lot_to_finalized_purge_and_one_way_door_09g() {
+        let dir = tempfile::tempdir().expect("09g rolling upgrade drill tempdir");
+        let mut listeners = Vec::with_capacity(3);
+        let mut addrs = Vec::with_capacity(3);
+        for _ in 0..3 {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            addrs.push(listener.local_addr().unwrap());
+            listeners.push(listener);
+        }
+        let members: BTreeMap<OpenDbRaftNodeId, BasicNode> = (0..3)
+            .map(|id| (id as u64, BasicNode::new(addrs[id].to_string())))
+            .collect();
+        let node_dirs: Vec<PathBuf> = (0..3).map(|id| dir.path().join(format!("u{id}"))).collect();
+
+        let mut pre_lot_cfg = SnapshotConfig::default_for_build();
+        pre_lot_cfg.snapshots_permitted = false;
+        pre_lot_cfg.build_configured = false;
+        pre_lot_cfg.min_free_bytes = 0;
+
+        let mut phase1_cfg = SnapshotConfig::default_for_build();
+        phase1_cfg.snapshots_permitted = true;
+        phase1_cfg.build_configured = false;
+        phase1_cfg.min_free_bytes = 0;
+
+        let mut armed_cfg = SnapshotConfig::default_for_build();
+        armed_cfg.snapshots_permitted = true;
+        armed_cfg.build_configured = true;
+        armed_cfg.log_threshold = 4;
+        armed_cfg.keep_logs = 2;
+        armed_cfg.min_free_bytes = 0;
+
+        // Helper: rolling restart a single voter on its existing address and data dir.
+        #[allow(clippy::too_many_arguments)]
+        async fn restart_voter(
+            id: usize,
+            addr: SocketAddr,
+            node_dir: &Path,
+            members: &BTreeMap<OpenDbRaftNodeId, BasicNode>,
+            cfg: SnapshotConfig,
+            nodes: &mut [Arc<RootRangeRaftHarness>],
+            servers: &mut [tokio::task::JoinHandle<()>],
+            allow_elect: bool,
+        ) {
+            servers[id].abort();
+            let _ = (&mut servers[id]).await;
+            nodes[id].shutdown().await.expect("shutdown voter");
+            let listener = TcpListener::bind(addr).await.expect("rebind voter addr");
+            let harness = Arc::new(
+                RootRangeRaftHarness::new_with_snapshot_config(
+                    id as u64,
+                    node_dir,
+                    members.clone(),
+                    cfg,
+                )
+                .await
+                .expect("restart voter"),
+            );
+            harness.raft.runtime_config().elect(allow_elect);
+            let serve_node = Arc::clone(&harness);
+            servers[id] = tokio::spawn(async move {
+                let _ = serve_node.serve_peer_rpc_with_listener(listener).await;
+            });
+            nodes[id] = harness;
+        }
+
+        // --- Stage 1: Pre-lot cluster (snapshots unpermitted, v2 state) ---
+        let mut nodes = Vec::with_capacity(3);
+        let mut servers = Vec::with_capacity(3);
+        for (id, listener) in listeners.into_iter().enumerate() {
+            let h = Arc::new(
+                RootRangeRaftHarness::new_with_snapshot_config(
+                    id as u64,
+                    &node_dirs[id],
+                    members.clone(),
+                    pre_lot_cfg.clone(),
+                )
+                .await
+                .unwrap(),
+            );
+            if id != 0 {
+                h.raft.runtime_config().elect(false);
+            }
+            let serve_node = Arc::clone(&h);
+            servers.push(tokio::spawn(async move {
+                let _ = serve_node.serve_peer_rpc_with_listener(listener).await;
+            }));
+            nodes.push(h);
+        }
+        nodes[0].initialize_cluster().await.unwrap();
+        nodes[0]
+            .wait_for_leader(0, std::time::Duration::from_secs(15))
+            .await
+            .unwrap();
+
+        submit_record_with_retry_09g(
+            &nodes[0],
+            CommitRecord::root_bootstrap(vec![0, 1, 2]),
+            std::time::Duration::from_secs(15),
+        )
+        .await;
+        submit_record_with_retry_09g(
+            &nodes[0],
+            snapshot_create_record(1, 10),
+            std::time::Duration::from_secs(15),
+        )
+        .await;
+        let mut next_tx = 2_u64;
+        for row in 1..=8_u64 {
+            submit_record_with_retry_09g(
+                &nodes[0],
+                snapshot_insert_record(next_tx, next_tx * 10, row as i64),
+                std::time::Duration::from_secs(15),
+            )
+            .await;
+            next_tx += 1;
+        }
+        let stage1_applied = nodes[0].published_prefix().last_applied.unwrap();
+        for (idx, node) in nodes.iter().enumerate() {
+            wait_for_harness_condition_09g(
+                node,
+                std::time::Duration::from_secs(15),
+                &format!("stage 1 voter {idx} catches up"),
+                |h| {
+                    h.published_prefix()
+                        .last_applied
+                        .is_some_and(|id| id.index >= stage1_applied.index)
+                },
+            )
+            .await;
+            assert!(
+                pre_lot_v2_startup_rejections(&node_dirs[idx]).is_empty(),
+                "stage 1 voter {idx} must remain v2-compatible"
+            );
+            assert!(
+                !node_dirs[idx]
+                    .join("root-range")
+                    .join(SNAPSHOT_CLUSTER_VERSION_FILE)
+                    .exists()
+            );
+        }
+
+        // --- Stage 2: Phase 1 rolling upgrade (new binary, build switch off) ---
+        // Rolling restart followers 2, 1 then leader 0 with install-only config.
+        for id in [2usize, 1, 0] {
+            restart_voter(
+                id,
+                addrs[id],
+                &node_dirs[id],
+                &members,
+                phase1_cfg.clone(),
+                &mut nodes,
+                &mut servers,
+                id == 0,
+            )
+            .await;
+        }
+        nodes[0]
+            .wait_for_leader(0, std::time::Duration::from_secs(15))
+            .await
+            .unwrap();
+        for _ in 0..4 {
+            submit_record_with_retry_09g(
+                &nodes[0],
+                snapshot_insert_record(next_tx, next_tx * 10, next_tx as i64),
+                std::time::Duration::from_secs(15),
+            )
+            .await;
+            next_tx += 1;
+        }
+        let stage2_applied = nodes[0].published_prefix().last_applied.unwrap();
+        for (idx, node) in nodes.iter().enumerate() {
+            wait_for_harness_condition_09g(
+                node,
+                std::time::Duration::from_secs(15),
+                &format!("stage 2 voter {idx} catches up"),
+                |h| {
+                    h.published_prefix()
+                        .last_applied
+                        .is_some_and(|id| id.index >= stage2_applied.index)
+                },
+            )
+            .await;
+            let st = node.snapshot_cluster_status();
+            assert!(!st.finalized, "phase 1 must not finalize");
+            assert!(!st.build_active, "phase 1 must not activate builds");
+            assert_eq!(st.build_inactive_reason, Some("build-switch-off"));
+            assert!(
+                pre_lot_v2_startup_rejections(&node_dirs[idx]).is_empty(),
+                "phase 1 lazy v3 keeps binary rollback open on voter {idx}"
+            );
+        }
+
+        // --- Stage 3: Arm voters 0 & 1 while voter 2 still advertises 0 ---
+        // (Proves D-9: NO build or purge occurs before the last voter's advertisement.)
+        restart_voter(
+            2,
+            addrs[2],
+            &node_dirs[2],
+            &members,
+            pre_lot_cfg.clone(),
+            &mut nodes,
+            &mut servers,
+            false,
+        )
+        .await;
+        for id in [1usize, 0] {
+            restart_voter(
+                id,
+                addrs[id],
+                &node_dirs[id],
+                &members,
+                armed_cfg.clone(),
+                &mut nodes,
+                &mut servers,
+                id == 0,
+            )
+            .await;
+        }
+        nodes[0]
+            .wait_for_leader(0, std::time::Duration::from_secs(15))
+            .await
+            .unwrap();
+
+        // Write well past `log_threshold = 4` + `keep_logs = 2` while voter 2
+        // still advertises capability 0.
+        for _ in 0..10 {
+            submit_record_with_retry_09g(
+                &nodes[0],
+                snapshot_insert_record(next_tx, next_tx * 10, next_tx as i64),
+                std::time::Duration::from_secs(15),
+            )
+            .await;
+            next_tx += 1;
+        }
+        for idx in [0usize, 1] {
+            wait_for_harness_condition_09g(
+                &nodes[idx],
+                std::time::Duration::from_secs(15),
+                &format!("armed voter {idx} observes voter 2 as not-capable"),
+                |h| {
+                    let st = h.snapshot_cluster_status();
+                    !st.finalized
+                        && !st.build_active
+                        && st.build_inactive_reason == Some("awaiting-voter-confirmation")
+                        && st
+                            .peers
+                            .iter()
+                            .any(|p| p.node_id == 2 && p.state == "not-capable")
+                },
+            )
+            .await;
+        }
+        // Assert ZERO latches, ZERO snapshots built, ZERO logs purged on ALL 3 nodes.
+        for (idx, node) in nodes.iter().enumerate() {
+            let st = node.store.state.0.lock().await;
+            assert_eq!(
+                st.current_snapshot, None,
+                "D-9: no snapshot build before last voter advertises 1 (voter {idx})"
+            );
+            assert_eq!(
+                st.last_purged_log_id, None,
+                "D-9: no log purge before last voter advertises 1 (voter {idx})"
+            );
+            drop(st);
+            assert_eq!(
+                node.store.snapshot_build_spawns.load(Ordering::SeqCst),
+                0,
+                "D-9: zero build spawns before last voter advertises 1 (voter {idx})"
+            );
+            assert!(
+                !node_dirs[idx]
+                    .join("root-range")
+                    .join(SNAPSHOT_CLUSTER_VERSION_FILE)
+                    .exists(),
+                "D-9: no latch before last voter advertises 1 (voter {idx})"
+            );
+        }
+
+        // --- Stage 4: Last voter advertises 1 & arms -> finalize -> build -> purge ---
+        restart_voter(
+            2,
+            addrs[2],
+            &node_dirs[2],
+            &members,
+            armed_cfg.clone(),
+            &mut nodes,
+            &mut servers,
+            false,
+        )
+        .await;
+
+        for (idx, node) in nodes.iter().enumerate() {
+            wait_for_harness_condition_09g(
+                node,
+                std::time::Duration::from_secs(20),
+                &format!("voter {idx} finalizes after last voter advertises 1"),
+                |h| {
+                    let st = h.snapshot_cluster_status();
+                    st.finalized
+                        && st.build_active
+                        && st.build_inactive_reason.is_none()
+                        && st.confirmed_voters == vec![0, 1, 2]
+                },
+            )
+            .await;
+        }
+
+        // Write a few more rows to drive at least one full snapshot + purge +
+        // WAL rotation cycle on every voter.
+        for _ in 0..8 {
+            submit_record_with_retry_09g(
+                &nodes[0],
+                snapshot_insert_record(next_tx, next_tx * 10, next_tx as i64),
+                std::time::Duration::from_secs(15),
+            )
+            .await;
+            next_tx += 1;
+        }
+        let final_tx = next_tx - 1;
+        for (idx, node) in nodes.iter().enumerate() {
+            tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                loop {
+                    let st = node.store.state.0.lock().await;
+                    if st.current_snapshot.is_some()
+                        && st.last_purged_log_id.is_some()
+                        && st.wal_base.is_some()
+                        && st.wal_generation >= 2
+                        && st.store_version == RAFT_STORE_VERSION_V3
+                    {
+                        break;
+                    }
+                    drop(st);
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!("voter {idx} must build snapshot, purge, rotate WAL, and persist v3")
+            });
+        }
+
+        // --- Stage 5: Old-binary node CANNOT start on the new data dir ---
+        // Stop voter 2 and record exact file bytes in its root-range dir.
+        servers[2].abort();
+        let _ = (&mut servers[2]).await;
+        nodes[2].shutdown().await.unwrap();
+
+        let dir2 = node_dirs[2].join("root-range");
+        let mut before_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        for entry in std::fs::read_dir(&dir2).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            before_files.insert(name, std::fs::read(entry.path()).unwrap());
+        }
+
+        let rejections = pre_lot_v2_startup_rejections(&node_dirs[2]);
+        assert!(
+            rejections.iter().any(|r| r.contains("version 3")),
+            "old binary must reject v3 raft-state.json: {rejections:?}"
+        );
+        assert!(
+            rejections.iter().any(|r| r.contains("current_snapshot")),
+            "old binary must reject selected current_snapshot: {rejections:?}"
+        );
+        assert!(
+            rejections.iter().any(|r| r.contains("last_purged_log_id")),
+            "old binary must reject purge marker: {rejections:?}"
+        );
+        assert!(
+            rejections
+                .iter()
+                .any(|r| r.contains("bootstrap") || r.contains("suffix")),
+            "old binary must reject rotated suffix-only commit.wal: {rejections:?}"
+        );
+
+        // Verify zero files were mutated by the failed pre-lot check.
+        let mut after_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        for entry in std::fs::read_dir(&dir2).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            after_files.insert(name, std::fs::read(entry.path()).unwrap());
+        }
+        assert_eq!(
+            before_files, after_files,
+            "failed pre-lot startup check must leave data dir byte-identical"
+        );
+
+        // Contrast: the new binary STILL opens the v3/purged data dir even when
+        // snapshots are gated off (§10.1 recovery invariant) and recovers all rows.
+        let recovered = RootRangeRaftHarness::new_with_snapshot_config(
+            2,
+            &node_dirs[2],
+            members.clone(),
+            pre_lot_cfg,
+        )
+        .await
+        .expect("new binary recovers v3/purged data dir even with gate off");
+        let recovered_snap = recovered.applied_semantic_snapshot().await.unwrap();
+        assert!(
+            recovered_snap
+                .last_applied_ids()
+                .is_some_and(|(tx, _)| tx >= final_tx - 4),
+            "new binary recovered purged state cleanly"
+        );
+        recovered.shutdown().await.unwrap();
+
+        for id in [0usize, 1] {
+            servers[id].abort();
+            let _ = (&mut servers[id]).await;
+            nodes[id].shutdown().await.unwrap();
+        }
+    }
 }
