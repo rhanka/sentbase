@@ -19,11 +19,22 @@ voters, and latch backup/reset.
   The prober treats any non-response as "unknown" — never as confirmed
   capable — so finalization simply cannot complete while an old binary
   is still a voter (§9.2, Advertisement).
-- Ensure scratch disk headroom above `OPENDB_RAFT_SNAPSHOT_MIN_FREE_BYTES`
-  (default 1 GiB) on every voter. The Case 3 preflight refuses to start
-  a build when the estimated staging bytes exceed the floor; the refusal
-  is recorded in `snapshot.lastError` and `snapshot_build_failures`
-  (§10.1, §12 09f-2).
+- Ensure free disk space on the data-dir volume stays above
+  `OPENDB_RAFT_SNAPSHOT_MIN_FREE_BYTES` (default 1 GiB) on every voter.
+  Both the Case 3 build preflight and the binary snapshot receiver
+  measure available free space on the data-dir filesystem (`statvfs`)
+  and refuse non-fatally when available free space is below the floor
+  (on receive, also accounting for the incoming snapshot's declared
+  size). Refusals leave Raft apply healthy and are recorded in
+  `snapshot.lastError` (and increment `snapshot.buildFailures` on build)
+  (§6.3, §10.1, §12 09f-2).
+- Optional threshold tuning knobs (validated before bind, §10.1):
+  `OPENDB_RAFT_SNAPSHOT_LOG_THRESHOLD` (default `5000`, `LogsSinceLast`),
+  `OPENDB_RAFT_SNAPSHOT_BYTE_THRESHOLD` (default `256MiB`, `0` disables
+  byte watchdog requests only), `OPENDB_RAFT_SNAPSHOT_MAX_BYTES`
+  (default `0` unlimited), `OPENDB_RAFT_SNAPSHOT_KEEP_LOGS` (default
+  `1000`), `OPENDB_RAFT_SNAPSHOT_CHUNK_BYTES` (default `1MiB`), and
+  `OPENDB_RAFT_SNAPSHOT_TRANSFER_TIMEOUT_SECS` (default `300`).
 
 ## 2. Phase 1 — binary upgrade (build switch off)
 
@@ -76,7 +87,10 @@ Watch these `/status` fields on every voter:
 | `snapshotCluster.buildInactiveReason` | Why builds are paused | `gate-not-permitted` / `build-switch-off`: flip the switch; `awaiting-voter-confirmation` / `membership-unconfirmed`: a voter is not confirmed; `incapable-voter-detected`: a peer sent the explicit pre-lot JSON refusal (D-3) — upgrade that peer |
 | `snapshotCluster.latchError` | Latch write fault (distinct from `snapshot.lastError`) | Non-null: disk fault on the latch path; the prober backs off exponentially; fix the disk, the next successful write clears it |
 | `snapshotCluster.peers[].state` | Per-peer probe state | `not-capable`: peer advertises `0`; `unknown`: no fresh reply; `incapable-flagged`: D-3 flag set |
-| `snapshot.lastError` | Last build/rotation failure | Non-null: see `snapshot.buildFailures` / `snapshot.rotationFailures` counters |
+| `snapshot.lastLogId` / `snapshot.purgedLogId` | Selected snapshot and purge point formatted as `"<term>:<node>:<index>"` (or `null`) | Verify both advance across snapshot cycles |
+| `snapshot.builtDurationMs` | Duration of the last locally built snapshot in milliseconds (or `null`) | Spikes indicate slow encode or disk contention |
+| `snapshot.sendingTo` / `snapshot.receivingFrom` | Active outgoing transfers (`[{ peerId, bytesDone, bytesTotal }]`) and incoming transfer (`{ peerId, bytesDone, bytesTotal }` or `null`) | Non-empty/non-null while transfers are in flight |
+| `snapshot.lastError` | Last build/receive/rotation failure | Non-null: see `snapshot.buildFailures` / `snapshot.rotationFailures` counters |
 | `snapshot.buildFailures` | Cumulative build failure count | Growing: check `snapshot.lastError`; the watchdog re-arms one threshold past each failure point (§6.1) |
 | `snapshot.walSuffixBytes` | WAL bytes since the selected snapshot | Growing without bound: builds are not keeping up; check `buildActive` |
 
