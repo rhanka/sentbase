@@ -4164,53 +4164,11 @@ impl Drop for SignaledStateMachine {
     }
 }
 
-impl RaftStateMachine<RootRangeTypeConfig> for SignaledStateMachine {
-    type SnapshotData = SnapshotFile;
-    type SnapshotBuilder = RootRangeRaftSnapshotBuilder;
-
-    async fn applied_state(
-        &mut self,
-    ) -> Result<
-        (
-            Option<RootRangeLogId>,
-            StoredMembershipOf<RootRangeTypeConfig>,
-        ),
-        std::io::Error,
-    > {
-        self.store.applied_state().await
-    }
-
-    async fn apply<Strm>(&mut self, entries: Strm) -> Result<(), std::io::Error>
-    where
-        Strm: Stream<Item = Result<EntryResponder<RootRangeTypeConfig>, std::io::Error>>
-            + Unpin
-            + openraft::OptionalSend,
-    {
-        self.store.apply(entries).await
-    }
-
-    async fn try_create_snapshot_builder(&mut self, force: bool) -> Option<Self::SnapshotBuilder> {
-        self.store.try_create_snapshot_builder(force).await
-    }
-
-    async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
-        self.store.get_snapshot_builder().await
-    }
-
-    async fn install_snapshot(
-        &mut self,
-        meta: &RootRangeSnapshotMeta,
-        snapshot: Self::SnapshotData,
-    ) -> Result<(), std::io::Error> {
-        self.store.install_snapshot(meta, snapshot).await
-    }
-
-    async fn get_current_snapshot(
-        &mut self,
-    ) -> Result<Option<SnapshotOf<RootRangeTypeConfig, Self::SnapshotData>>, std::io::Error> {
-        self.store.get_current_snapshot().await
-    }
-}
+// The `RaftStateMachine` impl for `SignaledStateMachine` lives after the
+// `RootRangeRaftStore` impl below (search for "impl RaftStateMachine<
+// RootRangeTypeConfig> for SignaledStateMachine"), so source-scanning tests
+// that extract the first snapshot-install method body keep seeing the real
+// store implementation, not this delegating wrapper.
 
 type RootRangeRaftStateMachine = SignaledStateMachine;
 
@@ -7807,6 +7765,58 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
             })),
             None => Ok(None),
         }
+    }
+}
+
+/// Delegating `RaftStateMachine` impl for the 09g drill-fix wrapper. It is
+/// placed after the `RootRangeRaftStore` impl on purpose: source-scanning
+/// tests extract the first snapshot-install method body from this file and
+/// must keep seeing the real store implementation, not this wrapper.
+impl RaftStateMachine<RootRangeTypeConfig> for SignaledStateMachine {
+    type SnapshotData = SnapshotFile;
+    type SnapshotBuilder = RootRangeRaftSnapshotBuilder;
+
+    async fn applied_state(
+        &mut self,
+    ) -> Result<
+        (
+            Option<RootRangeLogId>,
+            StoredMembershipOf<RootRangeTypeConfig>,
+        ),
+        std::io::Error,
+    > {
+        self.store.applied_state().await
+    }
+
+    async fn apply<Strm>(&mut self, entries: Strm) -> Result<(), std::io::Error>
+    where
+        Strm: Stream<Item = Result<EntryResponder<RootRangeTypeConfig>, std::io::Error>>
+            + Unpin
+            + openraft::OptionalSend,
+    {
+        self.store.apply(entries).await
+    }
+
+    async fn try_create_snapshot_builder(&mut self, force: bool) -> Option<Self::SnapshotBuilder> {
+        self.store.try_create_snapshot_builder(force).await
+    }
+
+    async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
+        self.store.get_snapshot_builder().await
+    }
+
+    async fn install_snapshot(
+        &mut self,
+        meta: &RootRangeSnapshotMeta,
+        snapshot: Self::SnapshotData,
+    ) -> Result<(), std::io::Error> {
+        self.store.install_snapshot(meta, snapshot).await
+    }
+
+    async fn get_current_snapshot(
+        &mut self,
+    ) -> Result<Option<SnapshotOf<RootRangeTypeConfig, Self::SnapshotData>>, std::io::Error> {
+        self.store.get_current_snapshot().await
     }
 }
 
