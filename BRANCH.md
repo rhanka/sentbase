@@ -94,3 +94,35 @@ in-flight background build.
   - [x] Report at `.h2a/RAFT09G-DRILLFIX-REPORT.md`, copied to
         `/home/antoinefa/src/sentbase/tmp/packets/RAFT09G-DRILLFIX-REPORT.md`.
   - [x] `make clean-target` at the end; no uncommitted work left.
+
+- [x] **Lot 4 — Review r1 fixes (cross-family review, CHANGES)**
+  - [x] P1 lost shutdown wakeup in `writer_loop_with_shutdown` (wal_writer.rs):
+        the loop checked `shutdown.flag` and only later registered
+        `shutdown.notify.notified()` inside `select!`; `shutdown()` stores the
+        flag then `notify_waiters()` (no permit), so a wakeup landing between
+        the check and the registration was lost and `rx.recv()` blocked
+        forever (sender clones keep the channel alive) — the WAL join and
+        harness shutdown hung. Fixed race-free with register-then-recheck:
+        create the `Notified` future, pin it, `enable()` it, re-check the flag,
+        only then `select!` — the same pattern the harness uses for
+        `sm_exited`. No new dependency.
+  - [x] Deterministic regression test
+        `shutdown_wakeup_between_flag_check_and_registration_is_not_lost`
+        (wal_writer.rs): a cfg(test) `ShutdownRaceHook` (two barriers) pauses
+        the loop between the flag check and the registration; the test sets
+        the flag and calls `notify_waiters()` while paused, releases the loop,
+        and asserts `shutdown()` completes within a 5s timeout with appends
+        refused afterwards. Loop: 10/10 PASS.
+  - [x] P2-1 (bounded timeout / log on the WAL join if fsync is stuck):
+        documented in the `WalWriter::shutdown` doc comment — the join is
+        deliberately unbounded because no write may outlive shutdown (a
+        timeout would re-open the data-dir write window); opendb-storage has
+        no tracing dependency and new dependencies are forbidden, so a stuck
+        fsync surfaces via the WAL failure path instead. No code change.
+  - [x] P2-3: `snapshot_files` helper in
+        `shutdown_quiesces_all_data_dir_writers` now skips non-file entries
+        instead of panicking on subdirectories.
+  - [x] P2-2 (source-scan order coupling): skipped — reviewer marked it
+        non-blocking.
+  - [x] Re-ran `shutdown_quiesces_all_data_dir_writers` and the 09g drill
+        test: both PASS.
