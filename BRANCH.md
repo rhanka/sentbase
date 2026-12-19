@@ -38,7 +38,7 @@ decision D-10 is lifted. Documentation only: no code, manifest or dependency cha
 ## Feedback Loop
 - subagent/agent: `blocked` / `deferred` / `cancelled` / `attention`
 - conductor/owner: `clarification` / `acknowledge` / `refuse`
-- `attention`: the spec records open questions OQ-1..OQ-11 for the owner; build lots 11a..11k do not
+- `attention`: the spec records open questions OQ-1, 3, 4, 6, 9, 11, 12 and 13 for the owner; build lots 11a..11k do not
   start on a decision's surface before the owner answers.
 
 ## Plan / Todo (lot-based)
@@ -53,7 +53,8 @@ decision D-10 is lifted. Documentation only: no code, manifest or dependency cha
         have no changed input).
 - [ ] **Lot N — Final validation**
   - [x] Cross-family design review of r1 (2 P0, 9 P1, 4 P2) folded in as revision r2, with a disposition section.
-  - [ ] Round-2 review of r2.
+  - [x] Round-2 review of r2 folded in as revision r3, with owner decisions of 2026-12-19 recorded.
+  - [ ] Round-3 review of r3.
   - [ ] `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`
   - [ ] PR body = this `BRANCH.md`; CI green on the PR.
-  - [ ] Owner answers OQ-1..OQ-11; remove `BRANCH.md` in the last commit before merge.
+  - [ ] Owner answers the open questions of spec §18; remove `BRANCH.md` in the last commit before merge.
