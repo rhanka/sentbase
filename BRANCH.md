@@ -64,13 +64,13 @@ Build lot 11b of `docs/specs/2026-12-19-raft-peer-mtls-design.md` (ODB-RAFT-11, 
 - [x] **Lot 4 — Acceptance tests & Fatal-path audit**
   - [x] Add tests for short-writing buffered stream flush, failed flush + stalled response -> `RPCError::Network` + recovery, §8.4 large-entry gate (near-15 MiB single entry + >16 MiB catch-up batch with default options) and stall limit, fixed serving/byte limits with retained frames counted through dispatch, idle/partial-header/saturation/cancellation with permit release + high-water marks + recovery, and byte-identical frames against `main`.
   - [x] Grep-prove and audit that no new error conversion reaches a `Fatal` openraft path.
-- [ ] **Lot 5 — Final validation & report**
-  - [ ] `make lint`
-  - [ ] `make test`
-  - [ ] `make test-test-forward`
-  - [ ] `make check`
-  - [ ] `make scope-check`
-  - [ ] `make check-no-python`
-  - [ ] `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`
-  - [ ] Write `.h2a/RAFT11B-REPORT.md` and copy to `/home/antoinefa/src/sentbase/tmp/packets/RAFT11B-REPORT.md`.
-  - [ ] Run `make clean-target` and confirm clean working tree.
+- [x] **Lot 5 — Final validation & report**
+  - [x] `make lint`
+  - [x] `make test`
+  - [x] `make test-test-forward`
+  - [x] `make check`
+  - [x] `make scope-check`
+  - [x] `make check-no-python`
+  - [x] `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`
+  - [x] Write `.h2a/RAFT11B-REPORT.md` and copy to `/home/antoinefa/src/sentbase/tmp/packets/RAFT11B-REPORT.md`.
+  - [x] Run `make clean-target` and confirm clean working tree.
