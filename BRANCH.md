@@ -72,3 +72,4 @@ Implement lot 11f of ODB-RAFT-11 (`docs/specs/2026-12-19-raft-peer-mtls-design.m
 - [x] P1-1: `data_dir` fsynced unconditionally in both durable writers; `data_dir.parent()` fsynced when `data_dir` itself was created (commit "fix(consensus): fsync data_dir unconditionally in the 11f durable writers").
 - [x] P2-1: latch install uses atomic `hard_link` + unlink on Unix (no TOCTOU overwrite window).
 - [x] P2-5: redundant `.exists()` pre-check before `write_peer_identity_durable` removed from `classify_startup_11f`.
+- [x] P1-3: `expected_cluster` presence and DNS-1123 validity validated inside `evaluate_startup_classification` before any `Ok` row for every non-`off` mode (§7); refusal now precedes `cleanup_stale_peer_temp_files` and any write (commit "fix(consensus): validate expected_cluster before any Ok classification row").
