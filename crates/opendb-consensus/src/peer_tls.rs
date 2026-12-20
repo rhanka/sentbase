@@ -5455,9 +5455,7 @@ pub fn write_peer_identity_durable_with_crash(
         record_durability_step(DurabilityStep::CreatedRootRange);
     }
     if created_root_range && crash_point == IdentityWriteCrashPoint::AfterDirCreate {
-        return Err(
-            "injected crash after create_dir_all, before any directory sync".to_owned(),
-        );
+        return Err("injected crash after create_dir_all, before any directory sync".to_owned());
     }
     let id_path = root_range.join(PEER_IDENTITY_FILENAME);
     if std::fs::symlink_metadata(&id_path).is_ok() {
@@ -5692,10 +5690,7 @@ pub fn validate_latch_record(latch: &PeerEnforcedLatchFile) -> Result<(), String
         PeerFleetState::Confirmed { membership } => {
             if membership.log_id.is_empty()
                 || membership.voter_sets.is_empty()
-                || membership
-                    .voter_sets
-                    .iter()
-                    .any(|set| set.is_empty())
+                || membership.voter_sets.iter().any(|set| set.is_empty())
             {
                 return Err(format!(
                     "{PEER_ENFORCED_FILENAME} records a confirmed fleet with an empty membership record (log ID or voter sets); §10.4 requires the full stored membership — verify or restore from backup before restarting"
@@ -5842,11 +5837,7 @@ fn fill_random_bytes(buf: &mut [u8]) -> std::io::Result<()> {
         let ret = unsafe {
             #[cfg(any(target_os = "linux", target_os = "android"))]
             {
-                libc::getrandom(
-                    buf[filled..].as_mut_ptr().cast(),
-                    buf.len() - filled,
-                    0,
-                )
+                libc::getrandom(buf[filled..].as_mut_ptr().cast(), buf.len() - filled, 0)
             }
             #[cfg(not(any(target_os = "linux", target_os = "android")))]
             {
@@ -6054,7 +6045,10 @@ pub fn write_peer_enforced_latch_durable(
                 LatchWriteCrashPoint::None,
                 std::fs::symlink_metadata(&latch_path).is_ok(),
                 false,
-                format!("install {PEER_ENFORCED_FILENAME} at {}: {err}", latch_path.display()),
+                format!(
+                    "install {PEER_ENFORCED_FILENAME} at {}: {err}",
+                    latch_path.display()
+                ),
             );
         }
         let _ = std::fs::remove_file(&tmp_path);
@@ -6086,7 +6080,10 @@ pub fn write_peer_enforced_latch_durable(
             LatchWriteCrashPoint::None,
             true,
             false,
-            format!("injected failure syncing directory {}", root_range.display()),
+            format!(
+                "injected failure syncing directory {}",
+                root_range.display()
+            ),
         );
     }
     if let Err(err) = sync_dir_logged(&root_range, DurabilityStep::SyncedRootRange) {

@@ -642,10 +642,10 @@ impl RootRange {
         dir_sync_failure: crate::peer_tls::DirSyncFailure,
     ) -> Result<StartupBinding11f, String> {
         use crate::peer_tls::{
-            PeerTlsMode, StartupDecision11f, cleanup_stale_peer_temp_files,
+            DirSyncFailure, PeerTlsMode, StartupDecision11f, cleanup_stale_peer_temp_files,
             evaluate_startup_classification, read_and_validate_latch_file,
             reestablish_latch_durability, write_peer_enforced_latch_durable,
-            write_peer_identity_durable_with_crash, DirSyncFailure,
+            write_peer_identity_durable_with_crash,
         };
 
         // §10.6: classify before any mutation; refusal mutates nothing.
@@ -679,13 +679,17 @@ impl RootRange {
         // complete is reported as not durable: the caller must not bind, and
         // a separate restart invocation re-establishes durability (§10.3
         // "Durability"; review r1 P1-2).
-        let apply_latch_write = |
-            latch: &crate::peer_tls::PeerEnforcedLatchFile,
-            outcome: Result<std::path::PathBuf, crate::peer_tls::LatchWriteOutcome>,
-            bind_requires_durable_latch: bool,
-            latch_on_disk: &mut Option<crate::peer_tls::PeerEnforcedLatchFile>,
-            durable_latch: &mut bool,
-        | -> Result<(), String> {
+        let apply_latch_write = |latch: &crate::peer_tls::PeerEnforcedLatchFile,
+                                 outcome: Result<
+            std::path::PathBuf,
+            crate::peer_tls::LatchWriteOutcome,
+        >,
+                                 bind_requires_durable_latch: bool,
+                                 latch_on_disk: &mut Option<
+            crate::peer_tls::PeerEnforcedLatchFile,
+        >,
+                                 durable_latch: &mut bool|
+         -> Result<(), String> {
             match outcome {
                 Ok(_) => {
                     *latch_on_disk = Some(read_and_validate_latch_file(
@@ -4611,35 +4615,64 @@ mod peer_tls_11f_tests {
     const NODE_ID: u64 = 0;
     const NOW_MS: i64 = 1_769_904_000_000;
 
-    /// Snapshot of a directory tree: relative path -> (is_dir, size, contents).
-    /// Used to prove "no mutation on refusal" by comparing before and after.
+    /// Snapshot of a directory tree: relative path -> (is_dir, is_symlink, size,
+    /// contents). Used to prove "no mutation on refusal" by comparing before
+    /// and after (review r1 P1-5).
+    ///
+    /// Uses `symlink_metadata` (never follows symlinks, so a
+    /// symlink-to-regular replacement with equal bytes is detected),
+    /// propagates every read error (no `unwrap_or_default` — a silently
+    /// dropped read would hide a mutation), and fails on a missing root so
+    /// a missing directory cannot be confused with an empty created one.
     #[derive(Debug, PartialEq, Eq)]
-    struct TreeSnapshot(BTreeMap<String, (bool, u64, Vec<u8>)>);
+    struct TreeSnapshot(BTreeMap<String, (bool, bool, u64, Vec<u8>)>);
 
-    fn snapshot_tree(root: &Path) -> TreeSnapshot {
+    fn snapshot_tree(root: &Path) -> Result<TreeSnapshot, String> {
+        // A missing root is an error, not an empty snapshot: the caller must
+        // know the directory was never created.
+        std::fs::symlink_metadata(root)
+            .map_err(|err| format!("snapshot root {} is missing: {err}", root.display()))?;
         let mut map = BTreeMap::new();
         let mut stack = vec![root.to_path_buf()];
         while let Some(dir) = stack.pop() {
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                continue;
-            };
-            for entry in entries.flatten() {
+            let entries = std::fs::read_dir(&dir)
+                .map_err(|err| format!("snapshot read_dir {}: {err}", dir.display()))?;
+            for entry in entries {
+                let entry =
+                    entry.map_err(|err| format!("snapshot entry in {}: {err}", dir.display()))?;
                 let path = entry.path();
                 let rel = path
                     .strip_prefix(root)
                     .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let meta = entry.metadata().expect("entry metadata");
-                if meta.is_dir() {
-                    map.insert(rel, (true, 0, Vec::new()));
+                    .map_err(|err| format!("snapshot strip_prefix {}: {err}", path.display()))?;
+                // symlink_metadata: never follows symlinks (review r1 P1-5).
+                let meta = std::fs::symlink_metadata(&path)
+                    .map_err(|err| format!("snapshot metadata {}: {err}", path.display()))?;
+                let ft = meta.file_type();
+                if ft.is_symlink() {
+                    let target = std::fs::read_link(&path)
+                        .map_err(|err| format!("snapshot read_link {}: {err}", path.display()))?;
+                    map.insert(
+                        rel,
+                        (
+                            false,
+                            true,
+                            meta.len(),
+                            target.to_string_lossy().as_bytes().to_vec(),
+                        ),
+                    );
+                } else if ft.is_dir() {
+                    map.insert(rel, (true, false, 0, Vec::new()));
                     stack.push(path);
                 } else {
-                    let contents = std::fs::read(&path).unwrap_or_default();
-                    map.insert(rel, (false, meta.len(), contents));
+                    // Propagate read errors: a dropped read would hide a mutation.
+                    let contents = std::fs::read(&path)
+                        .map_err(|err| format!("snapshot read {}: {err}", path.display()))?;
+                    map.insert(rel, (false, false, meta.len(), contents));
                 }
             }
         }
-        TreeSnapshot(map)
+        Ok(TreeSnapshot(map))
     }
 
     fn latch_path(data_dir: &Path) -> PathBuf {
@@ -4742,12 +4775,7 @@ mod peer_tls_11f_tests {
             for enforce in [PeerTlsEnforceMode::Confirmed, PeerTlsEnforceMode::Immediate] {
                 assert!(
                     evaluate_startup_classification(
-                        &raft_only,
-                        mode,
-                        enforce,
-                        NODE_ID,
-                        None,
-                        NOW_MS,
+                        &raft_only, mode, enforce, NODE_ID, None, NOW_MS,
                     )
                     .is_err(),
                     "missing cluster refused in {mode}/{enforce} on RaftStateOnly"
@@ -4773,7 +4801,13 @@ mod peer_tls_11f_tests {
         }
 
         // Invalid DNS-1123 cluster: refused before any Ok row.
-        for bad in ["Invalid_Cluster", "-leading-dash", "trailing-dash-", "a..b", ""] {
+        for bad in [
+            "Invalid_Cluster",
+            "-leading-dash",
+            "trailing-dash-",
+            "a..b",
+            "",
+        ] {
             let dir = tmp.path().join(format!("bad-{}", bad.len()));
             let err = evaluate_startup_classification(
                 &dir,
@@ -4797,7 +4831,10 @@ mod peer_tls_11f_tests {
                 NOW_MS,
             )
             .expect_err("invalid cluster refused in strict");
-            assert!(err.contains("DNS-1123"), "strict names DNS-1123 for {bad:?}: {err}");
+            assert!(
+                err.contains("DNS-1123"),
+                "strict names DNS-1123 for {bad:?}: {err}"
+            );
         }
 
         // The refusal happens before any mutation: a directory with a stale
@@ -4807,7 +4844,7 @@ mod peer_tls_11f_tests {
         let rr = dir.join(ROOT_RANGE_SUBDIR);
         std::fs::create_dir_all(&rr).expect("create root-range");
         std::fs::write(rr.join("peer-identity.json.tmp"), b"stale").expect("stale temp");
-        let before = snapshot_tree(&dir);
+        let before = snapshot_tree(&dir).expect("snapshot before");
         assert!(
             RootRange::classify_startup_11f(
                 &dir,
@@ -4825,7 +4862,7 @@ mod peer_tls_11f_tests {
         );
         assert_eq!(
             before,
-            snapshot_tree(&dir),
+            snapshot_tree(&dir).expect("snapshot after"),
             "missing-cluster refusal mutates nothing (no temp-file cleanup)"
         );
         assert!(
@@ -5008,6 +5045,10 @@ mod peer_tls_11f_tests {
             matches!(c.decision, StartupDecision11f::ProceedEnforcing(_)),
             "strict is enforcing"
         );
+        assert!(
+            c.bind_requires_durable_latch,
+            "enforcing startup binds only on a durable latch (review r1 P2-4)"
+        );
     }
 
     #[test]
@@ -5164,7 +5205,7 @@ mod peer_tls_11f_tests {
         std::fs::write(rr.join("peer-identity.json.tmp"), b"stale").expect("stale temp");
         std::fs::write(rr.join("peer-tls-enforced.json.tmp"), b"stale").expect("stale temp");
 
-        let before = snapshot_tree(&dir);
+        let before = snapshot_tree(&dir).expect("snapshot before");
         for mode in [
             PeerTlsMode::Off,
             PeerTlsMode::Permissive,
@@ -5175,7 +5216,7 @@ mod peer_tls_11f_tests {
                     classify(&dir, mode, enforce).is_err(),
                     "refused in {mode}/{enforce}"
                 );
-                let after = snapshot_tree(&dir);
+                let after = snapshot_tree(&dir).expect("snapshot after");
                 assert_eq!(
                     before, after,
                     "refusal in {mode}/{enforce} must not mutate the directory tree"
@@ -5184,7 +5225,7 @@ mod peer_tls_11f_tests {
         }
 
         // Also via the internal harness: refusal mutates nothing.
-        let before = snapshot_tree(&dir);
+        let before = snapshot_tree(&dir).expect("snapshot before");
         assert!(
             RootRange::classify_startup_11f(
                 &dir,
@@ -5201,7 +5242,7 @@ mod peer_tls_11f_tests {
         );
         assert_eq!(
             before,
-            snapshot_tree(&dir),
+            snapshot_tree(&dir).expect("snapshot after"),
             "harness refusal must not mutate the directory tree"
         );
 
@@ -5211,7 +5252,7 @@ mod peer_tls_11f_tests {
         std::fs::create_dir_all(&rr).expect("create root-range");
         std::fs::write(rr.join(PEER_IDENTITY_FILENAME), b"garbage").expect("bad identity");
         std::fs::write(rr.join("raft-state.json"), b"{}").expect("raft state");
-        let before = snapshot_tree(&bad);
+        let before = snapshot_tree(&bad).expect("snapshot before");
         for mode in [
             PeerTlsMode::Off,
             PeerTlsMode::Permissive,
@@ -5219,9 +5260,317 @@ mod peer_tls_11f_tests {
         ] {
             for enforce in [PeerTlsEnforceMode::Confirmed, PeerTlsEnforceMode::Immediate] {
                 assert!(classify(&bad, mode, enforce).is_err());
-                assert_eq!(before, snapshot_tree(&bad), "no mutation on refusal");
+                assert_eq!(
+                    before,
+                    snapshot_tree(&bad).expect("snapshot after"),
+                    "no mutation on refusal"
+                );
             }
         }
+    }
+
+    /// Review r1 P1-5: no-mutation coverage for EVERY refusal row of §10.6,
+    /// each driven through `RootRange::classify_startup_11f` (the real
+    /// startup harness, not just the pure evaluator), with the tree
+    /// snapshotted before and after via the hardened `snapshot_tree`
+    /// (symlink_metadata, error-propagating, missing-root-distinct).
+    #[test]
+    fn every_refusal_row_mutates_nothing_through_the_harness() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        // Helper: assert the harness refuses and the tree is untouched.
+        let assert_refusal_preserves_tree = |dir: &Path, label: &str| {
+            let before = snapshot_tree(dir).expect("snapshot before");
+            for mode in [
+                PeerTlsMode::Off,
+                PeerTlsMode::Permissive,
+                PeerTlsMode::Strict,
+            ] {
+                for enforce in [PeerTlsEnforceMode::Confirmed, PeerTlsEnforceMode::Immediate] {
+                    let result = RootRange::classify_startup_11f(
+                        dir,
+                        mode,
+                        enforce,
+                        NODE_ID,
+                        Some(CLUSTER),
+                        NOW_MS,
+                        LatchWriteCrashPoint::None,
+                        IdentityWriteCrashPoint::None,
+                        DirSyncFailure::None,
+                    );
+                    assert!(
+                        result.is_err(),
+                        "{label}: refused in {mode}/{enforce} through the harness"
+                    );
+                    let after = snapshot_tree(dir).expect("snapshot after");
+                    assert_eq!(
+                        before, after,
+                        "{label}: refusal in {mode}/{enforce} mutated the tree"
+                    );
+                }
+            }
+        };
+
+        // Row 3 (identity and latch, no Raft state): off/permissive refuse.
+        // Strict proceeds, so only off/permissive are refusal columns here;
+        // the harness call for strict would mutate (none — it proceeds
+        // enforcing without writing), so we test off/permissive explicitly.
+        {
+            let dir = tmp.path().join("row3");
+            write_identity(&dir, CLUSTER, NODE_ID);
+            write_latch(&dir, &sample_latch(CLUSTER, NODE_ID));
+            let before = snapshot_tree(&dir).expect("snapshot before");
+            for mode in [PeerTlsMode::Off, PeerTlsMode::Permissive] {
+                for enforce in [PeerTlsEnforceMode::Confirmed, PeerTlsEnforceMode::Immediate] {
+                    assert!(
+                        RootRange::classify_startup_11f(
+                            &dir,
+                            mode,
+                            enforce,
+                            NODE_ID,
+                            Some(CLUSTER),
+                            NOW_MS,
+                            LatchWriteCrashPoint::None,
+                            IdentityWriteCrashPoint::None,
+                            DirSyncFailure::None,
+                        )
+                        .is_err(),
+                        "row 3 refused in {mode}/{enforce}"
+                    );
+                    assert_eq!(
+                        before,
+                        snapshot_tree(&dir).expect("snapshot after"),
+                        "row 3 refusal in {mode}/{enforce} mutated the tree"
+                    );
+                }
+            }
+        }
+
+        // Row 4 (Raft state, no identity, no latch): strict/confirmed refuses.
+        {
+            let dir = tmp.path().join("row4");
+            write_raft_state(&dir);
+            let before = snapshot_tree(&dir).expect("snapshot before");
+            assert!(
+                RootRange::classify_startup_11f(
+                    &dir,
+                    PeerTlsMode::Strict,
+                    PeerTlsEnforceMode::Confirmed,
+                    NODE_ID,
+                    Some(CLUSTER),
+                    NOW_MS,
+                    LatchWriteCrashPoint::None,
+                    IdentityWriteCrashPoint::None,
+                    DirSyncFailure::None,
+                )
+                .is_err(),
+                "row 4 strict/confirmed refused"
+            );
+            assert_eq!(
+                before,
+                snapshot_tree(&dir).expect("snapshot after"),
+                "row 4 strict/confirmed refusal mutated the tree"
+            );
+        }
+
+        // Row 6 (Raft state, identity and latch): off/permissive refuse.
+        {
+            let dir = tmp.path().join("row6");
+            write_identity(&dir, CLUSTER, NODE_ID);
+            write_raft_state(&dir);
+            write_latch(&dir, &sample_latch(CLUSTER, NODE_ID));
+            let before = snapshot_tree(&dir).expect("snapshot before");
+            for mode in [PeerTlsMode::Off, PeerTlsMode::Permissive] {
+                for enforce in [PeerTlsEnforceMode::Confirmed, PeerTlsEnforceMode::Immediate] {
+                    assert!(
+                        RootRange::classify_startup_11f(
+                            &dir,
+                            mode,
+                            enforce,
+                            NODE_ID,
+                            Some(CLUSTER),
+                            NOW_MS,
+                            LatchWriteCrashPoint::None,
+                            IdentityWriteCrashPoint::None,
+                            DirSyncFailure::None,
+                        )
+                        .is_err(),
+                        "row 6 refused in {mode}/{enforce}"
+                    );
+                    assert_eq!(
+                        before,
+                        snapshot_tree(&dir).expect("snapshot after"),
+                        "row 6 refusal in {mode}/{enforce} mutated the tree"
+                    );
+                }
+            }
+        }
+
+        // Row 7 variants — every one refused in ALL columns:
+        // latch without identity.
+        {
+            let dir = tmp.path().join("row7-latch-only");
+            let rr = dir.join(ROOT_RANGE_SUBDIR);
+            std::fs::create_dir_all(&rr).expect("create root-range");
+            write_latch(&dir, &sample_latch(CLUSTER, NODE_ID));
+            assert_refusal_preserves_tree(&dir, "row7 latch-without-identity");
+        }
+
+        // Identity failing strict decoding.
+        {
+            let dir = tmp.path().join("row7-bad-identity");
+            let rr = dir.join(ROOT_RANGE_SUBDIR);
+            std::fs::create_dir_all(&rr).expect("create root-range");
+            std::fs::write(
+                rr.join(PEER_IDENTITY_FILENAME),
+                br#"{"cluster":"prod-cluster","node_id":0,"extra":1}"#,
+            )
+            .expect("write bad identity");
+            assert_refusal_preserves_tree(&dir, "row7 malformed-identity");
+        }
+
+        // Latch failing strict decoding.
+        {
+            let dir = tmp.path().join("row7-bad-latch");
+            write_identity(&dir, CLUSTER, NODE_ID);
+            let rr = dir.join(ROOT_RANGE_SUBDIR);
+            std::fs::write(rr.join(PEER_ENFORCED_FILENAME), b"not json").expect("bad latch");
+            assert_refusal_preserves_tree(&dir, "row7 malformed-latch");
+        }
+
+        // Oversized identity.
+        {
+            let dir = tmp.path().join("row7-oversized-identity");
+            let rr = dir.join(ROOT_RANGE_SUBDIR);
+            std::fs::create_dir_all(&rr).expect("create root-range");
+            std::fs::write(rr.join(PEER_IDENTITY_FILENAME), vec![b'x'; 5000])
+                .expect("oversized identity");
+            assert_refusal_preserves_tree(&dir, "row7 oversized-identity");
+        }
+
+        // Oversized latch.
+        {
+            let dir = tmp.path().join("row7-oversized-latch");
+            write_identity(&dir, CLUSTER, NODE_ID);
+            let rr = dir.join(ROOT_RANGE_SUBDIR);
+            std::fs::write(rr.join(PEER_ENFORCED_FILENAME), vec![b'x'; 5000])
+                .expect("oversized latch");
+            assert_refusal_preserves_tree(&dir, "row7 oversized-latch");
+        }
+
+        // Non-regular identity (directory).
+        {
+            let dir = tmp.path().join("row7-nonregular-identity");
+            let rr = dir.join(ROOT_RANGE_SUBDIR);
+            std::fs::create_dir_all(rr.join(PEER_IDENTITY_FILENAME))
+                .expect("identity as directory");
+            assert_refusal_preserves_tree(&dir, "row7 non-regular-identity");
+        }
+
+        // Non-regular latch (directory).
+        {
+            let dir = tmp.path().join("row7-nonregular-latch");
+            write_identity(&dir, CLUSTER, NODE_ID);
+            let rr = dir.join(ROOT_RANGE_SUBDIR);
+            std::fs::create_dir_all(rr.join(PEER_ENFORCED_FILENAME)).expect("latch as directory");
+            assert_refusal_preserves_tree(&dir, "row7 non-regular-latch");
+        }
+
+        // Symlink identity (Unix only).
+        #[cfg(unix)]
+        {
+            let dir = tmp.path().join("row7-symlink-identity");
+            let rr = dir.join(ROOT_RANGE_SUBDIR);
+            std::fs::create_dir_all(&rr).expect("create root-range");
+            let target = tmp.path().join("elsewhere-identity.json");
+            std::fs::write(&target, br#"{"cluster":"prod-cluster","node_id":0}"#)
+                .expect("write target");
+            std::os::unix::fs::symlink(&target, rr.join(PEER_IDENTITY_FILENAME))
+                .expect("symlink identity");
+            assert_refusal_preserves_tree(&dir, "row7 symlink-identity");
+        }
+
+        // Symlink latch (Unix only).
+        #[cfg(unix)]
+        {
+            let dir = tmp.path().join("row7-symlink-latch");
+            write_identity(&dir, CLUSTER, NODE_ID);
+            let rr = dir.join(ROOT_RANGE_SUBDIR);
+            let target = tmp.path().join("elsewhere-latch.json");
+            std::fs::write(
+                &target,
+                serde_json::to_vec_pretty(&sample_latch(CLUSTER, NODE_ID)).expect("serialize"),
+            )
+            .expect("write target");
+            std::os::unix::fs::symlink(&target, rr.join(PEER_ENFORCED_FILENAME))
+                .expect("symlink latch");
+            assert_refusal_preserves_tree(&dir, "row7 symlink-latch");
+        }
+
+        // Identity naming another cluster.
+        {
+            let dir = tmp.path().join("row7-foreign-cluster-identity");
+            write_identity(&dir, "other-cluster", NODE_ID);
+            assert_refusal_preserves_tree(&dir, "row7 foreign-cluster-identity");
+        }
+
+        // Identity naming another node.
+        {
+            let dir = tmp.path().join("row7-foreign-node-identity");
+            write_identity(&dir, CLUSTER, 99);
+            assert_refusal_preserves_tree(&dir, "row7 foreign-node-identity");
+        }
+
+        // Latch naming another cluster.
+        {
+            let dir = tmp.path().join("row7-foreign-cluster-latch");
+            write_identity(&dir, CLUSTER, NODE_ID);
+            write_latch(&dir, &sample_latch("other-cluster", NODE_ID));
+            assert_refusal_preserves_tree(&dir, "row7 foreign-cluster-latch");
+        }
+
+        // Latch naming another node.
+        {
+            let dir = tmp.path().join("row7-foreign-node-latch");
+            write_identity(&dir, CLUSTER, NODE_ID);
+            write_latch(&dir, &sample_latch(CLUSTER, 99));
+            assert_refusal_preserves_tree(&dir, "row7 foreign-node-latch");
+        }
+
+        // Latch with enforced=false.
+        {
+            let dir = tmp.path().join("row7-enforced-false-latch");
+            write_identity(&dir, CLUSTER, NODE_ID);
+            let mut latch = sample_latch(CLUSTER, NODE_ID);
+            latch.enforced = false;
+            write_latch(&dir, &latch);
+            assert_refusal_preserves_tree(&dir, "row7 enforced-false-latch");
+        }
+
+        // Latch with a bad enforcement_epoch.
+        {
+            let dir = tmp.path().join("row7-bad-epoch-latch");
+            write_identity(&dir, CLUSTER, NODE_ID);
+            let mut latch = sample_latch(CLUSTER, NODE_ID);
+            latch.enforcement_epoch = "NOT-HEX!".to_owned();
+            write_latch(&dir, &latch);
+            assert_refusal_preserves_tree(&dir, "row7 bad-epoch-latch");
+        }
+
+        // snapshot_tree itself: a missing root is an error, not an empty
+        // snapshot (review r1 P1-5: distinguish missing from empty).
+        let missing = tmp.path().join("does-not-exist");
+        assert!(
+            snapshot_tree(&missing).is_err(),
+            "snapshot_tree fails on a missing root"
+        );
+        let empty = tmp.path().join("empty-root");
+        std::fs::create_dir_all(&empty).expect("create empty root");
+        let snap = snapshot_tree(&empty).expect("snapshot empty root");
+        assert!(
+            snap.0.is_empty(),
+            "snapshot_tree of an empty root is an empty map, distinct from a missing root"
+        );
     }
 
     // -- Crash boundaries: both disk images at every boundary ------------------
@@ -5255,13 +5604,9 @@ mod peer_tls_11f_tests {
             let latch = sample_latch(CLUSTER, NODE_ID);
 
             clear_durability_steps();
-            let outcome = write_peer_enforced_latch_durable(
-                &dir,
-                &latch,
-                boundary,
-                DirSyncFailure::None,
-            )
-            .expect_err("crash");
+            let outcome =
+                write_peer_enforced_latch_durable(&dir, &latch, boundary, DirSyncFailure::None)
+                    .expect_err("crash");
             let steps = durability_steps();
             let entry_present = latch_path(&dir).exists();
             assert_eq!(
@@ -5962,7 +6307,10 @@ mod peer_tls_11f_tests {
                 expected_steps,
                 "step log at {boundary:?} proves exactly the steps up to the crash ran"
             );
-            assert!(!identity_path(&dir).exists(), "no identity entry at {boundary:?}");
+            assert!(
+                !identity_path(&dir).exists(),
+                "no identity entry at {boundary:?}"
+            );
             assert!(
                 dir.join(ROOT_RANGE_SUBDIR)
                     .join("peer-identity.json.tmp")
@@ -6341,7 +6689,7 @@ mod peer_tls_11f_tests {
             DirSyncFailure::None,
         )
         .expect("first write");
-        let before = snapshot_tree(&dir);
+        let before = snapshot_tree(&dir).expect("snapshot before");
         let outcome = write_peer_enforced_latch_durable(
             &dir,
             &sample_latch(CLUSTER, NODE_ID),
@@ -6352,7 +6700,7 @@ mod peer_tls_11f_tests {
         assert!(outcome.entry_present);
         assert_eq!(
             before,
-            snapshot_tree(&dir),
+            snapshot_tree(&dir).expect("snapshot after"),
             "refused overwrite must not mutate the tree"
         );
     }
