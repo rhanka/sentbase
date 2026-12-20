@@ -85,4 +85,4 @@ in `opendb-node`, `--peer-tls-check`, and the OQ-4 measurement target.
   - [x] P2-2: use dedicated `PeerListenerError` instead of `OpenDbError::Storage` on listener rejections.
   - [x] P2-3: return `Result<_, PeerTransportError>` from `probe_peer_snapshot_capability`.
   - [x] P2-4 & P2-6: apply OQ-3 mode resolution in `--peer-tls-check` and remove `_unused_duration_check`.
-  - [ ] Re-run gates, append "Review r1 fixes" to `.h2a/RAFT11C-REPORT.md`, and run `make clean-target`.
+  - [ ] Re-run gates, append "Review r1 fixes" to `.h2a/RAFT11C-REPORT.md`, and run `make clean-target` (partial: `make lint`, `make scope-check`, `make check-no-python`, `make check-attribution` PASS; stopped before `make test` rerun / `make test-test-forward` / `make check` on disk floor `50G < 52G`).
