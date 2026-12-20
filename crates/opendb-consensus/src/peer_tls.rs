@@ -2164,8 +2164,12 @@ struct PeerTlsCounters {
 
 #[derive(Clone, Debug)]
 struct RetryMemoryEntry {
-    recorded_at: Instant,
+    /// Start of the bounded 30 s observation window (never extended on subsequent retries).
+    window_started_at: Instant,
     auth_epoch: u64,
+    /// Number of plaintext retries recorded for `(target_id, addr, material_generation)`
+    /// within this window.
+    retries_in_window: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -2380,7 +2384,17 @@ impl PeerTlsRuntime {
 
     /// Returns `true` if §8.3 retry memory is currently active for `(target_id, addr)`
     /// at the current local material generation.
+    ///
+    /// Note: retry memory is used only to observe and rate-limit plaintext retry warnings
+    /// per 30 s window (and to track invalidation across concurrent authenticated successes).
+    /// `dial_peer` always attempts TLS first on every exchange.
     pub fn is_retry_memory_active(&self, target_id: u64, addr: &str, now: Instant) -> bool {
+        self.retry_window_count(target_id, addr, now) > 0
+    }
+
+    /// Returns the number of plaintext retries recorded for `(target_id, addr)` at the
+    /// current local material generation within the active §8.3 30 s window.
+    pub fn retry_window_count(&self, target_id: u64, addr: &str, now: Instant) -> u64 {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let key = (target_id, addr.to_owned(), self.material_generation);
         let current_epoch = guard
@@ -2388,10 +2402,14 @@ impl PeerTlsRuntime {
             .get(&target_id)
             .copied()
             .unwrap_or(0);
-        guard.plaintext_retry_memory.get(&key).is_some_and(|entry| {
-            entry.auth_epoch == current_epoch
-                && now.saturating_duration_since(entry.recorded_at) <= RETRY_MEMORY_TTL
-        })
+        guard
+            .plaintext_retry_memory
+            .get(&key)
+            .filter(|entry| {
+                entry.auth_epoch == current_epoch
+                    && now.saturating_duration_since(entry.window_started_at) <= RETRY_MEMORY_TTL
+            })
+            .map_or(0, |entry| entry.retries_in_window)
     }
 
     /// Manually records an authenticated TLS success with `target_id` (clears retry
@@ -2418,7 +2436,19 @@ impl PeerTlsRuntime {
             .unwrap_or(0)
     }
 
-    fn record_retry_memory(&self, target_id: u64, addr: &str, auth_epoch_before: u64) -> bool {
+    /// Records a plaintext retry in the bounded §8.3 observation window.
+    ///
+    /// Returns `None` if a concurrent authenticated TLS success bumped `auth_success_epoch`
+    /// (invalidating this late retry). Otherwise returns `Some(true)` for the first retry
+    /// in the window (caller logs once) or `Some(false)` for subsequent retries within the
+    /// same non-sliding 30 s window.
+    fn record_retry_memory(
+        &self,
+        target_id: u64,
+        addr: &str,
+        auth_epoch_before: u64,
+    ) -> Option<bool> {
+        let now = Instant::now();
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let current_epoch = guard
             .auth_success_epoch
@@ -2426,16 +2456,27 @@ impl PeerTlsRuntime {
             .copied()
             .unwrap_or(0);
         if current_epoch != auth_epoch_before {
-            return false;
+            return None;
+        }
+        guard
+            .plaintext_retry_memory
+            .retain(|_, entry| now.saturating_duration_since(entry.window_started_at) <= RETRY_MEMORY_TTL);
+        let key = (target_id, addr.to_owned(), self.material_generation);
+        if let Some(entry) = guard.plaintext_retry_memory.get_mut(&key)
+            && entry.auth_epoch == current_epoch
+        {
+            entry.retries_in_window = entry.retries_in_window.saturating_add(1);
+            return Some(false);
         }
         guard.plaintext_retry_memory.insert(
-            (target_id, addr.to_owned(), self.material_generation),
+            key,
             RetryMemoryEntry {
-                recorded_at: Instant::now(),
+                window_started_at: now,
                 auth_epoch: current_epoch,
+                retries_in_window: 1,
             },
         );
-        true
+        Some(true)
     }
 
     fn lookup_persistent_refusal(
@@ -2789,7 +2830,8 @@ impl PeerTlsRuntime {
                 })?;
         let _ = plain_stream.set_nodelay(true);
 
-        if !self.record_retry_memory(target_id, addr, auth_epoch_before) {
+        let Some(first_in_window) = self.record_retry_memory(target_id, addr, auth_epoch_before)
+        else {
             drop(plain_stream);
             self.stats
                 .late_retries_invalidated
@@ -2797,6 +2839,15 @@ impl PeerTlsRuntime {
             return Err(PeerTransportError::transient(
                 "concurrent authenticated TLS success invalidated plaintext retry",
             ));
+        };
+        if first_in_window {
+            tracing::warn!(
+                target_id,
+                addr,
+                material_generation = self.material_generation,
+                window_secs = RETRY_MEMORY_TTL.as_secs(),
+                "peer TLS dial hit zero-byte close; retrying once in plaintext (rate-limited once per window)"
+            );
         }
         self.stats.plaintext_retries.fetch_add(1, Ordering::AcqRel);
         self.stats
