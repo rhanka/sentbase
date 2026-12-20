@@ -83,6 +83,6 @@ in `opendb-node`, `--peer-tls-check`, and the OQ-4 measurement target.
   - [x] P1-1: keep TLS-first on every exchange; use §8.3 retry memory for bounded observation & rate-limited warning; add TLS-first + clear-on-auth-success test.
   - [x] P2-1: replace tautological assertion in mixed-cluster rolling-restart test with per-node deltas.
   - [x] P2-2: use dedicated `PeerListenerError` instead of `OpenDbError::Storage` on listener rejections.
-  - [ ] P2-3: return `Result<_, PeerTransportError>` from `probe_peer_snapshot_capability`.
+  - [x] P2-3: return `Result<_, PeerTransportError>` from `probe_peer_snapshot_capability`.
   - [ ] P2-4 & P2-6: apply OQ-3 mode resolution in `--peer-tls-check` and remove `_unused_duration_check`.
   - [ ] Re-run gates, append "Review r1 fixes" to `.h2a/RAFT11C-REPORT.md`, and run `make clean-target`.
