@@ -4640,7 +4640,7 @@ mod peer_tls_11f_tests {
             node_id,
             enforcement_epoch: generate_enforcement_epoch(),
             enforced_at_unix_ms: NOW_MS,
-            fleet: PeerFleetState::Unconfirmed,
+            fleet: PeerFleetState::Unconfirmed {},
         }
     }
 
@@ -4819,7 +4819,7 @@ mod peer_tls_11f_tests {
         assert!(latch.enforced);
         assert_eq!(latch.cluster, CLUSTER);
         assert_eq!(latch.node_id, NODE_ID);
-        assert_eq!(latch.fleet, PeerFleetState::Unconfirmed);
+        assert_eq!(latch.fleet, PeerFleetState::Unconfirmed {});
         assert!(!latch.enforcement_epoch.is_empty());
     }
 
@@ -5562,6 +5562,133 @@ mod peer_tls_11f_tests {
             .expect("write");
         let read_back = read_and_validate_latch_file(&dir, CLUSTER, NODE_ID).expect("valid latch");
         assert_eq!(read_back, latch);
+    }
+
+    /// Review r1 P1-4: unknown fields inside `fleet` (and inside the
+    /// `confirmed`/`suspended` variants and the membership record) are
+    /// refused by strict decoding, not silently ignored.
+    #[test]
+    fn fleet_state_denies_unknown_fields() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("fleet-decode");
+        write_identity(&dir, CLUSTER, NODE_ID);
+        let rr = dir.join(ROOT_RANGE_SUBDIR);
+        let path = rr.join(PEER_ENFORCED_FILENAME);
+        let head = r#"{"enforced":true,"cluster":"prod-cluster","node_id":0,"enforcement_epoch":"abc","enforced_at_unix_ms":1,"fleet":"#;
+
+        // Unknown field inside the `unconfirmed` variant.
+        std::fs::write(
+            &path,
+            format!("{head}{{\"state\":\"unconfirmed\",\"extra\":123}}}}").as_bytes(),
+        )
+        .expect("write");
+        assert!(
+            read_and_validate_latch_file(&dir, CLUSTER, NODE_ID).is_err(),
+            "unknown field inside unconfirmed refused"
+        );
+
+        // Unknown field inside the `confirmed` variant.
+        std::fs::write(
+            &path,
+            format!(
+                "{head}{{\"state\":\"confirmed\",\"membership\":{{\"log_id\":\"1:0:1\",\"voter_sets\":[[0]],\"learners\":[],\"addresses\":[{{\"node_id\":0,\"address\":\"n0:7000\"}}]}},\"extra\":1}}}}"
+            )
+            .as_bytes(),
+        )
+        .expect("write");
+        assert!(
+            read_and_validate_latch_file(&dir, CLUSTER, NODE_ID).is_err(),
+            "unknown field inside confirmed refused"
+        );
+
+        // Unknown field inside the membership record.
+        std::fs::write(
+            &path,
+            format!(
+                "{head}{{\"state\":\"confirmed\",\"membership\":{{\"log_id\":\"1:0:1\",\"voter_sets\":[[0]],\"learners\":[],\"addresses\":[{{\"node_id\":0,\"address\":\"n0:7000\"}}],\"extra\":1}}}}}}"
+            )
+            .as_bytes(),
+        )
+        .expect("write");
+        assert!(
+            read_and_validate_latch_file(&dir, CLUSTER, NODE_ID).is_err(),
+            "unknown field inside the membership record refused"
+        );
+
+        // Unknown field inside the `suspended` variant.
+        std::fs::write(
+            &path,
+            format!(
+                "{head}{{\"state\":\"suspended\",\"regression_id\":\"r1\",\"by\":0,\"since_unix_ms\":1,\"extra\":1}}}}"
+            )
+            .as_bytes(),
+        )
+        .expect("write");
+        assert!(
+            read_and_validate_latch_file(&dir, CLUSTER, NODE_ID).is_err(),
+            "unknown field inside suspended refused"
+        );
+
+        // A valid `confirmed` record with the full §10.4 membership decodes.
+        std::fs::write(
+            &path,
+            format!(
+                "{head}{{\"state\":\"confirmed\",\"membership\":{{\"log_id\":\"1:0:1\",\"voter_sets\":[[0,1],[1,2]],\"learners\":[3],\"addresses\":[{{\"node_id\":0,\"address\":\"n0:7000\"}},{{\"node_id\":1,\"address\":\"n1:7000\"}},{{\"node_id\":2,\"address\":\"n2:7000\"}},{{\"node_id\":3,\"address\":\"n3:7000\"}}]}}}}}}"
+            )
+            .as_bytes(),
+        )
+        .expect("write");
+        let read_back = read_and_validate_latch_file(&dir, CLUSTER, NODE_ID)
+            .expect("valid confirmed fleet decodes");
+        match read_back.fleet {
+            PeerFleetState::Confirmed { membership } => {
+                assert_eq!(membership.log_id, "1:0:1");
+                assert_eq!(membership.voter_sets, vec![vec![0, 1], vec![1, 2]]);
+                assert_eq!(membership.learners, vec![3]);
+                assert_eq!(membership.addresses.len(), 4);
+                assert_eq!(membership.addresses[0].node_id, 0);
+                assert_eq!(membership.addresses[0].address, "n0:7000");
+            }
+            other => panic!("expected confirmed fleet, got {other:?}"),
+        }
+
+        // A valid `suspended` record decodes.
+        std::fs::write(
+            &path,
+            format!(
+                "{head}{{\"state\":\"suspended\",\"regression_id\":\"r1\",\"by\":0,\"since_unix_ms\":1}}}}"
+            )
+            .as_bytes(),
+        )
+        .expect("write");
+        let read_back = read_and_validate_latch_file(&dir, CLUSTER, NODE_ID)
+            .expect("valid suspended fleet decodes");
+        assert!(matches!(read_back.fleet, PeerFleetState::Suspended { .. }));
+
+        // Review r1 P2-3: empty confirmed membership / suspended regression_id
+        // refused by record validation.
+        std::fs::write(
+            &path,
+            format!(
+                "{head}{{\"state\":\"confirmed\",\"membership\":{{\"log_id\":\"\",\"voter_sets\":[],\"learners\":[],\"addresses\":[]}}}}}}"
+            )
+            .as_bytes(),
+        )
+        .expect("write");
+        assert!(
+            read_and_validate_latch_file(&dir, CLUSTER, NODE_ID).is_err(),
+            "empty confirmed membership refused"
+        );
+        std::fs::write(
+            &path,
+            format!("{head}{{\"state\":\"suspended\",\"regression_id\":\"\",\"by\":0,\"since_unix_ms\":1}}}}")
+                .as_bytes(),
+        )
+        .expect("write");
+        assert!(
+            read_and_validate_latch_file(&dir, CLUSTER, NODE_ID).is_err(),
+            "empty suspended regression_id refused"
+        );
     }
 
     #[test]
