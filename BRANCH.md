@@ -61,11 +61,11 @@ path (11h), no forwarding (11i), and no k8s changes (11j).
   - [x] §10.4 whole-record continuity, regression detection with T-7 same-`process_generation` stale ordering, `ack_regression` resumption, dirty downgrade retry (`fleetWriteError`), serialized `attempt_fleet_confirm`.
   - [x] D-22 candidate evidence store keyed by `(node_id, addr)` separate from fleet evidence, plus reverse-probe dedup and rate limiting.
   - [x] Real enforcement/fleet fields in `build_status` and `local_peer_hello`.
-- [ ] **Lot 4 — Raft transport barrier, prober, and D-22 wiring (`raft.rs`, `root_range.rs`)**
-  - [ ] Inbound plaintext registration/cancellation/joining on listener, binary snapshot, dummy append, normal append, vote, capability.
-  - [ ] Outbound plaintext counted region with cancellation through response read, decode, D-3 update, and cache write; deterministic test hooks.
-  - [ ] Wire `peer_hello_prober_loop` to live cutover and fleet confirmation using effective and committed `PeerMembershipRecord`.
-  - [ ] Wire D-22 reverse probes, `add_learner` gating, and post-admission refresh.
+- [x] **Lot 4 — Raft transport barrier, prober, and D-22 wiring (`raft.rs`, `root_range.rs`)**
+  - [x] Inbound plaintext registration/cancellation/joining on listener, binary snapshot, dummy append, normal append, vote, capability.
+  - [x] Outbound plaintext counted region with cancellation through response read, decode, D-3 update, and cache write; deterministic test hooks.
+  - [x] Wire `peer_hello_prober_loop` to live cutover and fleet confirmation using effective and committed `PeerMembershipRecord`.
+  - [x] Wire D-22 reverse probes, `add_learner` gating, and post-admission refresh.
 - [ ] **Lot 5 — Node-side strict startup wiring (`config.rs`, `peer_tls_config.rs`, `main.rs`)**
   - [ ] Add `OPENDB_PEER_TLS_ENFORCE` and `OPENDB_PEER_TLS_ACK_REGRESSION`.
   - [ ] Lift `strict` refusal in `--peer-tls-check` and startup; run full §10.6 classification before directory mutation/bind and apply durable latch before bind.

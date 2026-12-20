@@ -1,10 +1,11 @@
 use crate::peer_tls::{
     BytePermit, DialOptions, PEER_HELLO_POLL_INTERVAL, PEER_HELLO_VERSION, PeerAdmission,
-    PeerChannel, PeerExchangeBudget, PeerFirstByteClass, PeerHelloPayload, PeerTlsError,
-    PeerTlsMode, PeerTlsRuntime, PeerTlsStatus, PeerTransportError, PendingPermit, RaftStatus,
-    StreamAuth, classify_peer_first_byte, classify_tls_io_error, exchange_transfer_allowance,
-    flush_bounded, peek_first_byte_bounded, read_exact_bounded, read_first_byte_then_exact_bounded,
-    verify_sender_node_id, write_all_bounded,
+    PeerChannel, PeerExchangeBudget, PeerFirstByteClass, PeerHelloPayload, PeerMemberAddress,
+    PeerMembershipRecord, PeerTlsError, PeerTlsMode, PeerTlsRuntime, PeerTlsStatus,
+    PeerTransportError, PendingPermit, PlaintextEpoch, RaftStatus, StreamAuth,
+    canonical_membership_record, classify_peer_first_byte, classify_tls_io_error,
+    exchange_transfer_allowance, flush_bounded, peek_first_byte_bounded, read_exact_bounded,
+    read_first_byte_then_exact_bounded, verify_sender_node_id, write_all_bounded,
 };
 use crate::root_range::{
     OpenDbRaftNodeId, RootRange, RootRangeCommand, SemanticAppendSnapshot, SemanticReplay,
@@ -454,6 +455,35 @@ fn format_snapshot_log_id(id: RootRangeLogId) -> String {
         "{}:{}:{}",
         id.leader_id.term, id.leader_id.node_id, id.index
     )
+}
+
+/// Converts an openraft `StoredMembership` into the canonical §10.4 whole
+/// membership record (sorted voter sets, sorted learners, sorted addresses).
+/// Returns `None` when the membership has no log ID yet (unknown membership).
+pub(crate) fn stored_membership_to_record(
+    sm: &StoredMembershipOf<RootRangeTypeConfig>,
+) -> Option<PeerMembershipRecord> {
+    let log_id = (*sm.log_id())?;
+    let mc = sm.membership();
+    let voter_sets: Vec<Vec<u64>> = mc
+        .get_joint_config()
+        .iter()
+        .map(|set| set.iter().copied().collect())
+        .collect();
+    let learners: Vec<u64> = mc.non_write_voter_ids().collect();
+    let addresses: Vec<PeerMemberAddress> = mc
+        .nodes()
+        .map(|(id, node)| PeerMemberAddress {
+            node_id: *id,
+            address: node.addr.clone(),
+        })
+        .collect();
+    Some(canonical_membership_record(
+        format_snapshot_log_id(log_id),
+        voter_sets,
+        learners,
+        addresses,
+    ))
 }
 
 #[derive(Clone, Debug, Default)]
@@ -2013,6 +2043,48 @@ impl RootRangeRaftHarness {
                 "add_learner requires a non-empty peer address".to_owned(),
             ));
         }
+        // D-22 (§6.2): in a shipping build with mode != `off`, a leader calls
+        // `add_learner` only if it enforces and holds fresh bidirectional
+        // candidate evidence that the joiner enforces.
+        if self.peer_tls.mode() != PeerTlsMode::Off && !cfg!(feature = "test-forward-auth") {
+            if !self.peer_tls.peer_auth_enforced() {
+                return Err(OpenDbError::InvalidInput(
+                    "cannot admit learner: leader has not latched peer TLS enforcement (D-22)"
+                        .to_owned(),
+                ));
+            }
+            if !self
+                .peer_tls
+                .has_fresh_candidate_evidence(node_id, &addr, Instant::now())
+            {
+                let advertised_addr = self
+                    .members
+                    .get(&self.node_id)
+                    .map(|n| n.addr.clone())
+                    .unwrap_or_default();
+                let probe_res = probe_candidate_peer_hello(
+                    node_id,
+                    &addr,
+                    &advertised_addr,
+                    self.prober_config.probe_timeout,
+                    &self.peer_tls,
+                )
+                .await;
+                if let Err(err) = probe_res {
+                    return Err(OpenDbError::InvalidInput(format!(
+                        "cannot admit learner {node_id} at {addr}: candidate PeerHello failed (D-22): {err}"
+                    )));
+                }
+                if !self
+                    .peer_tls
+                    .has_fresh_candidate_evidence(node_id, &addr, Instant::now())
+                {
+                    return Err(OpenDbError::InvalidInput(format!(
+                        "cannot admit learner {node_id} at {addr}: D-22 candidate evidence incomplete (awaiting reverse PeerHello from candidate)"
+                    )));
+                }
+            }
+        }
         self.policy.register_pending_learner(node_id);
         let result = self
             .raft
@@ -2022,6 +2094,37 @@ impl RootRangeRaftHarness {
             .map_err(map_client_write_error);
         self.policy.finish_pending_learner(node_id, result.is_ok());
         result
+    }
+
+    /// Evaluates §10.4 `peer_fleet_enforced()` against live openraft metrics.
+    pub fn peer_fleet_enforced(&self) -> bool {
+        let m = self.raft.metrics().borrow_watched().clone();
+        let eff = stored_membership_to_record(&m.membership_config);
+        let comm = stored_membership_to_record(&m.committed_membership_config);
+        self.peer_tls
+            .peer_fleet_enforced_for(eff.as_ref(), comm.as_ref())
+    }
+
+    /// Triggers one D-22 outbound candidate `PeerHello` probe (tests).
+    #[cfg(test)]
+    pub(crate) async fn probe_candidate_hello(
+        &self,
+        node_id: OpenDbRaftNodeId,
+        addr: &str,
+    ) -> Result<PeerHelloPayload, PeerTransportError> {
+        let advertised_addr = self
+            .members
+            .get(&self.node_id)
+            .map(|n| n.addr.clone())
+            .unwrap_or_default();
+        probe_candidate_peer_hello(
+            node_id,
+            addr,
+            &advertised_addr,
+            self.prober_config.probe_timeout,
+            &self.peer_tls,
+        )
+        .await
     }
 
     /// Change the voting membership of the root-range Raft group (design
@@ -2969,11 +3072,17 @@ impl RootRangeRaftHarness {
                 )));
             }
         };
-        // §8.2 first-byte dispatch table (`off` and `permissive`; enforcing mode lands in 11g).
-        let mut peer_stream = match classify_peer_first_byte(first_byte) {
+        // §8.2 first-byte dispatch table (`off`, `permissive`, and `strict`/enforcing).
+        let (mut peer_stream, pt_guard) = match classify_peer_first_byte(first_byte) {
             PeerFirstByteClass::JsonRpc => {
+                let Some(guard) = self.peer_tls.try_register_inbound_plaintext() else {
+                    self.peer_tls.record_plaintext_rejected();
+                    return Err(PeerListenerError::Rejected(
+                        "plaintext peer connection refused".to_owned(),
+                    ));
+                };
                 self.peer_tls.record_plaintext_accepted();
-                crate::peer_tls::PeerStream::plaintext(stream)
+                (crate::peer_tls::PeerStream::plaintext(stream), Some(guard))
             }
             PeerFirstByteClass::BinarySnapshot => {
                 if !self.policy.snapshots_permitted() {
@@ -2981,8 +3090,14 @@ impl RootRangeRaftHarness {
                         "root range raft binary snapshot dispatch is disabled".to_owned(),
                     ));
                 }
+                let Some(guard) = self.peer_tls.try_register_inbound_plaintext() else {
+                    self.peer_tls.record_plaintext_rejected();
+                    return Err(PeerListenerError::Rejected(
+                        "plaintext binary snapshot connection refused".to_owned(),
+                    ));
+                };
                 self.peer_tls.record_plaintext_accepted();
-                crate::peer_tls::PeerStream::plaintext(stream)
+                (crate::peer_tls::PeerStream::plaintext(stream), Some(guard))
             }
             PeerFirstByteClass::TlsHandshake => {
                 if self.peer_tls.mode() == PeerTlsMode::Off {
@@ -2997,7 +3112,7 @@ impl RootRangeRaftHarness {
                     .accept_tls(stream, PeerChannel::Peer, admission_deadline)
                     .await
                 {
-                    Ok(tls_stream) => tls_stream,
+                    Ok(tls_stream) => (tls_stream, None),
                     Err(err) => {
                         if err.detail.contains("timed out") || err.detail.contains("deadline") {
                             admission.record_deadline_expired();
@@ -3018,15 +3133,39 @@ impl RootRangeRaftHarness {
                 "root range raft peer serving pool saturated".to_owned(),
             ));
         };
-        self.handle_peer_rpc_stream(&mut peer_stream, auth, &admission)
-            .await
+        let plaintext_epoch = pt_guard.as_ref().map(|g| Arc::clone(g.epoch()));
+        let res = self
+            .handle_peer_rpc_stream_with_epoch(
+                &mut peer_stream,
+                auth,
+                &admission,
+                plaintext_epoch.as_ref(),
+            )
+            .await;
+        drop(pt_guard);
+        res
     }
 
+    #[cfg(test)]
     async fn handle_peer_rpc_stream<S>(
         &self,
         stream: &mut S,
         auth: StreamAuth,
         admission: &Arc<PeerAdmission>,
+    ) -> Result<(), PeerListenerError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        self.handle_peer_rpc_stream_with_epoch(stream, auth, admission, None)
+            .await
+    }
+
+    async fn handle_peer_rpc_stream_with_epoch<S>(
+        &self,
+        stream: &mut S,
+        auth: StreamAuth,
+        admission: &Arc<PeerAdmission>,
+        plaintext_epoch: Option<&Arc<PlaintextEpoch>>,
     ) -> Result<(), PeerListenerError>
     where
         S: AsyncRead + AsyncWrite + Unpin,
@@ -3038,14 +3177,30 @@ impl RootRangeRaftHarness {
         // first byte is `0x00` or `0x01`. Equality with `b'S'` (`0x53`)
         // is an unambiguous dispatch to the binary snapshot protocol.
         let mut first = [0_u8; 1];
-        if let Err(err) = read_exact_bounded(
-            stream,
-            &mut first,
-            header_deadline,
-            config.first_frame_idle_timeout,
-        )
-        .await
-        {
+        let read_first = async {
+            if let Some(ep) = plaintext_epoch {
+                tokio::select! {
+                    biased;
+                    _ = ep.cancelled() => Err(std::io::Error::new(ErrorKind::Interrupted, "plaintext quiesced by cutover")),
+                    res = read_exact_bounded(
+                        stream,
+                        &mut first,
+                        header_deadline,
+                        config.first_frame_idle_timeout,
+                    ) => res,
+                }
+            } else {
+                read_exact_bounded(
+                    stream,
+                    &mut first,
+                    header_deadline,
+                    config.first_frame_idle_timeout,
+                )
+                .await
+            }
+        }
+        .await;
+        if let Err(err) = read_first {
             if err.kind() == ErrorKind::TimedOut {
                 admission.record_deadline_expired();
             }
@@ -3065,15 +3220,36 @@ impl RootRangeRaftHarness {
                         "root range raft binary snapshot dispatch is disabled".to_owned(),
                     ));
                 }
+                if plaintext_epoch.is_some_and(|ep| ep.is_cancelled()) {
+                    return Err(PeerListenerError::Rejected(
+                        "plaintext binary snapshot quiesced by cutover".to_owned(),
+                    ));
+                }
                 let mut version = [0_u8; 1];
-                if let Err(err) = read_exact_bounded(
-                    stream,
-                    &mut version,
-                    header_deadline,
-                    config.first_frame_idle_timeout,
-                )
-                .await
-                {
+                let read_ver = async {
+                    if let Some(ep) = plaintext_epoch {
+                        tokio::select! {
+                            biased;
+                            _ = ep.cancelled() => Err(std::io::Error::new(ErrorKind::Interrupted, "plaintext quiesced by cutover")),
+                            res = read_exact_bounded(
+                                stream,
+                                &mut version,
+                                header_deadline,
+                                config.first_frame_idle_timeout,
+                            ) => res,
+                        }
+                    } else {
+                        read_exact_bounded(
+                            stream,
+                            &mut version,
+                            header_deadline,
+                            config.first_frame_idle_timeout,
+                        )
+                        .await
+                    }
+                }
+                .await;
+                if let Err(err) = read_ver {
                     if err.kind() == ErrorKind::TimedOut {
                         admission.record_deadline_expired();
                     }
@@ -3090,7 +3266,12 @@ impl RootRangeRaftHarness {
                     )));
                 }
                 return self
-                    .handle_binary_snapshot_stream(stream, &auth, admission)
+                    .handle_binary_snapshot_stream_with_epoch(
+                        stream,
+                        &auth,
+                        admission,
+                        plaintext_epoch,
+                    )
                     .await;
             }
             PeerFirstByteClass::JsonRpc => {}
@@ -3109,7 +3290,24 @@ impl RootRangeRaftHarness {
         // Read the remaining 3 header bytes under the first-frame idle bound,
         // reserve aggregate retained-frame bytes BEFORE allocating the payload
         // buffer, and hold `frame_bytes_permit` through dispatch (§8.2, T-2).
-        let (request, frame_bytes_permit) =
+        let (request, frame_bytes_permit) = if let Some(ep) = plaintext_epoch {
+            tokio::select! {
+                biased;
+                _ = ep.cancelled() => {
+                    return Err(PeerListenerError::Rejected(
+                        "plaintext RPC quiesced by cutover".to_owned(),
+                    ));
+                }
+                res = read_json_frame_after_first_byte_admitted::<RootRangeRaftRpcRequest, _>(
+                    stream,
+                    first[0],
+                    MAX_RAFT_RPC_FRAME_LEN,
+                    header_deadline,
+                    config.first_frame_idle_timeout,
+                    admission,
+                ) => res?,
+            }
+        } else {
             read_json_frame_after_first_byte_admitted::<RootRangeRaftRpcRequest, _>(
                 stream,
                 first[0],
@@ -3118,7 +3316,8 @@ impl RootRangeRaftHarness {
                 config.first_frame_idle_timeout,
                 admission,
             )
-            .await?;
+            .await?
+        };
 
         // §12.1: before admitting any RPC frame on a TLS stream, assert the
         // stream's generation is still current and the verifier clock has not
@@ -3142,18 +3341,11 @@ impl RootRangeRaftHarness {
                         ),
                     ));
                 }
-                // Hold a shared read guard across `raft.append_entries` so no
-                // peer AppendEntries can enter `tx_api` and advance
-                // `local_committed()` while the binary snapshot receiver is
-                // validating precondition 2 and submitting
-                // `install_full_snapshot`. When contended, bound both the
-                // number of concurrent waiters and each waiter's wait time so
-                // delayed AppendEntries tasks cannot accumulate unboundedly
-                // (Rule S-6): overflow or timeout closes the connection early
-                // so the leader retries cleanly without receiving a Conflict.
-                // If a snapshot install actually ran while this RPC waited,
-                // close the connection as well instead of forwarding stale
-                // pre-install entries.
+                if plaintext_epoch.is_some_and(|ep| ep.is_cancelled()) {
+                    return Err(PeerListenerError::Rejected(
+                        "plaintext AppendEntries quiesced by cutover".to_owned(),
+                    ));
+                }
                 let epoch_before = self.snapshot_install_epoch.load(Ordering::SeqCst);
                 let _append_gate = match self.append_entries_install_gate.try_read() {
                     Ok(guard) => guard,
@@ -3196,23 +3388,63 @@ impl RootRangeRaftHarness {
                         "snapshot install superseded delayed AppendEntries RPC".to_owned(),
                     ));
                 }
+                #[cfg(test)]
+                if plaintext_epoch.is_some() {
+                    self.peer_tls.run_inbound_plaintext_post_check_hook().await;
+                }
+                if plaintext_epoch.is_some_and(|ep| ep.is_cancelled()) {
+                    return Err(PeerListenerError::Rejected(
+                        "plaintext AppendEntries quiesced before core submission".to_owned(),
+                    ));
+                }
                 // 0.10 answers with an `AppendResult` that carries the accepted log id and a
                 // conflict hint. The RPC frame keeps the 0.9 `AppendEntriesResponse` layout, which
                 // `openraft-legacy` preserves, so convert here and convert back on the leader.
-                let response = self
-                    .raft
-                    .append_entries(*rpc)
-                    .await
-                    .map(AppendEntriesResponse::from);
+                let response = if let Some(ep) = plaintext_epoch {
+                    tokio::select! {
+                        biased;
+                        _ = ep.cancelled() => {
+                            return Err(PeerListenerError::Rejected(
+                                "plaintext AppendEntries quiesced during core wait".to_owned(),
+                            ));
+                        }
+                        res = self.raft.append_entries(*rpc) => res.map(AppendEntriesResponse::from),
+                    }
+                } else {
+                    self.raft
+                        .append_entries(*rpc)
+                        .await
+                        .map(AppendEntriesResponse::from)
+                };
                 drop(_append_gate);
                 drop(frame_bytes_permit);
-                write_server_json_response(
-                    stream,
-                    &RootRangeRaftRpcResponse::AppendEntries(response),
-                    config.server_write_timeout,
-                )
-                .await
-                .map_err(PeerListenerError::from)
+                if let Some(ep) = plaintext_epoch {
+                    if ep.is_cancelled() {
+                        return Err(PeerListenerError::Rejected(
+                            "plaintext AppendEntries reply suppressed by cutover".to_owned(),
+                        ));
+                    }
+                    let reply = RootRangeRaftRpcResponse::AppendEntries(response);
+                    tokio::select! {
+                        biased;
+                        _ = ep.cancelled() => Err(PeerListenerError::Rejected(
+                            "plaintext AppendEntries write quiesced by cutover".to_owned(),
+                        )),
+                        res = write_server_json_response(
+                            stream,
+                            &reply,
+                            config.server_write_timeout,
+                        ) => res.map_err(PeerListenerError::from),
+                    }
+                } else {
+                    write_server_json_response(
+                        stream,
+                        &RootRangeRaftRpcResponse::AppendEntries(response),
+                        config.server_write_timeout,
+                    )
+                    .await
+                    .map_err(PeerListenerError::from)
+                }
             }
             RootRangeRaftRpcRequest::InstallSnapshot(rpc) => {
                 // Rule T-4: verify sender before the dummy-append vote observation.
@@ -3225,18 +3457,38 @@ impl RootRangeRaftHarness {
                         ),
                     ));
                 }
+                #[cfg(test)]
+                if plaintext_epoch.is_some() {
+                    self.peer_tls.run_inbound_plaintext_post_check_hook().await;
+                }
+                if plaintext_epoch.is_some_and(|ep| ep.is_cancelled()) {
+                    return Err(PeerListenerError::Rejected(
+                        "plaintext InstallSnapshot dummy append quiesced before core submission"
+                            .to_owned(),
+                    ));
+                }
                 // Observe the leader vote using an empty append with no commit index.
                 // Sending a dummy install through the state machine can stop the core
                 // when storage refuses installation, preventing it from serving requests.
-                let observed = self
-                    .raft
-                    .append_entries(AppendEntriesRequest {
-                        vote: rpc.vote,
-                        prev_log_id: None,
-                        entries: Vec::new(),
-                        leader_commit: None,
-                    })
-                    .await;
+                let dummy = AppendEntriesRequest {
+                    vote: rpc.vote,
+                    prev_log_id: None,
+                    entries: Vec::new(),
+                    leader_commit: None,
+                };
+                let observed = if let Some(ep) = plaintext_epoch {
+                    tokio::select! {
+                        biased;
+                        _ = ep.cancelled() => {
+                            return Err(PeerListenerError::Rejected(
+                                "plaintext InstallSnapshot dummy append quiesced during core wait".to_owned(),
+                            ));
+                        }
+                        res = self.raft.append_entries(dummy) => res,
+                    }
+                } else {
+                    self.raft.append_entries(dummy).await
+                };
                 drop(frame_bytes_permit);
                 let response = match observed {
                     Ok(Err(openraft::raft::AppendError::HigherVote(vote))) => {
@@ -3261,13 +3513,33 @@ impl RootRangeRaftHarness {
                         Err(RaftError::Fatal(Fatal::from(err)))
                     }
                 };
-                write_server_json_response(
-                    stream,
-                    &RootRangeRaftRpcResponse::InstallSnapshot(response),
-                    config.server_write_timeout,
-                )
-                .await
-                .map_err(PeerListenerError::from)
+                if let Some(ep) = plaintext_epoch {
+                    if ep.is_cancelled() {
+                        return Err(PeerListenerError::Rejected(
+                            "plaintext InstallSnapshot reply suppressed by cutover".to_owned(),
+                        ));
+                    }
+                    let reply = RootRangeRaftRpcResponse::InstallSnapshot(response);
+                    tokio::select! {
+                        biased;
+                        _ = ep.cancelled() => Err(PeerListenerError::Rejected(
+                            "plaintext InstallSnapshot write quiesced by cutover".to_owned(),
+                        )),
+                        res = write_server_json_response(
+                            stream,
+                            &reply,
+                            config.server_write_timeout,
+                        ) => res.map_err(PeerListenerError::from),
+                    }
+                } else {
+                    write_server_json_response(
+                        stream,
+                        &RootRangeRaftRpcResponse::InstallSnapshot(response),
+                        config.server_write_timeout,
+                    )
+                    .await
+                    .map_err(PeerListenerError::from)
+                }
             }
             RootRangeRaftRpcRequest::Vote(rpc) => {
                 // Rule T-4: verify sender before any vote observation.
@@ -3280,30 +3552,88 @@ impl RootRangeRaftHarness {
                         ),
                     ));
                 }
-                let response = self.raft.vote(*rpc).await;
+                #[cfg(test)]
+                if plaintext_epoch.is_some() {
+                    self.peer_tls.run_inbound_plaintext_post_check_hook().await;
+                }
+                if plaintext_epoch.is_some_and(|ep| ep.is_cancelled()) {
+                    return Err(PeerListenerError::Rejected(
+                        "plaintext Vote quiesced before core submission".to_owned(),
+                    ));
+                }
+                let response = if let Some(ep) = plaintext_epoch {
+                    tokio::select! {
+                        biased;
+                        _ = ep.cancelled() => {
+                            return Err(PeerListenerError::Rejected(
+                                "plaintext Vote quiesced during core wait".to_owned(),
+                            ));
+                        }
+                        res = self.raft.vote(*rpc) => res,
+                    }
+                } else {
+                    self.raft.vote(*rpc).await
+                };
                 drop(frame_bytes_permit);
-                write_server_json_response(
-                    stream,
-                    &RootRangeRaftRpcResponse::Vote(response),
-                    config.server_write_timeout,
-                )
-                .await
-                .map_err(PeerListenerError::from)
+                if let Some(ep) = plaintext_epoch {
+                    if ep.is_cancelled() {
+                        return Err(PeerListenerError::Rejected(
+                            "plaintext Vote reply suppressed by cutover".to_owned(),
+                        ));
+                    }
+                    let reply = RootRangeRaftRpcResponse::Vote(response);
+                    tokio::select! {
+                        biased;
+                        _ = ep.cancelled() => Err(PeerListenerError::Rejected(
+                            "plaintext Vote write quiesced by cutover".to_owned(),
+                        )),
+                        res = write_server_json_response(
+                            stream,
+                            &reply,
+                            config.server_write_timeout,
+                        ) => res.map_err(PeerListenerError::from),
+                    }
+                } else {
+                    write_server_json_response(
+                        stream,
+                        &RootRangeRaftRpcResponse::Vote(response),
+                        config.server_write_timeout,
+                    )
+                    .await
+                    .map_err(PeerListenerError::from)
+                }
             }
             RootRangeRaftRpcRequest::SnapshotCapability(_rpc) => {
-                // Read-only capability advertisement (design §9.2): no vote
-                // observation, no store lock, no RaftCore call; answered in
-                // every build including gated-off shipping builds (`0` when
-                // unpermitted, `1` when permitted).
+                // Rule T-10 / §10.3: no plaintext capability credit after cutover begins.
+                if plaintext_epoch.is_some_and(|ep| ep.is_cancelled()) {
+                    return Err(PeerListenerError::Rejected(
+                        "plaintext SnapshotCapability quiesced by cutover".to_owned(),
+                    ));
+                }
                 let response = self.policy.local_capability_response();
                 drop(frame_bytes_permit);
-                write_server_json_response(
-                    stream,
-                    &RootRangeRaftRpcResponse::SnapshotCapability(response),
-                    config.server_write_timeout,
-                )
-                .await
-                .map_err(PeerListenerError::from)
+                if let Some(ep) = plaintext_epoch {
+                    let reply = RootRangeRaftRpcResponse::SnapshotCapability(response);
+                    tokio::select! {
+                        biased;
+                        _ = ep.cancelled() => Err(PeerListenerError::Rejected(
+                            "plaintext SnapshotCapability write quiesced by cutover".to_owned(),
+                        )),
+                        res = write_server_json_response(
+                            stream,
+                            &reply,
+                            config.server_write_timeout,
+                        ) => res.map_err(PeerListenerError::from),
+                    }
+                } else {
+                    write_server_json_response(
+                        stream,
+                        &RootRangeRaftRpcResponse::SnapshotCapability(response),
+                        config.server_write_timeout,
+                    )
+                    .await
+                    .map_err(PeerListenerError::from)
+                }
             }
             RootRangeRaftRpcRequest::PeerHello(req) => {
                 // §10.3, Rule T-10: PeerHello is answered ONLY on authorized TLS streams.
@@ -3337,26 +3667,84 @@ impl RootRangeRaftHarness {
                         ),
                     ));
                 }
-                let membership_log_id = self
-                    .raft
-                    .metrics()
-                    .borrow_watched()
+                let metrics = self.raft.metrics().borrow_watched().clone();
+                let membership_log_id = metrics
                     .membership_config
                     .log_id()
                     .map(format_snapshot_log_id);
-                self.peer_tls.record_peer_hello_inbound(
-                    req.node_id,
-                    membership_log_id.as_deref(),
-                    &req,
-                    tls_auth.earliest_not_after_unix_secs,
-                    tls_auth.material_generation,
-                    Instant::now(),
-                );
+                let is_member = metrics
+                    .membership_config
+                    .membership()
+                    .get_node(&req.node_id)
+                    .is_some();
+                let now = Instant::now();
+                if is_member {
+                    self.peer_tls.record_peer_hello_inbound(
+                        req.node_id,
+                        membership_log_id.as_deref(),
+                        &req,
+                        tls_auth.earliest_not_after_unix_secs,
+                        tls_auth.material_generation,
+                        now,
+                    );
+                } else if !req.advertised_addr.is_empty() {
+                    // D-22: non-member inbound PeerHello goes to candidate evidence only,
+                    // never into fleet evidence.
+                    self.peer_tls.record_candidate_inbound(
+                        req.node_id,
+                        &req.advertised_addr,
+                        &req,
+                        now,
+                    );
+                }
                 let advertised_addr = self
                     .members
                     .get(&self.node_id)
                     .map(|n| n.addr.clone())
                     .unwrap_or_default();
+                // D-22 reverse probe: when receiving an authorized PeerHello from a
+                // same-cluster node we hold no fresh outbound evidence for, dial it
+                // back at `req.advertised_addr` expecting EXACTLY `req.node_id` (T-3).
+                // Rate-bounded and deduplicated per caller.
+                if !req.advertised_addr.is_empty()
+                    && !self.peer_tls.has_fresh_outbound_evidence_for_peer(
+                        req.node_id,
+                        &req.advertised_addr,
+                        is_member,
+                        now,
+                    )
+                    && self.peer_tls.try_begin_reverse_probe(req.node_id, now)
+                {
+                    let peer_tls = Arc::clone(&self.peer_tls);
+                    let target_id = req.node_id;
+                    let target_addr = req.advertised_addr.clone();
+                    let self_addr = advertised_addr.clone();
+                    let timeout = self.prober_config.probe_timeout;
+                    let member_log_id = membership_log_id.clone();
+                    tokio::spawn(async move {
+                        if is_member {
+                            let _ = probe_peer_hello(
+                                target_id,
+                                &target_addr,
+                                &self_addr,
+                                member_log_id.as_deref(),
+                                timeout,
+                                &peer_tls,
+                            )
+                            .await;
+                        } else {
+                            let _ = probe_candidate_peer_hello(
+                                target_id,
+                                &target_addr,
+                                &self_addr,
+                                timeout,
+                                &peer_tls,
+                            )
+                            .await;
+                        }
+                        peer_tls.finish_reverse_probe(target_id);
+                    });
+                }
                 let response = self
                     .peer_tls
                     .local_peer_hello(&advertised_addr, env!("CARGO_PKG_VERSION"));
@@ -3384,11 +3772,12 @@ impl RootRangeRaftHarness {
     /// `raft.install_full_snapshot`. Any peer-caused rejection drops
     /// staging and closes the connection with the node alive and
     /// `RaftCore` untouched.
-    async fn handle_binary_snapshot_stream<S>(
+    async fn handle_binary_snapshot_stream_with_epoch<S>(
         &self,
         stream: &mut S,
         auth: &StreamAuth,
         admission: &Arc<PeerAdmission>,
+        plaintext_epoch: Option<&Arc<PlaintextEpoch>>,
     ) -> Result<(), PeerListenerError>
     where
         S: AsyncRead + AsyncWrite + Unpin,
@@ -3475,18 +3864,35 @@ impl RootRangeRaftHarness {
             ));
         }
 
+        // §10.3: refuse plaintext vote observation once cutover began.
+        if plaintext_epoch.is_some_and(|ep| ep.is_cancelled()) {
+            return Err(PeerListenerError::Rejected(
+                "plaintext binary snapshot quiesced before vote observation".to_owned(),
+            ));
+        }
+
         // Observe the vote BEFORE staging any file (design §8.2): a
         // stale leader receives our higher vote immediately and no
         // staging file is created.
-        let observed = self
-            .raft
-            .append_entries(AppendEntriesRequest {
-                vote: header.vote,
-                prev_log_id: None,
-                entries: Vec::new(),
-                leader_commit: None,
-            })
-            .await;
+        let dummy_vote = AppendEntriesRequest {
+            vote: header.vote,
+            prev_log_id: None,
+            entries: Vec::new(),
+            leader_commit: None,
+        };
+        let observed = if let Some(ep) = plaintext_epoch {
+            tokio::select! {
+                biased;
+                _ = ep.cancelled() => {
+                    return Err(PeerListenerError::Rejected(
+                        "plaintext binary snapshot quiesced during vote observation".to_owned(),
+                    ));
+                }
+                res = self.raft.append_entries(dummy_vote) => res,
+            }
+        } else {
+            self.raft.append_entries(dummy_vote).await
+        };
         match observed {
             Ok(Err(openraft::raft::AppendError::HigherVote(higher_vote))) => {
                 let ack = BinarySnapshotAck {
@@ -3778,6 +4184,7 @@ impl RootRangeRaftHarness {
                 configured_bootstrap,
                 deadline,
                 server_write_timeout,
+                plaintext_epoch,
             )
             .await;
         self.clear_receiver_transfer(&header.transfer_id).await;
@@ -3799,6 +4206,7 @@ impl RootRangeRaftHarness {
         configured_bootstrap: Vec<OpenDbRaftNodeId>,
         deadline: Instant,
         server_write_timeout: std::time::Duration,
+        plaintext_epoch: Option<&Arc<PlaintextEpoch>>,
     ) -> Result<(), PeerListenerError>
     where
         S: AsyncRead + AsyncWrite + Unpin,
@@ -4102,78 +4510,168 @@ impl RootRangeRaftHarness {
         }
 
         #[cfg(test)]
+        if plaintext_epoch.is_some() {
+            self.peer_tls.run_inbound_plaintext_post_check_hook().await;
+        }
+        if plaintext_epoch.is_some_and(|ep| ep.is_cancelled()) {
+            drop(install_gate);
+            drop(file);
+            cleanup_staging(staging_path).await;
+            return Err(PeerListenerError::Rejected(
+                "plaintext binary snapshot quiesced before install_full_snapshot".to_owned(),
+            ));
+        }
+
+        #[cfg(test)]
         {
             self.install_pre_core_entered.notify_waiters();
             let _pause = self.install_pre_core_pause.lock().await;
         }
 
         let staging_cleanup = staging_path.clone();
-        let install_res = self
-            .raft
-            .install_full_snapshot(
-                header.vote,
-                openraft::storage::Snapshot {
-                    meta: header.meta,
-                    snapshot: SnapshotFile {
-                        file,
-                        loan: None,
-                        staging_path: Some(staging_path),
-                        install_permitted,
-                        install_gate: Some(InstallGateRelease::new(
-                            install_gate,
-                            Arc::clone(&self.snapshot_install_epoch),
-                        )),
-                    },
+        let install_res = if let Some(ep) = plaintext_epoch {
+            // Once admitted below, the install (and its queued purge) runs to
+            // completion in its own task even if cutover closes/drops the socket
+            // before the final ack is sent (§10.3, §9 "after dispatch").
+            let raft = self.raft.clone();
+            let vote = header.vote;
+            let meta = header.meta;
+            let install_epoch = Arc::clone(&self.snapshot_install_epoch);
+            let store = self.store.clone();
+            let task = tokio::spawn(async move {
+                let res = raft
+                    .install_full_snapshot(
+                        vote,
+                        openraft::storage::Snapshot {
+                            meta,
+                            snapshot: SnapshotFile {
+                                file,
+                                loan: None,
+                                staging_path: Some(staging_path),
+                                install_permitted,
+                                install_gate: Some(InstallGateRelease::new(
+                                    install_gate,
+                                    install_epoch,
+                                )),
+                            },
+                        },
+                    )
+                    .await;
+                if let Ok(ref resp) = res
+                    && resp.vote <= vote
+                {
+                    let _ = raft
+                        .append_entries(AppendEntriesRequest {
+                            vote,
+                            prev_log_id: None,
+                            entries: Vec::new(),
+                            leader_commit: None,
+                        })
+                        .await;
+                }
+                election_pause.restore();
+                let _ = fs::remove_file(&staging_cleanup).await;
+                if res.is_err() {
+                    store.state.0.lock().await.apply_failed = true;
+                }
+                res
+            });
+            tokio::select! {
+                biased;
+                _ = ep.cancelled() => {
+                    return Err(PeerListenerError::Rejected(
+                        "plaintext binary snapshot ack suppressed by cutover after admission"
+                            .to_owned(),
+                    ));
+                }
+                joined = task => match joined {
+                    Ok(res) => res,
+                    Err(err) => {
+                        return Err(PeerListenerError::Storage(OpenDbError::Storage(format!(
+                            "snapshot install task join failed: {err}"
+                        ))));
+                    }
                 },
-            )
-            .await;
-        // Refresh the follower's leader lease before restoring automatic
-        // elections: openraft's `runtime_config().elect(true)` wakes RaftCore
-        // immediately and campaigns if `vote.expires_at(election_timeout)`
-        // elapsed while the SM install ran. One empty vote-observation
-        // AppendEntries touches `vote` for the installing leader (or returns
-        // a harmless `HigherVote` if a newer leader took over).
-        if let Ok(ref resp) = install_res
-            && resp.vote <= header.vote
-        {
-            let _ = self
+            }
+        } else {
+            let install_res = self
                 .raft
-                .append_entries(AppendEntriesRequest {
-                    vote: header.vote,
-                    prev_log_id: None,
-                    entries: Vec::new(),
-                    leader_commit: None,
-                })
+                .install_full_snapshot(
+                    header.vote,
+                    openraft::storage::Snapshot {
+                        meta: header.meta,
+                        snapshot: SnapshotFile {
+                            file,
+                            loan: None,
+                            staging_path: Some(staging_path),
+                            install_permitted,
+                            install_gate: Some(InstallGateRelease::new(
+                                install_gate,
+                                Arc::clone(&self.snapshot_install_epoch),
+                            )),
+                        },
+                    },
+                )
                 .await;
-        }
-        election_pause.restore();
-        // Remove staging if `install_full_snapshot` skipped calling
-        // `install_snapshot` (e.g. UNVERIFIED-4 `L_s <= local_committed`)
-        // or returned before I2 renamed it; `NotFound` is expected after
-        // a normal I2 rename.
-        let _ = fs::remove_file(&staging_cleanup).await;
+            if let Ok(ref resp) = install_res
+                && resp.vote <= header.vote
+            {
+                let _ = self
+                    .raft
+                    .append_entries(AppendEntriesRequest {
+                        vote: header.vote,
+                        prev_log_id: None,
+                        entries: Vec::new(),
+                        leader_commit: None,
+                    })
+                    .await;
+            }
+            election_pause.restore();
+            let _ = fs::remove_file(&staging_cleanup).await;
+            install_res
+        };
 
         match install_res {
             Ok(resp) => {
                 let installed = resp.vote <= header.vote;
                 let ack_deadline = deadline.min(Instant::now() + server_write_timeout);
-                write_binary_snapshot_ack_bounded(
-                    stream,
-                    &BinarySnapshotAck {
+                if let Some(ep) = plaintext_epoch {
+                    if ep.is_cancelled() {
+                        return Err(PeerListenerError::Rejected(
+                            "plaintext binary snapshot ack suppressed by cutover".to_owned(),
+                        ));
+                    }
+                    let ack = BinarySnapshotAck {
                         vote: resp.vote,
                         installed,
-                    },
-                    ack_deadline,
-                    server_write_timeout,
-                )
-                .await
-                .map_err(PeerListenerError::from)
+                    };
+                    tokio::select! {
+                        biased;
+                        _ = ep.cancelled() => Err(PeerListenerError::Rejected(
+                            "plaintext binary snapshot ack write quiesced by cutover".to_owned(),
+                        )),
+                        res = write_binary_snapshot_ack_bounded(
+                            stream,
+                            &ack,
+                            ack_deadline,
+                            server_write_timeout,
+                        ) => res.map_err(PeerListenerError::from),
+                    }
+                } else {
+                    write_binary_snapshot_ack_bounded(
+                        stream,
+                        &BinarySnapshotAck {
+                            vote: resp.vote,
+                            installed,
+                        },
+                        ack_deadline,
+                        server_write_timeout,
+                    )
+                    .await
+                    .map_err(PeerListenerError::from)
+                }
             }
             Err(err) => {
-                // Fatal from `install_full_snapshot` after full
-                // pre-validation means local persistence failed: mark
-                // `apply_failed` exactly like today's apply posture
-                // (design §8.2) and abort without sending an ack.
                 self.store.state.0.lock().await.apply_failed = true;
                 Err(PeerListenerError::Storage(OpenDbError::Storage(format!(
                     "install_full_snapshot failed after validation: {err}"
@@ -4622,19 +5120,19 @@ impl Drop for InstallGateRelease {
 /// failover timeouts while keeping the voter able to grant votes to a
 /// legitimate higher-term candidate if the leader actually fails mid-install
 /// (`runtime_config_handle.rs:102-104`).
-struct InstallElectionPause<'a> {
-    raft: &'a Raft<RootRangeTypeConfig, RootRangeRaftStateMachine>,
+struct InstallElectionPause {
+    raft: Raft<RootRangeTypeConfig, RootRangeRaftStateMachine>,
     restore_elect: bool,
 }
 
-impl<'a> InstallElectionPause<'a> {
-    fn enter(raft: &'a Raft<RootRangeTypeConfig, RootRangeRaftStateMachine>) -> Self {
+impl InstallElectionPause {
+    fn enter(raft: &Raft<RootRangeTypeConfig, RootRangeRaftStateMachine>) -> Self {
         let was_enabled = raft.runtime_config().is_elect_enabled();
         if was_enabled {
             raft.runtime_config().elect(false);
         }
         Self {
-            raft,
+            raft: raft.clone(),
             restore_elect: was_enabled,
         }
     }
@@ -4647,7 +5145,7 @@ impl<'a> InstallElectionPause<'a> {
     }
 }
 
-impl Drop for InstallElectionPause<'_> {
+impl Drop for InstallElectionPause {
     fn drop(&mut self) {
         if self.restore_elect {
             self.restore_elect = false;
@@ -9684,8 +10182,60 @@ impl TcpRaftNetwork {
             )
             .await
             .map_err(|err| self.map_transport_error(err))?;
-        self.exchange_encoded_on_stream(&mut stream, payload, budget)
+        self.exchange_encoded_on_peer_stream(&mut stream, payload, budget)
             .await
+    }
+
+    async fn exchange_encoded_on_peer_stream(
+        &self,
+        stream: &mut crate::peer_tls::PeerStream,
+        payload: &[u8],
+        budget: PeerExchangeBudget,
+    ) -> Result<RootRangeRaftRpcResponse, RPCError<RootRangeTypeConfig>> {
+        let Some(ep) = stream.plaintext_epoch().cloned() else {
+            return self
+                .exchange_encoded_on_stream(stream, payload, budget)
+                .await;
+        };
+        let cancelled_err = || {
+            self.map_transport_error(PeerTransportError::transient(
+                "plaintext outbound exchange cancelled by cutover",
+            ))
+        };
+        if ep.is_cancelled() {
+            return Err(cancelled_err());
+        }
+        tokio::select! {
+            biased;
+            _ = ep.cancelled() => return Err(cancelled_err()),
+            res = write_encoded_json_frame_bounded_transport(
+                stream,
+                payload,
+                budget.deadline(),
+                budget.stall_limit(),
+            ) => res.map_err(|err| self.map_transport_error(err))?,
+        }
+        let response: RootRangeRaftRpcResponse = tokio::select! {
+            biased;
+            _ = ep.cancelled() => return Err(cancelled_err()),
+            res = read_json_frame_bounded_with_deadline_transport(
+                stream,
+                MAX_RAFT_RPC_FRAME_LEN,
+                budget.deadline(),
+                budget.deadline(),
+                budget.stall_limit(),
+            ) => res.map_err(|err| self.map_transport_error(err))?,
+        };
+        #[cfg(test)]
+        self.peer_tls.run_outbound_plaintext_post_read_hook().await;
+        // §10.3 step 2: if cutover cancelled while waiting for or holding the reply,
+        // return `RPCError::Network` WITHOUT delivering the reply or updating D-3.
+        if ep.is_cancelled() {
+            return Err(cancelled_err());
+        }
+        self.policy
+            .record_peer_install_snapshot_response(self.target, &response);
+        Ok(response)
     }
 
     async fn exchange_encoded_on_stream<S>(
@@ -10116,6 +10666,17 @@ impl RaftNetworkV2<RootRangeTypeConfig> for TcpRaftNetwork {
                         return Err(StreamingError::Unreachable(Unreachable::from_string(
                             format!(
                                 "snapshot transfer (read header ack) to {} at {} failed: {err}",
+                                self.target, self.node.addr
+                            ),
+                        )));
+                    }
+                    if stream
+                        .plaintext_epoch()
+                        .is_some_and(|ep| ep.is_cancelled())
+                    {
+                        return Err(StreamingError::Unreachable(Unreachable::from_string(
+                            format!(
+                                "snapshot transfer (read header ack) to {} at {} cancelled by cutover",
                                 self.target, self.node.addr
                             ),
                         )));
@@ -10824,6 +11385,93 @@ async fn probe_peer_hello(
     }
 }
 
+/// Sends one D-22 candidate `PeerHello` probe on a fresh **authorized TLS** stream
+/// and records the outbound observation into candidate evidence ONLY (never fleet
+/// evidence).
+async fn probe_candidate_peer_hello(
+    target_id: OpenDbRaftNodeId,
+    addr: &str,
+    advertised_addr: &str,
+    timeout: std::time::Duration,
+    peer_tls: &PeerTlsRuntime,
+) -> Result<PeerHelloPayload, PeerTransportError> {
+    if peer_tls.mode() == PeerTlsMode::Off {
+        return Err(PeerTransportError::persistent(
+            PeerTlsError::TlsConfigError,
+            "candidate PeerHello disabled when peer TLS mode is off",
+        ));
+    }
+    let local_hello = peer_tls.local_peer_hello(advertised_addr, env!("CARGO_PKG_VERSION"));
+    let entry = Instant::now();
+    let budget = PeerExchangeBudget::from_entry(entry, timeout, 0);
+    let payload = serde_json::to_vec(&RootRangeRaftRpcRequest::PeerHello(local_hello))
+        .map_err(|err| PeerTransportError::transient(format!("encode PeerHello request: {err}")))?;
+    let resp = tokio::time::timeout_at(budget.deadline(), async {
+        let mut stream = peer_tls
+            .dial_peer(
+                target_id,
+                addr,
+                PeerChannel::Peer,
+                budget,
+                DialOptions::peer_hello(),
+            )
+            .await?;
+        let StreamAuth::Tls(tls_auth) = stream.auth().clone() else {
+            return Err(PeerTransportError::persistent(
+                PeerTlsError::NoPeerCertificate,
+                "candidate PeerHello refused non-TLS stream",
+            ));
+        };
+        write_encoded_json_frame_bounded_transport(
+            &mut stream,
+            &payload,
+            budget.deadline(),
+            timeout,
+        )
+        .await?;
+        match read_json_frame_bounded_with_deadline_transport::<RootRangeRaftRpcResponse, _>(
+            &mut stream,
+            MAX_SNAPSHOT_CAPABILITY_FRAME_LEN,
+            budget.deadline(),
+            budget.deadline(),
+            timeout,
+        )
+        .await?
+        {
+            RootRangeRaftRpcResponse::PeerHello(resp) => {
+                if resp.hello_version != PEER_HELLO_VERSION {
+                    return Err(PeerTransportError::persistent(
+                        PeerTlsError::TlsConfigError,
+                        "unsupported PeerHello response version",
+                    ));
+                }
+                if peer_tls.cluster() != Some(resp.cluster.as_str()) {
+                    return Err(PeerTransportError::persistent(
+                        PeerTlsError::ClusterMismatch,
+                        "PeerHello response cluster mismatch",
+                    ));
+                }
+                if resp.node_id != tls_auth.peer.node_id || resp.node_id != target_id {
+                    return Err(PeerTransportError::persistent(
+                        PeerTlsError::NodeIdMismatch,
+                        "PeerHello response sender mismatch",
+                    ));
+                }
+                Ok(resp)
+            }
+            other => Err(PeerTransportError::transient(format!(
+                "unexpected response to candidate PeerHello from {addr}: {other:?}"
+            ))),
+        }
+    })
+    .await
+    .map_err(|_| {
+        PeerTransportError::transient(format!("candidate PeerHello probe to {addr} timed out"))
+    })??;
+    peer_tls.record_candidate_outbound(target_id, addr, &resp, Instant::now());
+    Ok(resp)
+}
+
 struct PeerHelloProberArgs {
     self_id: OpenDbRaftNodeId,
     advertised_addr: String,
@@ -10848,7 +11496,7 @@ async fn peer_hello_prober_loop(args: PeerHelloProberArgs) {
         wake.as_mut().enable();
         reloaded.as_mut().enable();
 
-        let (membership_log_id, targets, current_membership) = {
+        let (membership_log_id, targets, current_membership, current_committed) = {
             let m = metrics_rx.borrow_watched();
             let log_id = m.membership_config.log_id().map(format_snapshot_log_id);
             let mc = m.membership_config.membership();
@@ -10857,8 +11505,19 @@ async fn peer_hello_prober_loop(args: PeerHelloProberArgs) {
                 .filter(|(id, _)| **id != args.self_id)
                 .map(|(id, node)| (*id, node.addr.clone()))
                 .collect();
-            (log_id, targets, m.membership_config.clone())
+            (
+                log_id,
+                targets,
+                m.membership_config.clone(),
+                m.committed_membership_config.clone(),
+            )
         };
+
+        // §10.4 continuity: observe effective and committed whole records immediately.
+        let eff_record = stored_membership_to_record(&current_membership);
+        let comm_record = stored_membership_to_record(&current_committed);
+        args.peer_tls.observe_membership(eff_record, comm_record);
+        let _ = args.peer_tls.flush_pending_fleet_write().await;
 
         for (target_id, addr) in targets {
             if args.shutdown_flag.load(Ordering::SeqCst) {
@@ -10878,6 +11537,37 @@ async fn peer_hello_prober_loop(args: PeerHelloProberArgs) {
         if args.shutdown_flag.load(Ordering::SeqCst) {
             return;
         }
+
+        // Flush any downgrade triggered by a member reporting `enforced: false`.
+        let _ = args.peer_tls.flush_pending_fleet_write().await;
+
+        // §10.3 live cutover & §10.4 fleet confirmation for `strict` nodes.
+        if args.peer_tls.mode() == PeerTlsMode::Strict {
+            if !args.peer_tls.peer_auth_enforced() {
+                let _ = args
+                    .peer_tls
+                    .attempt_cutover(|| {
+                        stored_membership_to_record(&metrics_rx.borrow_watched().membership_config)
+                    })
+                    .await;
+            }
+            if args.peer_tls.peer_auth_enforced() && args.peer_tls.should_attempt_fleet_confirm() {
+                let _ = args
+                    .peer_tls
+                    .attempt_fleet_confirm(|| {
+                        let m = metrics_rx.borrow_watched();
+                        (
+                            stored_membership_to_record(&m.membership_config),
+                            stored_membership_to_record(&m.committed_membership_config),
+                        )
+                    })
+                    .await;
+            }
+        }
+
+        if args.shutdown_flag.load(Ordering::SeqCst) {
+            return;
+        }
         let deadline = Instant::now() + args.interval;
         loop {
             if args.shutdown_flag.load(Ordering::SeqCst) {
@@ -10890,8 +11580,22 @@ async fn peer_hello_prober_loop(args: PeerHelloProberArgs) {
                     if res.is_err() {
                         return;
                     }
-                    let latest = metrics_rx.borrow_watched().membership_config.clone();
-                    if !Arc::ptr_eq(&latest, &current_membership) && latest != current_membership {
+                    let (latest_eff, latest_comm) = {
+                        let m = metrics_rx.borrow_watched();
+                        (
+                            m.membership_config.clone(),
+                            m.committed_membership_config.clone(),
+                        )
+                    };
+                    let eff_changed = !Arc::ptr_eq(&latest_eff, &current_membership)
+                        && latest_eff != current_membership;
+                    let comm_changed = !Arc::ptr_eq(&latest_comm, &current_committed)
+                        && latest_comm != current_committed;
+                    if eff_changed || comm_changed {
+                        let eff_r = stored_membership_to_record(&latest_eff);
+                        let comm_r = stored_membership_to_record(&latest_comm);
+                        args.peer_tls.observe_membership(eff_r, comm_r);
+                        let _ = args.peer_tls.flush_pending_fleet_write().await;
                         break;
                     }
                 }
