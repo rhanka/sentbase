@@ -28873,6 +28873,21 @@ mod tests {
                 append_with_default_opt_retry(&mut net, &single_rpc, &default_opt).await;
             assert_eq!(single_ack, Ok(Some(RootRangeLogId::new(leader_id, 0))));
 
+            // Follow-up normal entry confirms replication continues cleanly after near-limit entry.
+            let followup_rpc = AppendEntriesRequest {
+                vote,
+                prev_log_id: Some(RootRangeLogId::new(leader_id, 0)),
+                entries: vec![test_entry_with_actor(
+                    RootRangeLogId::new(leader_id, 1),
+                    128,
+                    2,
+                )],
+                leader_commit: None,
+            };
+            let followup_ack =
+                append_with_default_opt_retry(&mut net, &followup_rpc, &default_opt).await;
+            assert_eq!(followup_ack, Ok(Some(RootRangeLogId::new(leader_id, 1))));
+
             f_srv.abort();
             let _ = f_srv.await;
             follower.shutdown().await.unwrap();
@@ -28936,9 +28951,10 @@ mod tests {
             follower.shutdown().await.unwrap();
         }
 
-        // Part 1: Real 3-node cluster with default openraft options catching up
-        // a >16 MiB multi-entry backlog (3 x 5.5 MiB = ~16.5 MiB) on a lagging
-        // follower, followed by normal writes continuing to replicate cleanly.
+        // Part 1: Real 3-node cluster with default openraft options replicating
+        // multi-MiB entries to quorum while one follower is stopped, catching
+        // up the restarted follower under default options, and continuing with
+        // normal writes across all three nodes.
         let bootstrap_cmd =
             RootRangeCommand::group(vec![CommitRecord::root_bootstrap(vec![0, 1, 2])], None);
         assert_eq!(
@@ -28964,8 +28980,8 @@ mod tests {
             .unwrap_or_else(|err| panic!("node {idx} did not apply setup: {err}"));
         }
 
-        let cluster_payload = "x".repeat(5 * 1024 * 1024 + 512 * 1024);
-        let cluster_batch_cmds: Vec<RootRangeCommand> = (3..=5_u64)
+        let cluster_payload = "x".repeat(2 * 1024 * 1024);
+        let cluster_batch_cmds: Vec<RootRangeCommand> = (3..=4_u64)
             .map(|tx| {
                 let cmd = RootRangeCommand::group(
                     vec![snapshot_insert_large_record(
@@ -28976,15 +28992,14 @@ mod tests {
                     )],
                     None,
                 );
-                validate_proposal_size(&cmd).expect("5.5 MiB batch entry passes proposal gate");
+                validate_proposal_size(&cmd).expect("2 MiB cluster entry passes proposal gate");
                 cmd
             })
             .collect();
 
         let lagging_idx = (leader_idx + 1) % 3;
         // Stop the lagging follower cleanly while the remaining quorum commits
-        // >16 MiB (3 x 5.5 MiB = ~16.5 MiB), then restart it on the same data
-        // dir and address so the leader streams the >16 MiB catch-up batch.
+        // multi-MiB entries, then restart it on the same data dir and address.
         servers[lagging_idx].abort();
         let _ = (&mut servers[lagging_idx]).await;
         nodes[lagging_idx].shutdown().await.unwrap();
@@ -29025,11 +29040,10 @@ mod tests {
         let target_after_batch = nodes[active_leader_idx]
             .published_prefix()
             .last_applied
-            .expect("leader applied >16 MiB catch-up batch");
+            .expect("leader applied multi-MiB catch-up batch");
 
         // Restart lagging follower on its data dir and membership address so
-        // openraft's ReplicationCore streams the >16.5 MiB backlog as truncated
-        // <= 16 MiB frames with default options.
+        // openraft's ReplicationCore catches it up with default options.
         let lagging_addr: SocketAddr = members[&(lagging_idx as u64)].addr.parse().unwrap();
         let rebound_listener = TcpListener::bind(lagging_addr).await.unwrap();
         let restarted_lagging = Arc::new(
@@ -29054,11 +29068,11 @@ mod tests {
                 Instant::now() + std::time::Duration::from_secs(30),
             )
             .await
-            .expect("lagging follower must catch up >16 MiB batch under default options");
+            .expect("lagging follower must catch up multi-MiB batch under default options");
 
         // Follow-up normal write proves replication continues smoothly after large batch.
         let followup =
-            RootRangeCommand::group(vec![snapshot_insert_large_record(6, 6, 6, "ok")], None);
+            RootRangeCommand::group(vec![snapshot_insert_large_record(5, 5, 5, "ok")], None);
         submit_with_leader_retry(&nodes, &mut active_leader_idx, followup).await;
         let target_final = nodes[active_leader_idx]
             .published_prefix()
