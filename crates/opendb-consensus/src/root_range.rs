@@ -613,6 +613,20 @@ impl RootRange {
     ///
     /// `crash_point` injects a simulated crash into the latch write (lot 11f
     /// crash-boundary acceptance); `None` runs the write to completion.
+    /// `identity_crash_point` injects a simulated crash into the identity
+    /// write (review r1 P1-2: on the fresh path the identity write is the
+    /// first writer and performs the directory creation, so the
+    /// directory-creation boundary lives there).
+    /// `dir_sync_failure` injects a failing directory sync into the latch
+    /// write (review r1 P1-2) so the harness can prove the "if durability
+    /// cannot be established" path keeps a fresh/immediate node unbound.
+    ///
+    /// A latch write that was interrupted after the install (entry visible,
+    /// directory sync not completed) is NOT re-established inline: this
+    /// returns the "stays unbound" error, and a separate restart invocation
+    /// must honor the visible latch and re-establish its durability before
+    /// bind (review r1 P1-2: crash and restart are separate invocations,
+    /// exactly as a real power loss separates them).
     /// Performs no mutation on refusal: classification errors return before
     /// any write.
     #[allow(clippy::too_many_arguments)]
@@ -624,12 +638,14 @@ impl RootRange {
         expected_cluster: Option<&str>,
         now_unix_ms: i64,
         crash_point: crate::peer_tls::LatchWriteCrashPoint,
+        identity_crash_point: crate::peer_tls::IdentityWriteCrashPoint,
+        dir_sync_failure: crate::peer_tls::DirSyncFailure,
     ) -> Result<StartupBinding11f, String> {
         use crate::peer_tls::{
             PeerTlsMode, StartupDecision11f, cleanup_stale_peer_temp_files,
             evaluate_startup_classification, read_and_validate_latch_file,
             reestablish_latch_durability, write_peer_enforced_latch_durable,
-            write_peer_identity_durable,
+            write_peer_identity_durable_with_crash, DirSyncFailure,
         };
 
         // §10.6: classify before any mutation; refusal mutates nothing.
@@ -657,13 +673,60 @@ impl RootRange {
         let mut latch_on_disk: Option<crate::peer_tls::PeerEnforcedLatchFile> = None;
         let mut durable_latch = false;
 
+        // Applies a latch write outcome shared by the fresh/immediate and
+        // latch-only arms (review r1 P2-5: the two arms carried identical
+        // recovery blocks). A visible entry whose directory sync did not
+        // complete is reported as not durable: the caller must not bind, and
+        // a separate restart invocation re-establishes durability (§10.3
+        // "Durability"; review r1 P1-2).
+        let apply_latch_write = |
+            latch: &crate::peer_tls::PeerEnforcedLatchFile,
+            outcome: Result<std::path::PathBuf, crate::peer_tls::LatchWriteOutcome>,
+            bind_requires_durable_latch: bool,
+            latch_on_disk: &mut Option<crate::peer_tls::PeerEnforcedLatchFile>,
+            durable_latch: &mut bool,
+        | -> Result<(), String> {
+            match outcome {
+                Ok(_) => {
+                    *latch_on_disk = Some(read_and_validate_latch_file(
+                        data_dir,
+                        &latch.cluster,
+                        expected_node_id,
+                    )?);
+                    *durable_latch = true;
+                    Ok(())
+                }
+                Err(outcome) => {
+                    if bind_requires_durable_latch {
+                        // Fresh/immediate never bind without a durable
+                        // latch: fail startup, never run permissive —
+                        // including when the entry is visible but the
+                        // directory sync failed or was interrupted
+                        // (§10.3 "If durability cannot be established").
+                        return Err(format!(
+                            "latch write did not become durable (crashed at {:?}: {}); fresh and immediate startup stays unbound — fix the disk and retry, the node never runs permissive",
+                            outcome.crashed_at,
+                            outcome.error.unwrap_or_default()
+                        ));
+                    }
+                    Ok(())
+                }
+            }
+        };
+
         match &classification.decision {
             StartupDecision11f::Proceed => {}
             StartupDecision11f::WriteIdentity | StartupDecision11f::AdoptLegacyIdentity => {
                 let cluster = cluster.as_deref().ok_or_else(|| {
                     "OPENDB_CLUSTER_NAME is required to write peer-identity.json".to_owned()
                 })?;
-                write_peer_identity_durable(data_dir, cluster, expected_node_id)?;
+                write_peer_identity_durable_with_crash(
+                    data_dir,
+                    cluster,
+                    expected_node_id,
+                    identity_crash_point,
+                    DirSyncFailure::None,
+                )?;
             }
             StartupDecision11f::WriteIdentityThenLatch
             | StartupDecision11f::AdoptLegacyIdentityThenLatch => {
@@ -674,74 +737,47 @@ impl RootRange {
                 // before anything else is written (§10.6). The durable
                 // writer itself refuses to overwrite an existing identity,
                 // so the pre-check is redundant (review r1 P2-5).
-                write_peer_identity_durable(data_dir, cluster, expected_node_id)?;
+                write_peer_identity_durable_with_crash(
+                    data_dir,
+                    cluster,
+                    expected_node_id,
+                    identity_crash_point,
+                    DirSyncFailure::None,
+                )?;
                 let latch = classification.latch_to_write.clone().ok_or_else(|| {
                     "internal error: latch decision without a latch record".to_owned()
                 })?;
-                match write_peer_enforced_latch_durable(data_dir, &latch, crash_point) {
-                    Ok(_) => {
-                        latch_on_disk = Some(read_and_validate_latch_file(
-                            data_dir,
-                            &latch.cluster,
-                            expected_node_id,
-                        )?);
-                        durable_latch = true;
-                    }
-                    Err(outcome) => {
-                        // A crash after the rename can leave either image; a
-                        // visible valid latch is honored and its durability
-                        // re-established before bind (§10.3 "Durability").
-                        if outcome.entry_present {
-                            let cluster = latch.cluster.clone();
-                            latch_on_disk = Some(reestablish_latch_durability(
-                                data_dir,
-                                &cluster,
-                                expected_node_id,
-                            )?);
-                            durable_latch = true;
-                        } else if classification.bind_requires_durable_latch {
-                            // Fresh/immediate never bind without a durable
-                            // latch: fail startup, never run permissive.
-                            return Err(format!(
-                                "latch write did not become durable (crashed at {:?}: {}); fresh and immediate startup stays unbound — fix the disk and retry, the node never runs permissive",
-                                outcome.crashed_at,
-                                outcome.error.unwrap_or_default()
-                            ));
-                        }
-                    }
-                }
+                let outcome = write_peer_enforced_latch_durable(
+                    data_dir,
+                    &latch,
+                    crash_point,
+                    dir_sync_failure,
+                );
+                apply_latch_write(
+                    &latch,
+                    outcome,
+                    classification.bind_requires_durable_latch,
+                    &mut latch_on_disk,
+                    &mut durable_latch,
+                )?;
             }
             StartupDecision11f::WriteLatch | StartupDecision11f::WriteLatchImmediate => {
                 let latch = classification.latch_to_write.clone().ok_or_else(|| {
                     "internal error: latch decision without a latch record".to_owned()
                 })?;
-                match write_peer_enforced_latch_durable(data_dir, &latch, crash_point) {
-                    Ok(_) => {
-                        latch_on_disk = Some(read_and_validate_latch_file(
-                            data_dir,
-                            &latch.cluster,
-                            expected_node_id,
-                        )?);
-                        durable_latch = true;
-                    }
-                    Err(outcome) => {
-                        if outcome.entry_present {
-                            let cluster = latch.cluster.clone();
-                            latch_on_disk = Some(reestablish_latch_durability(
-                                data_dir,
-                                &cluster,
-                                expected_node_id,
-                            )?);
-                            durable_latch = true;
-                        } else if classification.bind_requires_durable_latch {
-                            return Err(format!(
-                                "latch write did not become durable (crashed at {:?}: {}); fresh and immediate startup stays unbound — fix the disk and retry, the node never runs permissive",
-                                outcome.crashed_at,
-                                outcome.error.unwrap_or_default()
-                            ));
-                        }
-                    }
-                }
+                let outcome = write_peer_enforced_latch_durable(
+                    data_dir,
+                    &latch,
+                    crash_point,
+                    dir_sync_failure,
+                );
+                apply_latch_write(
+                    &latch,
+                    outcome,
+                    classification.bind_requires_durable_latch,
+                    &mut latch_on_disk,
+                    &mut durable_latch,
+                )?;
             }
             StartupDecision11f::ProceedPhase2Unlatched => {
                 // Phase 2: no latch yet; the node proceeds unbound and
@@ -4561,11 +4597,13 @@ mod peer_tls_11f_tests {
     use std::path::{Path, PathBuf};
 
     use crate::peer_tls::{
-        LatchWriteCrashPoint, PEER_ENFORCED_FILENAME, PEER_IDENTITY_FILENAME,
-        PeerEnforcedLatchFile, PeerFleetState, PeerTlsEnforceMode, PeerTlsMode, ROOT_RANGE_SUBDIR,
-        StartupDecision11f, StartupDirClass, evaluate_startup_classification,
+        DirSyncFailure, DurabilityStep, IdentityWriteCrashPoint, LatchWriteCrashPoint,
+        PEER_ENFORCED_FILENAME, PEER_IDENTITY_FILENAME, PeerEnforcedLatchFile, PeerFleetState,
+        PeerTlsEnforceMode, PeerTlsMode, ROOT_RANGE_SUBDIR, StartupDecision11f, StartupDirClass,
+        clear_durability_steps, durability_steps, evaluate_startup_classification,
         generate_enforcement_epoch, read_and_validate_latch_file,
         write_peer_enforced_latch_durable, write_peer_identity_durable,
+        write_peer_identity_durable_with_crash,
     };
     use crate::root_range::RootRange;
 
@@ -4779,6 +4817,8 @@ mod peer_tls_11f_tests {
                 None,
                 NOW_MS,
                 LatchWriteCrashPoint::None,
+                IdentityWriteCrashPoint::None,
+                DirSyncFailure::None,
             )
             .is_err(),
             "harness refuses a missing cluster"
@@ -5154,6 +5194,8 @@ mod peer_tls_11f_tests {
                 Some(CLUSTER),
                 NOW_MS,
                 LatchWriteCrashPoint::None,
+                IdentityWriteCrashPoint::None,
+                DirSyncFailure::None,
             )
             .is_err()
         );
@@ -5183,13 +5225,23 @@ mod peer_tls_11f_tests {
     }
 
     // -- Crash boundaries: both disk images at every boundary ------------------
+    //
+    // Review r1 P1-2: the harness drives the durable writers themselves at
+    // every boundary (directory creation, temp create/write/sync, install,
+    // directory syncs), asserts the exact durability-step sequence each write
+    // performed (so removing a step makes the test fail), and treats crash
+    // and restart as SEPARATE invocations of `classify_startup_11f`, exactly
+    // as a power loss separates them.
 
     /// Every crash boundary of the latch write, starting from an empty
     /// directory: the write is interrupted, then restart classification must
-    /// handle the exact disk image left behind.
+    /// handle the exact disk image left behind. Both images at `AfterRename`
+    /// (entry present, entry absent) are exercised through separate restart
+    /// invocations.
     #[test]
     fn latch_write_crash_boundaries_classify_correctly_on_restart() {
         let boundaries = [
+            LatchWriteCrashPoint::AfterDirCreate,
             LatchWriteCrashPoint::AfterTempCreate,
             LatchWriteCrashPoint::AfterTempWrite,
             LatchWriteCrashPoint::AfterTempSync,
@@ -5202,8 +5254,15 @@ mod peer_tls_11f_tests {
             let dir = tmp.path().join("crash");
             let latch = sample_latch(CLUSTER, NODE_ID);
 
-            let outcome =
-                write_peer_enforced_latch_durable(&dir, &latch, boundary).expect_err("crash");
+            clear_durability_steps();
+            let outcome = write_peer_enforced_latch_durable(
+                &dir,
+                &latch,
+                boundary,
+                DirSyncFailure::None,
+            )
+            .expect_err("crash");
+            let steps = durability_steps();
             let entry_present = latch_path(&dir).exists();
             assert_eq!(
                 outcome.entry_present, entry_present,
@@ -5211,12 +5270,49 @@ mod peer_tls_11f_tests {
             );
 
             match boundary {
-                // Pre-rename boundaries: entry absent, temp file may remain.
+                // Directory-creation boundary: root-range created, no sync
+                // yet; no latch entry. The step log proves the create ran and
+                // that NO directory sync followed (removing the create or
+                // adding an early sync changes the log and fails here).
+                LatchWriteCrashPoint::AfterDirCreate => {
+                    assert!(!entry_present, "no latch entry at {boundary:?}");
+                    assert!(!outcome.durable);
+                    assert_eq!(
+                        steps,
+                        vec![DurabilityStep::CreatedRootRange],
+                        "only the directory creation ran before the crash at {boundary:?}"
+                    );
+                    // Restart (separate invocation): the unsynced root-range
+                    // may or may not have survived; classification handles
+                    // both. Here it survived, so the directory is Empty and
+                    // the strict fresh path writes identity then latch.
+                    let c = classify(&dir, PeerTlsMode::Strict, PeerTlsEnforceMode::Confirmed)
+                        .expect("restart classifies");
+                    assert_eq!(c.dir_class, StartupDirClass::Empty);
+                    assert_eq!(c.decision, StartupDecision11f::WriteIdentityThenLatch);
+                }
+                // Pre-install boundaries: entry absent, temp file may remain.
                 LatchWriteCrashPoint::AfterTempCreate
                 | LatchWriteCrashPoint::AfterTempWrite
                 | LatchWriteCrashPoint::AfterTempSync => {
                     assert!(!entry_present, "no latch entry at {boundary:?}");
                     assert!(!outcome.durable);
+                    let expected_steps = match boundary {
+                        LatchWriteCrashPoint::AfterTempCreate => {
+                            vec![DurabilityStep::CreatedRootRange]
+                        }
+                        LatchWriteCrashPoint::AfterTempWrite => {
+                            vec![DurabilityStep::CreatedRootRange]
+                        }
+                        _ => vec![
+                            DurabilityStep::CreatedRootRange,
+                            DurabilityStep::SyncedTempFile,
+                        ],
+                    };
+                    assert_eq!(
+                        steps, expected_steps,
+                        "step log at {boundary:?} proves exactly the steps up to the crash ran"
+                    );
                     // Restart classification: identity absent + latch absent
                     // (temp files ignored) => Empty class; strict fresh path
                     // writes identity then latch again.
@@ -5235,31 +5331,91 @@ mod peer_tls_11f_tests {
                     );
                 }
                 // AfterRename: entry present but NOT durable (directory sync
-                // did not complete). A power loss can leave either image; the
-                // visible image here is honored and its durability
-                // re-established before bind.
+                // did not complete). BOTH power-loss images are exercised,
+                // each through a separate restart invocation.
                 LatchWriteCrashPoint::AfterRename => {
                     assert!(entry_present, "latch entry visible after rename");
                     assert!(!outcome.durable, "not yet durable after rename");
-                    // Restart: identity absent, latch present => latch
-                    // without identity => refused in every mode (§10.6 last
-                    // row) until the identity is restored; with the identity
-                    // present (fresh path wrote it first) the pair classifies
-                    // as enforcing.
-                    let c = classify(&dir, PeerTlsMode::Strict, PeerTlsEnforceMode::Confirmed);
-                    assert!(
-                        c.is_err(),
-                        "latch without identity refused on restart at AfterRename"
+                    assert_eq!(
+                        steps,
+                        vec![
+                            DurabilityStep::CreatedRootRange,
+                            DurabilityStep::SyncedTempFile,
+                            DurabilityStep::InstalledEntry,
+                        ],
+                        "step log at AfterRename stops right after the install: no directory sync ran"
                     );
-                    // Now restore the identity (the fresh path writes it
-                    // before the latch) and re-classify: enforcing.
+
+                    // Image 1 (entry present): with the identity restored
+                    // (the fresh path writes it before the latch), a separate
+                    // restart invocation honors the visible valid latch and
+                    // re-establishes its durability before bind.
                     write_identity(&dir, CLUSTER, NODE_ID);
-                    let c = classify(&dir, PeerTlsMode::Strict, PeerTlsEnforceMode::Confirmed)
-                        .expect("identity+latch classifies");
+                    clear_durability_steps();
+                    let binding = RootRange::classify_startup_11f(
+                        &dir,
+                        PeerTlsMode::Strict,
+                        PeerTlsEnforceMode::Confirmed,
+                        NODE_ID,
+                        Some(CLUSTER),
+                        NOW_MS,
+                        LatchWriteCrashPoint::None,
+                        IdentityWriteCrashPoint::None,
+                        DirSyncFailure::None,
+                    )
+                    .expect("visible valid latch honored on restart");
+                    assert!(binding.durable_latch);
+                    assert!(binding.bound_enforcing);
                     assert!(
-                        matches!(c.decision, StartupDecision11f::ProceedEnforcing(_)),
-                        "visible valid latch honored on restart"
+                        durability_steps().contains(&DurabilityStep::SyncedRootRange),
+                        "restart re-established durability with a directory sync"
                     );
+
+                    // Image 2 (entry absent): the power loss lost the
+                    // unsynced entry. Simulate it by removing the latch
+                    // file, then a separate restart invocation must classify
+                    // the remaining image correctly (identity only => the
+                    // strict row writes the latch again) and never bind
+                    // without a durable latch.
+                    let tmp2 = tempfile::tempdir().expect("tempdir");
+                    let dir2 = tmp2.path().join("crash-absent");
+                    clear_durability_steps();
+                    let outcome2 = write_peer_enforced_latch_durable(
+                        &dir2,
+                        &latch,
+                        LatchWriteCrashPoint::AfterRename,
+                        DirSyncFailure::None,
+                    )
+                    .expect_err("crash");
+                    assert!(outcome2.entry_present);
+                    write_identity(&dir2, CLUSTER, NODE_ID);
+                    // Power loss loses the unsynced directory entry.
+                    std::fs::remove_file(latch_path(&dir2)).expect("remove unsynced latch");
+                    assert!(!latch_path(&dir2).exists());
+                    let c = classify(&dir2, PeerTlsMode::Strict, PeerTlsEnforceMode::Confirmed)
+                        .expect("entry-absent image classifies");
+                    assert!(
+                        matches!(c.dir_class, StartupDirClass::IdentityOnly(_)),
+                        "entry-absent image at AfterRename classifies as IdentityOnly"
+                    );
+                    assert_eq!(c.decision, StartupDecision11f::WriteLatch);
+                    // Separate restart invocation: rewrites the latch and
+                    // binds only once it is durable.
+                    let binding = RootRange::classify_startup_11f(
+                        &dir2,
+                        PeerTlsMode::Strict,
+                        PeerTlsEnforceMode::Confirmed,
+                        NODE_ID,
+                        Some(CLUSTER),
+                        NOW_MS,
+                        LatchWriteCrashPoint::None,
+                        IdentityWriteCrashPoint::None,
+                        DirSyncFailure::None,
+                    )
+                    .expect("restart rewrites the latch");
+                    assert!(binding.durable_latch);
+                    assert!(binding.bound_enforcing);
+                    assert!(latch_path(&dir2).exists());
                 }
                 // AfterDirSync: entry present AND durable; the crash happened
                 // before publish, so nothing was published but the latch is
@@ -5267,6 +5423,18 @@ mod peer_tls_11f_tests {
                 LatchWriteCrashPoint::AfterDirSync => {
                     assert!(entry_present);
                     assert!(outcome.durable, "durable after directory sync");
+                    assert_eq!(
+                        steps,
+                        vec![
+                            DurabilityStep::CreatedRootRange,
+                            DurabilityStep::SyncedTempFile,
+                            DurabilityStep::InstalledEntry,
+                            DurabilityStep::SyncedRootRange,
+                            DurabilityStep::SyncedDataDir,
+                            DurabilityStep::SyncedParentDir,
+                        ],
+                        "step log at AfterDirSync proves every durability step ran"
+                    );
                     write_identity(&dir, CLUSTER, NODE_ID);
                     let c = classify(&dir, PeerTlsMode::Strict, PeerTlsEnforceMode::Confirmed)
                         .expect("restart classifies");
@@ -5285,22 +5453,48 @@ mod peer_tls_11f_tests {
 
     /// Both disk images (entry present, entry absent) at every boundary of
     /// the latch write, driven through the internal harness on a fresh
-    /// strict start: the harness must never bind without a durable latch.
+    /// strict start: the crash invocation must never bind without a durable
+    /// latch, and the SEPARATE restart invocation must handle the exact
+    /// image left behind (review r1 P1-2).
     #[test]
     fn fresh_strict_never_binds_without_durable_latch_at_any_boundary() {
-        let boundaries = [
-            LatchWriteCrashPoint::AfterTempCreate,
-            LatchWriteCrashPoint::AfterTempWrite,
-            LatchWriteCrashPoint::AfterTempSync,
-            LatchWriteCrashPoint::AfterRename,
-            LatchWriteCrashPoint::AfterDirSync,
-            LatchWriteCrashPoint::None,
+        // (latch crash point, identity crash point). On the fresh path the
+        // identity write is the first writer and performs the directory
+        // creation, so the directory-creation boundary is injected there
+        // (review r1 P1-2).
+        let boundaries: [(LatchWriteCrashPoint, IdentityWriteCrashPoint); 7] = [
+            (
+                LatchWriteCrashPoint::None,
+                IdentityWriteCrashPoint::AfterDirCreate,
+            ),
+            (
+                LatchWriteCrashPoint::AfterTempCreate,
+                IdentityWriteCrashPoint::None,
+            ),
+            (
+                LatchWriteCrashPoint::AfterTempWrite,
+                IdentityWriteCrashPoint::None,
+            ),
+            (
+                LatchWriteCrashPoint::AfterTempSync,
+                IdentityWriteCrashPoint::None,
+            ),
+            (
+                LatchWriteCrashPoint::AfterRename,
+                IdentityWriteCrashPoint::None,
+            ),
+            (
+                LatchWriteCrashPoint::AfterDirSync,
+                IdentityWriteCrashPoint::None,
+            ),
+            (LatchWriteCrashPoint::None, IdentityWriteCrashPoint::None),
         ];
 
-        for boundary in boundaries {
+        for (boundary, identity_boundary) in boundaries {
             let tmp = tempfile::tempdir().expect("tempdir");
             let dir = tmp.path().join("fresh");
 
+            // Crash invocation.
             let result = RootRange::classify_startup_11f(
                 &dir,
                 PeerTlsMode::Strict,
@@ -5309,10 +5503,12 @@ mod peer_tls_11f_tests {
                 Some(CLUSTER),
                 NOW_MS,
                 boundary,
+                identity_boundary,
+                DirSyncFailure::None,
             );
 
             match boundary {
-                // Pre-rename crashes leave no latch entry: the fresh path
+                // Pre-install crashes leave no latch entry: the fresh path
                 // must fail startup (stay unbound), never run permissive.
                 LatchWriteCrashPoint::AfterTempCreate
                 | LatchWriteCrashPoint::AfterTempWrite
@@ -5326,26 +5522,124 @@ mod peer_tls_11f_tests {
                         !latch_path(&dir).exists(),
                         "no latch entry on disk at {boundary:?}"
                     );
+                    // Separate restart invocation: classifies the image left
+                    // behind and never binds without a durable latch.
+                    let restart = RootRange::classify_startup_11f(
+                        &dir,
+                        PeerTlsMode::Strict,
+                        PeerTlsEnforceMode::Confirmed,
+                        NODE_ID,
+                        Some(CLUSTER),
+                        NOW_MS,
+                        LatchWriteCrashPoint::None,
+                        IdentityWriteCrashPoint::None,
+                        DirSyncFailure::None,
+                    );
                     // The identity WAS written durably first (first writer,
-                    // before anything else): restart now classifies as
-                    // IdentityOnly and the strict row writes the latch.
+                    // before anything else): restart classifies as
+                    // IdentityOnly and the strict row writes the latch,
+                    // binding only once durable.
                     assert!(identity_path(&dir).exists());
-                    let c = classify(&dir, PeerTlsMode::Strict, PeerTlsEnforceMode::Confirmed)
-                        .expect("restart classifies");
-                    assert!(matches!(c.dir_class, StartupDirClass::IdentityOnly(_)));
-                    assert_eq!(c.decision, StartupDecision11f::WriteLatch);
-                }
-                // AfterRename: the entry is visible; the harness honors it
-                // and re-establishes durability before bind.
-                LatchWriteCrashPoint::AfterRename => {
-                    let binding = result.expect("visible latch honored at AfterRename");
+                    let binding = restart.expect("restart writes the latch durably");
                     assert!(binding.durable_latch);
                     assert!(binding.bound_enforcing);
-                    assert!(latch_path(&dir).exists());
-                    assert!(identity_path(&dir).exists());
                 }
-                // AfterDirSync and None: fully durable, bound enforcing.
-                LatchWriteCrashPoint::AfterDirSync | LatchWriteCrashPoint::None => {
+                // Directory-creation boundary, injected into the identity
+                // write (the first writer on the fresh path): the crash
+                // happens before the identity exists, so the fresh path
+                // fails before any latch write.
+                LatchWriteCrashPoint::None
+                    if identity_boundary == IdentityWriteCrashPoint::AfterDirCreate =>
+                {
+                    let err = result.expect_err("crash at directory creation stays unbound");
+                    assert!(
+                        err.contains("injected crash"),
+                        "error names the injected crash: {err}"
+                    );
+                    assert!(!identity_path(&dir).exists());
+                    assert!(!latch_path(&dir).exists());
+                    // Separate restart invocation: the directory is still
+                    // Empty (root-range may exist, unsynced) and the restart
+                    // runs the whole fresh path, binding only once the latch
+                    // is durable.
+                    let binding = RootRange::classify_startup_11f(
+                        &dir,
+                        PeerTlsMode::Strict,
+                        PeerTlsEnforceMode::Confirmed,
+                        NODE_ID,
+                        Some(CLUSTER),
+                        NOW_MS,
+                        LatchWriteCrashPoint::None,
+                        IdentityWriteCrashPoint::None,
+                        DirSyncFailure::None,
+                    )
+                    .expect("restart runs the fresh path");
+                    assert!(binding.durable_latch);
+                    assert!(binding.bound_enforcing);
+                }
+                // AfterRename: the entry is visible but NOT durable. The
+                // crash invocation must NOT bind and must NOT re-establish
+                // inline (review r1 P1-2); the separate restart invocation
+                // honors the visible latch and re-establishes durability.
+                LatchWriteCrashPoint::AfterRename => {
+                    let err = result.expect_err("crash invocation stays unbound at AfterRename");
+                    assert!(
+                        err.contains("stays unbound") || err.contains("durable"),
+                        "error names the durability failure: {err}"
+                    );
+                    assert!(latch_path(&dir).exists(), "entry visible after rename");
+                    assert!(identity_path(&dir).exists());
+                    // Separate restart invocation: ProceedEnforcing honors
+                    // the visible latch and re-establishes durability.
+                    clear_durability_steps();
+                    let binding = RootRange::classify_startup_11f(
+                        &dir,
+                        PeerTlsMode::Strict,
+                        PeerTlsEnforceMode::Confirmed,
+                        NODE_ID,
+                        Some(CLUSTER),
+                        NOW_MS,
+                        LatchWriteCrashPoint::None,
+                        IdentityWriteCrashPoint::None,
+                        DirSyncFailure::None,
+                    )
+                    .expect("separate restart honors the visible latch");
+                    assert!(binding.durable_latch);
+                    assert!(binding.bound_enforcing);
+                    let steps = durability_steps();
+                    assert!(
+                        steps.contains(&DurabilityStep::SyncedRootRange)
+                            && steps.contains(&DurabilityStep::SyncedDataDir),
+                        "restart re-established durability before bind: {steps:?}"
+                    );
+                }
+                // AfterDirSync: the latch is durable but the crash happened
+                // before publish, so the crash invocation stays unbound; the
+                // SEPARATE restart invocation honors the durable latch and
+                // binds. None: no crash, binds directly.
+                LatchWriteCrashPoint::AfterDirSync => {
+                    let err = result.expect_err("crash before publish stays unbound");
+                    assert!(
+                        err.contains("stays unbound") || err.contains("durable"),
+                        "error names the durability failure: {err}"
+                    );
+                    assert!(latch_path(&dir).exists());
+                    let binding = RootRange::classify_startup_11f(
+                        &dir,
+                        PeerTlsMode::Strict,
+                        PeerTlsEnforceMode::Confirmed,
+                        NODE_ID,
+                        Some(CLUSTER),
+                        NOW_MS,
+                        LatchWriteCrashPoint::None,
+                        IdentityWriteCrashPoint::None,
+                        DirSyncFailure::None,
+                    )
+                    .expect("separate restart honors the durable latch");
+                    assert!(binding.durable_latch);
+                    assert!(binding.bound_enforcing);
+                }
+                LatchWriteCrashPoint::None => {
                     let binding = result.expect("durable latch binds");
                     assert!(binding.durable_latch);
                     assert!(binding.bound_enforcing);
@@ -5354,25 +5648,51 @@ mod peer_tls_11f_tests {
                         read_and_validate_latch_file(&dir, CLUSTER, NODE_ID).expect("read latch");
                     assert!(read_back.enforced);
                 }
+                // The directory-creation boundary is injected into the
+                // identity write on this path (see the boundary table), never
+                // into the latch write.
+                LatchWriteCrashPoint::AfterDirCreate => {
+                    unreachable!("directory-creation boundary is injected into the identity write")
+                }
             }
         }
     }
 
     /// `immediate` never binds without a durable latch: legacy directory
     /// (Raft state, no identity, no latch) under strict+immediate at every
-    /// crash boundary of the adopt-and-latch write.
+    /// crash boundary of the adopt-and-latch write, with crash and restart
+    /// as separate invocations.
     #[test]
     fn immediate_never_binds_without_durable_latch_at_any_boundary() {
-        let boundaries = [
-            LatchWriteCrashPoint::AfterTempCreate,
-            LatchWriteCrashPoint::AfterTempWrite,
-            LatchWriteCrashPoint::AfterTempSync,
-            LatchWriteCrashPoint::AfterRename,
-            LatchWriteCrashPoint::AfterDirSync,
-            LatchWriteCrashPoint::None,
+        // (latch crash point, identity crash point). The legacy directory
+        // already contains root-range (raft state), so the
+        // directory-creation boundary does not exist on this path; it is
+        // covered on the fresh path and in the direct-writer tests.
+        let boundaries: [(LatchWriteCrashPoint, IdentityWriteCrashPoint); 6] = [
+            (
+                LatchWriteCrashPoint::AfterTempCreate,
+                IdentityWriteCrashPoint::None,
+            ),
+            (
+                LatchWriteCrashPoint::AfterTempWrite,
+                IdentityWriteCrashPoint::None,
+            ),
+            (
+                LatchWriteCrashPoint::AfterTempSync,
+                IdentityWriteCrashPoint::None,
+            ),
+            (
+                LatchWriteCrashPoint::AfterRename,
+                IdentityWriteCrashPoint::None,
+            ),
+            (
+                LatchWriteCrashPoint::AfterDirSync,
+                IdentityWriteCrashPoint::None,
+            ),
+            (LatchWriteCrashPoint::None, IdentityWriteCrashPoint::None),
         ];
 
-        for boundary in boundaries {
+        for (boundary, identity_boundary) in boundaries {
             let tmp = tempfile::tempdir().expect("tempdir");
             let dir = tmp.path().join("immediate");
             write_raft_state(&dir);
@@ -5385,6 +5705,8 @@ mod peer_tls_11f_tests {
                 Some(CLUSTER),
                 NOW_MS,
                 boundary,
+                identity_boundary,
+                DirSyncFailure::None,
             );
 
             match boundary {
@@ -5397,8 +5719,9 @@ mod peer_tls_11f_tests {
                         "error names the durability failure at {boundary:?}: {err}"
                     );
                     assert!(!latch_path(&dir).exists());
+                    // Separate restart invocation on the image left behind.
                     // Identity was adopted durably first; restart classifies
-                    // as RaftStateAndIdentity => strict phase 2 or immediate.
+                    // as RaftStateAndIdentity => immediate writes the latch.
                     assert!(identity_path(&dir).exists());
                     let c = classify(&dir, PeerTlsMode::Strict, PeerTlsEnforceMode::Immediate)
                         .expect("restart classifies");
@@ -5407,81 +5730,333 @@ mod peer_tls_11f_tests {
                         StartupDirClass::RaftStateAndIdentity(_)
                     ));
                     assert_eq!(c.decision, StartupDecision11f::WriteLatchImmediate);
-                }
-                LatchWriteCrashPoint::AfterRename => {
-                    let binding = result.expect("visible latch honored at AfterRename");
+                    let binding = RootRange::classify_startup_11f(
+                        &dir,
+                        PeerTlsMode::Strict,
+                        PeerTlsEnforceMode::Immediate,
+                        NODE_ID,
+                        Some(CLUSTER),
+                        NOW_MS,
+                        LatchWriteCrashPoint::None,
+                        IdentityWriteCrashPoint::None,
+                        DirSyncFailure::None,
+                    )
+                    .expect("restart writes the latch durably");
                     assert!(binding.durable_latch);
                     assert!(binding.bound_enforcing);
                 }
-                LatchWriteCrashPoint::AfterDirSync | LatchWriteCrashPoint::None => {
+                // AfterRename: crash invocation stays unbound; the separate
+                // restart honors the visible latch.
+                LatchWriteCrashPoint::AfterRename => {
+                    let err = result.expect_err("crash invocation stays unbound at AfterRename");
+                    assert!(
+                        err.contains("stays unbound") || err.contains("durable"),
+                        "error names the durability failure: {err}"
+                    );
+                    let binding = RootRange::classify_startup_11f(
+                        &dir,
+                        PeerTlsMode::Strict,
+                        PeerTlsEnforceMode::Immediate,
+                        NODE_ID,
+                        Some(CLUSTER),
+                        NOW_MS,
+                        LatchWriteCrashPoint::None,
+                        IdentityWriteCrashPoint::None,
+                        DirSyncFailure::None,
+                    )
+                    .expect("separate restart honors the visible latch");
+                    assert!(binding.durable_latch);
+                    assert!(binding.bound_enforcing);
+                }
+                // AfterDirSync: durable but crashed before publish; the
+                // crash invocation stays unbound, the separate restart binds.
+                LatchWriteCrashPoint::AfterDirSync => {
+                    let err = result.expect_err("crash before publish stays unbound");
+                    assert!(
+                        err.contains("stays unbound") || err.contains("durable"),
+                        "error names the durability failure: {err}"
+                    );
+                    let binding = RootRange::classify_startup_11f(
+                        &dir,
+                        PeerTlsMode::Strict,
+                        PeerTlsEnforceMode::Immediate,
+                        NODE_ID,
+                        Some(CLUSTER),
+                        NOW_MS,
+                        LatchWriteCrashPoint::None,
+                        IdentityWriteCrashPoint::None,
+                        DirSyncFailure::None,
+                    )
+                    .expect("separate restart honors the durable latch");
+                    assert!(binding.durable_latch);
+                    assert!(binding.bound_enforcing);
+                }
+                LatchWriteCrashPoint::None => {
                     let binding = result.expect("durable latch binds");
                     assert!(binding.durable_latch);
                     assert!(binding.bound_enforcing);
                     assert!(latch_path(&dir).exists());
                     assert!(identity_path(&dir).exists());
                 }
+                // The directory-creation boundary is injected into the
+                // identity write on this path (see the boundary table), never
+                // into the latch write.
+                LatchWriteCrashPoint::AfterDirCreate => {
+                    unreachable!("directory-creation boundary is injected into the identity write")
+                }
             }
         }
+    }
+
+    /// Review r1 P1-2: a FAILED directory sync after a visible install must
+    /// keep the node unbound (§10.3 "If durability cannot be established":
+    /// "Stays unbound; retries or fails startup; never runs permissive").
+    /// The root-range and data_dir sync failures are injected into the latch
+    /// write on the fresh strict path; the parent sync failure is injected
+    /// into the identity write (the first writer creates `data_dir` there).
+    #[test]
+    fn failed_directory_sync_keeps_fresh_node_unbound() {
+        for failure in [
+            DirSyncFailure::FailRootRangeSync,
+            DirSyncFailure::FailDataDirSync,
+        ] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let dir = tmp.path().join("sync-failure");
+
+            let result = RootRange::classify_startup_11f(
+                &dir,
+                PeerTlsMode::Strict,
+                PeerTlsEnforceMode::Confirmed,
+                NODE_ID,
+                Some(CLUSTER),
+                NOW_MS,
+                LatchWriteCrashPoint::None,
+                IdentityWriteCrashPoint::None,
+                failure,
+            );
+            let err = result.expect_err("failed directory sync keeps the node unbound");
+            assert!(
+                err.contains("stays unbound") || err.contains("durable"),
+                "error names the durability failure at {failure:?}: {err}"
+            );
+            // The entry may be visible (the install completed) but it is not
+            // durable; the node did not bind.
+            assert!(
+                latch_path(&dir).exists(),
+                "install completed before the sync failure at {failure:?}"
+            );
+
+            // Separate restart invocation with no injection: the visible
+            // valid latch is honored and its durability re-established
+            // before bind (§10.3 "Durability").
+            let binding = RootRange::classify_startup_11f(
+                &dir,
+                PeerTlsMode::Strict,
+                PeerTlsEnforceMode::Confirmed,
+                NODE_ID,
+                Some(CLUSTER),
+                NOW_MS,
+                LatchWriteCrashPoint::None,
+                IdentityWriteCrashPoint::None,
+                DirSyncFailure::None,
+            )
+            .expect("restart re-establishes durability of the visible latch");
+            assert!(binding.durable_latch);
+            assert!(binding.bound_enforcing);
+        }
+
+        // Parent-sync failure injected into the identity write (the first
+        // writer on the fresh path creates data_dir, so the parent sync
+        // belongs to it): the write fails after the install.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("sync-failure-parent");
+        let result = write_peer_identity_durable_with_crash(
+            &dir,
+            CLUSTER,
+            NODE_ID,
+            IdentityWriteCrashPoint::None,
+            DirSyncFailure::FailParentSync,
+        );
+        let err = result.expect_err("failed parent sync fails the identity write");
+        assert!(
+            err.contains("injected failure"),
+            "error names the injected failure: {err}"
+        );
+        // The identity entry is visible but the write failed: a separate
+        // restart classification honors the visible identity.
+        assert!(identity_path(&dir).exists());
+        let c = classify(&dir, PeerTlsMode::Strict, PeerTlsEnforceMode::Confirmed)
+            .expect("restart classifies the visible identity");
+        assert!(matches!(c.dir_class, StartupDirClass::IdentityOnly(_)));
+        assert_eq!(c.decision, StartupDecision11f::WriteLatch);
     }
 
     // -- Identity write and directory creation boundaries -----------------------
 
     /// Both disk images at every boundary of the identity write and of
-    /// directory creation: the identity write creates `root-range` (directory
-    /// creation boundary), writes the temp file, syncs, renames, and syncs
-    /// the directory. A crash at each boundary must classify correctly on
-    /// restart.
+    /// directory creation, driven by crash injection INSIDE
+    /// `write_peer_identity_durable` itself (review r1 P1-2: not hand-built
+    /// files), so removing a durability step of the identity write makes the
+    /// corresponding boundary fail. Each crash is followed by a separate
+    /// restart classification of the exact image left behind.
     #[test]
     fn identity_write_and_directory_creation_boundaries_classify_on_restart() {
-        // Boundary 0: crash before `root-range` is created (directory
-        // creation boundary) — nothing exists; restart classifies Empty.
+        // Boundary AfterDirCreate: root-range created, nothing synced, no
+        // identity. The step log proves only the create ran.
         let tmp = tempfile::tempdir().expect("tempdir");
         let dir = tmp.path().join("d0");
-        assert!(!dir.join(ROOT_RANGE_SUBDIR).exists());
+        clear_durability_steps();
+        let err = write_peer_identity_durable_with_crash(
+            &dir,
+            CLUSTER,
+            NODE_ID,
+            IdentityWriteCrashPoint::AfterDirCreate,
+            DirSyncFailure::None,
+        )
+        .expect_err("crash at AfterDirCreate");
+        assert!(err.contains("injected crash"));
+        assert_eq!(
+            durability_steps(),
+            vec![DurabilityStep::CreatedRootRange],
+            "only the directory creation ran before the crash"
+        );
+        assert!(!identity_path(&dir).exists());
+        // Restart: root-range exists but is empty => Empty class; the strict
+        // fresh path writes identity then latch.
         let c = classify(&dir, PeerTlsMode::Strict, PeerTlsEnforceMode::Confirmed)
-            .expect("empty classifies");
+            .expect("restart classifies");
         assert_eq!(c.dir_class, StartupDirClass::Empty);
         assert_eq!(c.decision, StartupDecision11f::WriteIdentityThenLatch);
 
-        // Boundary 1: `root-range` created but identity temp not yet written.
-        let dir = tmp.path().join("d1");
-        std::fs::create_dir_all(dir.join(ROOT_RANGE_SUBDIR)).expect("create root-range");
-        let c = classify(&dir, PeerTlsMode::Strict, PeerTlsEnforceMode::Confirmed)
-            .expect("root-range-only classifies");
-        assert_eq!(
-            c.dir_class,
-            StartupDirClass::Empty,
-            "empty root-range classifies as Empty (no raft state)"
-        );
+        // Boundaries AfterTempCreate / AfterTempWrite / AfterTempSync: temp
+        // file left behind, no identity entry.
+        for (boundary, expected_steps) in [
+            (
+                IdentityWriteCrashPoint::AfterTempCreate,
+                vec![DurabilityStep::CreatedRootRange],
+            ),
+            (
+                IdentityWriteCrashPoint::AfterTempWrite,
+                vec![DurabilityStep::CreatedRootRange],
+            ),
+            (
+                IdentityWriteCrashPoint::AfterTempSync,
+                vec![
+                    DurabilityStep::CreatedRootRange,
+                    DurabilityStep::SyncedTempFile,
+                ],
+            ),
+        ] {
+            let dir = tmp.path().join(format!("{boundary:?}"));
+            clear_durability_steps();
+            write_peer_identity_durable_with_crash(
+                &dir,
+                CLUSTER,
+                NODE_ID,
+                boundary,
+                DirSyncFailure::None,
+            )
+            .expect_err("crash");
+            assert_eq!(
+                durability_steps(),
+                expected_steps,
+                "step log at {boundary:?} proves exactly the steps up to the crash ran"
+            );
+            assert!(!identity_path(&dir).exists(), "no identity entry at {boundary:?}");
+            assert!(
+                dir.join(ROOT_RANGE_SUBDIR)
+                    .join("peer-identity.json.tmp")
+                    .exists(),
+                "temp file left behind at {boundary:?} exactly as a power loss would"
+            );
+            // Restart: stale temp ignored => Empty class.
+            let c = classify(&dir, PeerTlsMode::Strict, PeerTlsEnforceMode::Confirmed)
+                .expect("restart classifies");
+            assert_eq!(
+                c.dir_class,
+                StartupDirClass::Empty,
+                "stale identity temp ignored by classification at {boundary:?}"
+            );
+            assert_eq!(c.decision, StartupDecision11f::WriteIdentityThenLatch);
+        }
 
-        // Boundary 2: identity temp file written but not synced/renamed.
-        let dir = tmp.path().join("d2");
-        let rr = dir.join(ROOT_RANGE_SUBDIR);
-        std::fs::create_dir_all(&rr).expect("create root-range");
-        std::fs::write(rr.join("peer-identity.json.tmp"), b"{}").expect("temp file");
-        let c = classify(&dir, PeerTlsMode::Strict, PeerTlsEnforceMode::Confirmed)
-            .expect("temp-only classifies");
+        // Boundary AfterInstall: identity entry visible but NOT durable (no
+        // directory sync ran). The step log proves the install ran and no
+        // sync followed.
+        let dir = tmp.path().join("after-install");
+        clear_durability_steps();
+        write_peer_identity_durable_with_crash(
+            &dir,
+            CLUSTER,
+            NODE_ID,
+            IdentityWriteCrashPoint::AfterInstall,
+            DirSyncFailure::None,
+        )
+        .expect_err("crash at AfterInstall");
         assert_eq!(
-            c.dir_class,
-            StartupDirClass::Empty,
-            "stale identity temp ignored by classification"
+            durability_steps(),
+            vec![
+                DurabilityStep::CreatedRootRange,
+                DurabilityStep::SyncedTempFile,
+                DurabilityStep::InstalledEntry,
+            ],
+            "step log at AfterInstall stops right after the install"
         );
-        assert_eq!(c.decision, StartupDecision11f::WriteIdentityThenLatch);
-
-        // Boundary 3: identity renamed but directory not synced (entry
-        // present, durability unknown) — the visible identity is kept and
-        // checked; strict writes the latch.
-        let dir = tmp.path().join("d3");
-        write_identity(&dir, CLUSTER, NODE_ID);
+        assert!(identity_path(&dir).exists(), "identity entry visible");
+        // Restart: the visible identity is kept and checked; strict writes
+        // the latch (IdentityOnly row).
         let c = classify(&dir, PeerTlsMode::Strict, PeerTlsEnforceMode::Confirmed)
-            .expect("identity-only classifies");
+            .expect("restart classifies");
         assert!(matches!(c.dir_class, StartupDirClass::IdentityOnly(_)));
         assert_eq!(c.decision, StartupDecision11f::WriteLatch);
 
-        // Boundary 4: identity fully durable — same classification, and the
-        // harness applies the latch write on top.
-        let dir = tmp.path().join("d4");
+        // Boundary AfterRootRangeSync: root-range synced, data_dir sync not
+        // yet run.
+        let dir = tmp.path().join("after-rr-sync");
+        clear_durability_steps();
+        write_peer_identity_durable_with_crash(
+            &dir,
+            CLUSTER,
+            NODE_ID,
+            IdentityWriteCrashPoint::AfterRootRangeSync,
+            DirSyncFailure::None,
+        )
+        .expect_err("crash at AfterRootRangeSync");
+        assert_eq!(
+            durability_steps(),
+            vec![
+                DurabilityStep::CreatedRootRange,
+                DurabilityStep::SyncedTempFile,
+                DurabilityStep::InstalledEntry,
+                DurabilityStep::SyncedRootRange,
+            ],
+            "step log at AfterRootRangeSync stops before the data_dir sync"
+        );
+        let c = classify(&dir, PeerTlsMode::Strict, PeerTlsEnforceMode::Confirmed)
+            .expect("restart classifies");
+        assert!(matches!(c.dir_class, StartupDirClass::IdentityOnly(_)));
+        assert_eq!(c.decision, StartupDecision11f::WriteLatch);
+
+        // No injection: the full step sequence ran, including the
+        // unconditional data_dir sync and the parent sync (data_dir was
+        // created by the writer). Removing any of these syncs changes the
+        // log and fails this assertion (review r1 P1-1/P1-2).
+        let dir = tmp.path().join("full");
+        clear_durability_steps();
         write_peer_identity_durable(&dir, CLUSTER, NODE_ID).expect("durable identity");
+        assert_eq!(
+            durability_steps(),
+            vec![
+                DurabilityStep::CreatedRootRange,
+                DurabilityStep::SyncedTempFile,
+                DurabilityStep::InstalledEntry,
+                DurabilityStep::SyncedRootRange,
+                DurabilityStep::SyncedDataDir,
+                DurabilityStep::SyncedParentDir,
+            ],
+            "full identity write performs every durability step, data_dir synced unconditionally"
+        );
+        // The harness applies the latch write on top.
         let binding = RootRange::classify_startup_11f(
             &dir,
             PeerTlsMode::Strict,
@@ -5490,6 +6065,8 @@ mod peer_tls_11f_tests {
             Some(CLUSTER),
             NOW_MS,
             LatchWriteCrashPoint::None,
+            IdentityWriteCrashPoint::None,
+            DirSyncFailure::None,
         )
         .expect("harness applies latch on identity-only dir");
         assert!(binding.durable_latch);
@@ -5505,6 +6082,67 @@ mod peer_tls_11f_tests {
         ));
         assert!(classify(&dir, PeerTlsMode::Off, PeerTlsEnforceMode::Confirmed).is_err());
         assert!(classify(&dir, PeerTlsMode::Permissive, PeerTlsEnforceMode::Confirmed).is_err());
+    }
+
+    /// Review r1 P1-1 regression test: a previous attempt crashed after
+    /// `create_dir_all` and before the directory sync; on restart
+    /// `root-range` already exists, and only the UNCONDITIONAL `data_dir`
+    /// sync re-establishes the durability of the `root-range` entry. The
+    /// step log proves the sync ran even though the directory was not
+    /// created by this call.
+    #[test]
+    fn restart_after_dir_create_crash_still_syncs_data_dir() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("restart");
+
+        // First attempt: crash right after create_dir_all (identity write).
+        write_peer_identity_durable_with_crash(
+            &dir,
+            CLUSTER,
+            NODE_ID,
+            IdentityWriteCrashPoint::AfterDirCreate,
+            DirSyncFailure::None,
+        )
+        .expect_err("crash after create_dir_all");
+        assert!(dir.join(ROOT_RANGE_SUBDIR).exists());
+
+        // Restart: root-range already exists, so `created_root_range` is
+        // false; the data_dir sync must still run unconditionally.
+        clear_durability_steps();
+        write_peer_identity_durable(&dir, CLUSTER, NODE_ID).expect("restart writes identity");
+        let steps = durability_steps();
+        assert!(
+            !steps.contains(&DurabilityStep::CreatedRootRange),
+            "root-range already existed on restart"
+        );
+        assert!(
+            steps.contains(&DurabilityStep::SyncedDataDir),
+            "data_dir synced unconditionally on restart (P1-1): {steps:?}"
+        );
+        assert!(
+            steps.contains(&DurabilityStep::SyncedRootRange),
+            "root-range synced on restart: {steps:?}"
+        );
+
+        // Same for the latch writer: pre-create root-range (simulating the
+        // crashed first attempt), then write the latch; data_dir must be
+        // synced even though this call created nothing.
+        let dir2 = tmp.path().join("restart-latch");
+        std::fs::create_dir_all(dir2.join(ROOT_RANGE_SUBDIR)).expect("pre-existing root-range");
+        write_identity(&dir2, CLUSTER, NODE_ID);
+        clear_durability_steps();
+        write_peer_enforced_latch_durable(
+            &dir2,
+            &sample_latch(CLUSTER, NODE_ID),
+            LatchWriteCrashPoint::None,
+            DirSyncFailure::None,
+        )
+        .expect("latch write on pre-existing root-range");
+        let steps = durability_steps();
+        assert!(
+            steps.contains(&DurabilityStep::SyncedDataDir),
+            "latch writer syncs data_dir unconditionally (P1-1): {steps:?}"
+        );
     }
 
     // -- Latch file strict decoding ---------------------------------------------
@@ -5696,13 +6334,19 @@ mod peer_tls_11f_tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let dir = tmp.path().join("overwrite");
         let latch = sample_latch(CLUSTER, NODE_ID);
-        write_peer_enforced_latch_durable(&dir, &latch, LatchWriteCrashPoint::None)
-            .expect("first write");
+        write_peer_enforced_latch_durable(
+            &dir,
+            &latch,
+            LatchWriteCrashPoint::None,
+            DirSyncFailure::None,
+        )
+        .expect("first write");
         let before = snapshot_tree(&dir);
         let outcome = write_peer_enforced_latch_durable(
             &dir,
             &sample_latch(CLUSTER, NODE_ID),
             LatchWriteCrashPoint::None,
+            DirSyncFailure::None,
         )
         .expect_err("second write refused");
         assert!(outcome.entry_present);
