@@ -67,3 +67,8 @@ Implement lot 11f of ODB-RAFT-11 (`docs/specs/2026-12-19-raft-peer-mtls-design.m
   - [ ] `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD` — disk floor
   - [x] Write `.h2a/RAFT11F-REPORT.md`
   - [ ] `make clean-target` — disk floor
+
+## Review r1 fixes (Gemini Helium review `.h2a/REVIEW-raft11f-helium.md`, verdict CHANGES)
+- [x] P1-1: `data_dir` fsynced unconditionally in both durable writers; `data_dir.parent()` fsynced when `data_dir` itself was created (commit "fix(consensus): fsync data_dir unconditionally in the 11f durable writers").
+- [x] P2-1: latch install uses atomic `hard_link` + unlink on Unix (no TOCTOU overwrite window).
+- [x] P2-5: redundant `.exists()` pre-check before `write_peer_identity_durable` removed from `classify_startup_11f`.
