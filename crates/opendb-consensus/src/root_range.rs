@@ -896,6 +896,14 @@ impl RootRange {
         }
     }
 
+    /// §10.4 `peer_fleet_enforced()` predicate (ODB-RAFT-11g). Returns `false` in standalone mode.
+    pub fn peer_fleet_enforced(&self) -> bool {
+        match &self.proposal_path {
+            RootRangeProposalPath::OpenRaft(raft) => raft.peer_fleet_enforced(),
+            RootRangeProposalPath::Local(_) => false,
+        }
+    }
+
     pub fn check_proposal_leader(&self) -> OpenDbResult<()> {
         match &self.proposal_path {
             RootRangeProposalPath::OpenRaft(raft) => raft.as_leader_id().map(|_| ()),

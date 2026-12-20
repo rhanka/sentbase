@@ -3050,6 +3050,8 @@ struct PeerTlsTestHooks {
     post_latch_sync_before_fleet: Option<AsyncTestHook>,
     pre_fleet_confirm_write: Option<AsyncTestHook>,
     post_fleet_sync_before_publish: Option<AsyncTestHook>,
+    inbound_plaintext_post_check: Option<AsyncTestHook>,
+    outbound_plaintext_post_read: Option<AsyncTestHook>,
 }
 
 #[derive(Debug, Default)]
@@ -5391,11 +5393,14 @@ impl PeerTlsRuntime {
             && now.saturating_duration_since(inb.observed_at) <= PEER_HELLO_FRESHNESS_WINDOW
     }
 
-    /// True iff this node holds any fresh outbound evidence (member or candidate) for `peer_id`.
+    /// True iff this node holds fresh outbound evidence for `peer_id`.
+    /// When `is_member` is `true`, only member evidence counts so post-admission
+    /// refresh runs even if candidate evidence is still fresh (D-22).
     pub fn has_fresh_outbound_evidence_for_peer(
         &self,
         peer_id: u64,
         advertised_addr: &str,
+        is_member: bool,
         now: Instant,
     ) -> bool {
         let member_fresh = {
@@ -5407,6 +5412,9 @@ impl PeerTlsRuntime {
                     })
             })
         };
+        if is_member {
+            return member_fresh;
+        }
         if member_fresh {
             return true;
         }
@@ -5500,6 +5508,42 @@ impl PeerTlsRuntime {
     #[cfg(test)]
     pub(crate) async fn set_post_fleet_sync_hook(&self, hook: Option<AsyncTestHook>) {
         self.test_hooks.lock().await.post_fleet_sync_before_publish = hook;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn set_inbound_plaintext_post_check_hook(&self, hook: Option<AsyncTestHook>) {
+        self.test_hooks.lock().await.inbound_plaintext_post_check = hook;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn run_inbound_plaintext_post_check_hook(&self) {
+        let hook = self
+            .test_hooks
+            .lock()
+            .await
+            .inbound_plaintext_post_check
+            .clone();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn set_outbound_plaintext_post_read_hook(&self, hook: Option<AsyncTestHook>) {
+        self.test_hooks.lock().await.outbound_plaintext_post_read = hook;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn run_outbound_plaintext_post_read_hook(&self) {
+        let hook = self
+            .test_hooks
+            .lock()
+            .await
+            .outbound_plaintext_post_read
+            .clone();
+        if let Some(hook) = hook {
+            hook().await;
+        }
     }
 
     #[cfg(test)]
@@ -6790,6 +6834,16 @@ impl PeerTlsEnforceMode {
 impl fmt::Display for PeerTlsEnforceMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for PeerTlsEnforceMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s).map_err(|_| {
+            format!("invalid OPENDB_PEER_TLS_ENFORCE value {s:?}; expected confirmed or immediate")
+        })
     }
 }
 
