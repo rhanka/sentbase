@@ -152,13 +152,31 @@ impl WalWriter {
             .flag
             .store(true, std::sync::atomic::Ordering::SeqCst);
         self.shutdown.notify.notify_waiters();
+        // Review r2: set join_pending while still holding the slot mutex,
+        // so the take()-to-flag window (slot empty, flag still false) is
+        // closed for observers that read the flag under the same mutex.
+        // The flag is store-only (no lock held across the await), so this
+        // cannot deadlock the join.
         let handle = match self.handle.lock() {
-            Ok(mut guard) => guard.take(),
-            Err(poisoned) => poisoned.into_inner().take(),
+            Ok(mut guard) => {
+                let handle = guard.take();
+                if handle.is_some() {
+                    self.join_pending
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                handle
+            }
+            Err(poisoned) => {
+                let mut guard = poisoned.into_inner();
+                let handle = guard.take();
+                if handle.is_some() {
+                    self.join_pending
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                handle
+            }
         };
         if let Some(handle) = handle {
-            self.join_pending
-                .store(true, std::sync::atomic::Ordering::SeqCst);
             let _ = handle.await;
             self.join_pending
                 .store(false, std::sync::atomic::Ordering::SeqCst);

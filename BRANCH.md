@@ -26,7 +26,7 @@ path into openraft (Rule S-8) plus a deterministic regression test.
   - `BRANCH.md`
   - `crates/opendb-consensus/src/raft.rs`
   - `.h2a/RAFT22-REPORT.md`
-  - `crates/opendb-storage/src/wal_writer.rs` (BR22-EX1: read-only `handle_pending` accessor only)
+  - `crates/opendb-storage/src/wal_writer.rs` (BR22-EX1: read-only `join_pending` accessor only)
 - **Forbidden Paths (must not change in this branch)**:
   - `Makefile`
   - `docker-compose*.yml`
@@ -84,7 +84,7 @@ path into openraft (Rule S-8) plus a deterministic regression test.
   - [x] If (a): make the test robust — event-driven waits (`wait_apply_parked`,
     step-timeline blocking observation), generous bounded timeout (60 s), diagnostic
     dump on timeout naming the pending join (`shutdown_diagnostic_dump` + per-step
-    `record_shutdown_step` timeline + `WalWriter::handle_pending`).
+    `record_shutdown_step` timeline + `WalWriter::join_pending`).
   - [ ] If (b): production fix with no new Err path into openraft (Rule S-8) plus a
     deterministic regression test forcing the interleaving. — Not applicable: (a).
   - [x] Lot gate: `make lint` + targeted test run. (targeted run green; lint in Lot 4)
@@ -144,3 +144,30 @@ path into openraft (Rule S-8) plus a deterministic regression test.
     + `make scope-check` (exit 0, 3 paths) + `make check-no-python` (exit 0)
     + `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD` (exit 0,
     5 commits), one at a time under the fleet/build locks.
+- [x] **Lot 6 — Review r2 fixes (cross-family review, Gemini Helium, verdict CHANGES, 0 P0 / 0 P1 / 4 P2)**
+  - [x] Verify every review point against the code before changing anything
+    (all confirmed; see `.h2a/RAFT22-REPORT.md` "Review r2 fixes").
+  - [x] P2: `ApplyParkedGuard` constructed BEFORE `apply_parked.store(true)`
+    and dropped right after the gate is acquired (duplicate manual
+    clear/notify removed); regression test
+    `cancelled_apply_waiting_on_gate_clears_apply_parked` aborts an apply
+    parked on the gate and asserts `apply_parked` returns to false.
+  - [x] P2: post-release latency measured against a `released_at` instant
+    captured right after the gate drops (`shutdown_gates_released`), not
+    `shutdown_started` (total wall time including the pre-release hold).
+  - [x] P2: `blocked_observed` checks `shutdown_handle.is_finished()`
+    AFTER `notified.enable()` (register-then-recheck ordering).
+  - [x] Hygiene: stale `handle_pending` mentions in BRANCH.md replaced with
+    `join_pending`; take()-to-flag window closed by setting each
+    join-pending flag while still holding the slot mutex (wal_writer
+    `shutdown()`, forwarder/prober joins, background-build join loop);
+    cancelling `shutdown()` mid-await documented as leaving the flag
+    stuck `true` (handle detached, task keeps running) — accepted, not
+    guarded: `shutdown()` is only cancelled as part of harness teardown,
+    where the dump's `last step (pending join)` still names the stalled
+    join, and a drop guard would risk clearing the flag while the join is
+    genuinely still in flight.
+  - [ ] Lot gate: `make lint` + `make test` + `make test-test-forward` +
+    `make check` + `make scope-check` + `make check-no-python` +
+    `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`, one at a
+    time under the fleet/build locks.

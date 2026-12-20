@@ -1577,6 +1577,12 @@ pub(crate) struct RootRangeRaftHarness {
     /// calibrate the bounded waits with measured data).
     #[cfg(test)]
     shutdown_started: Arc<std::sync::Mutex<Option<Instant>>>,
+    /// Instant the test released the apply/build gates during
+    /// `shutdown_quiesces_all_data_dir_writers`; the post-release latency
+    /// is measured against it (review r2: `shutdown_started` alone measures
+    /// total wall time including the pre-release gate hold).
+    #[cfg(test)]
+    shutdown_gates_released: Arc<std::sync::Mutex<Option<Instant>>>,
     /// Test-only (ODB-RAFT-22 review r1): true while `shutdown()` is
     /// awaiting the forwarder join. The handle slot is empty during the
     /// join (the handle was taken out to be awaited), so a timeout dump
@@ -1907,6 +1913,8 @@ impl RootRangeRaftHarness {
             shutdown_step_notify: Arc::new(Notify::new()),
             #[cfg(test)]
             shutdown_started: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(test)]
+            shutdown_gates_released: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
             forwarder_join_pending: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
@@ -4101,13 +4109,29 @@ impl RootRangeRaftHarness {
         self.record_shutdown_step("raft_shutdown:exit");
         #[cfg(test)]
         self.record_shutdown_step("forwarder_join:enter");
+        // Review r2: set the join-pending flag while still holding the
+        // slot mutex, closing the take()-to-flag window (slot empty, flag
+        // still false).
         let handle = match self.snapshot_forwarder_handle.lock() {
-            Ok(mut guard) => guard.take(),
-            Err(poisoned) => poisoned.into_inner().take(),
+            Ok(mut guard) => {
+                let handle = guard.take();
+                #[cfg(test)]
+                if handle.is_some() {
+                    self.forwarder_join_pending.store(true, Ordering::SeqCst);
+                }
+                handle
+            }
+            Err(poisoned) => {
+                let mut guard = poisoned.into_inner();
+                let handle = guard.take();
+                #[cfg(test)]
+                if handle.is_some() {
+                    self.forwarder_join_pending.store(true, Ordering::SeqCst);
+                }
+                handle
+            }
         };
         if let Some(handle) = handle {
-            #[cfg(test)]
-            self.forwarder_join_pending.store(true, Ordering::SeqCst);
             let _ = handle.await;
             #[cfg(test)]
             self.forwarder_join_pending.store(false, Ordering::SeqCst);
@@ -4117,12 +4141,25 @@ impl RootRangeRaftHarness {
         #[cfg(test)]
         self.record_shutdown_step("prober_join:enter");
         let prober_handle = match self.snapshot_prober_handle.lock() {
-            Ok(mut guard) => guard.take(),
-            Err(poisoned) => poisoned.into_inner().take(),
+            Ok(mut guard) => {
+                let handle = guard.take();
+                #[cfg(test)]
+                if handle.is_some() {
+                    self.prober_join_pending.store(true, Ordering::SeqCst);
+                }
+                handle
+            }
+            Err(poisoned) => {
+                let mut guard = poisoned.into_inner();
+                let handle = guard.take();
+                #[cfg(test)]
+                if handle.is_some() {
+                    self.prober_join_pending.store(true, Ordering::SeqCst);
+                }
+                handle
+            }
         };
         if let Some(prober_handle) = prober_handle {
-            #[cfg(test)]
-            self.prober_join_pending.store(true, Ordering::SeqCst);
             let _ = prober_handle.await;
             #[cfg(test)]
             self.prober_join_pending.store(false, Ordering::SeqCst);
@@ -4165,16 +4202,32 @@ impl RootRangeRaftHarness {
         #[cfg(test)]
         self.record_shutdown_step("background_builds_join:enter");
         loop {
+            // Review r2: set the join-pending flag while still holding the
+            // handle-list mutex, closing the take()-to-flag window.
             let handles = match self.store.background_build_handles.lock() {
-                Ok(mut guard) => std::mem::take(&mut *guard),
-                Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
+                Ok(mut guard) => {
+                    let handles = std::mem::take(&mut *guard);
+                    #[cfg(test)]
+                    if !handles.is_empty() {
+                        self.background_builds_join_pending
+                            .store(true, Ordering::SeqCst);
+                    }
+                    handles
+                }
+                Err(poisoned) => {
+                    let mut guard = poisoned.into_inner();
+                    let handles = std::mem::take(&mut *guard);
+                    #[cfg(test)]
+                    if !handles.is_empty() {
+                        self.background_builds_join_pending
+                            .store(true, Ordering::SeqCst);
+                    }
+                    handles
+                }
             };
             if handles.is_empty() {
                 break;
             }
-            #[cfg(test)]
-            self.background_builds_join_pending
-                .store(true, Ordering::SeqCst);
             for handle in handles {
                 let _ = handle.await;
             }
@@ -7417,13 +7470,15 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
             + Unpin
             + openraft::OptionalSend,
     {
-        // ODB-RAFT-22 review r1: the gate guard stays in scope for the
+        // ODB-RAFT-22 review r1/r2: the gate guard stays in scope for the
         // whole apply body, as on origin/main (`let _apply = ...lock().await`
         // held across the body) — dropping it right after acquisition
         // would let a second apply run concurrently with this one in test
-        // builds. `apply_parked` is reset by a drop guard so a cancelled
-        // apply (dropped while awaiting the gate) cannot leave it stuck
-        // `true`.
+        // builds. The parked guard is constructed BEFORE `apply_parked` is
+        // set (review r2), so a cancelled apply — dropped while awaiting
+        // the gate — resets `apply_parked` through the guard's Drop; the
+        // guard is then dropped right after the gate is acquired, so the
+        // flag is `true` exactly while the apply waits on the gate.
         #[cfg(any(test, feature = "test-forward-auth"))]
         let _apply = {
             struct ApplyParkedGuard {
@@ -7436,16 +7491,15 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
                     self.notify.notify_waiters();
                 }
             }
-            self.apply_parked.store(true, Ordering::SeqCst);
-            self.apply_parked_notify.notify_waiters();
-            let gate = self.apply_gate.lock().await;
-            self.apply_parked.store(false, Ordering::SeqCst);
-            self.apply_parked_notify.notify_waiters();
-            let _parked_guard = ApplyParkedGuard {
+            let parked_guard = ApplyParkedGuard {
                 parked: Arc::clone(&self.apply_parked),
                 notify: Arc::clone(&self.apply_parked_notify),
             };
-            (gate, _parked_guard)
+            self.apply_parked.store(true, Ordering::SeqCst);
+            self.apply_parked_notify.notify_waiters();
+            let gate = self.apply_gate.lock().await;
+            drop(parked_guard);
+            gate
         };
         let mut state = self.state.0.lock().await;
         if state.apply_failed {
@@ -14435,12 +14489,19 @@ mod tests {
             let shutdown_handle = &shutdown_handle;
             async move {
                 loop {
-                    if shutdown_handle.is_finished() {
-                        return false;
-                    }
                     let notified = harness.shutdown_step_notify.notified();
                     tokio::pin!(notified);
                     notified.as_mut().enable();
+                    // Review r2: check is_finished() AFTER enable(), so a
+                    // shutdown that finished (or panicked) between the
+                    // previous iteration's check and this registration is
+                    // observed now instead of stalling until the 30 s
+                    // timeout. A panic inside shutdown() that never
+                    // reaches sm_worker_wait:enter emits no notify and
+                    // still surfaces via the 30 s timeout dump.
+                    if shutdown_handle.is_finished() {
+                        return false;
+                    }
                     let reached = {
                         let steps: Vec<&'static str> = match harness.shutdown_steps.lock() {
                             Ok(guard) => guard.iter().map(|(step, _)| *step).collect(),
@@ -14480,6 +14541,15 @@ mod tests {
         // byte-stability assertion below pins.
         drop(apply_guard);
         drop(build_guard);
+        // Review r2: capture the release instant so the latency printed on
+        // success measures the post-release window only — `shutdown_started`
+        // alone would include the pre-release gate hold, which grows under
+        // load and is not what the 60 s bound calibrates.
+        let released_at = Instant::now();
+        match harness.shutdown_gates_released.lock() {
+            Ok(mut guard) => *guard = Some(released_at),
+            Err(poisoned) => *poisoned.into_inner() = Some(released_at),
+        }
         // Generous bounded wait (ODB-RAFT-22): the shutdown path performs
         // several uninterruptible spawn_blocking + fsync steps that queue
         // behind heavy machine load (observed failures at load average
@@ -14490,13 +14560,16 @@ mod tests {
         match shutdown_result {
             Ok(joined) => {
                 joined.expect("shutdown task joins").expect("shutdown ok");
-                // Review r1: record the measured post-release shutdown
-                // latency so the 60 s bound is calibrated with data, not
-                // only argued qualitatively (visible with --nocapture and
-                // in the step timeline of any later timeout dump).
-                let measured = match harness.shutdown_started.lock() {
-                    Ok(guard) => guard.map(|started| started.elapsed()),
-                    Err(poisoned) => poisoned.into_inner().map(|started| started.elapsed()),
+                // Review r1/r2: record the measured post-release shutdown
+                // latency (against the gate-release instant captured
+                // above, not `shutdown_started`, which includes the
+                // pre-release gate hold) so the 60 s bound is calibrated
+                // with data, not only argued qualitatively (visible with
+                // --nocapture and in the step timeline of any later
+                // timeout dump).
+                let measured = match harness.shutdown_gates_released.lock() {
+                    Ok(guard) => guard.map(|released| released.elapsed()),
+                    Err(poisoned) => poisoned.into_inner().map(|released| released.elapsed()),
                 };
                 if let Some(measured) = measured {
                     eprintln!("ODB-RAFT-22 measured post-release shutdown latency: {measured:?}");
@@ -14549,6 +14622,75 @@ mod tests {
             err.to_string().contains("closed"),
             "unexpected error: {err}"
         );
+    }
+
+    /// ODB-RAFT-22 review r2 regression: cancelling `apply()` while it
+    /// waits on the test `apply_gate` must not leave `apply_parked` stuck
+    /// `true`. The parked guard is constructed before the flag is set and
+    /// dropped right after the gate is acquired, so a cancelled apply
+    /// resets the flag through the guard's Drop. The pre-fix code
+    /// constructed the guard only after the gate await, so the cancel
+    /// path below left the flag `true` forever.
+    #[tokio::test]
+    async fn cancelled_apply_waiting_on_gate_clears_apply_parked() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let harness = Arc::new(start_single_node_snapshot_harness(dir.path()).await);
+        submit_snapshot_record(&harness, CommitRecord::root_bootstrap(vec![0])).await;
+
+        // Hold the gate so the apply parks on it, exactly like the
+        // quiescence test does.
+        let apply_guard = harness.pause_apply().await;
+
+        let leader = LeaderIdOf::<RootRangeTypeConfig>::new_committed(1, 1);
+        let entry = RootRangeEntry {
+            log_id: RootRangeLogId::new(leader, 1),
+            payload: EntryPayload::Normal(RootRangeCommand::single(snapshot_insert_record(
+                16, 20, 2,
+            ))),
+        };
+        let stream = futures::stream::iter([Ok::<_, std::io::Error>((entry, None))]);
+        let apply_task = tokio::spawn({
+            let mut store = harness.store.clone();
+            async move { store.apply(stream).await }
+        });
+
+        // Wait until the apply has set apply_parked and is blocked on the
+        // gate (event-driven, register-then-recheck).
+        harness
+            .wait_apply_parked(std::time::Duration::from_secs(10))
+            .await
+            .expect("apply parks on the apply gate");
+
+        // Cancel the apply while it waits on the gate: abort drops the
+        // apply future at the gate await, which must run the parked
+        // guard's Drop and clear the flag.
+        apply_task.abort();
+        let _ = apply_task.await;
+
+        // The flag must be cleared promptly (bounded wait, event-driven on
+        // the same notify the guard fires).
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let notified = harness.store.apply_parked_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !harness.store.apply_parked.load(Ordering::SeqCst) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "apply_parked stuck true after cancelling an apply waiting on the gate"
+            );
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let _ = tokio::time::timeout(remaining, notified).await;
+        }
+        assert!(
+            !harness.store.apply_parked.load(Ordering::SeqCst),
+            "apply_parked must be false after the cancelled apply"
+        );
+
+        drop(apply_guard);
+        harness.shutdown().await.expect("shutdown");
     }
 
     /// ODB-RAFT-22 review r1 P1 regression: the timeout diagnostic dump
