@@ -78,3 +78,30 @@ serializes the node's real `/status` body so drift breaks the test.
     `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`, one at a time under the locks.
   - [x] Report `.h2a/RAFT11D-REPORT.md`; `make clean-target` at the end.
   - [ ] Owner sign-off; remove `BRANCH.md` in the last commit before merge.
+- [x] **Lot 5 — Review r1 fixes** (Helium review `.h2a/REVIEW-raft11d-helium.md`, verdict CHANGES: 0 P0, 1 P1, P2s)
+  - [x] P1: streaming-refusal tests where the server keeps the socket open
+    (header stall past the cap, body streamed in chunks without EOF), asserting
+    `FetchError::Oversized("header")` / `Oversized("body")` return promptly,
+    well before the timeout. Verified by temporarily replacing
+    `read_bounded_response` with an unbounded `read_to_end` plus a post-check:
+    the new streaming tests failed, then the bounded implementation was restored.
+  - [x] Header read in bounded chunks with an incremental terminator scan
+    (O(n) total instead of O(n²) byte-by-byte rescans); body read into a
+    buffer capped at `MAX_STATUS_BODY_BYTES` plus a one-byte probe (no more
+    `take(MAX+1)` geometric growth to ~2 MiB).
+  - [x] HTTP status checked right after the header block, before any body byte
+    is read: a non-200 answer fails as `FetchError::HttpStatus` even when its
+    body is oversized or stalled.
+  - [x] `OPENDB_STATUS_FIXTURES_REGENERATE` matches `"1"` only (any other value
+    keeps the drift assertion active).
+  - [x] `main.rs` logs the `FetchError` (pod, ip, error) before summarizing, so
+    `Oversized`/`Decode` stay distinguishable from network I/O in the logs.
+  - [ ] Timeout test (stalled mid-body server), exact-cap header boundary test
+    (at cap accepted, cap + 1 refused), missing/mistyped-field tests for
+    `walReplayCompleted`, `archiveMetadataReplayed` and
+    `rangeCatalog.activeRangeCount`.
+  - [ ] Stale doc comments fixed (fixture byte-for-byte claim, `rangeCatalog`
+    default comment, fake-server `&'static str` comment).
+  - [ ] Lot gate: `make lint` + `make test` + `make test-test-forward` +
+    `make check` + `make scope-check` + `make check-no-python` +
+    `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`.

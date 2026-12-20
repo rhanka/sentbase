@@ -518,10 +518,12 @@ mod tests {
 
     /// Lot 11d golden fixtures: serialize the node's REAL `/status` body
     /// (`StatusBody`, the exact type `response_for_path` serves) for each
-    /// envelope case and compare byte-for-byte with the committed fixtures
-    /// under `crates/opendb-node/tests/fixtures/`. Any drift in the served
-    /// type — a renamed field, a new block, a changed optionality — breaks
-    /// this test.
+    /// envelope case and compare with the committed fixtures under
+    /// `crates/opendb-node/tests/fixtures/`. The comparison is on the parsed
+    /// JSON value, so formatting drift alone does not fail; any drift in the
+    /// served type — a renamed field, a new block, a changed optionality —
+    /// breaks this test. (The operator-side copy check in
+    /// `recovery::envelope_fixture_tests::load_fixture` is byte-for-byte.)
     ///
     /// Regenerate switch: run the test with
     /// `OPENDB_STATUS_FIXTURES_REGENERATE=1` to rewrite the fixtures from
@@ -658,7 +660,11 @@ mod tests {
             ("status-mixed-version.json", mixed_version),
         ];
 
-        let regenerate = std::env::var(REGENERATE_ENV).is_ok();
+        // Regeneration is opt-in and exact: only `OPENDB_STATUS_FIXTURES_REGENERATE=1`
+        // rewrites the committed fixtures; any other value (including `=0`,
+        // `=false` or an empty value) leaves them untouched and keeps the
+        // drift assertion active.
+        let regenerate = matches!(std::env::var(REGENERATE_ENV).as_deref(), Ok("1"));
         for (name, body) in &cases {
             let path = fixture_dir.join(name);
             // Fixture files carry a trailing newline; the comparison is on
