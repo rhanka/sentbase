@@ -30403,25 +30403,51 @@ mod peer_tls_11c_tests {
             next_tx += 1;
         }
 
-        // After all 3 are permissive, verify new writes replicate with TLS.
-        let before_tls_check: u64 = nodes
+        // After all 3 are permissive, snapshot per-node counters and verify the
+        // new write replicates strictly over TLS with zero plaintext traffic.
+        let before_stats: Vec<_> = nodes
             .iter()
-            .filter_map(|n| n.as_ref())
-            .map(|n| n.peer_tls().stats().tls_accepted)
-            .sum();
+            .map(|n| n.as_ref().unwrap().peer_tls().stats())
+            .collect();
         let last_p1 = write_one(&nodes, "all-permissive".into(), next_tx).await;
         next_tx += 1;
         for n in active_nodes(&nodes) {
             wait_applied_index(&n, last_p1, std::time::Duration::from_secs(10)).await;
         }
-        let after_tls_check: u64 = nodes
-            .iter()
-            .filter_map(|n| n.as_ref())
-            .map(|n| n.peer_tls().stats().tls_accepted)
-            .sum();
+        let mut total_tls_accepted_delta = 0_u64;
+        let mut total_tls_connected_delta = 0_u64;
+        for (idx, before) in before_stats.iter().enumerate() {
+            let after = nodes[idx].as_ref().unwrap().peer_tls().stats();
+            let tls_acc_d = after.tls_accepted.saturating_sub(before.tls_accepted);
+            let tls_conn_d = after.tls_connected.saturating_sub(before.tls_connected);
+            let plain_acc_d = after
+                .plaintext_accepted
+                .saturating_sub(before.plaintext_accepted);
+            let plain_conn_d = after
+                .plaintext_connected
+                .saturating_sub(before.plaintext_connected);
+            assert_eq!(
+                plain_acc_d, 0,
+                "node {idx} accepted plaintext after all nodes permissive"
+            );
+            assert_eq!(
+                plain_conn_d, 0,
+                "node {idx} dialed plaintext after all nodes permissive"
+            );
+            assert!(
+                tls_acc_d + tls_conn_d > 0,
+                "node {idx} did not participate over TLS after all nodes permissive (acc={tls_acc_d}, conn={tls_conn_d})"
+            );
+            total_tls_accepted_delta += tls_acc_d;
+            total_tls_connected_delta += tls_conn_d;
+        }
         assert!(
-            after_tls_check > before_tls_check || before_tls_check > 0,
-            "expected TLS traffic after all nodes permissive"
+            total_tls_accepted_delta > 0,
+            "expected TLS accept deltas after all nodes permissive"
+        );
+        assert!(
+            total_tls_connected_delta > 0,
+            "expected TLS connect deltas after all nodes permissive"
         );
 
         // Rollback permissive -> off one at a time; all acknowledged writes preserved.
