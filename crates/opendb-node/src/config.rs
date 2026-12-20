@@ -204,6 +204,15 @@ pub struct NodeConfig {
     #[arg(long, env = "OPENDB_PEER_TLS_NODE_NAME_PREFIX")]
     pub peer_tls_node_name_prefix: Option<String>,
 
+    /// Peer TLS file reload polling period in seconds (`0` disables file polling
+    /// only; the time tick and `SIGHUP` remain). Valid values: `0` or `1..=300` (§7).
+    #[arg(
+        long,
+        env = "OPENDB_PEER_TLS_RELOAD_SECS",
+        default_value_t = opendb_consensus::peer_tls::DEFAULT_PEER_TLS_RELOAD_SECS
+    )]
+    pub peer_tls_reload_secs: u64,
+
     /// Validate peer TLS settings and material, print identity/fingerprints/validity,
     /// and exit without creating the data directory or binding any socket (§7, §12.3).
     #[arg(long, default_value_t = false)]

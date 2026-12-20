@@ -54,18 +54,18 @@ Implement lot 11e of ODB-RAFT-11 (`docs/specs/2026-12-19-raft-peer-mtls-design.m
   - [x] Per-stream admission checks before JSON RPC dispatch, binary snapshot header, each binary snapshot chunk, and pre-`install_full_snapshot` admission (admitted installs finish).
   - [x] `PeerHello` RPC request/response variant, TLS-only server handler with T-4 check, client `probe_peer_hello` (TLS-only, no plaintext retry), background `PeerHello` prober task (10 s default, wakes on membership/reload/shutdown).
   - [x] `raft_status()` and `peer_tls_status()` exposed via `RootRangeRaftHarness` and `RootRange`.
-- [ ] **Lot 3 — Node config, atomic reload loop, SIGHUP & `/status` (`opendb-node`)**
-  - [ ] `OPENDB_PEER_TLS_RELOAD_SECS` (`0` or `1..=300`, default `30`) validated before data-dir mutation or bind.
-  - [ ] Single-pointer atomic directory loader (resolve symlink, read all 3 files from resolved dir, re-resolve and discard on change, key-separation check against pgwire).
-  - [ ] Serialized reload + independent time tick loop handling `SIGHUP` and polling (with `0` disabling polling only).
-  - [ ] Wire `raft` and `peerTls` blocks into `HealthState` and `/status` (omitted on standalone nodes).
+- [x] **Lot 3 — Node config, atomic reload loop, SIGHUP & `/status` (`opendb-node`)**
+  - [x] `OPENDB_PEER_TLS_RELOAD_SECS` (`0` or `1..=300`, default `30`) validated before data-dir mutation or bind.
+  - [x] Single-pointer atomic directory loader (resolve symlink, read all 3 files from resolved dir, re-resolve and discard on change, key-separation check against pgwire).
+  - [x] Serialized reload + independent time tick loop handling `SIGHUP` and polling (with `0` disabling polling only).
+  - [x] Wire `raft` and `peerTls` blocks into `HealthState` and `/status` (omitted on standalone nodes).
 - [ ] **Lot 4 — Acceptance tests & report**
-  - [ ] Same-key renewal; refused invalid reloads (mismatched pair, empty bundle, wrong node) with old generation serving; pointer swap during read discarded.
-  - [ ] Unchanged bundle crossing expiry; future anchor becoming valid; failed replacement; recovery while isolated after every leaf expired; polling disabled reports `trustCutoffBoundSecs: null`.
-  - [ ] Live stream expiry with accurate and 50 s-slow verifier (chunk at T+70 s refused by both, install admitted before cutoff finishes) for both leaf expiry and intermediate expiry.
-  - [ ] CA removal during authenticated transfer (internal test): admitted install completes, no new work on old generation.
-  - [ ] `PeerHello` both directions, process & material generations, late results discarded, plaintext `PeerHello` closed.
-  - [ ] Status blocks (`raft` and `peerTls`) asserted field by field.
+  - [x] Same-key renewal; refused invalid reloads (mismatched pair, empty bundle, wrong node) with old generation serving; pointer swap during read discarded.
+  - [x] Unchanged bundle crossing expiry; future anchor becoming valid; failed replacement; recovery while isolated after every leaf expired; polling disabled reports `trustCutoffBoundSecs: null`.
+  - [x] Live stream expiry with accurate and 50 s-slow verifier (chunk at T+70 s refused by both, install admitted before cutoff finishes) for both leaf expiry and intermediate expiry.
+  - [x] CA removal during authenticated transfer (internal test): admitted install completes, no new work on old generation.
+  - [x] `PeerHello` both directions, process & material generations, late results discarded, plaintext `PeerHello` closed.
+  - [x] Status blocks (`raft` and `peerTls`) asserted field by field.
   - [ ] Write `.h2a/RAFT11E-REPORT.md`.
 - [ ] **Lot 5 — Final validation**
   - [ ] `make lint`

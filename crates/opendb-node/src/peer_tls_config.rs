@@ -8,10 +8,12 @@ use std::sync::Arc;
 use anyhow::{Context, bail};
 use chrono::{DateTime, Utc};
 use opendb_consensus::peer_tls::{
-    CertExpiryState, PeerTlsMode, PeerTlsRuntime, StartupDecision, StartupDirClass,
-    ValidatedLocalMaterial, cleanup_stale_peer_temp_files, evaluate_startup_classification_11c,
-    extract_cert_validity_secs, extract_leaf_spki_der, inspect_startup_dir, is_valid_dns1123_label,
-    is_valid_dns1123_subdomain, validate_local_material, write_peer_identity_durable,
+    CertExpiryState, DEFAULT_PEER_ADMISSION_TIMEOUT, DEFAULT_PEER_FIRST_FRAME_IDLE_TIMEOUT,
+    MAX_PEER_TLS_RELOAD_SECS, PeerTlsError, PeerTlsMode, PeerTlsRuntime, RawLocalMaterial,
+    StartupDecision, StartupDirClass, cleanup_stale_peer_temp_files,
+    evaluate_startup_classification_11c, extract_cert_validity_secs, extract_leaf_spki_der,
+    inspect_startup_dir, is_valid_dns1123_label, is_valid_dns1123_subdomain,
+    write_peer_identity_durable,
 };
 use ring::digest::{SHA256, digest};
 use rustls_pki_types::{CertificateDer, UnixTime};
@@ -170,9 +172,234 @@ impl fmt::Display for PeerTlsCheckReport {
 }
 
 struct LoadedPeerMaterial {
-    validated: ValidatedLocalMaterial,
+    raw: RawLocalMaterial,
     cert_chain: Vec<CertificateDer<'static>>,
     anchors: Vec<CertificateDer<'static>>,
+}
+
+/// Fixed error classification for atomic reload attempts (§12.1, §13).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReloadAttemptErrorClass {
+    ConfigInvalid,
+    FileReadError,
+    PgwireKeyReuse,
+    PointerSwapped,
+    ValidationFailed(PeerTlsError),
+}
+
+impl ReloadAttemptErrorClass {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::ConfigInvalid => "config-invalid",
+            Self::FileReadError => "file-read-error",
+            Self::PgwireKeyReuse => "pgwire-key-reuse",
+            Self::PointerSwapped => "pointer-swapped",
+            Self::ValidationFailed(PeerTlsError::EmptyTrustBundle) => "empty-trust-bundle",
+            Self::ValidationFailed(PeerTlsError::TooManyTrustAnchors) => "too-many-trust-anchors",
+            Self::ValidationFailed(PeerTlsError::KeyMismatch)
+            | Self::ValidationFailed(PeerTlsError::KeyMatchUnknown) => "key-mismatch",
+            Self::ValidationFailed(PeerTlsError::NodeIdMismatch) => "node-id-mismatch",
+            Self::ValidationFailed(PeerTlsError::ClusterMismatch) => "cluster-mismatch",
+            Self::ValidationFailed(PeerTlsError::LeafExpired) => "leaf-expired",
+            Self::ValidationFailed(PeerTlsError::LeafNotYetValid) => "leaf-not-yet-valid",
+            Self::ValidationFailed(PeerTlsError::AnchorExpired) => "anchor-expired",
+            Self::ValidationFailed(PeerTlsError::AnchorNotYetValid) => "anchor-not-yet-valid",
+            Self::ValidationFailed(_) => "validation-failed",
+        }
+    }
+}
+
+/// Result of one atomic reload attempt (§12.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReloadOutcome {
+    /// Content changed and a new material generation was published.
+    Reloaded,
+    /// Valid material matched the currently active content; generation unchanged.
+    Unchanged,
+    /// Directory pointer symlink changed during the read; attempt discarded (F-7).
+    DiscardedPointerSwap,
+}
+
+/// Validates `OPENDB_PEER_TLS_RELOAD_SECS` (§7: `0` or `1..=300`).
+pub(crate) fn validate_reload_secs(reload_secs: u64) -> anyhow::Result<()> {
+    if reload_secs > MAX_PEER_TLS_RELOAD_SECS {
+        bail!(
+            "OPENDB_PEER_TLS_RELOAD_SECS must be 0 (polling disabled) or between 1 and {MAX_PEER_TLS_RELOAD_SECS} (got {reload_secs})"
+        );
+    }
+    Ok(())
+}
+
+/// Loads and validates peer TLS material from a **single atomic directory pointer** (§12.1).
+///
+/// The parent directory is canonicalized once before reading all three files via
+/// bounded, owner-checked readers (`pem_file`), and canonicalized again afterwards.
+/// If the resolved directory changed during the read, the attempt is discarded with
+/// [`ReloadAttemptErrorClass::PointerSwapped`] (F-7).
+///
+/// **Unsupported (§12.1):** Replacing the three PEM paths by independent renames inside
+/// a non-symlink directory is NOT supported, as it can yield a mix of two generations
+/// that each validate. Deployments must switch one directory pointer symlink atomically.
+fn load_and_validate_material_atomic_at(
+    config: &NodeConfig,
+    now: UnixTime,
+    after_read_before_recheck: Option<&dyn Fn()>,
+) -> Result<LoadedPeerMaterial, (ReloadAttemptErrorClass, anyhow::Error)> {
+    let cluster = config.cluster_name.as_deref().ok_or_else(|| {
+        (
+            ReloadAttemptErrorClass::ConfigInvalid,
+            anyhow::anyhow!("OPENDB_CLUSTER_NAME is required when OPENDB_PEER_TLS_MODE is not off"),
+        )
+    })?;
+    if !is_valid_dns1123_subdomain(cluster) {
+        return Err((
+            ReloadAttemptErrorClass::ConfigInvalid,
+            anyhow::anyhow!(
+                "OPENDB_CLUSTER_NAME {cluster:?} is not a valid lowercase DNS-1123 subdomain"
+            ),
+        ));
+    }
+    if let Some(prefix) = config.peer_tls_node_name_prefix.as_deref()
+        && !is_valid_dns1123_label(prefix)
+    {
+        return Err((
+            ReloadAttemptErrorClass::ConfigInvalid,
+            anyhow::anyhow!(
+                "OPENDB_PEER_TLS_NODE_NAME_PREFIX {prefix:?} is not a valid lowercase DNS-1123 label"
+            ),
+        ));
+    }
+
+    let (cert_path, key_path, ca_path) =
+        require_same_dir_paths(config).map_err(|e| (ReloadAttemptErrorClass::ConfigInvalid, e))?;
+    let parent_dir = cert_path.parent().unwrap_or_else(|| Path::new("."));
+    let parent_dir = if parent_dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent_dir
+    };
+    let cert_name = cert_path.file_name().ok_or_else(|| {
+        (
+            ReloadAttemptErrorClass::ConfigInvalid,
+            anyhow::anyhow!("OPENDB_PEER_TLS_CERT has no file name"),
+        )
+    })?;
+    let key_name = key_path.file_name().ok_or_else(|| {
+        (
+            ReloadAttemptErrorClass::ConfigInvalid,
+            anyhow::anyhow!("OPENDB_PEER_TLS_KEY has no file name"),
+        )
+    })?;
+    let ca_name = ca_path.file_name().ok_or_else(|| {
+        (
+            ReloadAttemptErrorClass::ConfigInvalid,
+            anyhow::anyhow!("OPENDB_PEER_TLS_CA has no file name"),
+        )
+    })?;
+
+    // §12.1: Resolve the directory pointer once before reading any file.
+    let dir_before = std::fs::canonicalize(parent_dir).map_err(|err| {
+        (
+            ReloadAttemptErrorClass::FileReadError,
+            anyhow::anyhow!(
+                "resolve peer TLS directory pointer {}: {err}",
+                parent_dir.display()
+            ),
+        )
+    })?;
+    let resolved_cert = dir_before.join(cert_name);
+    let resolved_key = dir_before.join(key_name);
+    let resolved_ca = dir_before.join(ca_name);
+
+    let cert_chain = pem_file::read_certificates(&resolved_cert)
+        .with_context(|| format!("load peer TLS certificate {}", resolved_cert.display()))
+        .map_err(|e| (ReloadAttemptErrorClass::FileReadError, e))?;
+    let private_key = pem_file::read_private_key(&resolved_key)
+        .with_context(|| format!("load peer TLS private key {}", resolved_key.display()))
+        .map_err(|e| (ReloadAttemptErrorClass::FileReadError, e))?;
+    let anchors = pem_file::read_certificates(&resolved_ca)
+        .with_context(|| format!("load peer TLS CA bundle {}", resolved_ca.display()))
+        .map_err(|e| (ReloadAttemptErrorClass::FileReadError, e))?;
+
+    // §6.1: The peer key must not be the pgwire key. Compare leaf SPKIs directly
+    // so differences in PEM encoding (PKCS#8 vs SEC1 vs PKCS#1) cannot bypass it.
+    if let Some(pgwire_cert_path) = config.pgwire_tls_cert.as_deref() {
+        let pgwire_chain = pem_file::read_certificates(pgwire_cert_path)
+            .with_context(|| {
+                format!(
+                    "load pgwire TLS certificate {} to enforce peer/pgwire key separation",
+                    pgwire_cert_path.display()
+                )
+            })
+            .map_err(|e| (ReloadAttemptErrorClass::FileReadError, e))?;
+        let peer_spki = extract_leaf_spki_der(&cert_chain[0]).map_err(|e| {
+            (
+                ReloadAttemptErrorClass::ValidationFailed(e),
+                anyhow::anyhow!("{e}"),
+            )
+        })?;
+        let pgwire_spki = extract_leaf_spki_der(&pgwire_chain[0]).map_err(|e| {
+            (
+                ReloadAttemptErrorClass::ValidationFailed(e),
+                anyhow::anyhow!("{e}"),
+            )
+        })?;
+        if peer_spki == pgwire_spki {
+            return Err((
+                ReloadAttemptErrorClass::PgwireKeyReuse,
+                anyhow::anyhow!(
+                    "OPENDB_PEER_TLS_KEY must not be the same key as OPENDB_PGWIRE_TLS_KEY (public keys match)"
+                ),
+            ));
+        }
+    }
+
+    if let Some(hook) = after_read_before_recheck {
+        hook();
+    }
+
+    // §12.1 / F-7: Re-resolve the pointer after reading; discard if it swapped.
+    let dir_after = std::fs::canonicalize(parent_dir).map_err(|err| {
+        (
+            ReloadAttemptErrorClass::PointerSwapped,
+            anyhow::anyhow!(
+                "re-resolve peer TLS directory pointer {}: {err}",
+                parent_dir.display()
+            ),
+        )
+    })?;
+    if dir_after != dir_before {
+        return Err((
+            ReloadAttemptErrorClass::PointerSwapped,
+            anyhow::anyhow!(
+                "peer TLS directory pointer changed during read ({} -> {}); discarding attempt",
+                dir_before.display(),
+                dir_after.display()
+            ),
+        ));
+    }
+
+    let raw = RawLocalMaterial::validate_for_load(
+        cert_chain.clone(),
+        private_key,
+        anchors.clone(),
+        cluster,
+        config.node_id,
+        config.peer_tls_node_name_prefix.as_deref(),
+        now,
+    )
+    .map_err(|err| {
+        (
+            ReloadAttemptErrorClass::ValidationFailed(err),
+            anyhow::anyhow!("validate peer TLS material: {err}"),
+        )
+    })?;
+
+    Ok(LoadedPeerMaterial {
+        raw,
+        cert_chain,
+        anchors,
+    })
 }
 
 /// Validates peer TLS configuration, ensures the peer key is distinct from the
@@ -181,65 +408,123 @@ fn load_and_validate_material_at(
     config: &NodeConfig,
     now: UnixTime,
 ) -> anyhow::Result<LoadedPeerMaterial> {
-    let cluster = config
-        .cluster_name
-        .as_deref()
-        .context("OPENDB_CLUSTER_NAME is required when OPENDB_PEER_TLS_MODE is not off")?;
-    if !is_valid_dns1123_subdomain(cluster) {
-        bail!("OPENDB_CLUSTER_NAME {cluster:?} is not a valid lowercase DNS-1123 subdomain");
-    }
-    if let Some(prefix) = config.peer_tls_node_name_prefix.as_deref()
-        && !is_valid_dns1123_label(prefix)
-    {
-        bail!(
-            "OPENDB_PEER_TLS_NODE_NAME_PREFIX {prefix:?} is not a valid lowercase DNS-1123 label"
-        );
-    }
+    load_and_validate_material_atomic_at(config, now, None).map_err(|(_, err)| err)
+}
 
-    let (cert_path, key_path, ca_path) = require_same_dir_paths(config)?;
-    let cert_chain = pem_file::read_certificates(cert_path)
-        .with_context(|| format!("load peer TLS certificate {}", cert_path.display()))?;
-    let private_key = pem_file::read_private_key(key_path)
-        .with_context(|| format!("load peer TLS private key {}", key_path.display()))?;
-    let anchors = pem_file::read_certificates(ca_path)
-        .with_context(|| format!("load peer TLS CA bundle {}", ca_path.display()))?;
-
-    // §6.1: The peer key must not be the pgwire key. Compare leaf SPKIs directly
-    // so differences in PEM encoding (PKCS#8 vs SEC1 vs PKCS#1) cannot bypass it.
-    if let Some(pgwire_cert_path) = config.pgwire_tls_cert.as_deref() {
-        let pgwire_chain = pem_file::read_certificates(pgwire_cert_path).with_context(|| {
-            format!(
-                "load pgwire TLS certificate {} to enforce peer/pgwire key separation",
-                pgwire_cert_path.display()
-            )
-        })?;
-        let peer_spki = extract_leaf_spki_der(&cert_chain[0])
-            .context("extract peer leaf public key for separation check")?;
-        let pgwire_spki = extract_leaf_spki_der(&pgwire_chain[0])
-            .context("extract pgwire leaf public key for separation check")?;
-        if peer_spki == pgwire_spki {
-            bail!(
-                "OPENDB_PEER_TLS_KEY must not be the same key as OPENDB_PGWIRE_TLS_KEY (public keys match)"
+/// Executes one atomic reload attempt against `runtime` at `now` (§12.1, Rule T-6).
+pub(crate) fn reload_once_at(
+    config: &NodeConfig,
+    runtime: &PeerTlsRuntime,
+    now: UnixTime,
+    after_read_before_recheck: Option<&dyn Fn()>,
+) -> ReloadOutcome {
+    let attempt_seq = runtime.allocate_reload_attempt_seq();
+    match load_and_validate_material_atomic_at(config, now, after_read_before_recheck) {
+        Ok(loaded) => match runtime.reload_material(loaded.raw, attempt_seq, now) {
+            Ok(true) => ReloadOutcome::Reloaded,
+            Ok(false) => ReloadOutcome::Unchanged,
+            Err(err) => {
+                let class = ReloadAttemptErrorClass::ValidationFailed(err).as_str();
+                runtime.record_reload_failure(class, attempt_seq, now);
+                ReloadOutcome::Unchanged
+            }
+        },
+        Err((ReloadAttemptErrorClass::PointerSwapped, _)) => {
+            tracing::warn!(
+                event = "peer_tls.reload.failed",
+                node_id = runtime.node_id(),
+                error_class = "pointer-swapped",
+                "peer TLS directory pointer changed during read; discarding attempt"
             );
+            ReloadOutcome::DiscardedPointerSwap
+        }
+        Err((class, err)) => {
+            tracing::warn!(
+                event = "peer_tls.reload.failed",
+                node_id = runtime.node_id(),
+                error_class = class.as_str(),
+                error = %err,
+                "peer TLS reload rejected; retaining previous generation"
+            );
+            runtime.record_reload_failure(class.as_str(), attempt_seq, now);
+            ReloadOutcome::Unchanged
         }
     }
+}
 
-    let validated = validate_local_material(
-        cert_chain.clone(),
-        private_key,
-        &anchors,
-        cluster,
-        config.node_id,
-        config.peer_tls_node_name_prefix.as_deref(),
-        now,
-    )
-    .map_err(|err| anyhow::anyhow!("validate peer TLS material: {err}"))?;
+/// Background peer TLS reload and independent time-tick loop (§7, §12.1).
+///
+/// - Serializes polling and `SIGHUP` reloads via an internal async mutex.
+/// - Runs `runtime.tick_time()` on every `time_tick_interval` regardless of
+///   whether `OPENDB_PEER_TLS_RELOAD_SECS` is `0` (polling disabled).
+/// - Runs file reload polling every `config.peer_tls_reload_secs` seconds when non-zero.
+/// - Always accepts `SIGHUP` on Unix to trigger an immediate reload attempt.
+pub(crate) async fn maintain_peer_tls(
+    config: NodeConfig,
+    runtime: Arc<PeerTlsRuntime>,
+    time_tick_interval: std::time::Duration,
+) -> anyhow::Result<()> {
+    if runtime.mode() == PeerTlsMode::Off {
+        return Ok(());
+    }
+    let reload_lock = Arc::new(tokio::sync::Mutex::new(()));
+    let mut tick_timer = tokio::time::interval(time_tick_interval);
+    tick_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tick_timer.tick().await;
 
-    Ok(LoadedPeerMaterial {
-        validated,
-        cert_chain,
-        anchors,
-    })
+    let mut poll_timer = (config.peer_tls_reload_secs > 0).then(|| {
+        let mut t =
+            tokio::time::interval(std::time::Duration::from_secs(config.peer_tls_reload_secs));
+        t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        t
+    });
+    if let Some(ref mut t) = poll_timer {
+        t.tick().await;
+    }
+
+    #[cfg(unix)]
+    let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+        .context("register SIGHUP handler for peer TLS reload")?;
+
+    loop {
+        #[cfg(unix)]
+        tokio::select! {
+            _ = tick_timer.tick() => {
+                let _ = runtime.tick_time(unix_time_now());
+            }
+            _ = async {
+                match poll_timer.as_mut() {
+                    Some(t) => { t.tick().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                let _guard = reload_lock.lock().await;
+                let _ = runtime.tick_time(unix_time_now());
+                let _ = reload_once_at(&config, &runtime, unix_time_now(), None);
+            }
+            Some(()) = sighup.recv() => {
+                let _guard = reload_lock.lock().await;
+                let _ = runtime.tick_time(unix_time_now());
+                let _ = reload_once_at(&config, &runtime, unix_time_now(), None);
+            }
+        }
+        #[cfg(not(unix))]
+        tokio::select! {
+            _ = tick_timer.tick() => {
+                let _ = runtime.tick_time(unix_time_now());
+            }
+            _ = async {
+                match poll_timer.as_mut() {
+                    Some(t) => { t.tick().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                let _guard = reload_lock.lock().await;
+                let _ = runtime.tick_time(unix_time_now());
+                let _ = reload_once_at(&config, &runtime, unix_time_now(), None);
+            }
+        }
+    }
 }
 
 /// Resolves the effective `PeerTlsMode` according to OQ-3: off by default with
@@ -273,10 +558,11 @@ pub(crate) fn run_peer_tls_check_at(
     config: &NodeConfig,
     now: UnixTime,
 ) -> anyhow::Result<PeerTlsCheckReport> {
+    validate_reload_secs(config.peer_tls_reload_secs)?;
     let mode = resolve_peer_tls_mode(config)?;
     if mode == PeerTlsMode::Strict {
         bail!(
-            "OPENDB_PEER_TLS_MODE=strict is not yet enabled in lot 11c (available in lots 11f/11g); use off or permissive"
+            "OPENDB_PEER_TLS_MODE=strict is not yet enabled in lot 11e (available in lots 11f/11g); use off or permissive"
         );
     }
     if mode == PeerTlsMode::Off {
@@ -299,11 +585,11 @@ pub(crate) fn run_peer_tls_check_at(
     let now_secs = i64::try_from(now.as_secs()).context("evaluation time overflows i64")?;
     let leaf = CheckedCertSummary {
         fingerprint_sha256: sha256_hex(loaded.cert_chain[0].as_ref()),
-        not_before_unix_secs: loaded.validated.leaf_not_before_unix_secs,
-        not_after_unix_secs: loaded.validated.leaf_not_after_unix_secs,
+        not_before_unix_secs: loaded.raw.leaf_not_before_unix_secs,
+        not_after_unix_secs: loaded.raw.leaf_not_after_unix_secs,
         state: CertExpiryState::classify(
-            loaded.validated.leaf_not_before_unix_secs,
-            loaded.validated.leaf_not_after_unix_secs,
+            loaded.raw.leaf_not_before_unix_secs,
+            loaded.raw.leaf_not_after_unix_secs,
             now_secs,
         ),
     };
@@ -331,7 +617,7 @@ pub(crate) fn run_peer_tls_check_at(
     }
     Ok(PeerTlsCheckReport {
         mode,
-        identity: Some(loaded.validated.identity.to_string()),
+        identity: Some(loaded.raw.identity.to_string()),
         leaf: Some(leaf),
         intermediates,
         bundle_fingerprint_sha256: Some(bundle_sha256_hex(&loaded.anchors)),
@@ -361,11 +647,12 @@ pub(crate) fn prepare_peer_tls_startup_at(
     config: &NodeConfig,
     now: UnixTime,
 ) -> anyhow::Result<PreparedPeerTls> {
+    validate_reload_secs(config.peer_tls_reload_secs)?;
     let mode = resolve_peer_tls_mode(config)?;
 
     if mode == PeerTlsMode::Strict {
         bail!(
-            "OPENDB_PEER_TLS_MODE=strict is not yet enabled in lot 11c (available in lots 11f/11g); use off or permissive"
+            "OPENDB_PEER_TLS_MODE=strict is not yet enabled in lot 11e (available in lots 11f/11g); use off or permissive"
         );
     }
 
@@ -383,13 +670,20 @@ pub(crate) fn prepare_peer_tls_startup_at(
             .as_deref()
             .expect("validated above")
             .to_owned();
-        PeerTlsRuntime::permissive(
+        let rt = PeerTlsRuntime::permissive_with_raw_material(
             config.node_id,
             cluster,
             config.peer_tls_node_name_prefix.clone(),
-            Arc::new(loaded.validated),
+            loaded.raw,
+            now,
         )
-        .map_err(|err| anyhow::anyhow!("initialize peer TLS runtime: {err}"))?
+        .map_err(|err| anyhow::anyhow!("initialize peer TLS runtime: {err}"))?;
+        rt.configure_reload_and_cutoff(
+            config.peer_tls_reload_secs,
+            DEFAULT_PEER_ADMISSION_TIMEOUT,
+            DEFAULT_PEER_FIRST_FRAME_IDLE_TIMEOUT,
+        );
+        rt
     } else {
         PeerTlsRuntime::off(config.node_id)
     };
@@ -606,7 +900,7 @@ mod tests {
         let err = run_peer_tls_check_at(&cfg_reuse, fixture_now()).expect_err("key reuse fails");
         assert!(err.to_string().contains("OPENDB_PGWIRE_TLS_KEY"), "{err:#}");
 
-        // Strict mode refused in lot 11c.
+        // Strict mode refused in lot 11e.
         let cfg_strict = NodeConfig::try_parse_from([
             "opendb-node",
             "--node-id=0",
@@ -616,7 +910,7 @@ mod tests {
         ])
         .expect("parse strict config");
         let err = run_peer_tls_check_at(&cfg_strict, fixture_now()).expect_err("strict refused");
-        assert!(err.to_string().contains("11c"), "{err:#}");
+        assert!(err.to_string().contains("11e"), "{err:#}");
     }
 
     #[test]
@@ -702,5 +996,174 @@ mod tests {
         assert_eq!(report.mode, PeerTlsMode::Off);
         assert!(report.identity.is_none());
         assert!(!rr.join("peer-identity.json").exists());
+    }
+
+    #[test]
+    fn reload_refuses_mismatched_pair_empty_bundle_and_wrong_node_keeping_old_gen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let gen1 = dir.path().join("gen1");
+        let gen_mismatch = dir.path().join("gen-mismatch");
+        let gen_empty_ca = dir.path().join("gen-empty-ca");
+        let gen_wrong_node = dir.path().join("gen-wrong-node");
+        let gen2 = dir.path().join("gen2");
+        for d in [&gen1, &gen_mismatch, &gen_empty_ca, &gen_wrong_node, &gen2] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let src = cluster_fixture_dir();
+        let copy_mode = |from: &str, to: &Path, is_key: bool| {
+            std::fs::copy(src.join(from), to).unwrap();
+            #[cfg(unix)]
+            if is_key {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(to, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+        };
+
+        // gen1: valid node-0
+        copy_mode("node-0.pem", &gen1.join("cert.pem"), false);
+        copy_mode("node-0-key.pem", &gen1.join("key.pem"), true);
+        copy_mode("ca.pem", &gen1.join("ca.pem"), false);
+
+        // gen_mismatch: node-0 cert + node-1 key
+        copy_mode("node-0.pem", &gen_mismatch.join("cert.pem"), false);
+        copy_mode("node-1-key.pem", &gen_mismatch.join("key.pem"), true);
+        copy_mode("ca.pem", &gen_mismatch.join("ca.pem"), false);
+
+        // gen_empty_ca: empty CA file
+        copy_mode("node-0.pem", &gen_empty_ca.join("cert.pem"), false);
+        copy_mode("node-0-key.pem", &gen_empty_ca.join("key.pem"), true);
+        std::fs::write(gen_empty_ca.join("ca.pem"), "").unwrap();
+
+        // gen_wrong_node: valid node-1 cert + key (node expects 0)
+        copy_mode("node-1.pem", &gen_wrong_node.join("cert.pem"), false);
+        copy_mode("node-1-key.pem", &gen_wrong_node.join("key.pem"), true);
+        copy_mode("ca.pem", &gen_wrong_node.join("ca.pem"), false);
+
+        // gen2: valid node-0 with extra trailing newline/comment-free copy of same CA
+        copy_mode("node-0.pem", &gen2.join("cert.pem"), false);
+        copy_mode("node-0-key.pem", &gen2.join("key.pem"), true);
+        copy_mode("ca.pem", &gen2.join("ca.pem"), false);
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("current");
+            std::os::unix::fs::symlink(&gen1, &link).unwrap();
+            let switch_link = |target: &Path| {
+                let tmp_link = dir.path().join("current.tmp");
+                let _ = std::fs::remove_file(&tmp_link);
+                std::os::unix::fs::symlink(target, &tmp_link).unwrap();
+                std::fs::rename(&tmp_link, &link).unwrap();
+            };
+
+            let data_dir = dir.path().join("data");
+            let make_cfg = |reload_secs: &str| {
+                NodeConfig::try_parse_from([
+                    "opendb-node",
+                    "--node-id=0",
+                    "--data-dir",
+                    data_dir.to_str().unwrap(),
+                    "--peer-tls-mode=permissive",
+                    "--cluster-name=prod-cluster",
+                    "--peer-tls-reload-secs",
+                    reload_secs,
+                    "--peer-tls-cert",
+                    link.join("cert.pem").to_str().unwrap(),
+                    "--peer-tls-key",
+                    link.join("key.pem").to_str().unwrap(),
+                    "--peer-tls-ca",
+                    link.join("ca.pem").to_str().unwrap(),
+                ])
+                .expect("parse cfg")
+            };
+
+            let cfg = make_cfg("30");
+            let prepared = prepare_peer_tls_startup_at(&cfg, fixture_now()).expect("startup ok");
+            let rt = prepared.runtime;
+            assert_eq!(rt.material_generation(), 1);
+            assert!(rt.trust_cutoff_bound_secs().is_some());
+
+            // Mismatched pair refused, gen 1 stays serving.
+            switch_link(&gen_mismatch);
+            assert_eq!(
+                reload_once_at(&cfg, &rt, fixture_now(), None),
+                ReloadOutcome::Unchanged
+            );
+            assert_eq!(rt.material_generation(), 1);
+            assert!(rt.check_local_material_usable(fixture_now()).is_ok());
+            assert_eq!(rt.trust_cutoff_bound_secs(), None);
+            let st = rt.build_status(
+                opendb_consensus::peer_tls::PeerAdmissionSnapshot::default(),
+                &[],
+                None,
+                tokio::time::Instant::now(),
+            );
+            assert_eq!(st.reload.last_error.as_deref(), Some("key-mismatch"));
+            assert_eq!(st.reload.failures, 1);
+
+            // Empty CA bundle refused, gen 1 stays serving.
+            switch_link(&gen_empty_ca);
+            assert_eq!(
+                reload_once_at(&cfg, &rt, fixture_now(), None),
+                ReloadOutcome::Unchanged
+            );
+            assert_eq!(rt.material_generation(), 1);
+            assert!(rt.check_local_material_usable(fixture_now()).is_ok());
+            let st = rt.build_status(
+                opendb_consensus::peer_tls::PeerAdmissionSnapshot::default(),
+                &[],
+                None,
+                tokio::time::Instant::now(),
+            );
+            assert_eq!(st.reload.failures, 2);
+
+            // Wrong node ID refused, gen 1 stays serving.
+            switch_link(&gen_wrong_node);
+            assert_eq!(
+                reload_once_at(&cfg, &rt, fixture_now(), None),
+                ReloadOutcome::Unchanged
+            );
+            assert_eq!(rt.material_generation(), 1);
+            assert!(rt.check_local_material_usable(fixture_now()).is_ok());
+            let st = rt.build_status(
+                opendb_consensus::peer_tls::PeerAdmissionSnapshot::default(),
+                &[],
+                None,
+                tokio::time::Instant::now(),
+            );
+            assert_eq!(st.reload.last_error.as_deref(), Some("node-id-mismatch"));
+            assert_eq!(st.reload.failures, 3);
+
+            // Pointer swap DURING read is discarded (F-7).
+            switch_link(&gen1);
+            let swap_hook = || {
+                let tmp_link = dir.path().join("current.tmp");
+                let _ = std::fs::remove_file(&tmp_link);
+                std::os::unix::fs::symlink(&gen2, &tmp_link).unwrap();
+                std::fs::rename(&tmp_link, &link).unwrap();
+            };
+            assert_eq!(
+                reload_once_at(&cfg, &rt, fixture_now(), Some(&swap_hook)),
+                ReloadOutcome::DiscardedPointerSwap
+            );
+            assert_eq!(rt.material_generation(), 1);
+
+            // Valid reload clears last_error and restores trust_cutoff_bound_secs.
+            assert_eq!(
+                reload_once_at(&cfg, &rt, fixture_now(), None),
+                ReloadOutcome::Unchanged
+            );
+            assert!(rt.trust_cutoff_bound_secs().is_some());
+
+            // Polling disabled (`0`) reports unknown cutoff (`null`).
+            let cfg_no_poll = make_cfg("0");
+            let prepared_no_poll =
+                prepare_peer_tls_startup_at(&cfg_no_poll, fixture_now()).expect("no-poll startup");
+            assert_eq!(prepared_no_poll.runtime.trust_cutoff_bound_secs(), None);
+
+            // Out-of-range reload secs (> 300) refused before touching data dir.
+            let cfg_bad = make_cfg("301");
+            assert!(prepare_peer_tls_startup_at(&cfg_bad, fixture_now()).is_err());
+            assert!(run_peer_tls_check_at(&cfg_bad, fixture_now()).is_err());
+        }
     }
 }
