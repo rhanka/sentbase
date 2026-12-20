@@ -4687,8 +4687,24 @@ pub const PEER_IDENTITY_FILENAME: &str = "peer-identity.json";
 /// Enforcement latch file name under `<data_dir>/root-range/` (lots 11f/11g).
 pub const PEER_ENFORCED_FILENAME: &str = "peer-tls-enforced.json";
 
-/// Upper bound on `peer-identity.json` / latch file size decoded during classification.
+/// Upper bound on `peer-identity.json` size decoded during classification.
 pub const MAX_PEER_IDENTITY_FILE_LEN: usize = 4 * 1024;
+
+/// Upper bound on `peer-tls-enforced.json` size, on read (classification,
+/// §10.6 "oversized" row) and on write (review r2 P1-A).
+///
+/// Sized for a full §10.4 `confirmed` membership record rather than reusing
+/// the 4 KiB identity limit: the record stores every voter set of a joint
+/// configuration, the learners and one `{node_id, address}` entry per member,
+/// pretty-printed. A Kubernetes FQDN address such as
+/// `node-12.peer-tls.prod-cluster.svc.cluster.local:7000` is ~55 chars, so one
+/// pretty-printed member entry costs ~105 bytes; a joint configuration of two
+/// 25-voter sets plus 25 learners (75 members, ~7.9 KB of entries) plus the
+/// voter sets themselves lands near 12 KB — already over the 4 KiB identity
+/// limit, which would make a valid latch unwritable or unreadable on restart.
+/// 256 KiB covers roughly 2500 such members (~30x the realistic maximum) and
+/// still bounds the classification read to a small, fixed amount of memory.
+pub const MAX_PEER_ENFORCED_FILE_LEN: usize = 256 * 1024;
 
 /// Contents of `<data_dir>/root-range/peer-identity.json` (§10.6).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -4877,7 +4893,7 @@ pub fn inspect_startup_dir(data_dir: &Path) -> Result<StartupDirClass, String> {
     if has_latch {
         let _ = read_strict_regular_bounded(
             &latch_path,
-            MAX_PEER_IDENTITY_FILE_LEN,
+            MAX_PEER_ENFORCED_FILE_LEN,
             PEER_ENFORCED_FILENAME,
         )?;
     }
@@ -5739,7 +5755,7 @@ pub fn read_and_validate_latch_file(
         .join(PEER_ENFORCED_FILENAME);
     let bytes = read_strict_regular_bounded(
         &latch_path,
-        MAX_PEER_IDENTITY_FILE_LEN,
+        MAX_PEER_ENFORCED_FILE_LEN,
         PEER_ENFORCED_FILENAME,
     )?;
     let latch: PeerEnforcedLatchFile = serde_json::from_slice(&bytes).map_err(|err| {
@@ -5987,6 +6003,21 @@ pub fn write_peer_enforced_latch_durable(
             );
         }
     };
+    // Refuse oversized payloads before writing anything (review r2 P1-A): a
+    // latch this writer would durably install must be readable back by
+    // `inspect_startup_dir` / `read_and_validate_latch_file` under
+    // `MAX_PEER_ENFORCED_FILE_LEN`, so the write cap matches the read cap.
+    if payload.len() > MAX_PEER_ENFORCED_FILE_LEN {
+        return fail(
+            LatchWriteCrashPoint::None,
+            false,
+            false,
+            format!(
+                "refusing to persist {PEER_ENFORCED_FILENAME}: serialized payload is {} bytes, over the {MAX_PEER_ENFORCED_FILE_LEN}-byte limit; the membership record is too large to latch durably",
+                payload.len()
+            ),
+        );
+    }
     let tmp_path = root_range.join("peer-tls-enforced.json.tmp");
     let _ = std::fs::remove_file(&tmp_path);
 
