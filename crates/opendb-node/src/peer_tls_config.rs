@@ -4,7 +4,6 @@
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::{Context, bail};
 use chrono::{DateTime, Utc};
@@ -243,13 +242,38 @@ fn load_and_validate_material_at(
     })
 }
 
+/// Resolves the effective `PeerTlsMode` according to OQ-3: off by default with
+/// a warning for existing Raft directories; require an explicit choice on an
+/// empty Raft-mode directory.
+fn resolve_peer_tls_mode(config: &NodeConfig) -> anyhow::Result<PeerTlsMode> {
+    match config.peer_tls_mode {
+        Some(m) => Ok(m),
+        None if config.uses_openraft() => {
+            let dir_class =
+                inspect_startup_dir(&config.data_dir).map_err(|err| anyhow::anyhow!("{err}"))?;
+            if dir_class == StartupDirClass::Empty {
+                bail!(
+                    "OPENDB_PEER_TLS_MODE must be set explicitly (off or permissive) when starting Raft mode on an empty data directory ({}) (OQ-3)",
+                    config.data_dir.display()
+                );
+            }
+            tracing::warn!(
+                data_dir = %config.data_dir.display(),
+                "OPENDB_PEER_TLS_MODE is unset on an existing Raft data directory; defaulting to off (OQ-3)"
+            );
+            Ok(PeerTlsMode::Off)
+        }
+        None => Ok(PeerTlsMode::Off),
+    }
+}
+
 /// Validates peer TLS settings and material for `opendb-node --peer-tls-check`
 /// at `now`, without creating/modifying the data directory or binding sockets.
 pub(crate) fn run_peer_tls_check_at(
     config: &NodeConfig,
     now: UnixTime,
 ) -> anyhow::Result<PeerTlsCheckReport> {
-    let mode = config.peer_tls_mode.unwrap_or(PeerTlsMode::Off);
+    let mode = resolve_peer_tls_mode(config)?;
     if mode == PeerTlsMode::Strict {
         bail!(
             "OPENDB_PEER_TLS_MODE=strict is not yet enabled in lot 11c (available in lots 11f/11g); use off or permissive"
@@ -337,27 +361,7 @@ pub(crate) fn prepare_peer_tls_startup_at(
     config: &NodeConfig,
     now: UnixTime,
 ) -> anyhow::Result<PreparedPeerTls> {
-    // OQ-3: off by default with a warning for existing directories; require an
-    // explicit OPENDB_PEER_TLS_MODE on an empty Raft-mode directory.
-    let mode = match config.peer_tls_mode {
-        Some(m) => m,
-        None if config.uses_openraft() => {
-            let dir_class =
-                inspect_startup_dir(&config.data_dir).map_err(|err| anyhow::anyhow!("{err}"))?;
-            if dir_class == StartupDirClass::Empty {
-                bail!(
-                    "OPENDB_PEER_TLS_MODE must be set explicitly (off or permissive) when starting Raft mode on an empty data directory ({}) (OQ-3)",
-                    config.data_dir.display()
-                );
-            }
-            tracing::warn!(
-                data_dir = %config.data_dir.display(),
-                "OPENDB_PEER_TLS_MODE is unset on an existing Raft data directory; defaulting to off (OQ-3)"
-            );
-            PeerTlsMode::Off
-        }
-        None => PeerTlsMode::Off,
-    };
+    let mode = resolve_peer_tls_mode(config)?;
 
     if mode == PeerTlsMode::Strict {
         bail!(
@@ -443,17 +447,12 @@ pub(crate) fn finalize_peer_tls_identity(
     }
 }
 
-/// Sanity helper kept explicit for unused-import cleanliness in future lots.
-#[allow(dead_code)]
-pub(crate) const fn _unused_duration_check() -> Duration {
-    Duration::from_secs(0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use clap::Parser;
     use std::path::PathBuf;
+    use std::time::Duration;
 
     fn fixture_now() -> UnixTime {
         UnixTime::since_unix_epoch(Duration::from_secs(1_769_904_000)) // 2026-02-01T00:00:00Z
@@ -658,6 +657,50 @@ mod tests {
             prepare_peer_tls_startup_at(&cfg_legacy, fixture_now()).expect("legacy defaults off");
         assert_eq!(prepared.runtime.mode(), PeerTlsMode::Off);
         assert_eq!(prepared.decision, StartupDecision::Proceed);
+        assert!(!rr.join("peer-identity.json").exists());
+    }
+
+    #[test]
+    fn peer_tls_check_applies_oq3_when_mode_unset() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let empty = data.path().join("empty-raft-check");
+        let cfg_empty = NodeConfig::try_parse_from([
+            "opendb-node",
+            "--node-id=0",
+            "--data-dir",
+            empty.to_str().unwrap(),
+            "--initial-peers",
+            "0=127.0.0.1:7000",
+            "--peer-tls-check",
+        ])
+        .expect("parse empty raft check config");
+        let err = run_peer_tls_check_at(&cfg_empty, fixture_now())
+            .expect_err("OQ-3 must refuse unset mode in --peer-tls-check on empty Raft dir");
+        assert!(err.to_string().contains("OPENDB_PEER_TLS_MODE"), "{err:#}");
+        assert!(err.to_string().contains("OQ-3"), "{err:#}");
+        assert!(
+            !empty.exists(),
+            "--peer-tls-check refusal must not create data dir"
+        );
+
+        let legacy = data.path().join("legacy-raft-check");
+        let rr = legacy.join("root-range");
+        std::fs::create_dir_all(&rr).expect("create root-range");
+        std::fs::write(rr.join("raft-state.json"), "{}").expect("write marker");
+        let cfg_legacy = NodeConfig::try_parse_from([
+            "opendb-node",
+            "--node-id=0",
+            "--data-dir",
+            legacy.to_str().unwrap(),
+            "--initial-peers",
+            "0=127.0.0.1:7000",
+            "--peer-tls-check",
+        ])
+        .expect("parse legacy raft check config");
+        let report =
+            run_peer_tls_check_at(&cfg_legacy, fixture_now()).expect("legacy check defaults off");
+        assert_eq!(report.mode, PeerTlsMode::Off);
+        assert!(report.identity.is_none());
         assert!(!rr.join("peer-identity.json").exists());
     }
 }
