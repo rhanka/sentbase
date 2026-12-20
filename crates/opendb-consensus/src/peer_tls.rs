@@ -5155,7 +5155,7 @@ pub fn evaluate_startup_classification(
         node_id: expected_node_id,
         enforcement_epoch: generate_enforcement_epoch(),
         enforced_at_unix_ms: now_unix_ms,
-        fleet: PeerFleetState::Unconfirmed,
+        fleet: PeerFleetState::Unconfirmed {},
     };
 
     let classification = match (dir_class.clone(), mode) {
@@ -5422,13 +5422,25 @@ pub fn write_peer_identity_durable(
 /// refused at classification instead of being misread.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "state", rename_all = "lowercase")]
+#[serde(deny_unknown_fields)]
 pub enum PeerFleetState {
     /// No fleet confirmation has been published yet (fresh/immediate latch).
-    Unconfirmed,
-    /// Full stored membership the fleet was confirmed under (lot 11g).
+    ///
+    /// Declared as an empty struct variant (`Unconfirmed {}`) rather than a
+    /// unit variant so that `deny_unknown_fields` applies: serde's
+    /// internally-tagged unit-variant visitor ignores every remaining map
+    /// entry, which would let `{"state":"unconfirmed","extra":1}` decode
+    /// silently (review r1 P1-4). The serialized form is unchanged:
+    /// `{"state":"unconfirmed"}`.
+    Unconfirmed {},
+    /// Full stored membership the fleet was confirmed under (§10.4: "the
+    /// full stored membership: log ID, every voter set of a joint
+    /// configuration, learners and addresses" — "whole record, not the
+    /// IDs"). Written by the live cutover of lot 11g; decoded strictly here
+    /// so a partial or foreign record is refused at classification.
     Confirmed {
-        /// Opaque membership record identifier (log ID of the configuration).
-        membership: String,
+        /// The whole stored membership record the fleet was confirmed under.
+        membership: PeerMembershipRecord,
     },
     /// Fleet confirmation suspended after negative evidence (lot 11g).
     Suspended {
@@ -5439,6 +5451,40 @@ pub enum PeerFleetState {
         /// Unix milliseconds when the regression was recorded.
         since_unix_ms: i64,
     },
+}
+
+/// The full stored membership record of §10.4 `confirmed{membership}`: the
+/// configuration log ID, every voter set of a joint configuration, the
+/// learners and the member addresses. §10.4 compares the effective and
+/// committed membership against this record as a whole ("whole record, not
+/// the IDs"), so the latch carries the complete record, not an opaque
+/// identifier (review r1 P1-4; aligns the 11f decode-only variant with the
+/// type lot 11g must write).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerMembershipRecord {
+    /// Log ID of the membership configuration, formatted `"<term>:<node>:<index>"`.
+    pub log_id: String,
+    /// Every voter set of the configuration; more than one set means a joint
+    /// configuration (§10.4).
+    pub voter_sets: Vec<Vec<u64>>,
+    /// Learners (nodes with an address that are in no voter set).
+    pub learners: Vec<u64>,
+    /// Membership address of every member (voters and learners). A list of
+    /// `{node_id, address}` records rather than a JSON object keyed by node
+    /// ID: JSON object keys are strings, and an integer-keyed map would not
+    /// round-trip through strict decoding.
+    pub addresses: Vec<PeerMemberAddress>,
+}
+
+/// One member address inside [`PeerMembershipRecord`].
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerMemberAddress {
+    /// Member node ID.
+    pub node_id: u64,
+    /// Membership address (host:port) of the member.
+    pub address: String,
 }
 
 /// Contents of `<data_dir>/root-range/peer-tls-enforced.json` (§10.3 D-8).
@@ -5462,8 +5508,12 @@ pub const MAX_ENFORCEMENT_EPOCH_LEN: usize = 64;
 
 /// Validates the strict-decoding invariants of a decoded latch record that
 /// serde cannot express (§10.3, §10.6): a latch that does not claim
-/// enforcement, an invalid cluster name, an empty or oversized epoch, and an
-/// `enforced_at_unix_ms` in the future of the record itself are all refused.
+/// enforcement, an invalid cluster name, an empty or oversized epoch, an
+/// empty `confirmed` membership record, and an empty `suspended`
+/// `regression_id` are all refused. (`enforced_at_unix_ms` carries no
+/// invariant beyond its type: the record is written by this node and read
+/// back as-is; no wall-clock comparison is meaningful across restarts —
+/// review r1 P2-3.)
 pub fn validate_latch_record(latch: &PeerEnforcedLatchFile) -> Result<(), String> {
     if !latch.enforced {
         return Err(format!(
@@ -5487,6 +5537,29 @@ pub fn validate_latch_record(latch: &PeerEnforcedLatchFile) -> Result<(), String
             "{PEER_ENFORCED_FILENAME} has an invalid enforcement_epoch {:?}; verify or restore from backup before restarting",
             latch.enforcement_epoch
         ));
+    }
+    match &latch.fleet {
+        PeerFleetState::Unconfirmed {} => {}
+        PeerFleetState::Confirmed { membership } => {
+            if membership.log_id.is_empty()
+                || membership.voter_sets.is_empty()
+                || membership
+                    .voter_sets
+                    .iter()
+                    .any(|set| set.is_empty())
+            {
+                return Err(format!(
+                    "{PEER_ENFORCED_FILENAME} records a confirmed fleet with an empty membership record (log ID or voter sets); §10.4 requires the full stored membership — verify or restore from backup before restarting"
+                ));
+            }
+        }
+        PeerFleetState::Suspended { regression_id, .. } => {
+            if regression_id.is_empty() {
+                return Err(format!(
+                    "{PEER_ENFORCED_FILENAME} records a suspended fleet with an empty regression_id; the operator acknowledgement of §10.4 needs the identifier — verify or restore from backup before restarting"
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -5568,12 +5641,64 @@ pub struct LatchWriteOutcome {
     pub error: Option<String>,
 }
 
-/// Generates a random lowercase-hex enforcement epoch identifier (§10.3): 256
-/// bits drawn from `RandomState` keys seeded with a sequence number, the
-/// wall-clock nanoseconds and the process ID, formatted as 64 hex chars.
+/// Generates a random lowercase-hex enforcement epoch identifier (§10.3):
+/// 256 bits drawn from the OS CSPRNG (`getrandom(2)` via the direct `libc`
+/// dependency, no new crate), formatted as 64 hex chars. §11.1 binds
+/// snapshot evidence to this identifier, so it must not be predictable
+/// (review r1 P2-2: the previous `RandomState`/SipHash construction hashed
+/// predictable inputs with a per-process key).
 pub fn generate_enforcement_epoch() -> String {
+    let mut bytes = [0u8; 32];
+    fill_random_bytes(&mut bytes).expect("OS CSPRNG (getrandom) unavailable");
     let mut out = String::with_capacity(64);
-    for _ in 0..4 {
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+/// Fills `buf` with bytes from the OS CSPRNG (`getrandom(2)` on Linux,
+/// `getentropy(3)` elsewhere on Unix). Loops over short reads and `EINTR`.
+#[cfg(unix)]
+fn fill_random_bytes(buf: &mut [u8]) -> std::io::Result<()> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        // SAFETY: `buf` is a valid writable slice of `buf.len()` bytes;
+        // `getrandom`/`getentropy` write at most `buf.len() - filled` bytes
+        // into `buf[filled..]` and do not retain the pointer.
+        let ret = unsafe {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                libc::getrandom(
+                    buf[filled..].as_mut_ptr().cast(),
+                    buf.len() - filled,
+                    0,
+                )
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            {
+                libc::getentropy(buf[filled..].as_mut_ptr().cast(), buf.len() - filled)
+            }
+        };
+        if ret < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        filled += ret as usize;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn fill_random_bytes(buf: &mut [u8]) -> std::io::Result<()> {
+    // Non-Unix fallback: hash-based fill kept for portability of the test
+    // harness only; production targets are Unix.
+    let mut out = Vec::with_capacity(buf.len());
+    while out.len() < buf.len() {
         let mut hasher = RandomState::new().build_hasher();
         hasher.write_u64(NEXT_PROCESS_GENERATION_SEQ.fetch_add(1, Ordering::Relaxed));
         hasher.write_u64(
@@ -5582,10 +5707,10 @@ pub fn generate_enforcement_epoch() -> String {
                 .map_or(0, |d| d.as_nanos() as u64),
         );
         hasher.write_u32(std::process::id());
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{:016x}", hasher.finish());
+        out.extend_from_slice(&hasher.finish().to_le_bytes());
     }
-    out
+    buf.copy_from_slice(&out[..buf.len()]);
+    Ok(())
 }
 
 /// Durably writes `<data_dir>/root-range/peer-tls-enforced.json` (§10.3
