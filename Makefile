@@ -511,6 +511,14 @@ bench-alter: ## ALTER TABLE bench
 bench-fk: ## FK insert/delete bench
 	cd $(WORKTREE) && $(NPM) run bench:fk -- --rows $${ROWS:-50}
 
+# BR11c-EX1: ODB-RAFT-11c / OQ-4 peer TLS vs plaintext measurement harness (release profile).
+PEER_TLS_SOAK_SECS ?= 600
+PEER_TLS_SAMPLE_COUNT ?= 200
+.PHONY: measure-peer-tls
+measure-peer-tls: toolchain ## Measure ODB-RAFT-11c peer TLS vs plaintext latency, handshake cost, throughput and failover (OQ-4)
+	$(TOOLCHAIN_RUN) env PEER_TLS_SOAK_SECS=$(PEER_TLS_SOAK_SECS) PEER_TLS_SAMPLE_COUNT=$(PEER_TLS_SAMPLE_COUNT) \
+	  $(CARGO) test -p opendb-consensus --release --locked raft::peer_tls_11c_tests::peer_tls_oq4_measurements -- --ignored --exact --nocapture
+
 # ----- DB workflow (local opendb-node for ad-hoc queries) -------------------
 
 OPENDB_PGWIRE_PORT ?= 25432
