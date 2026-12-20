@@ -1,0 +1,68 @@
+# Feat: ODB-RAFT-11f — Latch file and strict startup classification
+
+## Objective
+Implement lot 11f of ODB-RAFT-11 (`docs/specs/2026-12-19-raft-peer-mtls-design.md`, r5): the enforcement latch file `peer-tls-enforced.json` with crash-boundary durability (temp, `sync_all`, rename, directory sync), and the full §10.6 startup classification matrix including every `strict` row, exercised through an internal harness. `strict` startup itself stays refused at the node level until lot 11g lifts the refusal; no live cutover (11g), no k8s (11j).
+
+## Scope / Guardrails
+- Scope limited strictly to lot 11f (no live cutover/fleet state 11g, no snapshot production path 11h, no forwarding 11i, no k8s/stager 11j).
+- Zero new dependencies; no `Cargo.toml` / `Cargo.lock` / `Makefile` changes.
+- Make-only workflow; branch work in worktree `tmp/raft11f`.
+- Commits via `make commit`; no AI/agent attribution (hook + CI).
+- Zero Python. All new text in English.
+- Clean-room: never read pgrust code. Never read `.env` files or `~/.kube/config`; never touch the real kube context.
+
+## Branch Scope Boundaries (MANDATORY)
+- **Allowed Paths (implementation scope)**:
+  - `BRANCH.md`
+  - `.h2a/RAFT11F-REPORT.md`
+  - `crates/opendb-consensus/src/peer_tls.rs`
+  - `crates/opendb-consensus/src/root_range.rs`
+- **Forbidden Paths (must not change in this branch)**:
+  - `Makefile`
+  - `Cargo.toml`
+  - `Cargo.lock`
+  - `.github/workflows/**`
+  - `.githooks/**`
+  - `LICENSE`
+  - `crates/opendb-node/**`
+  - `crates/opendb-operator/**`
+  - `crates/opendb-consensus/src/raft.rs`
+  - `deploy/**`
+- **Conditional Paths (allowed only with explicit exception when not already listed in Allowed Paths)**:
+  - None expected.
+- **Exception process**:
+  - Declare exception ID `BR11f-EXn` in `## Feedback Loop` before touching any conditional/forbidden path.
+  - Include reason, impact, and rollback strategy.
+
+## Feedback Loop
+- `deferred`: Wiring the §10.6 `strict` classification into `opendb-node` startup (`crates/opendb-node/src/peer_tls_config.rs`, `main.rs`, `config.rs`) and lifting the `strict` refusal: those files are outside the 11f file list (`peer_tls.rs`, `root_range.rs`, internal harness) and belong to lot 11g, which "lifts the `strict` refusal". 11f delivers the classification, latch write and crash-boundary harness as library + internal harness only.
+- `deferred`: Live cutover, quiescence barrier, evidence and fleet state (`§10.3`/`§10.4`): lot 11g.
+- `note`: `strict` startup remains refused at the node level in 11f per the lot table ("`strict` startup stays refused"); the §10.6 `strict` rows are implemented and proven through the internal harness (`evaluate_startup_classification` + `RootRange::open_raft_backed_startup_11f`).
+
+## Plan / Todo (lot-based)
+- [ ] **Lot 0 — Baseline & constraints**
+  - [x] Confirm worktree `tmp/raft11f` on branch `feat/raft-peer-tls-latch` from `origin/main` (lots 11a-11e).
+  - [ ] Declare scope boundaries in `BRANCH.md` and run `make scope-check`.
+- [ ] **Lot 1 — Latch file type and durable write (`peer_tls.rs`)**
+  - [ ] `PeerEnforcedLatchFile` (`{enforced, cluster, node_id, enforcement_epoch, enforced_at_unix_ms, fleet}`) with strict decoding.
+  - [ ] `write_peer_enforced_latch_durable` (temp, `sync_all`, rename, directory sync) with injectable crash-boundary fault hook; both disk images (entry present, entry absent) at every boundary.
+  - [ ] `read_and_validate_latch_file` (strict decode, size cap, regular-file check, cluster/node match).
+- [ ] **Lot 2 — Full §10.6 classification (`peer_tls.rs`)**
+  - [ ] `PeerTlsEnforceMode` (`confirmed`/`immediate`), `StartupDecision` strict variants, `evaluate_startup_classification` covering every row and column of §10.6 (11c evaluator kept for compatibility).
+  - [ ] Strict rows: fresh (identity then latch, unbound until durable), identity-only (latch), identity+latch no raft state (enforcing empty node), raft state no identity (refuse unless `immediate`), raft state + identity (phase 2 / immediate), raft state + identity + latch (enforcing), latch-without-identity / bad files / foreign cluster or node (refuse, no mutation).
+- [ ] **Lot 3 — Internal harness (`root_range.rs`)**
+  - [ ] `RootRange::open_raft_backed_startup_11f`: classify, apply decision durably, re-establish latch durability before bind; refuses to bind without a durable latch on fresh and `immediate` paths.
+  - [ ] `StartupBinding` reporting `bound`/`unbound` and the latch record.
+- [ ] **Lot 4 — Acceptance tests**
+  - [ ] Both disk images at every boundary of the latch write, of the identity write and of directory creation; each boundary proven to classify correctly on restart.
+  - [ ] Every row and column of §10.6, each with no mutation on refusal (directory tree compared before/after: names, sizes, contents).
+  - [ ] Fresh and `immediate` never bind without a durable latch.
+- [ ] **Lot 5 — Final validation**
+  - [ ] `make lint`
+  - [ ] `make test`
+  - [ ] `make test-test-forward`
+  - [ ] `make check`
+  - [ ] `make scope-check`
+  - [ ] `make check-no-python`
+  - [ ] `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`
+  - [ ] Write `.h2a/RAFT11F-REPORT.md`; `make clean-target`
