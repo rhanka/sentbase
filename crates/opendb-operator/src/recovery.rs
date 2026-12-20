@@ -5,21 +5,36 @@ use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+/// Lot 11d (spec §12.2 Operator, §14): bound the `/status` response while
+/// reading. The header block is capped at [`MAX_STATUS_HEADER_BYTES`] and
+/// the body at [`MAX_STATUS_BODY_BYTES`]; exceeding either cap is refused
+/// during the read, before the oversized bytes are buffered.
+pub const MAX_STATUS_HEADER_BYTES: usize = 16 * 1024;
+pub const MAX_STATUS_BODY_BYTES: usize = 1024 * 1024;
+
+/// Lot 11d: the `/status` decoder is additive. Unknown fields — at the top
+/// level and nested inside known blocks — are ignored so a newer node body
+/// still decodes on an older operator; required-field and type failures
+/// remain hard decode errors. `deny_unknown_fields` is deliberately absent.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct PodRecoveryStatus {
     pub root_descriptor_known: bool,
     pub wal_replay_completed: bool,
+    #[serde(default)]
     pub last_replayed_tx_id: Option<u64>,
+    #[serde(default)]
     pub last_replayed_ts: Option<u64>,
     pub archive_metadata_replayed: bool,
+    #[serde(default)]
     pub latest_recovery_artifact: Option<String>,
     #[serde(default)]
     pub range_catalog: Option<PodRangeCatalogStatus>,
 }
 
+/// Lot 11d: nested additive fields inside `rangeCatalog` are ignored too.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct PodRangeCatalogStatus {
     pub active_range_count: usize,
     #[serde(default)]
@@ -40,6 +55,10 @@ pub enum FetchError {
     Decode(serde_json::Error),
     #[error("timeout")]
     Timeout,
+    /// Lot 11d: the response exceeded a read cap (headers or body). Refused
+    /// while reading, not after buffering.
+    #[error("response exceeds the {0} read cap")]
+    Oversized(&'static str),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -49,6 +68,8 @@ pub enum FetchErrorSummary {
     MalformedResponse,
     Decode,
     Timeout,
+    /// Lot 11d: an oversized header block or body.
+    Oversized,
 }
 
 pub fn summarize_fetch_error(error: &FetchError) -> FetchErrorSummary {
@@ -58,6 +79,7 @@ pub fn summarize_fetch_error(error: &FetchError) -> FetchErrorSummary {
         FetchError::MalformedResponse => FetchErrorSummary::MalformedResponse,
         FetchError::Decode(_) => FetchErrorSummary::Decode,
         FetchError::Timeout => FetchErrorSummary::Timeout,
+        FetchError::Oversized(_) => FetchErrorSummary::Oversized,
     }
 }
 
@@ -98,40 +120,73 @@ impl RecoveryStatusFetcher for HttpRecoveryStatusFetcher {
             .await
             .map_err(|_| FetchError::Timeout)??;
 
-        let buffer = tokio::time::timeout(self.timeout, async {
+        let (status_code, body) = tokio::time::timeout(self.timeout, async {
             conn.write_all(request.as_bytes()).await?;
-            let mut buffer = Vec::with_capacity(4096);
-            conn.read_to_end(&mut buffer).await?;
-            Ok::<_, std::io::Error>(buffer)
+            read_bounded_response(&mut conn).await
         })
         .await
         .map_err(|_| FetchError::Timeout)??;
-
-        let (status_code, body) = parse_http_response(&buffer)?;
         if status_code != 200 {
             return Err(FetchError::HttpStatus(status_code));
         }
-        serde_json::from_slice::<PodRecoveryStatus>(body).map_err(FetchError::Decode)
+        serde_json::from_slice::<PodRecoveryStatus>(&body).map_err(FetchError::Decode)
     }
 }
 
-fn parse_http_response(buffer: &[u8]) -> Result<(u16, &[u8]), FetchError> {
-    let header_end = buffer
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .ok_or(FetchError::MalformedResponse)?;
+/// Lot 11d: read one HTTP response with both caps enforced while reading.
+///
+/// The header block is read byte-bounded up to [`MAX_STATUS_HEADER_BYTES`]
+/// looking for the `\r\n\r\n` terminator; a header block that grows past the
+/// cap is refused immediately. The body is then read with
+/// [`AsyncReadExt::take`] so at most [`MAX_STATUS_BODY_BYTES`] bytes are
+/// ever buffered; a body that still has bytes after the cap is refused.
+/// Neither cap is checked after the fact on an unbounded buffer.
+async fn read_bounded_response(conn: &mut TcpStream) -> Result<(u16, Vec<u8>), FetchError> {
+    let mut header = Vec::with_capacity(4096);
+    let header_end = loop {
+        if let Some(position) = find_header_end(&header) {
+            break position;
+        }
+        if header.len() >= MAX_STATUS_HEADER_BYTES {
+            return Err(FetchError::Oversized("header"));
+        }
+        let mut byte = [0_u8; 1];
+        let read = conn.read(&mut byte).await?;
+        if read == 0 {
+            return Err(FetchError::MalformedResponse);
+        }
+        header.push(byte[0]);
+    };
+
+    let status_code = parse_status_code(&header[..header_end])?;
+
+    // `take` caps the buffered body at MAX_STATUS_BODY_BYTES; one extra
+    // probe byte detects a body that continues past the cap.
+    let mut body = Vec::new();
+    let mut limited = conn.take((MAX_STATUS_BODY_BYTES + 1) as u64);
+    limited.read_to_end(&mut body).await?;
+    if body.len() > MAX_STATUS_BODY_BYTES {
+        return Err(FetchError::Oversized("body"));
+    }
+    Ok((status_code, body))
+}
+
+fn find_header_end(buffer: &[u8]) -> Option<usize> {
+    buffer.windows(4).position(|window| window == b"\r\n\r\n")
+}
+
+fn parse_status_code(header_block: &[u8]) -> Result<u16, FetchError> {
     let header_text =
-        std::str::from_utf8(&buffer[..header_end]).map_err(|_| FetchError::MalformedResponse)?;
+        std::str::from_utf8(header_block).map_err(|_| FetchError::MalformedResponse)?;
     let mut header_lines = header_text.split("\r\n");
     let status_line = header_lines.next().ok_or(FetchError::MalformedResponse)?;
     let mut status_parts = status_line.split_whitespace();
     let _http = status_parts.next().ok_or(FetchError::MalformedResponse)?;
-    let code: u16 = status_parts
+    status_parts
         .next()
         .ok_or(FetchError::MalformedResponse)?
         .parse()
-        .map_err(|_| FetchError::MalformedResponse)?;
-    Ok((code, &buffer[header_end + 4..]))
+        .map_err(|_| FetchError::MalformedResponse)
 }
 
 #[derive(Clone, Debug)]
@@ -243,16 +298,26 @@ mod fetcher_tests {
     use tokio::net::TcpListener;
 
     async fn spawn_fake_status_server(body: &'static str, status: u16) -> u16 {
+        spawn_raw_status_server(format!(
+            "HTTP/1.1 {status} OK\r\ncontent-length: {len}\r\nconnection: close\r\n\r\n{body}",
+            len = body.len()
+        ))
+        .await
+    }
+
+    async fn spawn_raw_status_server(response: String) -> u16 {
         let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
             .await
             .expect("bind fake /status server");
         let port = listener.local_addr().expect("addr").port();
         tokio::spawn(async move {
             if let Ok((mut stream, _)) = listener.accept().await {
-                let response = format!(
-                    "HTTP/1.1 {status} OK\r\ncontent-length: {len}\r\nconnection: close\r\n\r\n{body}",
-                    len = body.len()
-                );
+                // Read the request first, like the real node's health
+                // handler does: closing a socket with unread received bytes
+                // makes the kernel send RST, which would race the client's
+                // read of a large response with ECONNRESET.
+                let mut request = [0_u8; 1024];
+                let _ = stream.read(&mut request).await;
                 let _ = stream.write_all(response.as_bytes()).await;
                 let _ = stream.shutdown().await;
             }
@@ -295,8 +360,10 @@ mod fetcher_tests {
         assert!(matches!(error, FetchError::HttpStatus(404)));
     }
 
+    /// Lot 11d: the envelope is additive — an unknown top-level field no
+    /// longer fails the decode.
     #[tokio::test]
-    async fn http_fetcher_rejects_unknown_field_in_body() {
+    async fn http_fetcher_ignores_unknown_top_level_field() {
         let port = spawn_fake_status_server(
             r#"{"rootDescriptorKnown":true,"walReplayCompleted":true,"lastReplayedTxId":1,"lastReplayedTs":1,"archiveMetadataReplayed":true,"latestRecoveryArtifact":null,"surprise":true}"#,
             200,
@@ -304,12 +371,13 @@ mod fetcher_tests {
         .await;
 
         let fetcher = HttpRecoveryStatusFetcher::new(Duration::from_secs(2));
-        let error = fetcher
+        let status = fetcher
             .fetch("opendb-0", "127.0.0.1", port)
             .await
-            .expect_err("unknown field must fail strict decode");
+            .expect("unknown additive field must be ignored");
 
-        assert!(matches!(error, FetchError::Decode(_)));
+        assert!(status.root_descriptor_known);
+        assert_eq!(status.last_replayed_tx_id, Some(1));
     }
 
     #[tokio::test]
