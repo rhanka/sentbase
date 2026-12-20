@@ -4602,12 +4602,14 @@ mod peer_tls_11f_tests {
 
     use crate::peer_tls::{
         DirSyncFailure, DurabilityStep, IdentityWriteCrashPoint, LatchWriteCrashPoint,
-        PEER_ENFORCED_FILENAME, PEER_IDENTITY_FILENAME, PeerEnforcedLatchFile, PeerFleetState,
-        PeerTlsEnforceMode, PeerTlsMode, ROOT_RANGE_SUBDIR, StartupDecision11f, StartupDirClass,
-        clear_durability_steps, data_dir_parent_to_sync, durability_steps,
-        evaluate_startup_classification, generate_enforcement_epoch, read_and_validate_latch_file,
-        reestablish_latch_durability, write_peer_enforced_latch_durable,
-        write_peer_identity_durable, write_peer_identity_durable_with_crash,
+        MAX_PEER_ENFORCED_FILE_LEN, MAX_PEER_IDENTITY_FILE_LEN, PEER_ENFORCED_FILENAME,
+        PEER_IDENTITY_FILENAME, PeerEnforcedLatchFile, PeerFleetState, PeerMemberAddress,
+        PeerMembershipRecord, PeerTlsEnforceMode, PeerTlsMode, ROOT_RANGE_SUBDIR,
+        StartupDecision11f, StartupDirClass, clear_durability_steps, data_dir_parent_to_sync,
+        durability_steps, evaluate_startup_classification, generate_enforcement_epoch,
+        read_and_validate_latch_file, reestablish_latch_durability,
+        write_peer_enforced_latch_durable, write_peer_identity_durable,
+        write_peer_identity_durable_with_crash,
     };
     use crate::root_range::RootRange;
 
@@ -6734,6 +6736,164 @@ mod peer_tls_11f_tests {
             read_and_validate_latch_file(&dir, CLUSTER, NODE_ID).is_err(),
             "empty suspended regression_id refused"
         );
+    }
+
+    // -- Review r2 P1-A: latch file size cap -----------------------------------
+
+    /// Review r2 P1-A: the latch file has its own size cap
+    /// (`MAX_PEER_ENFORCED_FILE_LEN`, 256 KiB) sized for a full §10.4 joint
+    /// membership with Kubernetes FQDN addresses — not the 4 KiB identity
+    /// limit. Boundary tests: a payload at the cap is accepted on read and
+    /// on write, one byte over is refused on both, and a full joint
+    /// membership with realistic FQDN addresses that exceeds 4 KiB round-trips.
+    #[test]
+    fn latch_file_size_cap_boundaries() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("latch-size-cap");
+        write_identity(&dir, CLUSTER, NODE_ID);
+        let rr = dir.join(ROOT_RANGE_SUBDIR);
+        let path = rr.join(PEER_ENFORCED_FILENAME);
+
+        // A full joint membership with Kubernetes FQDN addresses: two voter
+        // sets of 25 (overlapping, as a joint configuration is) plus 25
+        // learners — 75 members, each with a ~55-char FQDN address. This
+        // pretty-prints well over the old 4 KiB identity limit.
+        let fqdn = |i: u64| format!("node-{i}.peer-tls.prod-cluster.svc.cluster.local:7000");
+        let voters_old: Vec<u64> = (0..25).collect();
+        let voters_new: Vec<u64> = (10..35).collect();
+        let learners: Vec<u64> = (35..60).collect();
+        let mut all_members: Vec<u64> = Vec::new();
+        all_members.extend(voters_old.iter());
+        all_members.extend(voters_new.iter());
+        all_members.extend(learners.iter());
+        all_members.sort_unstable();
+        all_members.dedup();
+        let membership = PeerMembershipRecord {
+            log_id: "3:7:42".to_owned(),
+            voter_sets: vec![voters_old, voters_new],
+            learners,
+            addresses: all_members
+                .iter()
+                .map(|id| PeerMemberAddress {
+                    node_id: *id,
+                    address: fqdn(*id),
+                })
+                .collect(),
+        };
+        let latch = PeerEnforcedLatchFile {
+            enforced: true,
+            cluster: CLUSTER.to_owned(),
+            node_id: NODE_ID,
+            enforcement_epoch: generate_enforcement_epoch(),
+            enforced_at_unix_ms: NOW_MS,
+            fleet: PeerFleetState::Confirmed { membership },
+        };
+        let payload = serde_json::to_vec_pretty(&latch).expect("serialize");
+        assert!(
+            payload.len() > MAX_PEER_IDENTITY_FILE_LEN,
+            "joint FQDN membership exceeds the 4 KiB identity limit ({} bytes), the defect P1-A fixes",
+            payload.len()
+        );
+        assert!(
+            payload.len() <= MAX_PEER_ENFORCED_FILE_LEN,
+            "joint FQDN membership fits the latch cap ({} bytes)",
+            payload.len()
+        );
+
+        // Write path: the durable writer accepts it and it reads back.
+        let dir2 = tmp.path().join("latch-size-cap-write");
+        write_peer_enforced_latch_durable(
+            &dir2,
+            &latch,
+            LatchWriteCrashPoint::None,
+            DirSyncFailure::None,
+        )
+        .expect("full joint FQDN membership writes within the latch cap");
+        let read_back = read_and_validate_latch_file(&dir2, CLUSTER, NODE_ID)
+            .expect("full joint FQDN membership reads back");
+        assert_eq!(read_back, latch);
+
+        // Read path: a latch file exactly at the cap is accepted (it decodes
+        // as JSON with trailing whitespace padding), one byte over is refused.
+        let mut at_cap =
+            serde_json::to_vec_pretty(&sample_latch(CLUSTER, NODE_ID)).expect("serialize");
+        at_cap.resize(MAX_PEER_ENFORCED_FILE_LEN, b' ');
+        std::fs::write(&path, &at_cap).expect("write at-cap latch");
+        assert!(
+            read_and_validate_latch_file(&dir, CLUSTER, NODE_ID).is_ok(),
+            "latch exactly at MAX_PEER_ENFORCED_FILE_LEN is accepted on read"
+        );
+        let mut over_cap = at_cap.clone();
+        over_cap.push(b' ');
+        std::fs::write(&path, &over_cap).expect("write over-cap latch");
+        let err = read_and_validate_latch_file(&dir, CLUSTER, NODE_ID)
+            .expect_err("latch one byte over the cap is refused on read");
+        assert!(
+            err.contains("exceeds"),
+            "refusal names the size limit: {err}"
+        );
+
+        // Write path: a payload one byte over the cap is refused BEFORE
+        // anything is written (no temp file, no latch entry, no directory
+        // created beyond what the identity write left).
+        let dir3 = tmp.path().join("latch-size-cap-over");
+        let mut huge_membership_addresses = Vec::new();
+        // Build a Confirmed latch whose serialization exceeds the cap: pad
+        // with many members until over.
+        let mut id: u64 = 0;
+        loop {
+            huge_membership_addresses.push(PeerMemberAddress {
+                node_id: id,
+                address: fqdn(id),
+            });
+            id += 1;
+            let candidate = PeerEnforcedLatchFile {
+                enforced: true,
+                cluster: CLUSTER.to_owned(),
+                node_id: NODE_ID,
+                enforcement_epoch: generate_enforcement_epoch(),
+                enforced_at_unix_ms: NOW_MS,
+                fleet: PeerFleetState::Confirmed {
+                    membership: PeerMembershipRecord {
+                        log_id: "1:0:1".to_owned(),
+                        voter_sets: vec![(0..id).collect()],
+                        learners: Vec::new(),
+                        addresses: huge_membership_addresses.clone(),
+                    },
+                },
+            };
+            if serde_json::to_vec_pretty(&candidate)
+                .expect("serialize")
+                .len()
+                > MAX_PEER_ENFORCED_FILE_LEN
+            {
+                let outcome = write_peer_enforced_latch_durable(
+                    &dir3,
+                    &candidate,
+                    LatchWriteCrashPoint::None,
+                    DirSyncFailure::None,
+                )
+                .expect_err("oversized payload refused before writing");
+                let outcome_err = outcome.error.unwrap_or_default();
+                assert!(
+                    outcome_err.contains("over the"),
+                    "refusal names the size limit: {outcome_err}"
+                );
+                assert!(
+                    !latch_path(&dir3).exists(),
+                    "no latch entry written for an oversized payload"
+                );
+                assert!(
+                    !dir3
+                        .join(ROOT_RANGE_SUBDIR)
+                        .join("peer-tls-enforced.json.tmp")
+                        .exists(),
+                    "no temp file left for an oversized payload"
+                );
+                break;
+            }
+            assert!(id < 100_000, "test construction must terminate");
+        }
     }
 
     #[test]
