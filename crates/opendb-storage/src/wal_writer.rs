@@ -155,6 +155,19 @@ impl WalWriter {
         }
     }
 
+    /// Test-only (ODB-RAFT-22 shutdown diagnostics): whether the writer
+    /// task join handle is still held, i.e. the writer task has not been
+    /// joined yet. `pub` because the consensus crate's tests observe it
+    /// across the crate boundary (dependency crates compile without
+    /// `cfg(test)`).
+    #[doc(hidden)]
+    pub fn handle_pending(&self) -> bool {
+        match self.handle.lock() {
+            Ok(guard) => guard.is_some(),
+            Err(poisoned) => poisoned.into_inner().is_some(),
+        }
+    }
+
     /// Append one record. Returns the new WAL byte length after the
     /// record is durably committed.
     pub async fn append_with_len(&self, record: CommitRecord) -> OpenDbResult<u64> {
