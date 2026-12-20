@@ -1,6 +1,6 @@
 use crate::peer_tls::{
     BytePermit, DialOptions, PeerAdmission, PeerChannel, PeerExchangeBudget, PeerFirstByteClass,
-    PeerTlsMode, PeerTlsRuntime, PeerTransportError, PendingPermit, StreamAuth,
+    PeerTlsError, PeerTlsMode, PeerTlsRuntime, PeerTransportError, PendingPermit, StreamAuth,
     classify_peer_first_byte, classify_tls_io_error, exchange_transfer_allowance, flush_bounded,
     peek_first_byte_bounded, read_exact_bounded, read_first_byte_then_exact_bounded,
     verify_sender_node_id, write_all_bounded,
@@ -2779,7 +2779,7 @@ impl RootRangeRaftHarness {
         stream: TcpStream,
         pending_permit: PendingPermit,
         admission: Arc<PeerAdmission>,
-    ) -> OpenDbResult<()> {
+    ) -> Result<(), PeerListenerError> {
         let config = admission.config();
         let admission_deadline = Instant::now() + config.admission_timeout;
         // §8.2: dispatch on the first byte without consuming it, under the single
@@ -2790,8 +2790,10 @@ impl RootRangeRaftHarness {
                 if err.kind() == ErrorKind::TimedOut {
                     admission.record_deadline_expired();
                 }
-                return Err(OpenDbError::Storage(format!(
-                    "peek root range raft RPC prologue: {err}"
+                return Err(PeerListenerError::Transport(classify_tls_io_error(
+                    &err,
+                    None,
+                    "peek root range raft RPC prologue",
                 )));
             }
         };
@@ -2803,7 +2805,7 @@ impl RootRangeRaftHarness {
             }
             PeerFirstByteClass::BinarySnapshot => {
                 if !self.policy.snapshots_permitted() {
-                    return Err(OpenDbError::Storage(
+                    return Err(PeerListenerError::Rejected(
                         "root range raft binary snapshot dispatch is disabled".to_owned(),
                     ));
                 }
@@ -2812,7 +2814,7 @@ impl RootRangeRaftHarness {
             }
             PeerFirstByteClass::TlsHandshake => {
                 if self.peer_tls.mode() == PeerTlsMode::Off {
-                    return Err(OpenDbError::Storage(
+                    return Err(PeerListenerError::Rejected(
                         "TLS peer connection refused in plaintext mode".to_owned(),
                     ));
                 }
@@ -2828,21 +2830,19 @@ impl RootRangeRaftHarness {
                         if err.detail.contains("timed out") || err.detail.contains("deadline") {
                             admission.record_deadline_expired();
                         }
-                        return Err(OpenDbError::Storage(format!(
-                            "peer TLS accept rejected: {err}"
-                        )));
+                        return Err(PeerListenerError::Transport(err));
                     }
                 }
             }
             PeerFirstByteClass::Invalid(byte) => {
-                return Err(OpenDbError::Storage(format!(
+                return Err(PeerListenerError::Rejected(format!(
                     "unexpected root range raft RPC leading byte 0x{byte:02x}"
                 )));
             }
         };
         let auth = peer_stream.auth().clone();
         let Some(_serving_permit) = admission.transition_to_serving(pending_permit) else {
-            return Err(OpenDbError::Storage(
+            return Err(PeerListenerError::Rejected(
                 "root range raft peer serving pool saturated".to_owned(),
             ));
         };
@@ -2855,7 +2855,7 @@ impl RootRangeRaftHarness {
         stream: &mut S,
         auth: StreamAuth,
         admission: &Arc<PeerAdmission>,
-    ) -> OpenDbResult<()>
+    ) -> Result<(), PeerListenerError>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
@@ -2877,8 +2877,10 @@ impl RootRangeRaftHarness {
             if err.kind() == ErrorKind::TimedOut {
                 admission.record_deadline_expired();
             }
-            return Err(OpenDbError::Storage(format!(
-                "read root range raft RPC prologue: {err}"
+            return Err(PeerListenerError::Transport(classify_tls_io_error(
+                &err,
+                None,
+                "read root range raft RPC prologue",
             )));
         }
         match classify_peer_first_byte(first[0]) {
@@ -2887,7 +2889,7 @@ impl RootRangeRaftHarness {
                     // Gated-off mode (§§9.2, 10.1): do not serve binary
                     // snapshot dispatch; close immediately as an old binary
                     // reading a huge frame length does.
-                    return Err(OpenDbError::Storage(
+                    return Err(PeerListenerError::Rejected(
                         "root range raft binary snapshot dispatch is disabled".to_owned(),
                     ));
                 }
@@ -2903,12 +2905,14 @@ impl RootRangeRaftHarness {
                     if err.kind() == ErrorKind::TimedOut {
                         admission.record_deadline_expired();
                     }
-                    return Err(OpenDbError::Storage(format!(
-                        "read binary snapshot protocol version: {err}"
+                    return Err(PeerListenerError::Transport(classify_tls_io_error(
+                        &err,
+                        None,
+                        "read binary snapshot protocol version",
                     )));
                 }
                 if version[0] != BINARY_SNAPSHOT_PROTOCOL_VERSION {
-                    return Err(OpenDbError::Storage(format!(
+                    return Err(PeerListenerError::Rejected(format!(
                         "unsupported binary snapshot protocol version {}",
                         version[0]
                     )));
@@ -2919,12 +2923,12 @@ impl RootRangeRaftHarness {
             }
             PeerFirstByteClass::JsonRpc => {}
             PeerFirstByteClass::TlsHandshake => {
-                return Err(OpenDbError::Storage(
+                return Err(PeerListenerError::Rejected(
                     "TLS peer connection refused in plaintext mode".to_owned(),
                 ));
             }
             PeerFirstByteClass::Invalid(byte) => {
-                return Err(OpenDbError::Storage(format!(
+                return Err(PeerListenerError::Rejected(format!(
                     "unexpected root range raft RPC leading byte 0x{byte:02x}"
                 )));
             }
@@ -2950,9 +2954,12 @@ impl RootRangeRaftHarness {
                 // verified peer certificate node ID BEFORE any Raft core call.
                 if let Err(err) = verify_sender_node_id(&auth, rpc.vote.leader_id.node_id) {
                     self.peer_tls.record_t4_mismatch();
-                    return Err(OpenDbError::Storage(format!(
-                        "append_entries sender mismatch: {err}"
-                    )));
+                    return Err(PeerListenerError::Transport(
+                        PeerTransportError::persistent(
+                            PeerTlsError::NodeIdMismatch,
+                            format!("append_entries sender mismatch: {err}"),
+                        ),
+                    ));
                 }
                 // Hold a shared read guard across `raft.append_entries` so no
                 // peer AppendEntries can enter `tx_api` and advance
@@ -2975,7 +2982,7 @@ impl RootRangeRaftHarness {
                             #[cfg(test)]
                             self.append_entries_gate_overflow_drops
                                 .fetch_add(1, Ordering::SeqCst);
-                            return Err(OpenDbError::Storage(
+                            return Err(PeerListenerError::Rejected(
                                 "too many AppendEntries RPCs waiting on snapshot install gate"
                                     .to_owned(),
                             ));
@@ -2996,7 +3003,7 @@ impl RootRangeRaftHarness {
                                 #[cfg(test)]
                                 self.append_entries_gate_timeout_drops
                                     .fetch_add(1, Ordering::SeqCst);
-                                return Err(OpenDbError::Storage(
+                                return Err(PeerListenerError::Rejected(
                                     "timed out waiting on snapshot install gate".to_owned(),
                                 ));
                             }
@@ -3004,7 +3011,7 @@ impl RootRangeRaftHarness {
                     }
                 };
                 if self.snapshot_install_epoch.load(Ordering::SeqCst) != epoch_before {
-                    return Err(OpenDbError::Storage(
+                    return Err(PeerListenerError::Rejected(
                         "snapshot install superseded delayed AppendEntries RPC".to_owned(),
                     ));
                 }
@@ -3024,14 +3031,18 @@ impl RootRangeRaftHarness {
                     config.server_write_timeout,
                 )
                 .await
+                .map_err(PeerListenerError::from)
             }
             RootRangeRaftRpcRequest::InstallSnapshot(rpc) => {
                 // Rule T-4: verify sender before the dummy-append vote observation.
                 if let Err(err) = verify_sender_node_id(&auth, rpc.vote.leader_id.node_id) {
                     self.peer_tls.record_t4_mismatch();
-                    return Err(OpenDbError::Storage(format!(
-                        "install_snapshot sender mismatch: {err}"
-                    )));
+                    return Err(PeerListenerError::Transport(
+                        PeerTransportError::persistent(
+                            PeerTlsError::NodeIdMismatch,
+                            format!("install_snapshot sender mismatch: {err}"),
+                        ),
+                    ));
                 }
                 // Observe the leader vote using an empty append with no commit index.
                 // Sending a dummy install through the state machine can stop the core
@@ -3075,12 +3086,18 @@ impl RootRangeRaftHarness {
                     config.server_write_timeout,
                 )
                 .await
+                .map_err(PeerListenerError::from)
             }
             RootRangeRaftRpcRequest::Vote(rpc) => {
                 // Rule T-4: verify sender before any vote observation.
                 if let Err(err) = verify_sender_node_id(&auth, rpc.vote.leader_id.node_id) {
                     self.peer_tls.record_t4_mismatch();
-                    return Err(OpenDbError::Storage(format!("vote sender mismatch: {err}")));
+                    return Err(PeerListenerError::Transport(
+                        PeerTransportError::persistent(
+                            PeerTlsError::NodeIdMismatch,
+                            format!("vote sender mismatch: {err}"),
+                        ),
+                    ));
                 }
                 let response = self.raft.vote(*rpc).await;
                 drop(frame_bytes_permit);
@@ -3090,6 +3107,7 @@ impl RootRangeRaftHarness {
                     config.server_write_timeout,
                 )
                 .await
+                .map_err(PeerListenerError::from)
             }
             RootRangeRaftRpcRequest::SnapshotCapability(_rpc) => {
                 // Read-only capability advertisement (design §9.2): no vote
@@ -3104,6 +3122,7 @@ impl RootRangeRaftHarness {
                     config.server_write_timeout,
                 )
                 .await
+                .map_err(PeerListenerError::from)
             }
         }
     }
@@ -3125,7 +3144,7 @@ impl RootRangeRaftHarness {
         stream: &mut S,
         auth: &StreamAuth,
         admission: &Arc<PeerAdmission>,
-    ) -> OpenDbResult<()>
+    ) -> Result<(), PeerListenerError>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
@@ -3146,31 +3165,32 @@ impl RootRangeRaftHarness {
         )
         .await?;
         if kind != BINARY_SNAPSHOT_KIND_HEADER {
-            return Err(OpenDbError::Storage(format!(
+            return Err(PeerListenerError::Rejected(format!(
                 "expected binary snapshot header frame 'H', got 0x{kind:02x}"
             )));
         }
-        let header: BinarySnapshotHeader = serde_json::from_slice(&payload)
-            .map_err(|err| OpenDbError::Storage(format!("decode binary snapshot header: {err}")))?;
+        let header: BinarySnapshotHeader = serde_json::from_slice(&payload).map_err(|err| {
+            PeerListenerError::Rejected(format!("decode binary snapshot header: {err}"))
+        })?;
         drop(header_bytes_permit);
         if header.transfer_id.is_empty() {
-            return Err(OpenDbError::Storage(
+            return Err(PeerListenerError::Rejected(
                 "binary snapshot header transfer_id must not be empty".to_owned(),
             ));
         }
         let Some(snap_log_id) = header.meta.last_log_id else {
-            return Err(OpenDbError::Storage(
+            return Err(PeerListenerError::Rejected(
                 "binary snapshot header meta is missing last_log_id".to_owned(),
             ));
         };
         if header.total_len < MIN_SNAPSHOT_FILE_LEN {
-            return Err(OpenDbError::Storage(format!(
+            return Err(PeerListenerError::Rejected(format!(
                 "binary snapshot total_len {} is smaller than minimum ODS1 framing",
                 header.total_len
             )));
         }
         if max_bytes > 0 && header.total_len > max_bytes {
-            return Err(OpenDbError::Storage(format!(
+            return Err(PeerListenerError::Rejected(format!(
                 "binary snapshot total_len {} exceeds max_bytes cap {max_bytes}",
                 header.total_len
             )));
@@ -3179,12 +3199,12 @@ impl RootRangeRaftHarness {
         // before observing or installing: a leader vote must be
         // committed and cannot come from this node itself.
         if !header.vote.committed {
-            return Err(OpenDbError::Storage(
+            return Err(PeerListenerError::Rejected(
                 "binary snapshot header carries an uncommitted vote".to_owned(),
             ));
         }
         if header.vote.leader_id.node_id == self.node_id {
-            return Err(OpenDbError::Storage(
+            return Err(PeerListenerError::Rejected(
                 "binary snapshot header names this node as the installing leader".to_owned(),
             ));
         }
@@ -3192,9 +3212,12 @@ impl RootRangeRaftHarness {
         // observing the vote or staging any file.
         if let Err(err) = verify_sender_node_id(auth, header.vote.leader_id.node_id) {
             self.peer_tls.record_t4_mismatch();
-            return Err(OpenDbError::Storage(format!(
-                "binary snapshot header sender mismatch: {err}"
-            )));
+            return Err(PeerListenerError::Transport(
+                PeerTransportError::persistent(
+                    PeerTlsError::NodeIdMismatch,
+                    format!("binary snapshot header sender mismatch: {err}"),
+                ),
+            ));
         }
 
         // Observe the vote BEFORE staging any file (design §8.2): a
@@ -3227,9 +3250,9 @@ impl RootRangeRaftHarness {
             }
             Ok(Ok(_)) | Ok(Err(_)) => {}
             Err(err) => {
-                return Err(OpenDbError::Storage(format!(
+                return Err(PeerListenerError::Storage(OpenDbError::Storage(format!(
                     "snapshot vote observation failed: {err}"
-                )));
+                ))));
             }
         }
 
@@ -3258,7 +3281,7 @@ impl RootRangeRaftHarness {
                     );
                     tracing::warn!(%message);
                     self.store.state.0.lock().await.snapshot_last_error = Some(message.clone());
-                    return Err(OpenDbError::Storage(message));
+                    return Err(PeerListenerError::Storage(OpenDbError::Storage(message)));
                 }
             };
             let required_free = min_free_bytes.saturating_add(header.total_len);
@@ -3274,7 +3297,7 @@ impl RootRangeRaftHarness {
                     "{message}"
                 );
                 self.store.state.0.lock().await.snapshot_last_error = Some(message.clone());
-                return Err(OpenDbError::Storage(message));
+                return Err(PeerListenerError::Storage(OpenDbError::Storage(message)));
             }
         }
         let staging_path =
@@ -3294,7 +3317,7 @@ impl RootRangeRaftHarness {
             let mut slot = self.snapshot_receiver.lock().await;
             if let Some(existing) = slot.as_ref() {
                 if existing.installing {
-                    return Err(OpenDbError::Storage(
+                    return Err(PeerListenerError::Rejected(
                         "another snapshot install is already committing".to_owned(),
                     ));
                 }
@@ -3366,7 +3389,7 @@ impl RootRangeRaftHarness {
         .await
         {
             self.abandon_receiver_transfer(&header.transfer_id).await;
-            return Err(err);
+            return Err(err.into());
         }
 
         // Receive chunks strictly in order (`offset == next_offset`)
@@ -3383,12 +3406,12 @@ impl RootRangeRaftHarness {
                 Ok(frame) => frame,
                 Err(err) => {
                     self.abandon_receiver_transfer(&header.transfer_id).await;
-                    return Err(err);
+                    return Err(err.into());
                 }
             };
             if kind != BINARY_SNAPSHOT_KIND_CHUNK || payload.len() <= 8 {
                 self.abandon_receiver_transfer(&header.transfer_id).await;
-                return Err(OpenDbError::Storage(format!(
+                return Err(PeerListenerError::Rejected(format!(
                     "expected non-empty binary snapshot chunk frame 'C', got kind=0x{kind:02x} len={}",
                     payload.len()
                 )));
@@ -3399,12 +3422,12 @@ impl RootRangeRaftHarness {
             let done_file = {
                 let mut slot = self.snapshot_receiver.lock().await;
                 let Some(active) = slot.as_mut() else {
-                    return Err(OpenDbError::Storage(
+                    return Err(PeerListenerError::Rejected(
                         "active snapshot transfer was abandoned".to_owned(),
                     ));
                 };
                 if active.transfer_id != header.transfer_id || active.installing {
-                    return Err(OpenDbError::Storage(
+                    return Err(PeerListenerError::Rejected(
                         "active snapshot transfer was superseded".to_owned(),
                     ));
                 }
@@ -3412,7 +3435,7 @@ impl RootRangeRaftHarness {
                     let mut stale = slot.take().expect("active slot present");
                     drop(stale.file.take());
                     let _ = fs::remove_file(&stale.staging_path).await;
-                    return Err(OpenDbError::Storage(
+                    return Err(PeerListenerError::Rejected(
                         "active snapshot transfer expired".to_owned(),
                     ));
                 }
@@ -3427,7 +3450,7 @@ impl RootRangeRaftHarness {
                     let mut bad = slot.take().expect("active slot present");
                     drop(bad.file.take());
                     let _ = fs::remove_file(&bad.staging_path).await;
-                    return Err(OpenDbError::Storage(format!(
+                    return Err(PeerListenerError::Rejected(format!(
                         "snapshot chunk offset/length mismatch: offset={offset}, len={}, expected_offset={expected_offset}, total_len={expected_total}",
                         data.len()
                     )));
@@ -3437,9 +3460,9 @@ impl RootRangeRaftHarness {
                     let mut failed = slot.take().expect("active slot present");
                     drop(failed.file.take());
                     let _ = fs::remove_file(&failed.staging_path).await;
-                    return Err(OpenDbError::Storage(format!(
+                    return Err(PeerListenerError::Storage(OpenDbError::Storage(format!(
                         "write snapshot staging chunk: {err}"
-                    )));
+                    ))));
                 }
                 active.next_offset = next_offset.expect("checked above");
                 incoming_guard.update(active.next_offset);
@@ -3471,7 +3494,7 @@ impl RootRangeRaftHarness {
             .await
             {
                 self.abandon_receiver_transfer(&header.transfer_id).await;
-                return Err(err);
+                return Err(err.into());
             }
         };
 
@@ -3493,7 +3516,7 @@ impl RootRangeRaftHarness {
         if install_result.is_ok() {
             incoming_guard.finish(header.total_len);
         }
-        install_result
+        install_result.map_err(PeerListenerError::from)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -11156,6 +11179,32 @@ where
 /// noise. The error string keeps the original message; the classification is
 /// carried in a dedicated prefix so the caller can match it without parsing
 /// free text.
+/// Listener-side peer connection rejection (Rule T-5 / §9): keeps transport
+/// and identity refusals distinct from `OpenDbError::Storage` so they cannot
+/// be propagated into storage or Raft error paths.
+#[derive(Debug)]
+enum PeerListenerError {
+    Transport(PeerTransportError),
+    Rejected(String),
+    Storage(OpenDbError),
+}
+
+impl std::fmt::Display for PeerListenerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Transport(err) => write!(f, "peer transport rejected: {err}"),
+            Self::Rejected(msg) => write!(f, "peer request rejected: {msg}"),
+            Self::Storage(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl From<OpenDbError> for PeerListenerError {
+    fn from(err: OpenDbError) -> Self {
+        Self::Storage(err)
+    }
+}
+
 fn classify_snapshot_read_error(context: &str, err: std::io::Error) -> OpenDbError {
     let peer_closed = matches!(
         err.kind(),
