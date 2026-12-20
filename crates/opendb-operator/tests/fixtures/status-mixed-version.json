@@ -1,0 +1,10 @@
+{
+  "archiveMetadataReplayed": true,
+  "futureMixedField": "additive",
+  "lastReplayedTs": 3,
+  "lastReplayedTxId": 3,
+  "latestRecoveryArtifact": null,
+  "rootDescriptorKnown": true,
+  "walHealthy": true,
+  "walReplayCompleted": true
+}
