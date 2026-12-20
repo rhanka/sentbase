@@ -90,12 +90,13 @@ async fn main() -> anyhow::Result<()> {
     )
     .context("finalize peer identity file")?;
 
+    let peer_tls_runtime = Arc::clone(&prepared_peer_tls.runtime);
     let health_state = HealthState::new(!config.uses_openraft());
     let (root_range, peer_server) = open_root_range(
         &config,
         commit_delay,
         snapshot_config.clone(),
-        prepared_peer_tls.runtime,
+        Arc::clone(&peer_tls_runtime),
     )
     .await?;
     let peer_server = peer_server.map(Arc::new);
@@ -198,6 +199,11 @@ async fn main() -> anyhow::Result<()> {
         );
         let bootstrap_retry =
             maintain_root_range_bootstrap(Arc::clone(&shared), std::time::Duration::from_secs(1));
+        let peer_tls_reload = peer_tls_config::maintain_peer_tls(
+            config.clone(),
+            peer_tls_runtime,
+            std::time::Duration::from_secs(1),
+        );
         tokio::try_join!(
             health_server,
             admin::serve(
@@ -214,6 +220,7 @@ async fn main() -> anyhow::Result<()> {
             readiness,
             recovery_refresh,
             bootstrap_retry,
+            peer_tls_reload,
             async move {
                 peer_server
                     .serve(config.internal_addr)
@@ -294,6 +301,8 @@ async fn publish_initial_health_status(
     health_state.set_recovery_status(opened_database.compute_recovery_status().await?.into());
     health_state.set_snapshot_test_mode(snapshot_test_mode);
     health_state.set_snapshot_status(opened_database.root_range().snapshot_status().await);
+    health_state.set_raft_status(opened_database.root_range().raft_status().await);
+    health_state.set_peer_tls_status(opened_database.root_range().peer_tls_status().await);
     Ok(())
 }
 
@@ -308,6 +317,9 @@ async fn refresh_health_status_once(shared: &SharedDatabase, health_state: &Heal
     // §10.3 `/status` snapshot blocks (09f-2): refresh beside the
     // recovery status so build/rotation/cluster state stays current.
     health_state.set_snapshot_status(shared.root_range().snapshot_status().await);
+    // §13 `/status` `raft` and `peerTls` blocks (ODB-RAFT-11e).
+    health_state.set_raft_status(shared.root_range().raft_status().await);
+    health_state.set_peer_tls_status(shared.root_range().peer_tls_status().await);
 }
 
 async fn maintain_recovery_status(

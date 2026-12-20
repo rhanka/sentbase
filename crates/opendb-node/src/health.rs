@@ -1,4 +1,5 @@
 use anyhow::Context;
+use opendb_consensus::peer_tls::{PeerTlsStatus, RaftStatus};
 use opendb_consensus::root_range::{RootRange, SnapshotClusterStatus, SnapshotStatus};
 use std::{
     net::SocketAddr,
@@ -22,6 +23,10 @@ pub struct HealthState {
     /// state and the D-9 cluster view, refreshed by the same maintenance
     /// loop as `recovery_status`. `None` when not raft-backed.
     snapshot_status: Arc<RwLock<Option<(SnapshotStatus, SnapshotClusterStatus)>>>,
+    /// §13 `/status` `raft` block (ODB-RAFT-11e). `None` when not raft-backed.
+    raft_status: Arc<RwLock<Option<RaftStatus>>>,
+    /// §13 `/status` `peerTls` block (ODB-RAFT-11e). `None` when not raft-backed.
+    peer_tls_status: Arc<RwLock<Option<PeerTlsStatus>>>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize)]
@@ -61,6 +66,8 @@ impl HealthState {
             forward_test_mode: Arc::new(AtomicBool::new(false)),
             snapshot_test_mode: Arc::new(AtomicBool::new(false)),
             snapshot_status: Arc::new(RwLock::new(None)),
+            raft_status: Arc::new(RwLock::new(None)),
+            peer_tls_status: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -116,6 +123,36 @@ impl HealthState {
         self.snapshot_status
             .read()
             .expect("health snapshot status lock poisoned")
+            .clone()
+    }
+
+    /// §13 `/status` `raft` block (ODB-RAFT-11e).
+    pub fn set_raft_status(&self, status: Option<RaftStatus>) {
+        *self
+            .raft_status
+            .write()
+            .expect("health raft status lock poisoned") = status;
+    }
+
+    pub fn raft_status(&self) -> Option<RaftStatus> {
+        self.raft_status
+            .read()
+            .expect("health raft status lock poisoned")
+            .clone()
+    }
+
+    /// §13 `/status` `peerTls` block (ODB-RAFT-11e).
+    pub fn set_peer_tls_status(&self, status: Option<PeerTlsStatus>) {
+        *self
+            .peer_tls_status
+            .write()
+            .expect("health peer_tls status lock poisoned") = status;
+    }
+
+    pub fn peer_tls_status(&self) -> Option<PeerTlsStatus> {
+        self.peer_tls_status
+            .read()
+            .expect("health peer_tls status lock poisoned")
             .clone()
     }
 }
@@ -189,6 +226,12 @@ struct StatusBody {
     /// raft-backed.
     #[serde(skip_serializing_if = "Option::is_none")]
     snapshot_cluster: Option<SnapshotClusterStatus>,
+    /// §13 `/status` `raft` block (ODB-RAFT-11e). Absent when not raft-backed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    raft: Option<RaftStatus>,
+    /// §13 `/status` `peerTls` block (ODB-RAFT-11e). Absent when not raft-backed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    peer_tls: Option<PeerTlsStatus>,
 }
 
 fn status_body(state: &HealthState, wal_healthy: bool) -> StatusBody {
@@ -199,11 +242,15 @@ fn status_body(state: &HealthState, wal_healthy: bool) -> StatusBody {
         Some((snap, cluster)) => (Some(snap), Some(cluster)),
         None => (None, None),
     };
+    let raft = state.raft_status();
+    let peer_tls = state.peer_tls_status();
     StatusBody {
         wal_healthy,
         recovery,
         snapshot,
         snapshot_cluster,
+        raft,
+        peer_tls,
     }
 }
 
@@ -689,5 +736,211 @@ mod tests {
                  re-run with {REGENERATE_ENV}=1, review the diff and commit it"
             );
         }
+    }
+
+    #[test]
+    fn status_emits_raft_and_peer_tls_blocks_field_by_field() {
+        use opendb_consensus::peer_tls::{
+            PeerTlsAdmissionStatus, PeerTlsCertificateStatus, PeerTlsInboundStatus,
+            PeerTlsIntermediateStatus, PeerTlsOutboundStatus, PeerTlsPeerStatus,
+            PeerTlsRegressionStatus, PeerTlsReloadStatus, PeerTlsStatus, PeerTlsTrustAnchorStatus,
+            RaftStatus,
+        };
+
+        let state = HealthState::new(false);
+        state.set_raft_status(Some(RaftStatus {
+            leader_id: Some(1),
+            cluster_committed_index: Some(42),
+            local_committed_index: Some(41),
+            last_applied_index: Some(40),
+            membership_log_id: Some("1:0:1".to_owned()),
+            voters: vec![0, 1, 2],
+            learners: vec![3],
+        }));
+        state.set_peer_tls_status(Some(PeerTlsStatus {
+            mode: "permissive".to_owned(),
+            enforced: false,
+            enforcement_epoch: None,
+            enforced_at_unix_ms: None,
+            enforcement_blocked_reason: Some("mode-not-strict".to_owned()),
+            enforcement_blocked_by: vec![],
+            latch_error: None,
+            fleet_state: "unconfirmed".to_owned(),
+            fleet_pending_members: vec![],
+            fleet_write_error: None,
+            regression: Some(PeerTlsRegressionStatus {
+                id: "reg-1".to_owned(),
+                by: 2,
+                since_unix_ms: 1_700_000_000_000,
+            }),
+            cluster: Some("prod".to_owned()),
+            node_id: 0,
+            fips: false,
+            material_generation: 2,
+            process_generation: 999,
+            trust_cutoff_bound_secs: Some(45),
+            certificate: Some(PeerTlsCertificateStatus {
+                identity: "opendb://prod/node/0".to_owned(),
+                fingerprint_sha256: "aa".repeat(32),
+                not_before_unix_ms: 1_700_000_000_000,
+                not_after_unix_ms: 1_707_776_000_000,
+                state: "ok".to_owned(),
+            }),
+            intermediates: vec![PeerTlsIntermediateStatus {
+                fingerprint_sha256: "bb".repeat(32),
+                not_after_unix_ms: 1_710_000_000_000,
+                state: "ok".to_owned(),
+            }],
+            trust_anchors: vec![PeerTlsTrustAnchorStatus {
+                fingerprint_sha256: "cc".repeat(32),
+                not_after_unix_ms: 1_800_000_000_000,
+                state: "ok".to_owned(),
+                in_use: true,
+            }],
+            reload: PeerTlsReloadStatus {
+                last_success_unix_ms: Some(1_700_000_001_000),
+                last_attempt_unix_ms: Some(1_700_000_001_000),
+                last_error: None,
+                failures: 0,
+            },
+            admission: PeerTlsAdmissionStatus {
+                pending_in_use: 1,
+                pending_max: 64,
+                serving_in_use: 2,
+                serving_max: 64,
+                rejected: 3,
+            },
+            inbound: PeerTlsInboundStatus {
+                tls_accepted: 10,
+                plaintext_accepted: 0,
+                plaintext_rejected: 1,
+                plaintext_quiesced: 0,
+                handshake_failures: 2,
+                auth_failures: 1,
+                deadline_expired: 0,
+            },
+            outbound: PeerTlsOutboundStatus {
+                tls_connected: 9,
+                plaintext_retries: 0,
+                handshake_failures: 1,
+                auth_failures: 0,
+            },
+            peers: vec![PeerTlsPeerStatus {
+                node_id: 1,
+                role: "voter".to_owned(),
+                outbound: "tls-ok".to_owned(),
+                inbound: "tls-ok".to_owned(),
+                outbound_age_ms: Some(120),
+                inbound_age_ms: Some(130),
+                peer_mode: Some("permissive".to_owned()),
+                peer_enforced: Some(false),
+                peer_process_generation: Some(888),
+                binary_version: Some("0.1.0".to_owned()),
+                cert_not_after_unix_ms: Some(1_707_776_000_000),
+                last_error: None,
+            }],
+        }));
+
+        let resp = response_for_path("/status", &state, true);
+        assert_eq!(resp.status_code, 200);
+        let json: serde_json::Value = serde_json::from_str(&resp.body).expect("status json");
+        assert_eq!(
+            json["raft"],
+            serde_json::json!({
+                "leaderId": 1,
+                "clusterCommittedIndex": 42,
+                "localCommittedIndex": 41,
+                "lastAppliedIndex": 40,
+                "membershipLogId": "1:0:1",
+                "voters": [0, 1, 2],
+                "learners": [3],
+            })
+        );
+        assert_eq!(
+            json["peerTls"],
+            serde_json::json!({
+                "mode": "permissive",
+                "enforced": false,
+                "enforcementEpoch": null,
+                "enforcedAtUnixMs": null,
+                "enforcementBlockedReason": "mode-not-strict",
+                "enforcementBlockedBy": [],
+                "latchError": null,
+                "fleetState": "unconfirmed",
+                "fleetPendingMembers": [],
+                "fleetWriteError": null,
+                "regression": {
+                    "id": "reg-1",
+                    "by": 2,
+                    "sinceUnixMs": 1_700_000_000_000_i64,
+                },
+                "cluster": "prod",
+                "nodeId": 0,
+                "fips": false,
+                "materialGeneration": 2,
+                "processGeneration": 999,
+                "trustCutoffBoundSecs": 45,
+                "certificate": {
+                    "identity": "opendb://prod/node/0",
+                    "fingerprintSha256": "aa".repeat(32),
+                    "notBeforeUnixMs": 1_700_000_000_000_i64,
+                    "notAfterUnixMs": 1_707_776_000_000_i64,
+                    "state": "ok",
+                },
+                "intermediates": [{
+                    "fingerprintSha256": "bb".repeat(32),
+                    "notAfterUnixMs": 1_710_000_000_000_i64,
+                    "state": "ok",
+                }],
+                "trustAnchors": [{
+                    "fingerprintSha256": "cc".repeat(32),
+                    "notAfterUnixMs": 1_800_000_000_000_i64,
+                    "state": "ok",
+                    "inUse": true,
+                }],
+                "reload": {
+                    "lastSuccessUnixMs": 1_700_000_001_000_i64,
+                    "lastAttemptUnixMs": 1_700_000_001_000_i64,
+                    "lastError": null,
+                    "failures": 0,
+                },
+                "admission": {
+                    "pendingInUse": 1,
+                    "pendingMax": 64,
+                    "servingInUse": 2,
+                    "servingMax": 64,
+                    "rejected": 3,
+                },
+                "inbound": {
+                    "tlsAccepted": 10,
+                    "plaintextAccepted": 0,
+                    "plaintextRejected": 1,
+                    "plaintextQuiesced": 0,
+                    "handshakeFailures": 2,
+                    "authFailures": 1,
+                    "deadlineExpired": 0,
+                },
+                "outbound": {
+                    "tlsConnected": 9,
+                    "plaintextRetries": 0,
+                    "handshakeFailures": 1,
+                    "authFailures": 0,
+                },
+                "peers": [{
+                    "nodeId": 1,
+                    "role": "voter",
+                    "outbound": "tls-ok",
+                    "inbound": "tls-ok",
+                    "outboundAgeMs": 120,
+                    "inboundAgeMs": 130,
+                    "peerMode": "permissive",
+                    "peerEnforced": false,
+                    "peerProcessGeneration": 888,
+                    "binaryVersion": "0.1.0",
+                    "certNotAfterUnixMs": 1_707_776_000_000_i64,
+                    "lastError": null,
+                }],
+            })
+        );
     }
 }
