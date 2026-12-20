@@ -945,8 +945,9 @@ mod envelope_fixture_tests {
             status.latest_recovery_artifact.as_deref(),
             Some("artifact-7")
         );
-        // `snapshot` / `snapshotCluster` are absent: unknown blocks are
-        // ignored, and the known optional `rangeCatalog` defaults.
+        // `snapshot` / `snapshotCluster` are absent from the body: unknown
+        // blocks are ignored. `rangeCatalog` is present in this fixture and
+        // decodes with its defaults.
         assert!(status.range_catalog.is_some());
     }
 
@@ -1005,5 +1006,37 @@ mod envelope_fixture_tests {
         let body = r#"{"rootDescriptorKnown":true,"walReplayCompleted":true,"lastReplayedTxId":"not-a-number","archiveMetadataReplayed":true}"#;
         let error = decode(body).expect_err("string tx id must fail");
         assert!(matches!(error, FetchError::Decode(_)));
+    }
+
+    /// Lot 11d review r1 (P2): the remaining required fields fail the
+    /// decode when missing or mistyped, on fixture-shaped bodies.
+    #[test]
+    fn reports_required_field_failures_on_fixture_shaped_bodies() {
+        let cases: [(&str, &str); 4] = [
+            (
+                "missing walReplayCompleted",
+                r#"{"rootDescriptorKnown":true,"archiveMetadataReplayed":true}"#,
+            ),
+            (
+                "missing archiveMetadataReplayed",
+                r#"{"rootDescriptorKnown":true,"walReplayCompleted":true}"#,
+            ),
+            (
+                "missing rangeCatalog.activeRangeCount",
+                r#"{"rootDescriptorKnown":true,"walReplayCompleted":true,"archiveMetadataReplayed":true,"rangeCatalog":{}}"#,
+            ),
+            (
+                "mistyped rangeCatalog.activeRangeCount",
+                r#"{"rootDescriptorKnown":true,"walReplayCompleted":true,"archiveMetadataReplayed":true,"rangeCatalog":{"activeRangeCount":null}}"#,
+            ),
+        ];
+        for (case, body) in cases {
+            let error = decode(body).expect_err(case);
+            assert!(
+                matches!(error, FetchError::Decode(_)),
+                "{case} must fail the decode, got {error:?}"
+            );
+            assert_eq!(summarize_fetch_error(&error), FetchErrorSummary::Decode);
+        }
     }
 }

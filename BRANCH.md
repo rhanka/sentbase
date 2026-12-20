@@ -96,12 +96,12 @@ serializes the node's real `/status` body so drift breaks the test.
     keeps the drift assertion active).
   - [x] `main.rs` logs the `FetchError` (pod, ip, error) before summarizing, so
     `Oversized`/`Decode` stay distinguishable from network I/O in the logs.
-  - [ ] Timeout test (stalled mid-body server), exact-cap header boundary test
+  - [x] Timeout test (stalled mid-body server), exact-cap header boundary test
     (at cap accepted, cap + 1 refused), missing/mistyped-field tests for
     `walReplayCompleted`, `archiveMetadataReplayed` and
     `rangeCatalog.activeRangeCount`.
-  - [ ] Stale doc comments fixed (fixture byte-for-byte claim, `rangeCatalog`
+  - [x] Stale doc comments fixed (fixture byte-for-byte claim, `rangeCatalog`
     default comment, fake-server `&'static str` comment).
-  - [ ] Lot gate: `make lint` + `make test` + `make test-test-forward` +
+  - [x] Lot gate: `make lint` + `make test` + `make test-test-forward` +
     `make check` + `make scope-check` + `make check-no-python` +
     `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`.
