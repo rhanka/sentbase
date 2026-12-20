@@ -5079,6 +5079,11 @@ pub struct StartupClassification11f {
 /// arm and is only consulted in `strict` mode. `now_unix_ms` stamps the
 /// latch record of fresh/immediate writes.
 ///
+/// §7: `expected_cluster` must be present and a valid DNS-1123 subdomain
+/// whenever `mode` is not `off`; the refusal is returned before any `Ok`
+/// row, so the caller never mutates the directory on that path (review r1
+/// P1-3).
+///
 /// The lot-11c evaluator [`evaluate_startup_classification_11c`] remains for
 /// the node startup path, which still refuses `strict` until lot 11g.
 pub fn evaluate_startup_classification(
@@ -5093,6 +5098,25 @@ pub fn evaluate_startup_classification(
     let root_range = data_dir.join(ROOT_RANGE_SUBDIR);
     let id_path = root_range.join(PEER_IDENTITY_FILENAME);
     let latch_path = root_range.join(PEER_ENFORCED_FILENAME);
+
+    // §7: OPENDB_CLUSTER_NAME is required whenever the mode is not `off`.
+    // Validated here, before any `Ok` row is returned, so the refusal
+    // happens before the caller performs any mutation (stale temp-file
+    // cleanup, identity or latch write) — review r1 P1-3. `off` keeps the
+    // §10.6 "cluster must match if it is set" semantics.
+    if mode != PeerTlsMode::Off {
+        let cluster = expected_cluster.ok_or_else(|| {
+            format!(
+                "refusing start: OPENDB_CLUSTER_NAME is required when OPENDB_PEER_TLS_MODE={}",
+                mode.as_str()
+            )
+        })?;
+        if !is_valid_dns1123_subdomain(cluster) {
+            return Err(format!(
+                "refusing start: OPENDB_CLUSTER_NAME={cluster:?} is not a valid DNS-1123 subdomain; fix the setting before restarting"
+            ));
+        }
+    }
 
     // "Checked": the node ID must match; the cluster name must match if set.
     let check_identity = |id: &PeerIdentityFile| -> Result<(), String> {
@@ -5149,10 +5173,9 @@ pub fn evaluate_startup_classification(
             bind_requires_durable_latch: false,
         },
         (StartupDirClass::Empty, PeerTlsMode::Strict) => {
-            let cluster = expected_cluster.ok_or_else(|| {
-                "refusing start: OPENDB_CLUSTER_NAME is required when OPENDB_PEER_TLS_MODE=strict"
-                    .to_owned()
-            })?;
+            // `expected_cluster` presence and DNS-1123 validity were
+            // validated above for every non-`off` mode (review r1 P1-3).
+            let cluster = expected_cluster.expect("validated above for non-off modes");
             StartupClassification11f {
                 dir_class,
                 decision: StartupDecision11f::WriteIdentityThenLatch,
@@ -5225,10 +5248,7 @@ pub fn evaluate_startup_classification(
                     PEER_ENFORCED_FILENAME
                 ));
             }
-            let cluster = expected_cluster.ok_or_else(|| {
-                "refusing start: OPENDB_CLUSTER_NAME is required for immediate legacy adoption"
-                    .to_owned()
-            })?;
+            let cluster = expected_cluster.expect("validated above for non-off modes");
             StartupClassification11f {
                 dir_class,
                 decision: StartupDecision11f::AdoptLegacyIdentityThenLatch,
