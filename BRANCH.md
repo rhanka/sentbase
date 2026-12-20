@@ -167,7 +167,12 @@ path into openraft (Rule S-8) plus a deterministic regression test.
     where the dump's `last step (pending join)` still names the stalled
     join, and a drop guard would risk clearing the flag while the join is
     genuinely still in flight.
-  - [ ] Lot gate: `make lint` + `make test` + `make test-test-forward` +
-    `make check` + `make scope-check` + `make check-no-python` +
-    `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`, one at a
-    time under the fleet/build locks.
+  - [x] Lot gate: `make lint` (exit 0) + `make test` (exit 0) +
+    `make test-test-forward` (exit 0 on rerun; first attempt flaked 1
+    untouched opendb-node pgwire test
+    `round_6_lagging_follower_parse_bind_describe_copy_expire_and_recover`,
+    passed on rerun, noted per the load-flake instruction) + `make check`
+    (exit 0) + `make scope-check` (exit 0, 3 paths) + `make check-no-python`
+    (exit 0) + `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`
+    (exit 0, 7 commits), one at a time under the fleet/build locks; disk
+    floor checked before each compile (59-69 GB free, above the 52 GB floor).
