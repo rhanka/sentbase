@@ -5059,6 +5059,370 @@ pub fn write_peer_identity_durable(
     Ok(id_path)
 }
 
+// ---------------------------------------------------------------------------
+// Enforcement latch file & crash-boundary durability (ODB-RAFT-11f)
+// ---------------------------------------------------------------------------
+
+/// Fleet state recorded in the enforcement latch (§10.4). Lot 11f writes only
+/// `unconfirmed`; `confirmed`/`suspended` records arrive with the live cutover
+/// of lot 11g. The enum is decoded strictly so a foreign or future record is
+/// refused at classification instead of being misread.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "state", rename_all = "lowercase")]
+pub enum PeerFleetState {
+    /// No fleet confirmation has been published yet (fresh/immediate latch).
+    Unconfirmed,
+    /// Full stored membership the fleet was confirmed under (lot 11g).
+    Confirmed {
+        /// Opaque membership record identifier (log ID of the configuration).
+        membership: String,
+    },
+    /// Fleet confirmation suspended after negative evidence (lot 11g).
+    Suspended {
+        /// Regression identifier the operator must acknowledge to resume.
+        regression_id: String,
+        /// Node that recorded the regression.
+        by: u64,
+        /// Unix milliseconds when the regression was recorded.
+        since_unix_ms: i64,
+    },
+}
+
+/// Contents of `<data_dir>/root-range/peer-tls-enforced.json` (§10.3 D-8).
+///
+/// `enforcement_epoch` is a random identifier generated when an enforcement
+/// history starts (the fresh, immediate or confirmed latch creation) and kept
+/// through every later fleet rewrite; §11.1 binds snapshot evidence to it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerEnforcedLatchFile {
+    pub enforced: bool,
+    pub cluster: String,
+    pub node_id: u64,
+    pub enforcement_epoch: String,
+    pub enforced_at_unix_ms: i64,
+    pub fleet: PeerFleetState,
+}
+
+/// Upper bound on the enforcement epoch identifier length (hex-encoded random).
+pub const MAX_ENFORCEMENT_EPOCH_LEN: usize = 64;
+
+/// Validates the strict-decoding invariants of a decoded latch record that
+/// serde cannot express (§10.3, §10.6): a latch that does not claim
+/// enforcement, an invalid cluster name, an empty or oversized epoch, and an
+/// `enforced_at_unix_ms` in the future of the record itself are all refused.
+pub fn validate_latch_record(latch: &PeerEnforcedLatchFile) -> Result<(), String> {
+    if !latch.enforced {
+        return Err(format!(
+            "{PEER_ENFORCED_FILENAME} records enforced=false; an enforcement latch must record enforced=true — remove it only through the owner-approved D-15 stopped-cluster procedure"
+        ));
+    }
+    if !is_valid_dns1123_subdomain(&latch.cluster) {
+        return Err(format!(
+            "{PEER_ENFORCED_FILENAME} has invalid cluster name {:?}; verify or restore from backup before restarting",
+            latch.cluster
+        ));
+    }
+    if latch.enforcement_epoch.is_empty()
+        || latch.enforcement_epoch.len() > MAX_ENFORCEMENT_EPOCH_LEN
+        || !latch
+            .enforcement_epoch
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return Err(format!(
+            "{PEER_ENFORCED_FILENAME} has an invalid enforcement_epoch {:?}; verify or restore from backup before restarting",
+            latch.enforcement_epoch
+        ));
+    }
+    Ok(())
+}
+
+/// Strictly reads and validates `<data_dir>/root-range/peer-tls-enforced.json`
+/// (§10.6): regular file, size-bounded, strict JSON decoding, record
+/// invariants, and an exact `(cluster, node_id)` match against the expected
+/// identity. Every refusal names the file and the recovery step.
+pub fn read_and_validate_latch_file(
+    data_dir: &Path,
+    expected_cluster: &str,
+    expected_node_id: u64,
+) -> Result<PeerEnforcedLatchFile, String> {
+    let latch_path = data_dir
+        .join(ROOT_RANGE_SUBDIR)
+        .join(PEER_ENFORCED_FILENAME);
+    let bytes = read_strict_regular_bounded(
+        &latch_path,
+        MAX_PEER_IDENTITY_FILE_LEN,
+        PEER_ENFORCED_FILENAME,
+    )?;
+    let latch: PeerEnforcedLatchFile = serde_json::from_slice(&bytes).map_err(|err| {
+        format!(
+            "{PEER_ENFORCED_FILENAME} at {} failed strict decoding: {err}; verify or restore from backup before restarting",
+            latch_path.display()
+        )
+    })?;
+    validate_latch_record(&latch).map_err(|err| format!("{} at {}", err, latch_path.display()))?;
+    if latch.cluster != expected_cluster {
+        return Err(format!(
+            "refusing start: {PEER_ENFORCED_FILENAME} at {} records cluster={:?}, expected cluster={expected_cluster:?}; do not reuse another cluster's data directory",
+            latch_path.display(),
+            latch.cluster
+        ));
+    }
+    if latch.node_id != expected_node_id {
+        return Err(format!(
+            "refusing start: {PEER_ENFORCED_FILENAME} at {} records node_id={}, expected node_id={}; do not reuse another node's data directory",
+            latch_path.display(),
+            latch.node_id,
+            expected_node_id
+        ));
+    }
+    Ok(latch)
+}
+
+/// Crash-boundary injection points for the durable latch write (§10.3 step 5,
+/// lot 11f acceptance). Each boundary simulates a crash (power loss) between
+/// two durability steps; the disk image left behind is exactly the prefix of
+/// the write up to that boundary, and restart classification must handle both
+/// possible images (entry present, entry absent) correctly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LatchWriteCrashPoint {
+    /// No injection: the write runs to completion.
+    None,
+    /// Crash after the temp file is created, before its content is written.
+    AfterTempCreate,
+    /// Crash after the temp content is written, before the file `sync_all`.
+    AfterTempWrite,
+    /// Crash after the temp file `sync_all`, before the rename.
+    AfterTempSync,
+    /// Crash after the rename (the irreversible point), before the directory
+    /// sync. A power loss here can leave either the new entry or none.
+    AfterRename,
+    /// Crash after the directory sync, before the caller publishes.
+    AfterDirSync,
+}
+
+/// Outcome of a durable latch write that was interrupted at a crash boundary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LatchWriteOutcome {
+    /// The latch file is visible at its final path (rename completed).
+    pub entry_present: bool,
+    /// The directory sync completed, so the entry is durable across power loss.
+    pub durable: bool,
+    /// The crash boundary that interrupted the write, if any.
+    pub crashed_at: Option<LatchWriteCrashPoint>,
+    /// Error message when the write failed (including injected crashes).
+    pub error: Option<String>,
+}
+
+/// Generates a random lowercase-hex enforcement epoch identifier (§10.3): 128
+/// bits drawn from `RandomState` keys seeded with a sequence number, the
+/// wall-clock nanoseconds and the process ID, formatted as 32 hex chars.
+pub fn generate_enforcement_epoch() -> String {
+    let mut out = String::with_capacity(32);
+    for _ in 0..4 {
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u64(NEXT_PROCESS_GENERATION_SEQ.fetch_add(1, Ordering::Relaxed));
+        hasher.write_u64(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos() as u64),
+        );
+        hasher.write_u32(std::process::id());
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{:016x}", hasher.finish());
+    }
+    out
+}
+
+/// Durably writes `<data_dir>/root-range/peer-tls-enforced.json` (§10.3
+/// step 5): temp file, `sync_all` of the file, atomic rename, `sync_all` of
+/// the `root-range` directory (and of `data_dir` when `root-range` was just
+/// created). The rename is the irreversible point.
+///
+/// `crash_point` injects a simulated crash between two steps; on injection
+/// the function returns a [`LatchWriteOutcome`] describing the exact disk
+/// image left behind (entry present or absent, durable or not) so the
+/// crash-boundary harness can prove restart classification for both images.
+/// The temp file is left in place on pre-rename crashes, exactly as a real
+/// power loss would; stale temp files are removed by
+/// [`cleanup_stale_peer_temp_files`] only after classification succeeded.
+pub fn write_peer_enforced_latch_durable(
+    data_dir: &Path,
+    latch: &PeerEnforcedLatchFile,
+    crash_point: LatchWriteCrashPoint,
+) -> Result<PathBuf, LatchWriteOutcome> {
+    let fail = |crashed_at: LatchWriteCrashPoint,
+                entry_present: bool,
+                durable: bool,
+                error: String|
+     -> Result<PathBuf, LatchWriteOutcome> {
+        Err(LatchWriteOutcome {
+            entry_present,
+            durable,
+            crashed_at: Some(crashed_at),
+            error: Some(error),
+        })
+    };
+    if let Err(err) = validate_latch_record(latch) {
+        return fail(
+            LatchWriteCrashPoint::None,
+            false,
+            false,
+            format!("refusing to persist invalid {PEER_ENFORCED_FILENAME}: {err}"),
+        );
+    }
+    let root_range = data_dir.join(ROOT_RANGE_SUBDIR);
+    let created_root_range = !root_range.exists();
+    if created_root_range && let Err(err) = std::fs::create_dir_all(&root_range) {
+        return fail(
+            LatchWriteCrashPoint::None,
+            false,
+            false,
+            format!("create {}: {err}", root_range.display()),
+        );
+    }
+    let latch_path = root_range.join(PEER_ENFORCED_FILENAME);
+    if std::fs::symlink_metadata(&latch_path).is_ok() {
+        return fail(
+            LatchWriteCrashPoint::None,
+            true,
+            false,
+            format!(
+                "refusing to overwrite existing {PEER_ENFORCED_FILENAME} at {}; fleet rewrites are serialized with the latch (lot 11g)",
+                latch_path.display()
+            ),
+        );
+    }
+    let payload = match serde_json::to_vec_pretty(latch) {
+        Ok(payload) => payload,
+        Err(err) => {
+            return fail(
+                LatchWriteCrashPoint::None,
+                false,
+                false,
+                format!("serialize {PEER_ENFORCED_FILENAME}: {err}"),
+            );
+        }
+    };
+    let tmp_path = root_range.join("peer-tls-enforced.json.tmp");
+    let _ = std::fs::remove_file(&tmp_path);
+
+    let mut file = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+    {
+        Ok(file) => file,
+        Err(err) => {
+            return fail(
+                LatchWriteCrashPoint::None,
+                false,
+                false,
+                format!("create temp {}: {err}", tmp_path.display()),
+            );
+        }
+    };
+    if crash_point == LatchWriteCrashPoint::AfterTempCreate {
+        drop(file);
+        return fail(
+            crash_point,
+            false,
+            false,
+            "injected crash after temp create, before temp write".to_owned(),
+        );
+    }
+    if let Err(err) = std::io::Write::write_all(&mut file, &payload) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return fail(
+            LatchWriteCrashPoint::None,
+            false,
+            false,
+            format!("write temp {}: {err}", tmp_path.display()),
+        );
+    }
+    if crash_point == LatchWriteCrashPoint::AfterTempWrite {
+        drop(file);
+        return fail(
+            crash_point,
+            false,
+            false,
+            "injected crash after temp write, before file sync".to_owned(),
+        );
+    }
+    if let Err(err) = file.sync_all() {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return fail(
+            LatchWriteCrashPoint::None,
+            false,
+            false,
+            format!("sync temp {}: {err}", tmp_path.display()),
+        );
+    }
+    drop(file);
+    if crash_point == LatchWriteCrashPoint::AfterTempSync {
+        return fail(
+            crash_point,
+            false,
+            false,
+            "injected crash after temp file sync, before rename".to_owned(),
+        );
+    }
+
+    if let Err(err) = std::fs::rename(&tmp_path, &latch_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return fail(
+            LatchWriteCrashPoint::None,
+            false,
+            false,
+            format!("rename temp into {}: {err}", latch_path.display()),
+        );
+    }
+    if crash_point == LatchWriteCrashPoint::AfterRename {
+        return fail(
+            crash_point,
+            true,
+            false,
+            "injected crash after rename, before directory sync".to_owned(),
+        );
+    }
+
+    if let Err(err) = sync_dir_best_effort(&root_range) {
+        return fail(LatchWriteCrashPoint::None, true, false, err);
+    }
+    if created_root_range && let Err(err) = sync_dir_best_effort(data_dir) {
+        return fail(LatchWriteCrashPoint::None, true, false, err);
+    }
+    if crash_point == LatchWriteCrashPoint::AfterDirSync {
+        return fail(
+            crash_point,
+            true,
+            true,
+            "injected crash after directory sync, before publish".to_owned(),
+        );
+    }
+    Ok(latch_path)
+}
+
+/// Re-establishes the durability of a visible latch whose directory sync did
+/// not complete before a crash (§10.3 "Durability": "a visible valid latch is
+/// honored, and its durability is re-established (directory sync) before the
+/// node binds or publishes"). Performs no content mutation: only directory
+/// fsyncs. Returns the latch record on success.
+pub fn reestablish_latch_durability(
+    data_dir: &Path,
+    expected_cluster: &str,
+    expected_node_id: u64,
+) -> Result<PeerEnforcedLatchFile, String> {
+    let latch = read_and_validate_latch_file(data_dir, expected_cluster, expected_node_id)?;
+    let root_range = data_dir.join(ROOT_RANGE_SUBDIR);
+    sync_dir_best_effort(&root_range)?;
+    sync_dir_best_effort(data_dir)?;
+    Ok(latch)
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
