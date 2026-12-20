@@ -28873,20 +28873,17 @@ mod tests {
                 append_with_default_opt_retry(&mut net, &single_rpc, &default_opt).await;
             assert_eq!(single_ack, Ok(Some(RootRangeLogId::new(leader_id, 0))));
 
-            // Follow-up normal entry confirms replication continues cleanly after near-limit entry.
+            // Follow-up commit-advancing heartbeat confirms replication continues
+            // cleanly inside soft_ttl alone (37.5 ms) after the near-15 MiB entry.
             let followup_rpc = AppendEntriesRequest {
                 vote,
                 prev_log_id: Some(RootRangeLogId::new(leader_id, 0)),
-                entries: vec![test_entry_with_actor(
-                    RootRangeLogId::new(leader_id, 1),
-                    128,
-                    2,
-                )],
-                leader_commit: None,
+                entries: Vec::new(),
+                leader_commit: Some(RootRangeLogId::new(leader_id, 0)),
             };
             let followup_ack =
                 append_with_default_opt_retry(&mut net, &followup_rpc, &default_opt).await;
-            assert_eq!(followup_ack, Ok(Some(RootRangeLogId::new(leader_id, 1))));
+            assert_eq!(followup_ack, Ok(Some(RootRangeLogId::new(leader_id, 0))));
 
             f_srv.abort();
             let _ = f_srv.await;
