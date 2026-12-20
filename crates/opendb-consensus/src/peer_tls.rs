@@ -5652,8 +5652,9 @@ pub struct PeerMembershipRecord {
     pub learners: Vec<u64>,
     /// Membership address of every member (voters and learners). A list of
     /// `{node_id, address}` records rather than a JSON object keyed by node
-    /// ID: JSON object keys are strings, and an integer-keyed map would not
-    /// round-trip through strict decoding.
+    /// ID: an explicit list makes the canonical sorted order (§10.4
+    /// whole-record equality) visible in the schema and keeps duplicate
+    /// node IDs detectable at validation time (review r2 P1-B).
     pub addresses: Vec<PeerMemberAddress>,
 }
 
@@ -5686,10 +5687,186 @@ pub struct PeerEnforcedLatchFile {
 /// Upper bound on the enforcement epoch identifier length (hex-encoded random).
 pub const MAX_ENFORCEMENT_EPOCH_LEN: usize = 64;
 
+/// Validates the §10.4 whole-record invariants of a `confirmed` membership
+/// record (review r2 P1-B). §10.4 compares the effective and committed
+/// membership against this record as a whole ("whole record, not the IDs"),
+/// so the record must be complete, unambiguous and canonical:
+///
+/// 1. `log_id` is canonical `"<term>:<node>:<index>"` with `u64` parts,
+///    matching `format_snapshot_log_id` in `raft.rs`;
+/// 2. every voter set is non-empty, and the addresses cover every voter and
+///    learner with non-empty address strings;
+/// 3. no duplicate `node_id` within `addresses`, within `learners`, or
+///    within a single voter set, and no node is both voter and learner. A
+///    node MAY appear in several voter sets: that is exactly a joint
+///    configuration (C_old and C_new overlap during a membership change),
+///    which §10.4 requires the record to carry;
+/// 4. canonical sorted order on `voter_sets`, `learners` and `addresses`,
+///    enforced on write and checked on read, so whole-record equality is
+///    order-independent (§10.4 compares records with `==` on `Vec`s);
+/// 5. the membership contains `latch.node_id` (§10.4: "contains this node";
+///    removal downgrades to `unconfirmed` first).
+fn validate_confirmed_membership(
+    membership: &PeerMembershipRecord,
+    node_id: u64,
+) -> Result<(), String> {
+    // 1. Canonical log ID: exactly three u64 components, no leading zeros,
+    //    matching `format_snapshot_log_id` ("{term}:{node}:{index}").
+    let parts: Vec<&str> = membership.log_id.split(':').collect();
+    let canonical_log_id = parts.len() == 3
+        && parts.iter().all(|part| {
+            !part.is_empty()
+                && part.bytes().all(|b| b.is_ascii_digit())
+                && part.parse::<u64>().is_ok()
+                && (part.len() == 1 || !part.starts_with('0'))
+        });
+    if !canonical_log_id {
+        return Err(format!(
+            "{PEER_ENFORCED_FILENAME} records a confirmed fleet whose membership log_id {:?} is not the canonical \"<term>:<node>:<index>\" form with u64 parts produced by format_snapshot_log_id; verify or restore from backup before restarting",
+            membership.log_id
+        ));
+    }
+
+    if membership.voter_sets.is_empty() || membership.voter_sets.iter().any(|set| set.is_empty()) {
+        return Err(format!(
+            "{PEER_ENFORCED_FILENAME} records a confirmed fleet with an empty membership record (no voter set, or an empty voter set); §10.4 requires the full stored membership — verify or restore from backup before restarting"
+        ));
+    }
+
+    // 3. No duplicates within each collection, and no voter/learner overlap.
+    //    A node may appear in several voter sets (joint configuration).
+    for (set_index, set) in membership.voter_sets.iter().enumerate() {
+        let mut unique = std::collections::BTreeSet::new();
+        for id in set {
+            if !unique.insert(*id) {
+                return Err(format!(
+                    "{PEER_ENFORCED_FILENAME} records a confirmed fleet whose membership lists voter {id} twice in voter set {set_index}; §10.4 requires an unambiguous whole record — verify or restore from backup before restarting"
+                ));
+            }
+        }
+    }
+    let mut unique_learners = std::collections::BTreeSet::new();
+    for id in &membership.learners {
+        if !unique_learners.insert(*id) {
+            return Err(format!(
+                "{PEER_ENFORCED_FILENAME} records a confirmed fleet whose membership lists learner {id} twice; §10.4 requires an unambiguous whole record — verify or restore from backup before restarting"
+            ));
+        }
+        if membership.voter_sets.iter().any(|set| set.contains(id)) {
+            return Err(format!(
+                "{PEER_ENFORCED_FILENAME} records a confirmed fleet whose membership lists node {id} as both voter and learner; §10.4 requires disjoint roles — verify or restore from backup before restarting"
+            ));
+        }
+    }
+    let mut unique_addresses = std::collections::BTreeSet::new();
+    for entry in &membership.addresses {
+        if !unique_addresses.insert(entry.node_id) {
+            return Err(format!(
+                "{PEER_ENFORCED_FILENAME} records a confirmed fleet whose membership lists an address for node {} twice; §10.4 requires an unambiguous whole record — verify or restore from backup before restarting",
+                entry.node_id
+            ));
+        }
+        // 2. Non-empty address strings.
+        if entry.address.is_empty() {
+            return Err(format!(
+                "{PEER_ENFORCED_FILENAME} records a confirmed fleet whose membership gives node {} an empty address; §10.4 requires the addresses of every member — verify or restore from backup before restarting",
+                entry.node_id
+            ));
+        }
+    }
+
+    // 2. Coverage: every voter and learner has an address, and every address
+    //    belongs to a voter or a learner (no orphan entries).
+    for (set_index, set) in membership.voter_sets.iter().enumerate() {
+        for id in set {
+            if !membership.addresses.iter().any(|e| e.node_id == *id) {
+                return Err(format!(
+                    "{PEER_ENFORCED_FILENAME} records a confirmed fleet whose membership has no address for voter {id} (voter set {set_index}); §10.4 requires the addresses of every member — verify or restore from backup before restarting"
+                ));
+            }
+        }
+    }
+    for id in &membership.learners {
+        if !membership.addresses.iter().any(|e| e.node_id == *id) {
+            return Err(format!(
+                "{PEER_ENFORCED_FILENAME} records a confirmed fleet whose membership has no address for learner {id}; §10.4 requires the addresses of every member — verify or restore from backup before restarting"
+            ));
+        }
+    }
+    for entry in &membership.addresses {
+        let is_voter = membership
+            .voter_sets
+            .iter()
+            .any(|set| set.contains(&entry.node_id));
+        let is_learner = membership.learners.contains(&entry.node_id);
+        if !is_voter && !is_learner {
+            return Err(format!(
+                "{PEER_ENFORCED_FILENAME} records a confirmed fleet whose membership has an address for node {} that is neither voter nor learner; §10.4 requires the full stored membership — verify or restore from backup before restarting",
+                entry.node_id
+            ));
+        }
+    }
+
+    // 4. Canonical sorted order, so whole-record equality (§10.4 compares
+    //    `effective == committed == fleet.membership` on the derived `Eq`)
+    //    is order-independent: voter sets sorted ascending, each voter set
+    //    sorted ascending, learners sorted ascending, addresses sorted by
+    //    node_id ascending. Enforced on write (this same validation runs in
+    //    the durable writer) and checked on read.
+    let sorted_sets: Vec<Vec<u64>> = {
+        let mut sets: Vec<Vec<u64>> = membership
+            .voter_sets
+            .iter()
+            .map(|set| {
+                let mut set = set.clone();
+                set.sort_unstable();
+                set
+            })
+            .collect();
+        sets.sort_unstable();
+        sets
+    };
+    if membership.voter_sets != sorted_sets {
+        return Err(format!(
+            "{PEER_ENFORCED_FILENAME} records a confirmed fleet whose membership voter_sets are not in canonical sorted order; §10.4 whole-record equality must be order-independent — verify or restore from backup before restarting"
+        ));
+    }
+    let mut sorted_learners = membership.learners.clone();
+    sorted_learners.sort_unstable();
+    if membership.learners != sorted_learners {
+        return Err(format!(
+            "{PEER_ENFORCED_FILENAME} records a confirmed fleet whose membership learners are not in canonical sorted order; §10.4 whole-record equality must be order-independent — verify or restore from backup before restarting"
+        ));
+    }
+    let mut sorted_addresses = membership.addresses.clone();
+    sorted_addresses.sort_unstable_by_key(|e| e.node_id);
+    if membership.addresses != sorted_addresses {
+        return Err(format!(
+            "{PEER_ENFORCED_FILENAME} records a confirmed fleet whose membership addresses are not sorted by node_id; §10.4 whole-record equality must be order-independent — verify or restore from backup before restarting"
+        ));
+    }
+
+    // 5. The membership contains this node (§10.4: "current membership is
+    //    known, non-empty and contains this node"; removal downgrades to
+    //    `unconfirmed` first).
+    let contains_self = membership
+        .voter_sets
+        .iter()
+        .any(|set| set.contains(&node_id))
+        || membership.learners.contains(&node_id);
+    if !contains_self {
+        return Err(format!(
+            "{PEER_ENFORCED_FILENAME} records a confirmed fleet whose membership does not contain this node (node_id={node_id}); §10.4 requires the confirmed membership to contain this node — verify or restore from backup before restarting"
+        ));
+    }
+    Ok(())
+}
+
 /// Validates the strict-decoding invariants of a decoded latch record that
 /// serde cannot express (§10.3, §10.6): a latch that does not claim
-/// enforcement, an invalid cluster name, an empty or oversized epoch, an
-/// empty `confirmed` membership record, and an empty `suspended`
+/// enforcement, an invalid cluster name, an empty or oversized epoch, a
+/// `confirmed` membership record that violates the §10.4 whole-record
+/// invariants ([`validate_confirmed_membership`]), and an empty `suspended`
 /// `regression_id` are all refused. (`enforced_at_unix_ms` carries no
 /// invariant beyond its type: the record is written by this node and read
 /// back as-is; no wall-clock comparison is meaningful across restarts —
@@ -5721,14 +5898,7 @@ pub fn validate_latch_record(latch: &PeerEnforcedLatchFile) -> Result<(), String
     match &latch.fleet {
         PeerFleetState::Unconfirmed {} => {}
         PeerFleetState::Confirmed { membership } => {
-            if membership.log_id.is_empty()
-                || membership.voter_sets.is_empty()
-                || membership.voter_sets.iter().any(|set| set.is_empty())
-            {
-                return Err(format!(
-                    "{PEER_ENFORCED_FILENAME} records a confirmed fleet with an empty membership record (log ID or voter sets); §10.4 requires the full stored membership — verify or restore from backup before restarting"
-                ));
-            }
+            validate_confirmed_membership(membership, latch.node_id)?;
         }
         PeerFleetState::Suspended { regression_id, .. } => {
             if regression_id.is_empty() {

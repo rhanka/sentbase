@@ -4607,7 +4607,7 @@ mod peer_tls_11f_tests {
         PeerMembershipRecord, PeerTlsEnforceMode, PeerTlsMode, ROOT_RANGE_SUBDIR,
         StartupDecision11f, StartupDirClass, clear_durability_steps, data_dir_parent_to_sync,
         durability_steps, evaluate_startup_classification, generate_enforcement_epoch,
-        read_and_validate_latch_file, reestablish_latch_durability,
+        read_and_validate_latch_file, reestablish_latch_durability, validate_latch_record,
         write_peer_enforced_latch_durable, write_peer_identity_durable,
         write_peer_identity_durable_with_crash,
     };
@@ -6896,6 +6896,236 @@ mod peer_tls_11f_tests {
         }
     }
 
+    // -- Review r2 P1-B: §10.4 whole-record membership invariants ---------------
+
+    /// Builds a valid `confirmed` latch around `membership` for the negative
+    /// invariant tests (review r2 P1-B).
+    fn confirmed_latch(membership: PeerMembershipRecord) -> PeerEnforcedLatchFile {
+        PeerEnforcedLatchFile {
+            enforced: true,
+            cluster: CLUSTER.to_owned(),
+            node_id: NODE_ID,
+            enforcement_epoch: generate_enforcement_epoch(),
+            enforced_at_unix_ms: NOW_MS,
+            fleet: PeerFleetState::Confirmed { membership },
+        }
+    }
+
+    /// A minimal valid membership containing NODE_ID (0): one voter set
+    /// [0, 1], no learners, addresses for both.
+    fn valid_membership() -> PeerMembershipRecord {
+        PeerMembershipRecord {
+            log_id: "1:0:1".to_owned(),
+            voter_sets: vec![vec![0, 1]],
+            learners: vec![],
+            addresses: vec![
+                PeerMemberAddress {
+                    node_id: 0,
+                    address: "n0:7000".to_owned(),
+                },
+                PeerMemberAddress {
+                    node_id: 1,
+                    address: "n1:7000".to_owned(),
+                },
+            ],
+        }
+    }
+
+    /// Review r2 P1-B: each §10.4 whole-record invariant of a `confirmed`
+    /// membership has a negative test — the record is refused on read, and
+    /// the durable writer refuses to persist it.
+    #[test]
+    fn confirmed_membership_invariant_refusals() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("membership-invariants");
+        write_identity(&dir, CLUSTER, NODE_ID);
+        let rr = dir.join(ROOT_RANGE_SUBDIR);
+        let path = rr.join(PEER_ENFORCED_FILENAME);
+
+        // Sanity: the valid membership passes validation and round-trips.
+        let valid = confirmed_latch(valid_membership());
+        validate_latch_record(&valid).expect("valid membership passes");
+        std::fs::write(&path, serde_json::to_vec_pretty(&valid).expect("serialize"))
+            .expect("write");
+        assert!(read_and_validate_latch_file(&dir, CLUSTER, NODE_ID).is_ok());
+
+        let case = |name: &str, membership: PeerMembershipRecord| {
+            let latch = confirmed_latch(membership);
+            let err = validate_latch_record(&latch)
+                .expect_err(&format!("{name} refused by validate_latch_record"));
+            assert!(
+                err.contains(PEER_ENFORCED_FILENAME),
+                "{name}: refusal names the file: {err}"
+            );
+            std::fs::write(&path, serde_json::to_vec_pretty(&latch).expect("serialize"))
+                .expect("write");
+            assert!(
+                read_and_validate_latch_file(&dir, CLUSTER, NODE_ID).is_err(),
+                "{name} refused on read"
+            );
+            write_peer_enforced_latch_durable(
+                &tmp.path().join(format!("inv-{name}")),
+                &latch,
+                LatchWriteCrashPoint::None,
+                DirSyncFailure::None,
+            )
+            .expect_err(&format!("{name} refused by the durable writer"));
+            assert!(
+                !latch_path(&tmp.path().join(format!("inv-{name}"))).exists(),
+                "{name}: nothing written"
+            );
+        };
+
+        // 1. Non-canonical log_id (not "<term>:<node>:<index>" with u64 parts).
+        let mut m = valid_membership();
+        m.log_id = "not-a-log-id".to_owned();
+        case("bad-log-id", m);
+        let mut m = valid_membership();
+        m.log_id = "1:0".to_owned();
+        case("two-part-log-id", m);
+        let mut m = valid_membership();
+        m.log_id = "1:0:1:2".to_owned();
+        case("four-part-log-id", m);
+        let mut m = valid_membership();
+        m.log_id = "01:0:1".to_owned();
+        case("leading-zero-log-id", m);
+        let mut m = valid_membership();
+        m.log_id = "1:0:-1".to_owned();
+        case("negative-log-id", m);
+        let mut m = valid_membership();
+        m.log_id = "18446744073709551616:0:1".to_owned(); // u64::MAX + 1
+        case("overflow-log-id", m);
+
+        // 2a. Empty addresses (no address entries at all).
+        let mut m = valid_membership();
+        m.addresses = vec![];
+        case("empty-addresses", m);
+        // 2b. A voter missing from addresses.
+        let mut m = valid_membership();
+        m.addresses.retain(|e| e.node_id != 1);
+        case("voter-missing-address", m);
+        // 2c. A learner missing from addresses.
+        let mut m = valid_membership();
+        m.learners = vec![2];
+        case("learner-missing-address", m);
+        // 2d. An empty address string.
+        let mut m = valid_membership();
+        m.addresses[0].address = String::new();
+        case("empty-address-string", m);
+        // 2e. An orphan address (node neither voter nor learner).
+        let mut m = valid_membership();
+        m.addresses.push(PeerMemberAddress {
+            node_id: 9,
+            address: "n9:7000".to_owned(),
+        });
+        case("orphan-address", m);
+
+        // 3a. Duplicate node_id within a voter set.
+        let mut m = valid_membership();
+        m.voter_sets = vec![vec![0, 1, 1]];
+        case("duplicate-in-voter-set", m);
+        // 3b. Duplicate node_id in learners.
+        let mut m = valid_membership();
+        m.learners = vec![2, 2];
+        m.addresses.push(PeerMemberAddress {
+            node_id: 2,
+            address: "n2:7000".to_owned(),
+        });
+        case("duplicate-learner", m);
+        // 3c. Duplicate node_id in addresses.
+        let mut m = valid_membership();
+        m.addresses.push(PeerMemberAddress {
+            node_id: 1,
+            address: "n1b:7000".to_owned(),
+        });
+        case("duplicate-address", m);
+        // 3d. A node that is both voter and learner.
+        let mut m = valid_membership();
+        m.learners = vec![1];
+        case("voter-and-learner", m);
+
+        // 4a. Unsorted voter sets.
+        let mut m = valid_membership();
+        m.voter_sets = vec![vec![1, 0]];
+        case("unsorted-voter-set", m);
+        // 4b. Unsorted voter set list.
+        let mut m = valid_membership();
+        m.voter_sets = vec![vec![0, 1], vec![0, 2]];
+        m.voter_sets.reverse();
+        m.addresses.push(PeerMemberAddress {
+            node_id: 2,
+            address: "n2:7000".to_owned(),
+        });
+        case("unsorted-voter-sets", m);
+        // 4c. Unsorted learners.
+        let mut m = valid_membership();
+        m.learners = vec![3, 2];
+        m.addresses.push(PeerMemberAddress {
+            node_id: 2,
+            address: "n2:7000".to_owned(),
+        });
+        m.addresses.push(PeerMemberAddress {
+            node_id: 3,
+            address: "n3:7000".to_owned(),
+        });
+        case("unsorted-learners", m);
+        // 4d. Unsorted addresses.
+        let mut m = valid_membership();
+        m.addresses.reverse();
+        case("unsorted-addresses", m);
+
+        // 5. The membership does not contain this node (NODE_ID = 0).
+        let mut m = valid_membership();
+        m.voter_sets = vec![vec![1, 2]];
+        m.addresses = vec![
+            PeerMemberAddress {
+                node_id: 1,
+                address: "n1:7000".to_owned(),
+            },
+            PeerMemberAddress {
+                node_id: 2,
+                address: "n2:7000".to_owned(),
+            },
+        ];
+        case("membership-without-self", m);
+
+        // A joint configuration (a node in several voter sets) is VALID —
+        // it is what §10.4 requires the record to carry.
+        let mut m = valid_membership();
+        m.voter_sets = vec![vec![0, 1], vec![1, 2]];
+        m.addresses.push(PeerMemberAddress {
+            node_id: 2,
+            address: "n2:7000".to_owned(),
+        });
+        let joint = confirmed_latch(m);
+        validate_latch_record(&joint).expect("joint configuration is valid");
+    }
+
+    /// Review r2 P1-B: an unknown field inside a `PeerMemberAddress` element
+    /// is refused by strict decoding (`deny_unknown_fields`).
+    #[test]
+    fn peer_member_address_denies_unknown_fields() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("member-address-decode");
+        write_identity(&dir, CLUSTER, NODE_ID);
+        let rr = dir.join(ROOT_RANGE_SUBDIR);
+        let path = rr.join(PEER_ENFORCED_FILENAME);
+        let head = r#"{"enforced":true,"cluster":"prod-cluster","node_id":0,"enforcement_epoch":"abc","enforced_at_unix_ms":1,"fleet":"#;
+
+        std::fs::write(
+            &path,
+            format!(
+                "{head}{{\"state\":\"confirmed\",\"membership\":{{\"log_id\":\"1:0:1\",\"voter_sets\":[[0]],\"learners\":[],\"addresses\":[{{\"node_id\":0,\"address\":\"n0:7000\",\"extra\":1}}]}}}}}}"
+            )
+            .as_bytes(),
+        )
+        .expect("write");
+        assert!(
+            read_and_validate_latch_file(&dir, CLUSTER, NODE_ID).is_err(),
+            "unknown field inside a PeerMemberAddress refused"
+        );
+    }
+
     #[test]
     fn latch_write_refuses_to_overwrite_existing_latch() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -6944,7 +7174,7 @@ mod peer_tls_11f_tests {
     fn generate_enforcement_epoch_is_random_hex() {
         let a = generate_enforcement_epoch();
         let b = generate_enforcement_epoch();
-        assert_eq!(a.len(), 64, "4 x 16 hex chars = 256 bits");
+        assert_eq!(a.len(), 64, "32 random bytes = 64 hex chars = 256 bits");
         assert!(
             a.bytes()
                 .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
