@@ -9469,9 +9469,14 @@ impl RaftNetworkV2<RootRangeTypeConfig> for TcpRaftNetwork {
                     self.policy
                         .learner_snapshot_probe_refusals
                         .fetch_add(1, Ordering::SeqCst);
+                    let class = if err.is_persistent() {
+                        "persistent"
+                    } else {
+                        "transient"
+                    };
                     return Err(StreamingError::Unreachable(Unreachable::from_string(
                         format!(
-                            "learner {} at {} did not confirm snapshot capability 1 before send: {err}",
+                            "learner {} at {} did not confirm snapshot capability 1 before send ({class}): {err}",
                             self.target, self.node.addr
                         ),
                     )));
@@ -10125,17 +10130,23 @@ enum CarryoverCheck {
 
 /// Probe one remote voter's read-only `SnapshotCapability` endpoint over a
 /// fresh TCP connection bounded by `timeout` and `MAX_SNAPSHOT_CAPABILITY_FRAME_LEN`
-/// (design §9.2). Any failure (connect, timeout, EOF, decode, unknown fields,
-/// oversized frame, wrong variant) returns `Err`, which the prober records as
-/// `unknown` with backoff and NEVER as a D-3 refusal.
+/// (design §9.2). Returns a typed `PeerTransportError` preserving persistent vs
+/// transient TLS refusal classes through dial, write, flush, and read (§9); the
+/// prober maps every `Err` to `unknown` with backoff and NEVER to a D-3 refusal.
 async fn probe_peer_snapshot_capability(
     target_id: OpenDbRaftNodeId,
     addr: &str,
     timeout: std::time::Duration,
     peer_tls: &PeerTlsRuntime,
-) -> OpenDbResult<SnapshotCapabilityResponse> {
+) -> Result<SnapshotCapabilityResponse, PeerTransportError> {
     let entry = Instant::now();
     let budget = PeerExchangeBudget::from_entry(entry, timeout, 0);
+    let payload = serde_json::to_vec(&RootRangeRaftRpcRequest::SnapshotCapability(
+        SnapshotCapabilityRequest {},
+    ))
+    .map_err(|err| {
+        PeerTransportError::transient(format!("encode snapshot capability request: {err}"))
+    })?;
     tokio::time::timeout_at(budget.deadline(), async {
         let mut stream = peer_tls
             .dial_peer(
@@ -10145,36 +10156,28 @@ async fn probe_peer_snapshot_capability(
                 budget,
                 DialOptions::authority_probe(),
             )
-            .await
-            .map_err(|err| {
-                OpenDbError::Storage(format!(
-                    "connect snapshot capability peer {target_id} at {addr}: {err}"
-                ))
-            })?;
-        write_json_frame(
-            &mut stream,
-            &RootRangeRaftRpcRequest::SnapshotCapability(SnapshotCapabilityRequest {}),
-        )
-        .await?;
-        stream.flush().await.map_err(|err| {
-            OpenDbError::Storage(format!(
-                "flush snapshot capability request to {addr}: {err}"
-            ))
-        })?;
-        match read_json_frame_bounded::<RootRangeRaftRpcResponse, _>(
+            .await?;
+        write_encoded_json_frame_bounded_transport(&mut stream, &payload, budget.deadline(), timeout)
+            .await?;
+        match read_json_frame_bounded_with_deadline_transport::<RootRangeRaftRpcResponse, _>(
             &mut stream,
             MAX_SNAPSHOT_CAPABILITY_FRAME_LEN,
+            budget.deadline(),
+            budget.deadline(),
+            timeout,
         )
         .await?
         {
             RootRangeRaftRpcResponse::SnapshotCapability(resp) => Ok(resp),
-            other => Err(OpenDbError::Storage(format!(
+            other => Err(PeerTransportError::transient(format!(
                 "unexpected response to SnapshotCapability from {addr}: {other:?}"
             ))),
         }
     })
     .await
-    .map_err(|_| OpenDbError::Storage(format!("snapshot capability probe to {addr} timed out")))?
+    .map_err(|_| {
+        PeerTransportError::transient(format!("snapshot capability probe to {addr} timed out"))
+    })?
 }
 
 /// Observe one effective membership snapshot into `policy.cluster` (design §9.2):
