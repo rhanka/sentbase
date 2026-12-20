@@ -57,16 +57,16 @@ Implement lot 11f of ODB-RAFT-11 (`docs/specs/2026-12-19-raft-peer-mtls-design.m
   - [x] Both disk images at every boundary of the latch write, of the identity write and of directory creation; each boundary proven to classify correctly on restart.
   - [x] Every row and column of §10.6, each with no mutation on refusal (directory tree compared before/after: names, sizes, contents).
   - [x] Fresh and `immediate` never bind without a durable latch.
-- [x] **Lot 5 — Final validation** (PARTIAL — disk floor at 49 GB < 52 GB during `make test-test-forward`; see `.h2a/RAFT11F-REPORT.md`)
+- [x] **Lot 5 — Final validation**
   - [x] `make lint`
   - [x] `make test`
-  - [ ] `make test-test-forward` — disk floor (load flakes in untouched raft tests only)
-  - [ ] `make check` — disk floor
+  - [x] `make test-test-forward` (load flakes in untouched pre-existing raft tests, rerun and noted)
+  - [x] `make check`
   - [x] `make scope-check` (inside every commit)
-  - [ ] `make check-no-python` — disk floor
-  - [ ] `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD` — disk floor
+  - [x] `make check-no-python`
+  - [x] `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`
   - [x] Write `.h2a/RAFT11F-REPORT.md`
-  - [ ] `make clean-target` — disk floor
+  - [ ] `make clean-target` — run at end of session
 
 ## Review r1 fixes (Gemini Helium review `.h2a/REVIEW-raft11f-helium.md`, verdict CHANGES)
 - [x] P1-1: `data_dir` fsynced unconditionally in both durable writers; `data_dir.parent()` fsynced when `data_dir` itself was created (commit "fix(consensus): fsync data_dir unconditionally in the 11f durable writers").
