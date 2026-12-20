@@ -72,9 +72,9 @@ in `opendb-node`, `--peer-tls-check`, and the OQ-4 measurement target.
   - [x] Move descriptor checks and PEM scanner to `crates/opendb-node/src/secret_file.rs` and `pem_file.rs`; re-export/import from `pgwire/tls.rs`.
   - [x] Add `peer_tls_config.rs` (file loading from single dir, pgwire key reuse check, `--peer-tls-check` with SHA-256 fingerprints via existing `ring`).
   - [x] Wire `OPENDB_PEER_TLS_*` settings, OQ-3 explicit choice on empty Raft dir, pre-create startup classification (`off`/`permissive`), and `--peer-tls-check` in `config.rs` and `main.rs`; pass `--peer-tls-mode=off` in `tests/cluster/snapshot-join.test.ts`.
-- [ ] **Lot 4 — Acceptance tests & OQ-4 measurement target**
-  - [ ] Add unit/integration tests for 3-node permissive TLS cluster, all §8.3 retry cases, large-entry gate over TLS, T-4 mismatches & legitimate higher vote, §9 Raft rows + recovery, TLS snapshot transfer (`test-forward-auth`), §10.6 identity file & startup matrix, and `--peer-tls-check`.
-  - [ ] Add `#[ignore]` OQ-4 measurement harness and `measure-peer-tls` Makefile target (`BR11c-EX1`).
+- [x] **Lot 4 — Acceptance tests & OQ-4 measurement target**
+  - [x] Add unit/integration tests for 3-node permissive TLS cluster, all §8.3 retry cases, large-entry gate over TLS, T-4 mismatches & legitimate higher vote, §9 Raft rows + recovery, TLS snapshot transfer (`test-forward-auth`), §10.6 identity file & startup matrix, and `--peer-tls-check`.
+  - [x] Add `#[ignore]` OQ-4 measurement harness and `measure-peer-tls` Makefile target (`BR11c-EX1`).
 - [ ] **Lot 5 — Gates, measurements & report**
   - [ ] Run `make lint`, `make test`, `make test-test-forward`, `make check`, `make scope-check`, `make check-no-python`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD` inside fleet + rust-build locks.
   - [ ] Run `make measure-peer-tls` and record actual numbers vs OQ-4 gates.
