@@ -47,9 +47,9 @@ Implement lot 11f of ODB-RAFT-11 (`docs/specs/2026-12-19-raft-peer-mtls-design.m
   - [x] `PeerEnforcedLatchFile` (`{enforced, cluster, node_id, enforcement_epoch, enforced_at_unix_ms, fleet}`) with strict decoding.
   - [x] `write_peer_enforced_latch_durable` (temp, `sync_all`, rename, directory sync) with injectable crash-boundary fault hook; both disk images (entry present, entry absent) at every boundary.
   - [x] `read_and_validate_latch_file` (strict decode, size cap, regular-file check, cluster/node match).
-- [ ] **Lot 2 — Full §10.6 classification (`peer_tls.rs`)**
-  - [ ] `PeerTlsEnforceMode` (`confirmed`/`immediate`), `StartupDecision` strict variants, `evaluate_startup_classification` covering every row and column of §10.6 (11c evaluator kept for compatibility).
-  - [ ] Strict rows: fresh (identity then latch, unbound until durable), identity-only (latch), identity+latch no raft state (enforcing empty node), raft state no identity (refuse unless `immediate`), raft state + identity (phase 2 / immediate), raft state + identity + latch (enforcing), latch-without-identity / bad files / foreign cluster or node (refuse, no mutation).
+- [x] **Lot 2 — Full §10.6 classification (`peer_tls.rs`)**
+  - [x] `PeerTlsEnforceMode` (`confirmed`/`immediate`), `StartupDecision11f` strict variants, `evaluate_startup_classification` covering every row and column of §10.6 (11c evaluator kept for compatibility).
+  - [x] Strict rows: fresh (identity then latch, unbound until durable), identity-only (latch), identity+latch no raft state (enforcing empty node), raft state no identity (refuse unless `immediate`), raft state + identity (phase 2 / immediate), raft state + identity + latch (enforcing), latch-without-identity / bad files / foreign cluster or node (refuse, no mutation).
 - [ ] **Lot 3 — Internal harness (`root_range.rs`)**
   - [ ] `RootRange::open_raft_backed_startup_11f`: classify, apply decision durably, re-establish latch durability before bind; refuses to bind without a durable latch on fresh and `immediate` paths.
   - [ ] `StartupBinding` reporting `bound`/`unbound` and the latch record.

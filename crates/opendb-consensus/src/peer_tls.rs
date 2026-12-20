@@ -4975,6 +4975,327 @@ pub fn evaluate_startup_classification_11c(
     Ok((dir_class, decision))
 }
 
+// ---------------------------------------------------------------------------
+// Full §10.6 startup classification incl. `strict` rows (ODB-RAFT-11f)
+// ---------------------------------------------------------------------------
+
+/// `OPENDB_PEER_TLS_ENFORCE` value (§7): `confirmed` (default, live migration
+/// evidence of §10.3 required before latching) or `immediate` (coordinated
+/// start; bypasses confirmation only — never identity, the durable latch or
+/// snapshot D-9). `immediate` is only meaningful with `strict`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeerTlsEnforceMode {
+    /// Latch only after §10.3 evidence is complete (live migration, lot 11g).
+    Confirmed,
+    /// Coordinated start: adopt and latch without waiting for probes (§10.3).
+    Immediate,
+}
+
+impl PeerTlsEnforceMode {
+    /// Canonical lowercase representation used in configuration and errors.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Confirmed => "confirmed",
+            Self::Immediate => "immediate",
+        }
+    }
+
+    /// Parses `confirmed` or `immediate` (case-sensitive canonical grammar).
+    pub fn parse(raw: &str) -> Result<Self, PeerTlsError> {
+        match raw {
+            "confirmed" => Ok(Self::Confirmed),
+            "immediate" => Ok(Self::Immediate),
+            _ => Err(PeerTlsError::TlsConfigError),
+        }
+    }
+}
+
+impl fmt::Display for PeerTlsEnforceMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Action required after classifying `<data_dir>` under `mode` (§10.6, all
+/// columns). Extends the lot-11c [`StartupDecision`] with the `strict` rows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StartupDecision11f {
+    /// Proceed without writing anything (`off` rows, and `permissive` rows
+    /// whose identity is already present and checked).
+    Proceed,
+    /// First-writer durable installation of `peer-identity.json` before any
+    /// other write (§10.6: "installed durably by its first writer, in lot
+    /// 11c, before anything else is written").
+    WriteIdentity,
+    /// Legacy adoption: write `peer-identity.json` from settings for an
+    /// existing legacy voter (`permissive` row; operator-vouched, OQ-12a).
+    AdoptLegacyIdentity,
+    /// `strict` fresh path: write the identity durably, then the latch;
+    /// unbound until the latch is durable (§10.6 row "Empty", column
+    /// `strict`).
+    WriteIdentityThenLatch,
+    /// `strict` on a directory that already has a checked identity: write the
+    /// latch only; unbound until durable (§10.6 row "Identity only").
+    WriteLatch,
+    /// `strict` + `immediate` on a legacy directory: adopt the identity from
+    /// settings, then latch (§10.6 row "Raft state, no identity, no latch").
+    AdoptLegacyIdentityThenLatch,
+    /// `strict` on a directory with Raft state and a checked identity but no
+    /// latch: phase 2 — proceed unbound and unlatched; the confirmed latch
+    /// comes from the live cutover of lot 11g (§10.6 row "Raft state and
+    /// identity", column `strict`).
+    ProceedPhase2Unlatched,
+    /// `strict` + `immediate` on a directory with Raft state and a checked
+    /// identity: write the latch now (coordinated start).
+    WriteLatchImmediate,
+    /// `strict` on a directory whose identity and latch are both present and
+    /// valid: proceed as an enforcing node (§10.6 rows "Identity and latch,
+    /// no Raft state" and "Raft state, identity and latch").
+    ProceedEnforcing(PeerEnforcedLatchFile),
+}
+
+/// Result of [`evaluate_startup_classification`]: the directory class, the
+/// decision, and — for `strict` rows that write a latch — the latch record to
+/// write, already bound to the expected `(cluster, node_id)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartupClassification11f {
+    pub dir_class: StartupDirClass,
+    pub decision: StartupDecision11f,
+    /// Latch record to write durably when the decision writes a latch.
+    pub latch_to_write: Option<PeerEnforcedLatchFile>,
+    /// `true` when the node may bind only after a durable latch exists
+    /// (fresh and `immediate` paths, §10.3 "If durability cannot be
+    /// established": "Stays unbound; retries or fails startup; never runs
+    /// permissive").
+    pub bind_requires_durable_latch: bool,
+}
+
+/// Evaluates the complete §10.6 startup classification matrix (D-21) for all
+/// three mode columns, including the `strict` rows delivered in lot 11f.
+///
+/// Performs NO filesystem mutation: every refusal leaves the directory tree
+/// byte-identical, and every accepted row returns the deferred writes for the
+/// caller to apply durably. `enforce` selects the `OPENDB_PEER_TLS_ENFORCE`
+/// arm and is only consulted in `strict` mode. `now_unix_ms` stamps the
+/// latch record of fresh/immediate writes.
+///
+/// The lot-11c evaluator [`evaluate_startup_classification_11c`] remains for
+/// the node startup path, which still refuses `strict` until lot 11g.
+pub fn evaluate_startup_classification(
+    data_dir: &Path,
+    mode: PeerTlsMode,
+    enforce: PeerTlsEnforceMode,
+    expected_node_id: u64,
+    expected_cluster: Option<&str>,
+    now_unix_ms: i64,
+) -> Result<StartupClassification11f, String> {
+    let dir_class = inspect_startup_dir(data_dir)?;
+    let root_range = data_dir.join(ROOT_RANGE_SUBDIR);
+    let id_path = root_range.join(PEER_IDENTITY_FILENAME);
+    let latch_path = root_range.join(PEER_ENFORCED_FILENAME);
+
+    // "Checked": the node ID must match; the cluster name must match if set.
+    let check_identity = |id: &PeerIdentityFile| -> Result<(), String> {
+        if id.node_id != expected_node_id {
+            return Err(format!(
+                "refusing start: {} at {} records node_id={}, expected node_id={}; do not reuse another node's data directory",
+                PEER_IDENTITY_FILENAME,
+                id_path.display(),
+                id.node_id,
+                expected_node_id
+            ));
+        }
+        if let Some(cluster) = expected_cluster
+            && id.cluster != cluster
+        {
+            return Err(format!(
+                "refusing start: {} at {} records cluster={:?}, expected cluster={cluster:?}; verify OPENDB_CLUSTER_NAME or data directory",
+                PEER_IDENTITY_FILENAME,
+                id_path.display(),
+                id.cluster
+            ));
+        }
+        Ok(())
+    };
+
+    // A present latch must decode strictly and name this cluster and node in
+    // every mode (§10.6 last row: "identity or latch naming another cluster
+    // or node" → Refuse in all columns).
+    let read_latch = |cluster: &str| -> Result<PeerEnforcedLatchFile, String> {
+        read_and_validate_latch_file(data_dir, cluster, expected_node_id)
+    };
+
+    let fresh_latch = |cluster: &str| PeerEnforcedLatchFile {
+        enforced: true,
+        cluster: cluster.to_owned(),
+        node_id: expected_node_id,
+        enforcement_epoch: generate_enforcement_epoch(),
+        enforced_at_unix_ms: now_unix_ms,
+        fleet: PeerFleetState::Unconfirmed,
+    };
+
+    let classification = match (dir_class.clone(), mode) {
+        // --- Row: Empty -----------------------------------------------------
+        (StartupDirClass::Empty, PeerTlsMode::Off) => StartupClassification11f {
+            dir_class,
+            decision: StartupDecision11f::Proceed,
+            latch_to_write: None,
+            bind_requires_durable_latch: false,
+        },
+        (StartupDirClass::Empty, PeerTlsMode::Permissive) => StartupClassification11f {
+            dir_class,
+            decision: StartupDecision11f::WriteIdentity,
+            latch_to_write: None,
+            bind_requires_durable_latch: false,
+        },
+        (StartupDirClass::Empty, PeerTlsMode::Strict) => {
+            let cluster = expected_cluster.ok_or_else(|| {
+                "refusing start: OPENDB_CLUSTER_NAME is required when OPENDB_PEER_TLS_MODE=strict"
+                    .to_owned()
+            })?;
+            StartupClassification11f {
+                dir_class,
+                decision: StartupDecision11f::WriteIdentityThenLatch,
+                latch_to_write: Some(fresh_latch(cluster)),
+                bind_requires_durable_latch: true,
+            }
+        }
+        // --- Row: Identity only ---------------------------------------------
+        (StartupDirClass::IdentityOnly(ref id), PeerTlsMode::Off)
+        | (StartupDirClass::IdentityOnly(ref id), PeerTlsMode::Permissive) => {
+            check_identity(id)?;
+            StartupClassification11f {
+                dir_class,
+                decision: StartupDecision11f::Proceed,
+                latch_to_write: None,
+                bind_requires_durable_latch: false,
+            }
+        }
+        (StartupDirClass::IdentityOnly(ref id), PeerTlsMode::Strict) => {
+            check_identity(id)?;
+            StartupClassification11f {
+                dir_class,
+                decision: StartupDecision11f::WriteLatch,
+                latch_to_write: Some(fresh_latch(&id.cluster)),
+                bind_requires_durable_latch: true,
+            }
+        }
+        // --- Row: Identity and latch, no Raft state ---------------------------
+        (StartupDirClass::IdentityAndLatchNoRaftState, PeerTlsMode::Off)
+        | (StartupDirClass::IdentityAndLatchNoRaftState, PeerTlsMode::Permissive) => {
+            return Err(format!(
+                "refusing start: enforcement latch {} exists at {} while OPENDB_PEER_TLS_MODE={}; reopening a latched node in plaintext/permissive is forbidden — keep strict mode or follow the owner-approved D-15 stopped-cluster procedure",
+                PEER_ENFORCED_FILENAME,
+                latch_path.display(),
+                mode.as_str()
+            ));
+        }
+        (StartupDirClass::IdentityAndLatchNoRaftState, PeerTlsMode::Strict) => {
+            // Identity was strictly decoded by `inspect_startup_dir`; the
+            // latch must decode and name this cluster/node.
+            let id = read_and_validate_identity_file(&id_path)?;
+            check_identity(&id)?;
+            let latch = read_latch(&id.cluster)?;
+            StartupClassification11f {
+                dir_class,
+                decision: StartupDecision11f::ProceedEnforcing(latch),
+                latch_to_write: None,
+                bind_requires_durable_latch: true,
+            }
+        }
+        // --- Row: Raft state, no identity, no latch (legacy voter) ----------
+        (StartupDirClass::RaftStateOnly, PeerTlsMode::Off) => StartupClassification11f {
+            dir_class,
+            decision: StartupDecision11f::Proceed,
+            latch_to_write: None,
+            bind_requires_durable_latch: false,
+        },
+        (StartupDirClass::RaftStateOnly, PeerTlsMode::Permissive) => StartupClassification11f {
+            dir_class,
+            decision: StartupDecision11f::AdoptLegacyIdentity,
+            latch_to_write: None,
+            bind_requires_durable_latch: false,
+        },
+        (StartupDirClass::RaftStateOnly, PeerTlsMode::Strict) => {
+            if enforce != PeerTlsEnforceMode::Immediate {
+                return Err(format!(
+                    "refusing start: {} contains Raft state but no {} and no {}; strict startup refuses a legacy or restored directory unless OPENDB_PEER_TLS_ENFORCE=immediate (coordinated start) — run --peer-tls-check on every node first, or restart in permissive for legacy adoption",
+                    root_range.display(),
+                    PEER_IDENTITY_FILENAME,
+                    PEER_ENFORCED_FILENAME
+                ));
+            }
+            let cluster = expected_cluster.ok_or_else(|| {
+                "refusing start: OPENDB_CLUSTER_NAME is required for immediate legacy adoption"
+                    .to_owned()
+            })?;
+            StartupClassification11f {
+                dir_class,
+                decision: StartupDecision11f::AdoptLegacyIdentityThenLatch,
+                latch_to_write: Some(fresh_latch(cluster)),
+                bind_requires_durable_latch: true,
+            }
+        }
+        // --- Row: Raft state and identity ------------------------------------
+        (StartupDirClass::RaftStateAndIdentity(ref id), PeerTlsMode::Off)
+        | (StartupDirClass::RaftStateAndIdentity(ref id), PeerTlsMode::Permissive) => {
+            check_identity(id)?;
+            StartupClassification11f {
+                dir_class,
+                decision: StartupDecision11f::Proceed,
+                latch_to_write: None,
+                bind_requires_durable_latch: false,
+            }
+        }
+        (StartupDirClass::RaftStateAndIdentity(ref id), PeerTlsMode::Strict) => {
+            check_identity(id)?;
+            if enforce == PeerTlsEnforceMode::Immediate {
+                StartupClassification11f {
+                    dir_class,
+                    decision: StartupDecision11f::WriteLatchImmediate,
+                    latch_to_write: Some(fresh_latch(&id.cluster)),
+                    bind_requires_durable_latch: true,
+                }
+            } else {
+                // Phase 2: proceed unbound and unlatched; the confirmed latch
+                // is written by the live cutover (lot 11g).
+                StartupClassification11f {
+                    dir_class,
+                    decision: StartupDecision11f::ProceedPhase2Unlatched,
+                    latch_to_write: None,
+                    bind_requires_durable_latch: false,
+                }
+            }
+        }
+        // --- Row: Raft state, identity and latch ------------------------------
+        (StartupDirClass::RaftStateIdentityAndLatch, PeerTlsMode::Off)
+        | (StartupDirClass::RaftStateIdentityAndLatch, PeerTlsMode::Permissive) => {
+            return Err(format!(
+                "refusing start: enforcement latch {} exists at {} while OPENDB_PEER_TLS_MODE={}; reopening a latched node in plaintext/permissive is forbidden — keep strict mode or follow the owner-approved D-15 stopped-cluster procedure",
+                PEER_ENFORCED_FILENAME,
+                latch_path.display(),
+                mode.as_str()
+            ));
+        }
+        (StartupDirClass::RaftStateIdentityAndLatch, PeerTlsMode::Strict) => {
+            let id = read_and_validate_identity_file(&id_path)?;
+            check_identity(&id)?;
+            let latch = read_latch(&id.cluster)?;
+            StartupClassification11f {
+                dir_class,
+                decision: StartupDecision11f::ProceedEnforcing(latch),
+                latch_to_write: None,
+                bind_requires_durable_latch: true,
+            }
+        }
+    };
+
+    // Rows whose classification carries a latch must have validated it
+    // against the directory identity; rows that write one carry a fresh
+    // record bound to the expected identity.
+    Ok(classification)
+}
+
 fn sync_dir_best_effort(dir: &Path) -> Result<(), String> {
     let f = std::fs::File::open(dir)
         .map_err(|err| format!("open directory {} for fsync: {err}", dir.display()))?;
