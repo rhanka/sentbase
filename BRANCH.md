@@ -1,0 +1,81 @@
+# Fix: ODB-RAFT-22 shutdown_quiesces_all_data_dir_writers load flake
+
+## Objective
+Root-cause the twice-observed failure of `raft::tests::shutdown_quiesces_all_data_dir_writers`
+(crates/opendb-consensus/src/raft.rs, added by PR #134 / ODB-RAFT-21) under heavy machine
+load (load average 35-43): "shutdown completes after gates released: Elapsed(())" after its
+15 s timeout. Classify between (a) slowness under load and (b) an intermittent liveness bug
+in the shutdown quiescence path, with end-to-end evidence over every await on the path;
+then apply the matching remedy — (a): event-driven waits, a generous bounded timeout and a
+diagnostic dump naming the pending join on timeout; (b): a production fix with no new Err
+path into openraft (Rule S-8) plus a deterministic regression test.
+
+## Scope / Guardrails
+- Scope limited to the shutdown quiescence test and its diagnostics in
+  `crates/opendb-consensus/src/raft.rs` (test module only unless the evidence shows a
+  production liveness defect).
+- Make-only workflow; branch work in worktree `tmp/raft22` on `fix/raft-shutdown-test-liveness`.
+- Commits via `export DOCKER_CONTEXT=kiri; make commit MSG="..."`; selective `git add`;
+  no AI/agent attribution (hook + CI).
+- Zero Python. Clean-room (never read pgrust code). Never read `.env` files or touch the
+  real kube context. All new text in English.
+- Do not rebase, do not push. No new dependency.
+
+## Branch Scope Boundaries (MANDATORY)
+- **Allowed Paths (implementation scope)**:
+  - `BRANCH.md`
+  - `crates/opendb-consensus/src/raft.rs`
+  - `.h2a/RAFT22-REPORT.md`
+- **Forbidden Paths (must not change in this branch)**:
+  - `Makefile`
+  - `docker-compose*.yml`
+  - `Dockerfile*`
+  - `Cargo.toml`
+  - `rust-toolchain.toml`
+  - `.github/workflows/**`
+  - `.githooks/**`
+  - `tools/check-attribution.sh`
+  - `LICENSE`
+  - `docs/specs/**`
+- **Conditional Paths (allowed only with explicit exception when not already listed in Allowed Paths)**:
+  - `Cargo.lock`
+  - `crates/opendb-storage/src/wal_writer.rs` (only if evidence shows a production
+    liveness defect there; the ODB-RAFT-21 lost-wakeup fix is expected to hold)
+- **Exception process**:
+  - Declare exception ID `BR22-EXn` in `## Feedback Loop` before touching any conditional/forbidden path.
+  - Include reason, impact, and rollback strategy.
+
+## Feedback Loop
+- subagent/agent: `blocked` / `deferred` / `cancelled` / `attention`
+- conductor/owner: `clarification` / `acknowledge` / `refuse`
+- **Exceptions declared**: none so far.
+
+## Plan / Todo (lot-based)
+- [ ] **Lot 0 — Baseline & constraints**
+  - [x] Confirm worktree `tmp/raft22` on `fix/raft-shutdown-test-liveness` (from origin/main).
+  - [x] Declare this `BRANCH.md` scope before editing.
+- [ ] **Lot 1 — Root cause, evidence first**
+  - [ ] Read the full shutdown path end to end: `RootRangeRaftHarness::shutdown`
+    (raft.rs:3588), `RootRangePeerServer::shutdown` (root_range.rs:2080), the SM worker
+    join (`sm_exited` / `SignaledStateMachine::drop`), the background-build handle join
+    loop, `WalWriter::shutdown` (wal_writer.rs:144), openraft 0.10.2 `Raft::shutdown`
+    and `core/sm/worker.rs`.
+  - [ ] For each await on the path, state what wakes it and whether that wake can be
+    lost or never sent.
+  - [ ] Classify (a) vs (b) with file:line evidence.
+- [ ] **Lot 2 — Remedy**
+  - [ ] If (a): make the test robust — event-driven waits, generous bounded timeout,
+    diagnostic dump on timeout naming which join is pending.
+  - [ ] If (b): production fix with no new Err path into openraft (Rule S-8) plus a
+    deterministic regression test forcing the interleaving.
+  - [ ] Lot gate: `make lint` + targeted test run.
+- [ ] **Lot 3 — Loop evidence**
+  - [ ] Loop the test at least 50 times; record pass/fail counts.
+  - [ ] Loop at least 10 times while another `make test` runs on the machine; record counts.
+- [ ] **Lot 4 — Final validation**
+  - [ ] Gates one at a time under the fleet/build locks: `make lint`, `make test`,
+    `make test-test-forward`, `make check`, `make scope-check`, `make check-no-python`,
+    `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`.
+  - [ ] Report `.h2a/RAFT22-REPORT.md` copied to
+    `/home/antoinefa/src/sentbase/tmp/packets/RAFT22-REPORT.md`; `make clean-target`.
+  - [ ] Owner sign-off; remove `BRANCH.md` in the last commit before merge.
