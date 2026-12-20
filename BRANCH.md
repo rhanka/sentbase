@@ -26,6 +26,7 @@ path into openraft (Rule S-8) plus a deterministic regression test.
   - `BRANCH.md`
   - `crates/opendb-consensus/src/raft.rs`
   - `.h2a/RAFT22-REPORT.md`
+  - `crates/opendb-storage/src/wal_writer.rs` (BR22-EX1: read-only `handle_pending` accessor only)
 - **Forbidden Paths (must not change in this branch)**:
   - `Makefile`
   - `docker-compose*.yml`
@@ -39,8 +40,6 @@ path into openraft (Rule S-8) plus a deterministic regression test.
   - `docs/specs/**`
 - **Conditional Paths (allowed only with explicit exception when not already listed in Allowed Paths)**:
   - `Cargo.lock`
-  - `crates/opendb-storage/src/wal_writer.rs` (only if evidence shows a production
-    liveness defect there; the ODB-RAFT-21 lost-wakeup fix is expected to hold)
 - **Exception process**:
   - Declare exception ID `BR22-EXn` in `## Feedback Loop` before touching any conditional/forbidden path.
   - Include reason, impact, and rollback strategy.
@@ -48,7 +47,15 @@ path into openraft (Rule S-8) plus a deterministic regression test.
 ## Feedback Loop
 - subagent/agent: `blocked` / `deferred` / `cancelled` / `attention`
 - conductor/owner: `clarification` / `acknowledge` / `refuse`
-- **Exceptions declared**: none so far.
+- **Exceptions declared**:
+  - `BR22-EX1` — `crates/opendb-storage/src/wal_writer.rs`: adds one `#[doc(hidden)] pub fn
+    handle_pending(&self) -> bool` accessor (no behavior change) so the consensus crate's
+    tests can report whether the WAL writer join handle is still held in the ODB-RAFT-22
+    timeout diagnostic dump. Reason: dependency crates compile without `cfg(test)`, so a
+    test-only observer must be a plain public item; the dump must name the pending WAL
+    writer join per the task instruction. Impact: one read-only accessor, no production
+    behavior change, no new dependency. Rollback: delete the accessor and the one call
+    site in the raft.rs test diagnostic.
 
 ## Plan / Todo (lot-based)
 - [ ] **Lot 0 — Baseline & constraints**

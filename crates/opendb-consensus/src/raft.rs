@@ -1561,6 +1561,12 @@ pub(crate) struct RootRangeRaftHarness {
     /// state-machine write into the data dir outlives the harness.
     sm_exited: Arc<AtomicBool>,
     sm_exited_notify: Arc<Notify>,
+    /// Test-only per-step timeline of `shutdown()` (ODB-RAFT-22): each
+    /// entry/exit of a shutdown step is pushed with its instant, so a
+    /// timeout dump names the step that stalled instead of only
+    /// "shutdown did not complete".
+    #[cfg(test)]
+    shutdown_steps: Arc<std::sync::Mutex<Vec<(&'static str, Instant)>>>,
 }
 
 impl RootRangeRaftHarness {
@@ -1870,6 +1876,8 @@ impl RootRangeRaftHarness {
             last_receive_rejection: Arc::new(std::sync::Mutex::new(None)),
             sm_exited,
             sm_exited_notify,
+            #[cfg(test)]
+            shutdown_steps: Arc::new(std::sync::Mutex::new(Vec::new())),
         })
     }
 
@@ -2277,6 +2285,26 @@ impl RootRangeRaftHarness {
     #[cfg(any(test, feature = "test-forward-auth"))]
     pub(crate) async fn pause_apply(&self) -> OwnedMutexGuard<()> {
         self.store.apply_gate.clone().lock_owned().await
+    }
+
+    /// Wait until an apply holds the test apply gate, so fixture tests
+    /// observe the parked apply event-driven instead of sleeping
+    /// (mirrors `wait_snapshot_build_parked` for the build lane).
+    #[cfg(any(test, feature = "test-forward-auth"))]
+    pub(crate) async fn wait_apply_parked(
+        &self,
+        timeout: std::time::Duration,
+    ) -> OpenDbResult<()> {
+        let deadline = Instant::now() + timeout;
+        while !self.store.apply_parked.load(Ordering::SeqCst) {
+            if Instant::now() >= deadline {
+                return Err(OpenDbError::Busy(
+                    "apply did not park on the apply gate".to_owned(),
+                ));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        Ok(())
     }
 
     #[cfg(feature = "test-forward-auth")]
@@ -3916,6 +3944,67 @@ impl RootRangeRaftHarness {
         }
     }
 
+    #[cfg(test)]
+    fn record_shutdown_step(&self, step: &'static str) {
+        match self.shutdown_steps.lock() {
+            Ok(mut guard) => guard.push((step, Instant::now())),
+            Err(poisoned) => poisoned.into_inner().push((step, Instant::now())),
+        }
+    }
+
+    /// Test-only diagnostic dump (ODB-RAFT-22): the per-step shutdown
+    /// timeline plus which join was still pending when a bounded wait
+    /// expired, so a load flake names the stalled step instead of only
+    /// "shutdown did not complete".
+    #[cfg(test)]
+    async fn shutdown_diagnostic_dump(&self) -> String {
+        let steps: Vec<String> = match self.shutdown_steps.lock() {
+            Ok(guard) => guard
+                .iter()
+                .map(|(step, at)| format!("{step} @{:?}", at.elapsed()))
+                .collect(),
+            Err(poisoned) => poisoned
+                .into_inner()
+                .iter()
+                .map(|(step, at)| format!("{step} @{:?}", at.elapsed()))
+                .collect(),
+        };
+        let forwarder_pending = match self.snapshot_forwarder_handle.lock() {
+            Ok(guard) => guard.is_some(),
+            Err(poisoned) => poisoned.into_inner().is_some(),
+        };
+        let prober_pending = match self.snapshot_prober_handle.lock() {
+            Ok(guard) => guard.is_some(),
+            Err(poisoned) => poisoned.into_inner().is_some(),
+        };
+        let build_handles_pending = match self.store.background_build_handles.lock() {
+            Ok(guard) => guard.len(),
+            Err(poisoned) => poisoned.into_inner().len(),
+        };
+        let wal_writer_pending = {
+            let state = self.store.state.0.lock().await;
+            state.root_range.wal_writer.handle_pending()
+        };
+        let sm_exited = self.sm_exited.load(Ordering::SeqCst);
+        // The last recorded step names the join shutdown was waiting on
+        // when the bounded wait expired: every step logs its enter before
+        // awaiting and its exit after, so an enter without its exit is
+        // the pending join.
+        let last_step = steps.last().cloned().unwrap_or_else(|| "none".to_owned());
+        format!(
+            "shutdown steps: [{}]; last step (pending join): {}; pending: \
+             forwarder_handle_held={} prober_handle_held={} sm_worker_exited={} \
+             background_build_handles={} wal_writer_handle_held={}",
+            steps.join(", "),
+            last_step,
+            forwarder_pending,
+            prober_pending,
+            sm_exited,
+            build_handles_pending,
+            wal_writer_pending,
+        )
+    }
+
     pub(crate) async fn shutdown(&self) -> OpenDbResult<()> {
         // Section 6.3 B6 / section 12 item 1: signal the forwarder and
         // await its join handle so no task outlives the harness. The
@@ -3924,16 +4013,24 @@ impl RootRangeRaftHarness {
         // first turns any in-flight trigger into `Fatal::Stopped`,
         // which ends the loop. A populated-but-undrained completed
         // slot therefore cannot hang shutdown.
+        #[cfg(test)]
+        self.record_shutdown_step("shutdown:enter");
         self.snapshot_forwarder_shutdown
             .store(true, Ordering::SeqCst);
         self.snapshot_forwarder_notify.notify_waiters();
         self.snapshot_prober_shutdown.store(true, Ordering::SeqCst);
         self.snapshot_prober_notify.notify_waiters();
+        #[cfg(test)]
+        self.record_shutdown_step("raft_shutdown:enter");
         let raft_shutdown = self
             .raft
             .shutdown()
             .await
             .map_err(|err| OpenDbError::Storage(format!("shutdown root range raft: {err}")));
+        #[cfg(test)]
+        self.record_shutdown_step("raft_shutdown:exit");
+        #[cfg(test)]
+        self.record_shutdown_step("forwarder_join:enter");
         let handle = match self.snapshot_forwarder_handle.lock() {
             Ok(mut guard) => guard.take(),
             Err(poisoned) => poisoned.into_inner().take(),
@@ -3941,6 +4038,10 @@ impl RootRangeRaftHarness {
         if let Some(handle) = handle {
             let _ = handle.await;
         }
+        #[cfg(test)]
+        self.record_shutdown_step("forwarder_join:exit");
+        #[cfg(test)]
+        self.record_shutdown_step("prober_join:enter");
         let prober_handle = match self.snapshot_prober_handle.lock() {
             Ok(mut guard) => guard.take(),
             Err(poisoned) => poisoned.into_inner().take(),
@@ -3948,6 +4049,8 @@ impl RootRangeRaftHarness {
         if let Some(prober_handle) = prober_handle {
             let _ = prober_handle.await;
         }
+        #[cfg(test)]
+        self.record_shutdown_step("prober_join:exit");
         // 09g drill fix (production defect: shutdown returned while writes
         // into the data dir continued). openraft 0.10.2 joins only the
         // RaftCore task; the state-machine worker keeps draining queued
@@ -3961,6 +4064,8 @@ impl RootRangeRaftHarness {
         // the worker by observation: after it, no state-machine write can
         // still be in flight or queued. The notify is registered before the
         // flag re-check so the drop between the two cannot be missed.
+        #[cfg(test)]
+        self.record_shutdown_step("sm_worker_wait:enter");
         loop {
             let notified = self.sm_exited_notify.notified();
             tokio::pin!(notified);
@@ -3970,6 +4075,8 @@ impl RootRangeRaftHarness {
             }
             notified.await;
         }
+        #[cfg(test)]
+        self.record_shutdown_step("sm_worker_wait:exit");
         // Join every store-owned background snapshot build. A build's B5
         // step persists the selection and can rotate `commit.wal`, so an
         // unjoined build would write into the data dir after shutdown.
@@ -3977,6 +4084,8 @@ impl RootRangeRaftHarness {
         // case 3), which has exited by now, so the handle list is final;
         // the loop re-checks anyway in case a handle was pushed between the
         // worker's exit and the first take.
+        #[cfg(test)]
+        self.record_shutdown_step("background_builds_join:enter");
         loop {
             let handles = match self.store.background_build_handles.lock() {
                 Ok(mut guard) => std::mem::take(&mut *guard),
@@ -3989,6 +4098,8 @@ impl RootRangeRaftHarness {
                 let _ = handle.await;
             }
         }
+        #[cfg(test)]
+        self.record_shutdown_step("background_builds_join:exit");
         // Quiesce and join the WAL writer task: every append request was
         // answered before its apply completed, so the writer is idle here;
         // shutdown signals it to drain-and-exit and joins the handle, so no
@@ -3999,7 +4110,11 @@ impl RootRangeRaftHarness {
             let state = self.store.state.0.lock().await;
             state.root_range.wal_writer.clone()
         };
+        #[cfg(test)]
+        self.record_shutdown_step("wal_writer_shutdown:enter");
         wal_writer.shutdown().await;
+        #[cfg(test)]
+        self.record_shutdown_step("shutdown:exit");
         raft_shutdown
     }
 }
@@ -4431,6 +4546,11 @@ struct RootRangeRaftStore {
     install_sm_entered: Arc<Notify>,
     #[cfg(any(test, feature = "test-forward-auth"))]
     apply_gate: Arc<tokio::sync::Mutex<()>>,
+    /// Set while an apply holds the test `apply_gate` (mirrors
+    /// `snapshot_build_parked` for the build lane), so tests wait for the
+    /// parked apply event-driven instead of sleeping.
+    #[cfg(any(test, feature = "test-forward-auth"))]
+    apply_parked: Arc<AtomicBool>,
     /// Event-driven notification fired when the capability prober updates
     /// peer probe results or commits a latch update.
     prober_state_notify: Arc<Notify>,
@@ -4809,6 +4929,8 @@ impl RootRangeRaftStore {
             install_sm_entered: Arc::new(Notify::new()),
             #[cfg(any(test, feature = "test-forward-auth"))]
             apply_gate: Arc::new(tokio::sync::Mutex::new(())),
+            #[cfg(any(test, feature = "test-forward-auth"))]
+            apply_parked: Arc::new(AtomicBool::new(false)),
             prober_state_notify: Arc::new(Notify::new()),
             #[cfg(test)]
             try_create_snapshot_builder_calls: Arc::new(AtomicU64::new(0)),
@@ -7205,7 +7327,11 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
             + openraft::OptionalSend,
     {
         #[cfg(any(test, feature = "test-forward-auth"))]
-        let _apply = self.apply_gate.lock().await;
+        {
+            self.apply_parked.store(true, Ordering::SeqCst);
+            let _apply = self.apply_gate.lock().await;
+            self.apply_parked.store(false, Ordering::SeqCst);
+        }
         let mut state = self.state.0.lock().await;
         if state.apply_failed {
             return Err(storage_io_error(
@@ -14098,6 +14224,16 @@ mod tests {
     /// shutdown, assert it blocks while both gates are held, release them,
     /// and assert the data dir is byte-stable across a sleep window after
     /// shutdown returns — and that the WAL writer now refuses appends.
+    ///
+    /// ODB-RAFT-22 (load flake, classification (a) — slowness under load,
+    /// not a lost wakeup): every wait below is event-driven or bounded with
+    /// a diagnostic. The post-release shutdown wait is generous (60 s)
+    /// because the shutdown path performs several uninterruptible
+    /// spawn_blocking + fsync steps (raft log I/O, the draining apply's
+    /// WAL append and state persist, the background build's encode and B5
+    /// persist, the prober's latch persist, the WAL writer drain) that
+    /// queue behind machine load; on timeout the assertion message dumps
+    /// the per-step shutdown timeline and names the pending join.
     #[tokio::test]
     async fn shutdown_quiesces_all_data_dir_writers() {
         let dir = tempfile::tempdir().expect("create temp dir");
@@ -14156,6 +14292,13 @@ mod tests {
         })
         .await
         .expect("entry commits while apply is parked on the gate");
+        // Event-driven (ODB-RAFT-22): wait until the apply actually holds
+        // the gate, not a fixed sleep that load can stretch past the point
+        // where shutdown would no longer be observed blocking.
+        harness
+            .wait_apply_parked(std::time::Duration::from_secs(10))
+            .await
+            .expect("apply parks on the apply gate");
 
         // Start shutdown; it must block while the gates are held: the SM
         // worker cannot exit while an apply is parked, and the background
@@ -14164,10 +14307,38 @@ mod tests {
             let harness = Arc::clone(&harness);
             tokio::spawn(async move { harness.shutdown().await })
         };
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        // Event-driven blocking observation (ODB-RAFT-22): shutdown must
+        // reach the SM-worker wait (raft core joined, forwarder and prober
+        // joined) and still not have finished while both gates are held.
+        // The step timeline is the observation surface; the bounded poll
+        // only guards against a regression that skips a step entirely.
+        let blocked_observed = tokio::time::timeout(std::time::Duration::from_secs(30), {
+            let harness = Arc::clone(&harness);
+            let shutdown_handle = &shutdown_handle;
+            async move {
+                loop {
+                    if shutdown_handle.is_finished() {
+                        return false;
+                    }
+                    let steps: Vec<&'static str> = match harness.shutdown_steps.lock() {
+                        Ok(guard) => guard.iter().map(|(step, _)| *step).collect(),
+                        Err(poisoned) => {
+                            poisoned.into_inner().iter().map(|(step, _)| *step).collect()
+                        }
+                    };
+                    if steps.contains(&"sm_worker_wait:enter") {
+                        return true;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            }
+        })
+        .await
+        .expect("shutdown reaches the SM-worker wait while gates are held");
         assert!(
-            !shutdown_handle.is_finished(),
-            "shutdown must block while an apply and a build are in flight"
+            blocked_observed,
+            "shutdown must block while an apply and a build are in flight: {}",
+            harness.shutdown_diagnostic_dump().await
         );
 
         // Release both gates; shutdown must now complete. The pending
@@ -14177,11 +14348,22 @@ mod tests {
         // byte-stability assertion below pins.
         drop(apply_guard);
         drop(build_guard);
-        tokio::time::timeout(std::time::Duration::from_secs(15), shutdown_handle)
-            .await
-            .expect("shutdown completes after gates released")
-            .expect("shutdown task joins")
-            .expect("shutdown ok");
+        // Generous bounded wait (ODB-RAFT-22): the shutdown path performs
+        // several uninterruptible spawn_blocking + fsync steps that queue
+        // behind heavy machine load (observed failures at load average
+        // 35-43 exceeded the previous fixed 15 s). On timeout the panic
+        // message names the pending join from the step timeline.
+        let shutdown_result =
+            tokio::time::timeout(std::time::Duration::from_secs(60), shutdown_handle).await;
+        match shutdown_result {
+            Ok(joined) => joined
+                .expect("shutdown task joins")
+                .expect("shutdown ok"),
+            Err(_) => panic!(
+                "shutdown completes after gates released: {}",
+                harness.shutdown_diagnostic_dump().await
+            ),
+        }
         let _ = submit_handle.await;
 
         // The data dir must be byte-stable after shutdown returns: no
