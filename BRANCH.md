@@ -60,18 +60,19 @@ serializes the node's real `/status` body so drift breaks the test.
     fixtures; explicit regenerate switch via env var, documented in the test.
   - [x] Commit the fixtures under `crates/opendb-node/tests/fixtures/`.
   - [x] Lot gate: `make lint` + `make test` + `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`
-- [ ] **Lot 2 — Operator bounded additive envelope decoder**
-  - [ ] `crates/opendb-operator/src/recovery.rs`: cap headers and body while reading
+- [x] **Lot 2 — Operator bounded additive envelope decoder**
+  - [x] `crates/opendb-operator/src/recovery.rs`: cap headers and body while reading
     (bounded reads, refusal during the read, not after buffering); drop
     `deny_unknown_fields` so unknown and nested additive fields are ignored; keep
     required-field and type failures reported as decode errors.
-  - [ ] `crates/opendb-operator/src/main.rs`: only if the reader wiring requires it.
-  - [ ] Lot gate: `make lint` + `make test`
-- [ ] **Lot 3 — Operator decode tests against fixtures and old bodies**
-  - [ ] Decode the node fixtures plus hand-crafted old-version bodies; missing
+  - [x] `crates/opendb-operator/src/main.rs`: no change needed — the fetcher wiring
+    is unchanged (`HttpRecoveryStatusFetcher` keeps its signature).
+  - [x] Lot gate: `make lint` + `make test`
+- [x] **Lot 3 — Operator decode tests against fixtures and old bodies**
+  - [x] Decode the node fixtures plus hand-crafted old-version bodies; missing
     blocks, nested additive fields and mixed versions decode; required-field and
     type failures are reported; oversized headers or body refused while reading.
-  - [ ] Lot gate: `make lint` + `make test` + `make test-test-forward`
+  - [x] Lot gate: `make lint` + `make test` + `make test-test-forward`
 - [ ] **Lot 4 — Final validation**
   - [ ] `make check`, `make scope-check`, `make check-no-python`,
     `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`, one at a time under the locks.
