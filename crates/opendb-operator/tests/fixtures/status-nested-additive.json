@@ -1,0 +1,78 @@
+{
+  "archiveMetadataReplayed": true,
+  "forwardTestMode": false,
+  "futureTopLevelBlock": {
+    "nested": {
+      "additive": true
+    }
+  },
+  "lastReplayedTs": 100,
+  "lastReplayedTxId": 10,
+  "latestRecoveryArtifact": null,
+  "rangeCatalog": {
+    "activeRangeCount": 1,
+    "futureNestedField": {
+      "deep": [
+        1,
+        2
+      ]
+    },
+    "lastMergeTxId": null,
+    "lastSplitTxId": null
+  },
+  "rootDescriptorKnown": true,
+  "snapshot": {
+    "buildFailures": 1,
+    "builtDurationMs": 17,
+    "bytes": 8192,
+    "generationIndex": 42,
+    "lastError": "F-1 prior encode error",
+    "lastLogId": "1:0:42",
+    "purgedLogId": "1:0:40",
+    "receivingFrom": null,
+    "retainedLogEntries": 3,
+    "rotationFailures": 0,
+    "rotationLastError": null,
+    "sendingTo": [
+      {
+        "bytesDone": 4096,
+        "bytesTotal": 8192,
+        "peerId": 1
+      }
+    ],
+    "transferBytesReceived": 0,
+    "transferBytesSent": 4096,
+    "walSuffixBytes": 512
+  },
+  "snapshotCluster": {
+    "binaryVersion": "0.1.0",
+    "buildActive": false,
+    "buildInactiveReason": "membership-unconfirmed",
+    "confirmedVoters": [
+      0,
+      1
+    ],
+    "finalized": true,
+    "latchError": "latch sync fault",
+    "peers": [
+      {
+        "binaryVersion": "0.1.0",
+        "nodeId": 1,
+        "observedAgeMs": 250,
+        "receiveVersion": 1,
+        "state": "confirmed"
+      },
+      {
+        "binaryVersion": null,
+        "nodeId": 2,
+        "observedAgeMs": null,
+        "receiveVersion": null,
+        "state": "unknown"
+      }
+    ],
+    "receiveVersion": 1
+  },
+  "snapshotTestMode": false,
+  "walHealthy": true,
+  "walReplayCompleted": true
+}

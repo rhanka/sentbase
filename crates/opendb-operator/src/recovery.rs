@@ -632,3 +632,123 @@ mod aggregate_tests {
         );
     }
 }
+
+/// Lot 11d contract tests: decode the golden fixtures that the node's own
+/// test suite serializes from its real `/status` type
+/// (`crates/opendb-node/tests/fixtures/`, regenerated there with
+/// `OPENDB_STATUS_FIXTURES_REGENERATE=1`), plus hand-crafted old-version
+/// bodies. The fixtures are copied next to this crate so the operator test
+/// does not reach across crate boundaries at run time; the copy is verified
+/// byte-for-byte against the node's committed fixtures so drift in either
+/// direction breaks the test.
+#[cfg(test)]
+mod envelope_fixture_tests {
+    use super::*;
+
+    const NODE_FIXTURE_DIR: &str =
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../opendb-node/tests/fixtures");
+    const OPERATOR_FIXTURE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+
+    fn load_fixture(name: &str) -> String {
+        let operator_path = format!("{OPERATOR_FIXTURE_DIR}/{name}");
+        let copied = std::fs::read_to_string(&operator_path)
+            .unwrap_or_else(|error| panic!("read operator fixture {operator_path}: {error}"));
+        let node_path = format!("{NODE_FIXTURE_DIR}/{name}");
+        let node = std::fs::read_to_string(&node_path)
+            .unwrap_or_else(|error| panic!("read node fixture {node_path}: {error}"));
+        assert_eq!(
+            copied, node,
+            "operator fixture {name} drifted from the node's committed fixture; \
+             re-copy it from {NODE_FIXTURE_DIR}"
+        );
+        copied
+    }
+
+    fn decode(body: &str) -> Result<PodRecoveryStatus, FetchError> {
+        serde_json::from_str::<PodRecoveryStatus>(body).map_err(FetchError::Decode)
+    }
+
+    #[test]
+    fn decodes_node_fixture_current_version() {
+        let status = decode(&load_fixture("status-current.json")).expect("current fixture decodes");
+        assert!(status.root_descriptor_known);
+        assert!(status.wal_replay_completed);
+        assert_eq!(status.last_replayed_tx_id, Some(10));
+        assert_eq!(status.last_replayed_ts, Some(100));
+        let catalog = status.range_catalog.expect("range catalog present");
+        assert_eq!(catalog.active_range_count, 1);
+    }
+
+    #[test]
+    fn decodes_node_fixture_missing_optional_blocks() {
+        let status =
+            decode(&load_fixture("status-missing-blocks.json")).expect("missing-blocks decodes");
+        assert!(status.root_descriptor_known);
+        assert!(!status.wal_replay_completed);
+        assert_eq!(status.last_replayed_tx_id, None);
+        assert_eq!(
+            status.latest_recovery_artifact.as_deref(),
+            Some("artifact-7")
+        );
+        // `snapshot` / `snapshotCluster` are absent: unknown blocks are
+        // ignored, and the known optional `rangeCatalog` defaults.
+        assert!(status.range_catalog.is_some());
+    }
+
+    #[test]
+    fn decodes_node_fixture_nested_additive_fields() {
+        let status =
+            decode(&load_fixture("status-nested-additive.json")).expect("nested additive decodes");
+        assert_eq!(status.last_replayed_tx_id, Some(10));
+        let catalog = status.range_catalog.expect("range catalog present");
+        assert_eq!(catalog.active_range_count, 1);
+        // `futureNestedField` inside rangeCatalog and `futureTopLevelBlock`
+        // at the top level are additive and ignored.
+    }
+
+    #[test]
+    fn decodes_node_fixture_mixed_version() {
+        let status =
+            decode(&load_fixture("status-mixed-version.json")).expect("mixed version decodes");
+        assert!(status.root_descriptor_known);
+        assert_eq!(status.last_replayed_tx_id, Some(3));
+        // An old body without forwardTestMode / snapshotTestMode /
+        // rangeCatalog plus an unknown additive field still decodes.
+        assert!(status.range_catalog.is_none());
+    }
+
+    /// Hand-crafted old-version body: predates `rangeCatalog`,
+    /// `forwardTestMode` and `snapshotTestMode` entirely.
+    #[test]
+    fn decodes_handcrafted_old_version_body() {
+        let body = r#"{"walHealthy":true,"rootDescriptorKnown":true,"walReplayCompleted":true,"lastReplayedTxId":5,"lastReplayedTs":9,"archiveMetadataReplayed":true,"latestRecoveryArtifact":null}"#;
+        let status = decode(body).expect("old version body decodes");
+        assert_eq!(status.last_replayed_tx_id, Some(5));
+        assert_eq!(status.last_replayed_ts, Some(9));
+        assert!(status.range_catalog.is_none());
+    }
+
+    /// Hand-crafted body from a newer node: additive blocks the operator
+    /// does not know (`raft`, `peerTls` per spec §13) are ignored.
+    #[test]
+    fn decodes_handcrafted_newer_version_body_with_unknown_blocks() {
+        let body = r#"{"walHealthy":true,"rootDescriptorKnown":true,"walReplayCompleted":true,"lastReplayedTxId":5,"lastReplayedTs":9,"archiveMetadataReplayed":true,"latestRecoveryArtifact":null,"raft":{"leaderId":1,"voters":[0,1,2]},"peerTls":{"mode":"strict","enforced":true}}"#;
+        let status = decode(body).expect("newer version body decodes");
+        assert_eq!(status.last_replayed_tx_id, Some(5));
+    }
+
+    #[test]
+    fn reports_required_field_failure_on_fixture_shaped_body() {
+        let body = r#"{"walReplayCompleted":true,"archiveMetadataReplayed":true}"#;
+        let error = decode(body).expect_err("missing rootDescriptorKnown must fail");
+        assert!(matches!(error, FetchError::Decode(_)));
+        assert_eq!(summarize_fetch_error(&error), FetchErrorSummary::Decode);
+    }
+
+    #[test]
+    fn reports_type_failure_on_fixture_shaped_body() {
+        let body = r#"{"rootDescriptorKnown":true,"walReplayCompleted":true,"lastReplayedTxId":"not-a-number","archiveMetadataReplayed":true}"#;
+        let error = decode(body).expect_err("string tx id must fail");
+        assert!(matches!(error, FetchError::Decode(_)));
+    }
+}
