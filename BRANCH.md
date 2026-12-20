@@ -53,13 +53,13 @@ serializes the node's real `/status` body so drift breaks the test.
   - [x] Confirm worktree `tmp/raft11d` on `feat/operator-status-envelope` at `origin/main` (lots 11a, 11b, 11c).
   - [x] Confirm scope boundaries; no `BR11d-EXn` exception needed.
   - [x] Disk floor checked before each compile (stop below 52 GB free).
-- [ ] **Lot 1 — Node golden fixtures for the real `/status` body**
-  - [ ] In `crates/opendb-node/src/health.rs`, add a test that serializes the real
+- [x] **Lot 1 — Node golden fixtures for the real `/status` body**
+  - [x] In `crates/opendb-node/src/health.rs`, add a test that serializes the real
     `/status` bodies (current version, missing optional blocks, nested additive
     fields, mixed-version body) and compares them byte-for-byte with committed JSON
     fixtures; explicit regenerate switch via env var, documented in the test.
-  - [ ] Commit the fixtures under `crates/opendb-node/tests/fixtures/`.
-  - [ ] Lot gate: `make lint` + `make test` + `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`
+  - [x] Commit the fixtures under `crates/opendb-node/tests/fixtures/`.
+  - [x] Lot gate: `make lint` + `make test` + `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`
 - [ ] **Lot 2 — Operator bounded additive envelope decoder**
   - [ ] `crates/opendb-operator/src/recovery.rs`: cap headers and body while reading
     (bounded reads, refusal during the read, not after buffering); drop

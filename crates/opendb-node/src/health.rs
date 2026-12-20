@@ -172,6 +172,41 @@ fn request_path(request: &[u8]) -> Option<&str> {
     if method == "GET" { Some(path) } else { None }
 }
 
+/// The real `/status` response body (design §13). Hoisted from
+/// `response_for_path` so the golden-fixture test of lot 11d serializes
+/// exactly the type the node serves; any drift in this type breaks that
+/// test against the committed fixtures.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StatusBody {
+    wal_healthy: bool,
+    #[serde(flatten)]
+    recovery: RecoveryStatus,
+    /// §10.3 `/status` snapshot block (09f-2). Absent when not raft-backed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snapshot: Option<SnapshotStatus>,
+    /// §10.3 `/status` snapshotCluster block (09f-2). Absent when not
+    /// raft-backed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snapshot_cluster: Option<SnapshotClusterStatus>,
+}
+
+fn status_body(state: &HealthState, wal_healthy: bool) -> StatusBody {
+    let mut recovery = state.recovery_status();
+    recovery.forward_test_mode = state.forward_test_mode();
+    recovery.snapshot_test_mode = state.snapshot_test_mode();
+    let (snapshot, snapshot_cluster) = match state.snapshot_status() {
+        Some((snap, cluster)) => (Some(snap), Some(cluster)),
+        None => (None, None),
+    };
+    StatusBody {
+        wal_healthy,
+        recovery,
+        snapshot,
+        snapshot_cluster,
+    }
+}
+
 fn response_for_path(path: &str, state: &HealthState, wal_healthy: bool) -> HealthResponse {
     match path {
         "/ready" if !wal_healthy => HealthResponse {
@@ -189,42 +224,13 @@ fn response_for_path(path: &str, state: &HealthState, wal_healthy: bool) -> Heal
             reason: "OK",
             body: "ok\n".to_string(),
         },
-        "/status" => {
-            #[derive(serde::Serialize)]
-            #[serde(rename_all = "camelCase")]
-            struct Status {
-                wal_healthy: bool,
-                #[serde(flatten)]
-                recovery: RecoveryStatus,
-                /// §10.3 `/status` snapshot block (09f-2). Absent when
-                /// not raft-backed.
-                #[serde(skip_serializing_if = "Option::is_none")]
-                snapshot: Option<SnapshotStatus>,
-                /// §10.3 `/status` snapshotCluster block (09f-2). Absent
-                /// when not raft-backed.
-                #[serde(skip_serializing_if = "Option::is_none")]
-                snapshot_cluster: Option<SnapshotClusterStatus>,
-            }
-            let mut recovery = state.recovery_status();
-            recovery.forward_test_mode = state.forward_test_mode();
-            recovery.snapshot_test_mode = state.snapshot_test_mode();
-            let (snapshot, snapshot_cluster) = match state.snapshot_status() {
-                Some((snap, cluster)) => (Some(snap), Some(cluster)),
-                None => (None, None),
-            };
-            HealthResponse {
-                status_code: 200,
-                reason: "OK",
-                body: serde_json::to_string(&Status {
-                    wal_healthy,
-                    recovery,
-                    snapshot,
-                    snapshot_cluster,
-                })
+        "/status" => HealthResponse {
+            status_code: 200,
+            reason: "OK",
+            body: serde_json::to_string(&status_body(state, wal_healthy))
                 .expect("serialize recovery status")
                     + "\n",
-            }
-        }
+        },
         _ => HealthResponse {
             status_code: 404,
             reason: "Not Found",
@@ -508,5 +514,175 @@ mod tests {
         );
         // `/ready` remains unaffected by `/status` snapshot blocks.
         assert_eq!(response_for_path("/ready", &state, true).status_code, 503);
+    }
+
+    /// Lot 11d golden fixtures: serialize the node's REAL `/status` body
+    /// (`StatusBody`, the exact type `response_for_path` serves) for each
+    /// envelope case and compare byte-for-byte with the committed fixtures
+    /// under `crates/opendb-node/tests/fixtures/`. Any drift in the served
+    /// type — a renamed field, a new block, a changed optionality — breaks
+    /// this test.
+    ///
+    /// Regenerate switch: run the test with
+    /// `OPENDB_STATUS_FIXTURES_REGENERATE=1` to rewrite the fixtures from
+    /// the freshly serialized bodies, then review the diff and commit it.
+    #[test]
+    fn status_body_golden_fixtures_match_real_serialization() {
+        use opendb_consensus::root_range::{SnapshotClusterPeerStatus, SnapshotTransferProgress};
+        use std::path::PathBuf;
+
+        const REGENERATE_ENV: &str = "OPENDB_STATUS_FIXTURES_REGENERATE";
+        let fixture_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+
+        // Case 1: current version — every block present, raft-backed node.
+        let mut current = HealthState::new(true);
+        current.set_recovery_status(RecoveryStatus {
+            root_descriptor_known: true,
+            wal_replay_completed: true,
+            last_replayed_tx_id: Some(10),
+            last_replayed_ts: Some(100),
+            archive_metadata_replayed: true,
+            latest_recovery_artifact: None,
+            forward_test_mode: false,
+            snapshot_test_mode: false,
+            range_catalog: RangeCatalogStatus {
+                active_range_count: 1,
+                last_split_tx_id: None,
+                last_merge_tx_id: None,
+            },
+        });
+        current.set_snapshot_status(Some((
+            SnapshotStatus {
+                last_log_id: Some("1:0:42".to_owned()),
+                generation_index: Some(42),
+                bytes: 8192,
+                built_duration_ms: Some(17),
+                last_error: Some("F-1 prior encode error".to_owned()),
+                build_failures: 1,
+                purged_log_id: Some("1:0:40".to_owned()),
+                retained_log_entries: 3,
+                wal_suffix_bytes: 512,
+                rotation_failures: 0,
+                rotation_last_error: None,
+                transfer_bytes_sent: 4096,
+                transfer_bytes_received: 0,
+                sending_to: vec![SnapshotTransferProgress {
+                    peer_id: 1,
+                    bytes_done: 4096,
+                    bytes_total: 8192,
+                }],
+                receiving_from: None,
+            },
+            SnapshotClusterStatus {
+                receive_version: 1,
+                binary_version: "0.1.0".to_owned(),
+                finalized: true,
+                confirmed_voters: vec![0, 1],
+                build_eligible: false,
+                build_active: false,
+                build_inactive_reason: Some("membership-unconfirmed"),
+                latch_error: Some("latch sync fault".to_owned()),
+                peers: vec![
+                    SnapshotClusterPeerStatus {
+                        node_id: 1,
+                        receive_version: Some(1),
+                        binary_version: Some("0.1.0".to_owned()),
+                        state: "confirmed",
+                        observed_age_ms: Some(250),
+                    },
+                    SnapshotClusterPeerStatus {
+                        node_id: 2,
+                        receive_version: None,
+                        binary_version: None,
+                        state: "unknown",
+                        observed_age_ms: None,
+                    },
+                ],
+            },
+        )));
+
+        // Case 2: missing optional blocks — not raft-backed, so `snapshot`
+        // and `snapshotCluster` are absent from the body.
+        let mut missing_blocks = HealthState::new(false);
+        missing_blocks.set_recovery_status(RecoveryStatus {
+            root_descriptor_known: true,
+            wal_replay_completed: false,
+            last_replayed_tx_id: None,
+            last_replayed_ts: None,
+            archive_metadata_replayed: false,
+            latest_recovery_artifact: Some("artifact-7".to_owned()),
+            forward_test_mode: false,
+            snapshot_test_mode: false,
+            range_catalog: RangeCatalogStatus::default(),
+        });
+
+        // Case 3: nested additive fields — a node build that already emits
+        // fields this fixture set does not know yet. They are added to the
+        // serialized body as JSON, not to the Rust type, and the operator
+        // must ignore them (verified on the operator side, lot 11d).
+        let nested_additive = {
+            let mut value = serde_json::to_value(status_body(&current, true))
+                .expect("serialize current status body");
+            value["rangeCatalog"]["futureNestedField"] = serde_json::json!({ "deep": [1, 2] });
+            value["futureTopLevelBlock"] =
+                serde_json::json!({ "nested": { "additive": true } });
+            value
+        };
+
+        // Case 4: mixed version — an older node body that predates the
+        // `forwardTestMode` / `snapshotTestMode` fields and the
+        // `rangeCatalog` block, plus a newer additive field the operator
+        // does not know.
+        let mixed_version = serde_json::json!({
+            "walHealthy": true,
+            "rootDescriptorKnown": true,
+            "walReplayCompleted": true,
+            "lastReplayedTxId": 3,
+            "lastReplayedTs": 3,
+            "archiveMetadataReplayed": true,
+            "latestRecoveryArtifact": null,
+            "futureMixedField": "additive",
+        });
+
+        let cases: [(&str, serde_json::Value); 4] = [
+            (
+                "status-current.json",
+                serde_json::to_value(status_body(&current, true))
+                    .expect("serialize current status body"),
+            ),
+            (
+                "status-missing-blocks.json",
+                serde_json::to_value(status_body(&missing_blocks, false))
+                    .expect("serialize missing-blocks status body"),
+            ),
+            ("status-nested-additive.json", nested_additive),
+            ("status-mixed-version.json", mixed_version),
+        ];
+
+        let regenerate = std::env::var(REGENERATE_ENV).is_ok();
+        for (name, body) in &cases {
+            let path = fixture_dir.join(name);
+            // Fixture files carry a trailing newline; the comparison is on
+            // the parsed JSON value so formatting drift alone does not fail.
+            let expected = serde_json::to_string_pretty(body).expect("serialize fixture") + "\n";
+            if regenerate {
+                std::fs::write(&path, expected.as_bytes())
+                    .unwrap_or_else(|error| panic!("write fixture {}: {error}", path.display()));
+                continue;
+            }
+            let committed = std::fs::read_to_string(&path).unwrap_or_else(|error| {
+                panic!(
+                    "read fixture {} (run with {REGENERATE_ENV}=1 to create it): {error}",
+                    path.display()
+                )
+            });
+            let committed_value: serde_json::Value = serde_json::from_str(&committed)
+                .unwrap_or_else(|error| panic!("parse fixture {}: {error}", path.display()));
+            assert_eq!(
+                &committed_value, body,
+                "fixture {name} drifted from the real /status serialization; \
+                 re-run with {REGENERATE_ENV}=1, review the diff and commit it"
+            );
+        }
     }
 }
