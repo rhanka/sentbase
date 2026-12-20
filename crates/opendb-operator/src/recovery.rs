@@ -311,7 +311,7 @@ mod fetcher_tests {
     use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
 
-    async fn spawn_fake_status_server(body: &'static str, status: u16) -> u16 {
+    async fn spawn_fake_status_server(body: &str, status: u16) -> u16 {
         spawn_raw_status_server(format!(
             "HTTP/1.1 {status} OK\r\ncontent-length: {len}\r\nconnection: close\r\n\r\n{body}",
             len = body.len()
@@ -320,23 +320,56 @@ mod fetcher_tests {
     }
 
     async fn spawn_raw_status_server(response: String) -> u16 {
+        spawn_status_server(move |mut stream| {
+            let response = response.clone();
+            async move {
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        })
+        .await
+    }
+
+    /// Spawn a fake /status server whose handler owns the accepted socket.
+    /// The handler reads the request first, like the real node's health
+    /// handler does: closing a socket with unread received bytes makes the
+    /// kernel send RST, which would race the client's read of a large
+    /// response with ECONNRESET.
+    async fn spawn_status_server<F, Fut>(handler: F) -> u16
+    where
+        F: Fn(TcpStream) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = ()> + Send,
+    {
         let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
             .await
             .expect("bind fake /status server");
         let port = listener.local_addr().expect("addr").port();
+        let handler = std::sync::Arc::new(handler);
         tokio::spawn(async move {
-            if let Ok((mut stream, _)) = listener.accept().await {
-                // Read the request first, like the real node's health
-                // handler does: closing a socket with unread received bytes
-                // makes the kernel send RST, which would race the client's
-                // read of a large response with ECONNRESET.
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
                 let mut request = [0_u8; 1024];
                 let _ = stream.read(&mut request).await;
-                let _ = stream.write_all(response.as_bytes()).await;
-                let _ = stream.shutdown().await;
+                let handler = handler.clone();
+                tokio::spawn(async move {
+                    handler(stream).await;
+                });
             }
         });
         port
+    }
+
+    fn valid_body() -> &'static str {
+        r#"{"rootDescriptorKnown":true,"walReplayCompleted":true,"archiveMetadataReplayed":true}"#
+    }
+
+    fn status_response(body: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
     }
 
     #[tokio::test]
@@ -507,17 +540,51 @@ mod fetcher_tests {
         assert_eq!(summarize_fetch_error(&error), FetchErrorSummary::Oversized);
     }
 
+    /// Lot 11d review r1 (P1): the refusal must happen while reading, not
+    /// after buffering. The server sends a header block past the cap and
+    /// then stalls with the socket open (no EOF); an unbounded
+    /// read-to-end followed by a post-buffer check would hang until the
+    /// timeout, so this test only passes when the cap is enforced during
+    /// the read.
+    #[tokio::test]
+    async fn http_fetcher_refuses_oversized_headers_from_a_stalling_server() {
+        let mut header = String::from("HTTP/1.1 200 OK\r\n");
+        for index in 0..MAX_STATUS_HEADER_BYTES {
+            header.push_str(&format!("x-pad-{index}: v\r\n"));
+        }
+        // Past the cap, no terminator, and the socket stays open.
+        let port = spawn_status_server(move |mut stream| {
+            let header = header.clone();
+            async move {
+                let _ = stream.write_all(header.as_bytes()).await;
+                // Stall: keep the socket open without sending EOF.
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        })
+        .await;
+
+        let fetcher = HttpRecoveryStatusFetcher::new(Duration::from_secs(10));
+        let started = std::time::Instant::now();
+        let error = fetcher
+            .fetch("opendb-0", "127.0.0.1", port)
+            .await
+            .expect_err("oversized headers must be refused while reading");
+
+        assert!(matches!(error, FetchError::Oversized("header")));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "refusal must return promptly, well before the 10s timeout (took {:?})",
+            started.elapsed()
+        );
+    }
+
     /// Lot 11d: an oversized body is refused while reading, not after
     /// buffering: the reader caps the body at MAX_STATUS_BODY_BYTES and
     /// refuses as soon as more bytes arrive.
     #[tokio::test]
     async fn http_fetcher_refuses_oversized_body_while_reading() {
         let body = "x".repeat(MAX_STATUS_BODY_BYTES + 1);
-        let response = format!(
-            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        let port = spawn_raw_status_server(response).await;
+        let port = spawn_raw_status_server(status_response(&body)).await;
 
         let fetcher = HttpRecoveryStatusFetcher::new(Duration::from_secs(5));
         let error = fetcher
@@ -528,24 +595,57 @@ mod fetcher_tests {
         assert!(matches!(error, FetchError::Oversized("body")));
     }
 
+    /// Lot 11d review r1 (P1): the server streams body chunks past the cap
+    /// and never sends EOF. An unbounded read-to-end followed by a
+    /// post-buffer check would hang until the timeout; the bounded reader
+    /// must refuse as soon as the probe byte arrives.
+    #[tokio::test]
+    async fn http_fetcher_refuses_oversized_body_from_a_streaming_server() {
+        let port = spawn_status_server(move |mut stream| async move {
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                MAX_STATUS_BODY_BYTES + 1
+            );
+            let _ = stream.write_all(head.as_bytes()).await;
+            let chunk = vec![b'x'; 64 * 1024];
+            // Stream past the cap without ever closing the socket.
+            for _ in 0..(MAX_STATUS_BODY_BYTES / chunk.len() + 2) {
+                if stream.write_all(&chunk).await.is_err() {
+                    // The client dropped the connection after refusing.
+                    break;
+                }
+            }
+            // Keep the socket open: no EOF.
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        })
+        .await;
+
+        let fetcher = HttpRecoveryStatusFetcher::new(Duration::from_secs(10));
+        let started = std::time::Instant::now();
+        let error = fetcher
+            .fetch("opendb-0", "127.0.0.1", port)
+            .await
+            .expect_err("oversized body must be refused while reading");
+
+        assert!(matches!(error, FetchError::Oversized("body")));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "refusal must return promptly, well before the 10s timeout (took {:?})",
+            started.elapsed()
+        );
+    }
+
     /// Lot 11d: a body exactly at the cap still decodes (the cap is a
     /// bound, not an off-by-one refusal).
     #[tokio::test]
     async fn http_fetcher_accepts_body_at_the_cap() {
         // A JSON string body padded with whitespace to exactly the cap.
-        let mut body = String::from(
-            r#"{"rootDescriptorKnown":true,"walReplayCompleted":true,"archiveMetadataReplayed":true}"#,
-        );
+        let mut body = String::from(valid_body());
         while body.len() < MAX_STATUS_BODY_BYTES {
             body.push(' ');
         }
         assert_eq!(body.len(), MAX_STATUS_BODY_BYTES);
-        let response = format!(
-            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        // The fake server takes a &'static str; leak this one test body.
-        let port = spawn_raw_status_server(response).await;
+        let port = spawn_raw_status_server(status_response(&body)).await;
 
         let fetcher = HttpRecoveryStatusFetcher::new(Duration::from_secs(5));
         let status = fetcher
