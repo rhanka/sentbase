@@ -4604,10 +4604,10 @@ mod peer_tls_11f_tests {
         DirSyncFailure, DurabilityStep, IdentityWriteCrashPoint, LatchWriteCrashPoint,
         PEER_ENFORCED_FILENAME, PEER_IDENTITY_FILENAME, PeerEnforcedLatchFile, PeerFleetState,
         PeerTlsEnforceMode, PeerTlsMode, ROOT_RANGE_SUBDIR, StartupDecision11f, StartupDirClass,
-        clear_durability_steps, durability_steps, evaluate_startup_classification,
-        generate_enforcement_epoch, read_and_validate_latch_file,
-        write_peer_enforced_latch_durable, write_peer_identity_durable,
-        write_peer_identity_durable_with_crash,
+        clear_durability_steps, data_dir_parent_to_sync, durability_steps,
+        evaluate_startup_classification, generate_enforcement_epoch, read_and_validate_latch_file,
+        reestablish_latch_durability, write_peer_enforced_latch_durable,
+        write_peer_identity_durable, write_peer_identity_durable_with_crash,
     };
     use crate::root_range::RootRange;
 
@@ -6438,6 +6438,15 @@ mod peer_tls_11f_tests {
     /// sync re-establishes the durability of the `root-range` entry. The
     /// step log proves the sync ran even though the directory was not
     /// created by this call.
+    ///
+    /// Review r2 P1-1 extends the same property to `data_dir.parent()`: a
+    /// previous attempt may have crashed after `create_dir_all` created
+    /// `data_dir` and before syncing the parent, leaving the `data_dir`
+    /// entry unsynced; on restart `data_dir.exists()` is true, so only an
+    /// unconditional parent sync re-establishes it. Also covered:
+    /// `reestablish_latch_durability` performs the parent sync too, and a
+    /// single-component relative `data_dir` (whose `Path::parent()` is the
+    /// empty path, unopenable) is skipped without failing.
     #[test]
     fn restart_after_dir_create_crash_still_syncs_data_dir() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -6471,10 +6480,14 @@ mod peer_tls_11f_tests {
             steps.contains(&DurabilityStep::SyncedRootRange),
             "root-range synced on restart: {steps:?}"
         );
+        assert!(
+            steps.contains(&DurabilityStep::SyncedParentDir),
+            "data_dir.parent() synced unconditionally on restart (review r2 P1-1): {steps:?}"
+        );
 
         // Same for the latch writer: pre-create root-range (simulating the
-        // crashed first attempt), then write the latch; data_dir must be
-        // synced even though this call created nothing.
+        // crashed first attempt), then write the latch; data_dir and its
+        // parent must be synced even though this call created nothing.
         let dir2 = tmp.path().join("restart-latch");
         std::fs::create_dir_all(dir2.join(ROOT_RANGE_SUBDIR)).expect("pre-existing root-range");
         write_identity(&dir2, CLUSTER, NODE_ID);
@@ -6490,6 +6503,52 @@ mod peer_tls_11f_tests {
         assert!(
             steps.contains(&DurabilityStep::SyncedDataDir),
             "latch writer syncs data_dir unconditionally (P1-1): {steps:?}"
+        );
+        assert!(
+            steps.contains(&DurabilityStep::SyncedParentDir),
+            "latch writer syncs data_dir.parent() unconditionally (review r2 P1-1): {steps:?}"
+        );
+
+        // `reestablish_latch_durability` performs the same parent sync
+        // (review r2 P1-1: it previously omitted it entirely).
+        clear_durability_steps();
+        reestablish_latch_durability(&dir2, CLUSTER, NODE_ID)
+            .expect("re-establish latch durability");
+        let steps = durability_steps();
+        assert!(
+            steps.contains(&DurabilityStep::SyncedRootRange)
+                && steps.contains(&DurabilityStep::SyncedDataDir)
+                && steps.contains(&DurabilityStep::SyncedParentDir),
+            "reestablish syncs root-range, data_dir and its parent: {steps:?}"
+        );
+
+        // Single-component relative data_dir: `Path::parent()` returns the
+        // empty path, which `File::open` cannot open; the parent sync must
+        // be skipped without failing (review r2 P1-1). The writers are driven
+        // through a relative path built from the tempdir's own file name,
+        // resolved against the process cwd — the tempdir lives under the
+        // system temp root, so the relative form is `<tmp-file-name>` only
+        // when cwd is that root; instead the empty-parent guard is exercised
+        // directly through the same selection the writers use.
+        assert_eq!(
+            data_dir_parent_to_sync(Path::new("data")),
+            None,
+            "single-component relative data_dir has no syncable parent"
+        );
+        assert_eq!(
+            data_dir_parent_to_sync(Path::new("a/b")),
+            Some(Path::new("a")),
+            "multi-component relative data_dir syncs its parent"
+        );
+        assert_eq!(
+            data_dir_parent_to_sync(Path::new("/abs/data")),
+            Some(Path::new("/abs")),
+            "absolute data_dir syncs its parent"
+        );
+        assert_eq!(
+            data_dir_parent_to_sync(Path::new("/")),
+            None,
+            "root data_dir has no parent to sync"
         );
     }
 
