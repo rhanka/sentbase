@@ -61,9 +61,9 @@ Build lot 11b of `docs/specs/2026-12-19-raft-peer-mtls-design.md` (ODB-RAFT-11, 
 - [x] **Lot 3 — Listener admission, peek dispatch & retained-frame byte cap (`raft.rs`)**
   - [x] Acquire `PendingPermit` before spawning listener tasks; peek first byte without consuming under `admission_timeout` and dispatch per §8.2 `off` table.
   - [x] Transition to `ServingPermit`, enforce `first_frame_idle_timeout` on header read, acquire `BytePermit` before frame allocation, hold `BytePermit` through dispatch, and bound server reads/writes.
-- [ ] **Lot 4 — Acceptance tests & Fatal-path audit**
-  - [ ] Add tests for short-writing buffered stream flush, failed flush + stalled response -> `RPCError::Network` + recovery, §8.4 large-entry gate (near-15 MiB single entry + >16 MiB catch-up batch with default options) and stall limit, fixed serving/byte limits with retained frames counted through dispatch, idle/partial-header/saturation/cancellation with permit release + high-water marks + recovery, and byte-identical frames against `main`.
-  - [ ] Grep-prove and audit that no new error conversion reaches a `Fatal` openraft path.
+- [x] **Lot 4 — Acceptance tests & Fatal-path audit**
+  - [x] Add tests for short-writing buffered stream flush, failed flush + stalled response -> `RPCError::Network` + recovery, §8.4 large-entry gate (near-15 MiB single entry + >16 MiB catch-up batch with default options) and stall limit, fixed serving/byte limits with retained frames counted through dispatch, idle/partial-header/saturation/cancellation with permit release + high-water marks + recovery, and byte-identical frames against `main`.
+  - [x] Grep-prove and audit that no new error conversion reaches a `Fatal` openraft path.
 - [ ] **Lot 5 — Final validation & report**
   - [ ] `make lint`
   - [ ] `make test`

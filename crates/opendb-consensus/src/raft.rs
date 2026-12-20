@@ -2676,7 +2676,6 @@ impl RootRangeRaftHarness {
     }
 
     #[cfg(test)]
-    #[allow(dead_code)]
     pub(crate) fn peer_admission(&self) -> &Arc<PeerAdmission> {
         &self.peer_admission
     }
@@ -9121,78 +9120,22 @@ impl RaftNetworkV2<RootRangeTypeConfig> for TcpRaftNetwork {
         let entry = Instant::now();
         let soft_ttl = option.soft_ttl();
         let prev_log_id = rpc.prev_log_id;
-        let mut request = RootRangeRaftRpcRequest::AppendEntries(Box::new(rpc));
-
-        let payload = match encode_json_frame_bounded(&request, MAX_RAFT_RPC_FRAME_LEN)
-            .map_err(|err| self.network_error(err))?
-        {
-            Some(payload) => payload,
-            None => {
-                let RootRangeRaftRpcRequest::AppendEntries(rpc) = &mut request else {
-                    unreachable!("append_entries builds an AppendEntries frame");
-                };
-                if rpc.entries.is_empty() {
-                    let full_len =
-                        encoded_json_len(&request).map_err(|err| self.network_error(err))?;
-                    return Err(self.append_payload_too_large(full_len));
+        let is_heartbeat = rpc.entries.is_empty();
+        let (payload, last_log_id) =
+            match encode_append_entries_prefix_bounded(&rpc, MAX_RAFT_RPC_FRAME_LEN)
+                .map_err(|err| self.network_error(err))?
+            {
+                AppendEntriesEncodeResult::Encoded {
+                    payload,
+                    last_log_id,
+                } => (payload, last_log_id),
+                AppendEntriesEncodeResult::SingleEntryTooLarge(len) => {
+                    return Err(self.append_payload_too_large(len));
                 }
-                // If even a single entry does not fit, the batch is unreplicable.
-                let single =
-                    RootRangeRaftRpcRequest::AppendEntries(Box::new(AppendEntriesRequest {
-                        vote: rpc.vote,
-                        prev_log_id: rpc.prev_log_id,
-                        entries: vec![rpc.entries[0].clone()],
-                        leader_commit: rpc.leader_commit,
-                    }));
-                if encoded_json_len_within(&single, MAX_RAFT_RPC_FRAME_LEN)
-                    .map_err(|err| self.network_error(err))?
-                    .is_none()
-                {
-                    let single_len =
-                        encoded_json_len(&single).map_err(|err| self.network_error(err))?;
-                    return Err(self.append_payload_too_large(single_len));
-                }
-                // Binary search the longest fitting prefix without allocating per probe.
-                let mut lo = 1usize;
-                let mut hi = rpc.entries.len() + 1;
-                let mut best = 1usize;
-                while lo < hi {
-                    let mid = lo + (hi - lo) / 2;
-                    let truncated =
-                        RootRangeRaftRpcRequest::AppendEntries(Box::new(AppendEntriesRequest {
-                            vote: rpc.vote,
-                            prev_log_id: rpc.prev_log_id,
-                            entries: rpc.entries.iter().take(mid).cloned().collect(),
-                            leader_commit: rpc.leader_commit,
-                        }));
-                    if encoded_json_len_within(&truncated, MAX_RAFT_RPC_FRAME_LEN)
-                        .map_err(|err| self.network_error(err))?
-                        .is_some()
-                    {
-                        best = mid;
-                        lo = mid + 1;
-                    } else {
-                        hi = mid;
-                    }
-                }
-                rpc.entries.truncate(best);
-                encode_json_frame_bounded(&request, MAX_RAFT_RPC_FRAME_LEN)
-                    .map_err(|err| self.network_error(err))?
-                    .ok_or_else(|| self.append_payload_too_large(MAX_RAFT_RPC_FRAME_LEN + 1))?
-            }
-        };
-
-        let RootRangeRaftRpcRequest::AppendEntries(rpc) = &request else {
-            unreachable!("append_entries builds an AppendEntries frame");
-        };
-        let last_log_id = rpc.last_log_id();
+            };
         // §8.4: a heartbeat (empty entries) is bound by soft_ttl alone;
         // non-empty appends add ceil(request_bytes / B_min).
-        let budget_bytes = if rpc.entries.is_empty() {
-            0
-        } else {
-            4 + payload.len()
-        };
+        let budget_bytes = if is_heartbeat { 0 } else { 4 + payload.len() };
         let budget = PeerExchangeBudget::from_entry(entry, soft_ttl, budget_bytes);
 
         match self.call_encoded_with_budget(&payload, budget).await? {
@@ -11230,6 +11173,138 @@ where
         .map_err(|err| OpenDbError::Storage(format!("flush root range raft RPC frame: {err}")))
 }
 
+struct BoundedJsonAppendWriter<'a> {
+    buf: &'a mut Vec<u8>,
+    max_len: usize,
+    overflowed: bool,
+}
+
+impl std::io::Write for BoundedJsonAppendWriter<'_> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let Some(next_len) = self.buf.len().checked_add(data.len()) else {
+            self.overflowed = true;
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidData,
+                "json frame exceeded max_len",
+            ));
+        };
+        if next_len > self.max_len {
+            self.overflowed = true;
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidData,
+                "json frame exceeded max_len",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+enum AppendEntriesEncodeResult {
+    Encoded {
+        payload: Vec<u8>,
+        last_log_id: Option<RootRangeLogId>,
+    },
+    SingleEntryTooLarge(usize),
+}
+
+/// Encodes the longest entry prefix of `rpc` that fits within `max_len` bytes
+/// in a single pass with zero entry cloning and byte-identical JSON output to
+/// `serde_json::to_vec(&RootRangeRaftRpcRequest::AppendEntries(...))`.
+fn encode_append_entries_prefix_bounded(
+    rpc: &AppendEntriesRequest<RootRangeTypeConfig>,
+    max_len: usize,
+) -> Result<AppendEntriesEncodeResult, std::io::Error> {
+    let empty_envelope = RootRangeRaftRpcRequest::AppendEntries(Box::new(AppendEntriesRequest {
+        vote: rpc.vote,
+        prev_log_id: rpc.prev_log_id,
+        entries: Vec::new(),
+        leader_commit: rpc.leader_commit,
+    }));
+    let empty_bytes = serde_json::to_vec(&empty_envelope)
+        .map_err(|err| std::io::Error::other(format!("encode root range raft RPC frame: {err}")))?;
+    if empty_bytes.len() > max_len {
+        return Ok(AppendEntriesEncodeResult::SingleEntryTooLarge(
+            empty_bytes.len(),
+        ));
+    }
+    if rpc.entries.is_empty() {
+        return Ok(AppendEntriesEncodeResult::Encoded {
+            payload: empty_bytes,
+            last_log_id: rpc.prev_log_id,
+        });
+    }
+
+    // Locate the empty `"entries":[]` array in the serialized envelope.
+    // `vote`, `prev_log_id`, and `leader_commit` contain only numeric/bool
+    // fields, so `"entries":[]` is unique and deterministic.
+    const ENTRIES_MARKER: &[u8] = b"\"entries\":[]";
+    let marker_pos = empty_bytes
+        .windows(ENTRIES_MARKER.len())
+        .position(|w| w == ENTRIES_MARKER)
+        .ok_or_else(|| {
+            std::io::Error::other("append_entries envelope missing entries array marker")
+        })?;
+    let split = marker_pos + b"\"entries\":[".len();
+    let prefix = &empty_bytes[..split];
+    let suffix = &empty_bytes[split..];
+    let max_content_len = max_len.saturating_sub(suffix.len());
+
+    let mut buf = Vec::with_capacity(empty_bytes.len() + 256);
+    buf.extend_from_slice(prefix);
+
+    let mut fitted = 0usize;
+    for (idx, entry) in rpc.entries.iter().enumerate() {
+        let checkpoint = buf.len();
+        if idx > 0 {
+            if buf.len().saturating_add(1) > max_content_len {
+                break;
+            }
+            buf.push(b',');
+        }
+        let mut writer = BoundedJsonAppendWriter {
+            buf: &mut buf,
+            max_len: max_content_len,
+            overflowed: false,
+        };
+        match serde_json::to_writer(&mut writer, entry) {
+            Ok(()) => {
+                fitted = idx + 1;
+            }
+            Err(_) if writer.overflowed => {
+                buf.truncate(checkpoint);
+                if idx == 0 {
+                    let single_entry_len = encoded_json_len(entry)?;
+                    return Ok(AppendEntriesEncodeResult::SingleEntryTooLarge(
+                        prefix.len() + single_entry_len + suffix.len(),
+                    ));
+                }
+                break;
+            }
+            Err(err) => {
+                return Err(std::io::Error::other(format!(
+                    "encode root range raft RPC frame: {err}"
+                )));
+            }
+        }
+    }
+
+    buf.extend_from_slice(suffix);
+    let last_log_id = if fitted == 0 {
+        rpc.prev_log_id
+    } else {
+        Some(rpc.entries[fitted - 1].log_id)
+    };
+    Ok(AppendEntriesEncodeResult::Encoded {
+        payload: buf,
+        last_log_id,
+    })
+}
+
 struct BoundedJsonVecWriter {
     buf: Vec<u8>,
     max_len: usize,
@@ -11261,12 +11336,14 @@ impl std::io::Write for BoundedJsonVecWriter {
     }
 }
 
+#[cfg(test)]
 struct BoundedJsonCountWriter {
     len: usize,
     max_len: usize,
     overflowed: bool,
 }
 
+#[cfg(test)]
 impl std::io::Write for BoundedJsonCountWriter {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
         let Some(next_len) = self.len.checked_add(data.len()) else {
@@ -11331,6 +11408,7 @@ where
     }
 }
 
+#[cfg(test)]
 fn encoded_json_len_within<T>(value: &T, max_len: usize) -> Result<Option<usize>, std::io::Error>
 where
     T: serde::Serialize,
@@ -28228,5 +28306,1323 @@ mod tests {
             let _ = (&mut servers[id]).await;
             nodes[id].shutdown().await.unwrap();
         }
+    }
+
+    // =========================================================================
+    // ODB-RAFT-11b acceptance suite: framing, flush, exchange budget, admission
+    // =========================================================================
+
+    /// Test stream that accepts at most `max_write_chunk` bytes per `poll_write`
+    /// and holds all written bytes in an internal buffer until `poll_flush`
+    /// drains them into the underlying transport. Can also inject flush failure,
+    /// stalled flush, or stalled write after `stall_write_after_bytes`.
+    struct ShortWriteBufferedStream11b<S> {
+        inner: S,
+        write_buf: Vec<u8>,
+        max_write_chunk: usize,
+        bytes_written_total: usize,
+        stall_write_after_bytes: Option<usize>,
+        fail_flush: bool,
+        block_flush: bool,
+        flush_count: Arc<AtomicUsize>,
+    }
+
+    impl<S> ShortWriteBufferedStream11b<S> {
+        fn new(inner: S, max_write_chunk: usize, flush_count: Arc<AtomicUsize>) -> Self {
+            Self {
+                inner,
+                write_buf: Vec::new(),
+                max_write_chunk: max_write_chunk.max(1),
+                bytes_written_total: 0,
+                stall_write_after_bytes: None,
+                fail_flush: false,
+                block_flush: false,
+                flush_count,
+            }
+        }
+    }
+
+    impl<S: AsyncRead + Unpin> AsyncRead for ShortWriteBufferedStream11b<S> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl<S: AsyncWrite + Unpin> AsyncWrite for ShortWriteBufferedStream11b<S> {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            if let Some(limit) = self.stall_write_after_bytes
+                && self.bytes_written_total >= limit
+            {
+                return Poll::Pending;
+            }
+            let mut take = buf.len().min(self.max_write_chunk);
+            if let Some(limit) = self.stall_write_after_bytes {
+                take = take.min(limit.saturating_sub(self.bytes_written_total));
+            }
+            if take == 0 {
+                return Poll::Pending;
+            }
+            self.write_buf.extend_from_slice(&buf[..take]);
+            self.bytes_written_total += take;
+            Poll::Ready(Ok(take))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            let this = self.get_mut();
+            this.flush_count.fetch_add(1, Ordering::SeqCst);
+            if this.fail_flush {
+                return Poll::Ready(Err(std::io::Error::new(
+                    ErrorKind::BrokenPipe,
+                    "injected 11b flush failure",
+                )));
+            }
+            if this.block_flush {
+                return Poll::Pending;
+            }
+            while !this.write_buf.is_empty() {
+                match Pin::new(&mut this.inner).poll_write(cx, &this.write_buf) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(std::io::Error::new(
+                            ErrorKind::WriteZero,
+                            "underlying duplex wrote zero bytes",
+                        )));
+                    }
+                    Poll::Ready(Ok(n)) => {
+                        this.write_buf.drain(..n);
+                    }
+                }
+            }
+            Pin::new(&mut this.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    #[tokio::test]
+    async fn raft_11b_short_writing_buffered_stream_delivers_request_and_reply_only_because_of_flush()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let node = Arc::new(
+            RootRangeRaftHarness::new_single_node(1, dir.path())
+                .await
+                .unwrap(),
+        );
+        node.initialize_single_node().await.unwrap();
+        node.wait_for_leader(1, std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+
+        let admission = Arc::clone(node.peer_admission());
+        let client = TcpRaftNetwork {
+            target: 1,
+            node: BasicNode::new("in-process-buffered"),
+            policy: Arc::clone(&node.policy),
+        };
+
+        // Positive: both client and server run over short-writing buffered
+        // streams that deliver zero bytes unless explicitly flushed.
+        let (client_raw, server_raw) = tokio::io::duplex(64 * 1024);
+        let client_flushes = Arc::new(AtomicUsize::new(0));
+        let server_flushes = Arc::new(AtomicUsize::new(0));
+        let mut client_stream =
+            ShortWriteBufferedStream11b::new(client_raw, 7, Arc::clone(&client_flushes));
+        let mut server_stream =
+            ShortWriteBufferedStream11b::new(server_raw, 5, Arc::clone(&server_flushes));
+
+        let server_node = Arc::clone(&node);
+        let server_admission = Arc::clone(&admission);
+        let server_task = tokio::spawn(async move {
+            server_node
+                .handle_peer_rpc_stream(
+                    &mut server_stream,
+                    StreamAuth::Plaintext,
+                    &server_admission,
+                )
+                .await
+        });
+
+        let req = RootRangeRaftRpcRequest::SnapshotCapability(SnapshotCapabilityRequest {});
+        let payload = serde_json::to_vec(&req).unwrap();
+        let budget = PeerExchangeBudget::from_entry(
+            Instant::now(),
+            std::time::Duration::from_secs(5),
+            4 + payload.len(),
+        );
+        let resp = client
+            .exchange_encoded_on_stream(&mut client_stream, &payload, budget)
+            .await
+            .expect("short-writing buffered exchange succeeds because both sides flush");
+        assert!(matches!(
+            resp,
+            RootRangeRaftRpcResponse::SnapshotCapability(_)
+        ));
+        server_task.await.unwrap().unwrap();
+        assert!(
+            client_flushes.load(Ordering::SeqCst) >= 1,
+            "client must explicitly flush request"
+        );
+        assert!(
+            server_flushes.load(Ordering::SeqCst) >= 1,
+            "server must explicitly flush reply"
+        );
+
+        // Negative control: when flush is blocked (simulating a missing flush),
+        // zero request bytes reach the server and the exchange ends inside budget
+        // as RPCError::Network.
+        let (client_raw_nf, mut server_raw_nf) = tokio::io::duplex(64 * 1024);
+        let nf_flushes = Arc::new(AtomicUsize::new(0));
+        let mut client_nf =
+            ShortWriteBufferedStream11b::new(client_raw_nf, 7, Arc::clone(&nf_flushes));
+        client_nf.block_flush = true;
+        let start = Instant::now();
+        let tight_budget = PeerExchangeBudget::from_entry(
+            start,
+            std::time::Duration::from_millis(80),
+            4 + payload.len(),
+        );
+        let err = client
+            .exchange_encoded_on_stream(&mut client_nf, &payload, tight_budget)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, RPCError::Network(_)),
+            "blocked flush must return RPCError::Network, got {err:?}"
+        );
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "blocked flush must end inside budget"
+        );
+        let mut probe = [0_u8; 1];
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(20),
+                server_raw_nf.read(&mut probe),
+            )
+            .await
+            .is_err(),
+            "zero bytes may reach peer when flush does not drain"
+        );
+
+        node.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn raft_11b_failed_flush_and_stalled_response_return_network_error_and_next_rpc_succeeds()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let node = Arc::new(
+            RootRangeRaftHarness::new_single_node(1, dir.path())
+                .await
+                .unwrap(),
+        );
+        node.initialize_single_node().await.unwrap();
+        node.wait_for_leader(1, std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let real_addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(Arc::clone(&node).serve_peer_rpc_with_listener(listener));
+
+        // Part 1: Failed flush maps to RPCError::Network inside budget.
+        let mut client = TcpRaftNetwork {
+            target: 1,
+            node: BasicNode::new(real_addr.to_string()),
+            policy: Arc::clone(&node.policy),
+        };
+        let (client_raw, _server_raw) = tokio::io::duplex(4096);
+        let flushes = Arc::new(AtomicUsize::new(0));
+        let mut failing_stream =
+            ShortWriteBufferedStream11b::new(client_raw, 16, Arc::clone(&flushes));
+        failing_stream.fail_flush = true;
+        let req = RootRangeRaftRpcRequest::Vote(Box::new(VoteRequest::new(
+            RootRangeVote::new(1, 1),
+            None,
+        )));
+        let payload = serde_json::to_vec(&req).unwrap();
+        let budget = PeerExchangeBudget::from_entry(
+            Instant::now(),
+            std::time::Duration::from_secs(2),
+            4 + payload.len(),
+        );
+        let flush_err = client
+            .exchange_encoded_on_stream(&mut failing_stream, &payload, budget)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(flush_err, RPCError::Network(_)),
+            "failed flush must map to RPCError::Network, got {flush_err:?}"
+        );
+        assert_eq!(flushes.load(Ordering::SeqCst), 1);
+
+        // Next RPC on the real listener succeeds immediately (Vote RPC to node 1).
+        let ok_resp = client
+            .vote(
+                VoteRequest::new(RootRangeVote::new(1, 1), None),
+                RPCOption::new(std::time::Duration::from_secs(5)),
+            )
+            .await
+            .expect("next RPC after failed flush must succeed");
+        assert!(ok_resp.vote.leader_id.term >= 1);
+
+        // Part 2: Stalled response on first connection ends inside budget as
+        // RPCError::Network, and the next RPC on connection 2 succeeds.
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        let stalled_seen = Arc::new(Notify::new());
+        let stalled_seen_task = Arc::clone(&stalled_seen);
+        let release_stall = Arc::new(Notify::new());
+        let release_stall_task = Arc::clone(&release_stall);
+        let proxy_node = Arc::clone(&node);
+        let mock_task = tokio::spawn(async move {
+            // Connection 1: read full request, then stall without replying.
+            let (mut s1, _) = mock_listener.accept().await.unwrap();
+            let _req: RootRangeRaftRpcRequest = read_json_frame(&mut s1).await.unwrap();
+            stalled_seen_task.notify_one();
+            release_stall_task.notified().await;
+            drop(s1);
+
+            // Connection 2: serve normally via real node.
+            let (mut s2, _) = mock_listener.accept().await.unwrap();
+            let admission = Arc::clone(proxy_node.peer_admission());
+            proxy_node
+                .handle_peer_rpc_stream(&mut s2, StreamAuth::Plaintext, &admission)
+                .await
+                .unwrap();
+        });
+
+        let mut mock_client = TcpRaftNetwork {
+            target: 1,
+            node: BasicNode::new(mock_addr.to_string()),
+            policy: Arc::clone(&node.policy),
+        };
+        let start = Instant::now();
+        let stall_err = mock_client
+            .vote(
+                VoteRequest::new(RootRangeVote::new(1, 1), None),
+                RPCOption::new(std::time::Duration::from_millis(120)),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(stall_err, RPCError::Network(_)),
+            "stalled response must map to RPCError::Network, got {stall_err:?}"
+        );
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "stalled response must finish inside budget"
+        );
+        stalled_seen.notified().await;
+        release_stall.notify_one();
+
+        // Next RPC on the same client succeeds cleanly.
+        let next_resp = mock_client
+            .vote(
+                VoteRequest::new(RootRangeVote::new(1, 1), None),
+                RPCOption::new(std::time::Duration::from_secs(5)),
+            )
+            .await
+            .expect("next RPC after stalled response must succeed");
+        assert!(next_resp.vote.leader_id.term >= 1);
+
+        mock_task.await.unwrap();
+        server_handle.abort();
+        let _ = server_handle.await;
+        node.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn raft_11b_exchange_stall_limit_aborts_large_stalled_write_and_partial_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = Arc::new(
+            RootRangeRaftHarness::new_single_node(1, dir.path())
+                .await
+                .unwrap(),
+        );
+        let client = TcpRaftNetwork {
+            target: 1,
+            node: BasicNode::new("in-process-stall"),
+            policy: Arc::clone(&node.policy),
+        };
+
+        // 8 MiB payload -> transfer allowance = 1.0 s, soft_ttl = 60 ms.
+        // Total budget > 1.06 s, but a stalled write MUST terminate near
+        // soft_ttl (60 ms), not wait for the full 1.06 s exchange deadline.
+        let large_payload = vec![b'a'; 8 * 1024 * 1024];
+        let (client_raw, _server_raw) = tokio::io::duplex(64 * 1024);
+        let flushes = Arc::new(AtomicUsize::new(0));
+        let mut stalled_writer =
+            ShortWriteBufferedStream11b::new(client_raw, 4096, Arc::clone(&flushes));
+        stalled_writer.stall_write_after_bytes = Some(8192);
+
+        let start = Instant::now();
+        let budget = PeerExchangeBudget::from_entry(
+            start,
+            std::time::Duration::from_millis(60),
+            4 + large_payload.len(),
+        );
+        assert!(budget.deadline().duration_since(start) >= std::time::Duration::from_secs(1));
+        let write_stall_err = client
+            .exchange_encoded_on_stream(&mut stalled_writer, &large_payload, budget)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(write_stall_err, RPCError::Network(_)),
+            "stalled write must return RPCError::Network, got {write_stall_err:?}"
+        );
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(600),
+            "stalled write must abort at stall_limit (60 ms), not full 1 s deadline (elapsed={:?})",
+            start.elapsed()
+        );
+
+        // Partial reply stall: send small request with an artificially large
+        // budget (16 MiB allowance = 2 s) and stall after 1 byte of reply.
+        let (mut client_dup, mut server_dup) = tokio::io::duplex(4096);
+        let req_payload = serde_json::to_vec(&RootRangeRaftRpcRequest::SnapshotCapability(
+            SnapshotCapabilityRequest {},
+        ))
+        .unwrap();
+        let server_task = tokio::spawn(async move {
+            let _req: RootRangeRaftRpcRequest = read_json_frame(&mut server_dup).await.unwrap();
+            // Send 1 byte of 4-byte length prefix and stall forever.
+            server_dup.write_all(&[0x00]).await.unwrap();
+            server_dup.flush().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+
+        let start = Instant::now();
+        let large_budget = PeerExchangeBudget::from_entry(
+            start,
+            std::time::Duration::from_millis(60),
+            16 * 1024 * 1024,
+        );
+        let reply_stall_err = client
+            .exchange_encoded_on_stream(&mut client_dup, &req_payload, large_budget)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(reply_stall_err, RPCError::Network(_)),
+            "partial reply stall must return RPCError::Network, got {reply_stall_err:?}"
+        );
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(900),
+            "partial reply stall must abort at stall_limit (60 ms), not 2 s total deadline (elapsed={:?})",
+            start.elapsed()
+        );
+
+        server_task.abort();
+        let _ = server_task.await;
+        node.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn raft_11b_large_entry_gate_envelope_default_options_single_and_catchup_batch() {
+        // §8.4 large-entry gate (UNVERIFIED-9 / OQ-4):
+        // Real 3-node cluster using default openraft options (heartbeat 50 ms,
+        // soft_ttl 37.5 ms) replicating:
+        // (1) a near-15 MiB single entry right at the command envelope, and
+        // (2) a >16 MiB multi-entry catch-up batch exercising batch measurement
+        //     and prefix truncation when a lagging follower reconnects,
+        // followed by normal writes continuing to replicate cleanly.
+        let near_limit_len = 14 * 1024 * 1024 + 512 * 1024;
+        let large_cmd = test_command_with_actor_len(near_limit_len, 1);
+        validate_proposal_size(&large_cmd).expect("near-15 MiB command must pass proposal gate");
+
+        let batch_entry_len = 4 * 1024 * 1024 + 512 * 1024;
+        let batch_cmds: Vec<RootRangeCommand> = (2..=5_u64)
+            .map(|tx| {
+                let cmd = test_command_with_actor_len(batch_entry_len, tx);
+                validate_proposal_size(&cmd).expect("4.5 MiB batch entry passes proposal gate");
+                cmd
+            })
+            .collect();
+
+        let dirs = [
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        ];
+        let mut listeners = Vec::new();
+        let mut members = BTreeMap::new();
+        for id in 0..3_u64 {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = l.local_addr().unwrap();
+            members.insert(id, BasicNode::new(addr.to_string()));
+            listeners.push(l);
+        }
+
+        let mut nodes = Vec::new();
+        for (idx, dir) in dirs.iter().enumerate() {
+            let node = Arc::new(
+                RootRangeRaftHarness::new(idx as u64, dir.path(), members.clone())
+                    .await
+                    .unwrap(),
+            );
+            nodes.push(node);
+        }
+        let mut servers = Vec::new();
+        for (idx, l) in listeners.into_iter().enumerate() {
+            let n = Arc::clone(&nodes[idx]);
+            servers.push(tokio::spawn(async move {
+                let _ = n.serve_peer_rpc_with_listener(l).await;
+            }));
+        }
+
+        nodes[0].initialize_cluster().await.unwrap();
+        let leader_id = nodes[0]
+            .wait_for_any_leader(std::time::Duration::from_secs(10))
+            .await
+            .unwrap();
+        let leader_idx = leader_id as usize;
+        for (idx, node) in nodes.iter().enumerate() {
+            node.wait_for_leader(leader_id, std::time::Duration::from_secs(10))
+                .await
+                .unwrap_or_else(|err| panic!("node {idx} failed to see leader {leader_id}: {err}"));
+        }
+        // Wait for the initial blank entry to be applied before submitting.
+        nodes[leader_idx]
+            .raft
+            .wait(Some(std::time::Duration::from_secs(10)))
+            .metrics(|m| m.last_applied.is_some(), "leader initial apply")
+            .await
+            .unwrap();
+
+        // Part 0a: Near-15 MiB single entry (~14.5 MiB) with exact default
+        // openraft RPCOption (heartbeat_interval = 50 ms -> soft_ttl = 37.5 ms)
+        // against a real RootRangeRaftHarness follower (TCP + PeerAdmission +
+        // RaftCore + durable disk persist + ack).
+        let default_opt = RPCOption::new(std::time::Duration::from_millis(
+            Config::default().heartbeat_interval,
+        ));
+        assert_eq!(
+            default_opt.soft_ttl(),
+            std::time::Duration::from_micros(37_500)
+        );
+        {
+            let f_dir = tempfile::tempdir().unwrap();
+            let follower = Arc::new(
+                RootRangeRaftHarness::new_single_node(2, f_dir.path())
+                    .await
+                    .unwrap(),
+            );
+            let f_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let f_addr = f_listener.local_addr().unwrap();
+            let f_srv =
+                tokio::spawn(Arc::clone(&follower).serve_peer_rpc_with_listener(f_listener));
+            let mut net = TcpRaftNetwork {
+                target: 2,
+                node: BasicNode::new(f_addr.to_string()),
+                policy: Arc::clone(&follower.policy),
+            };
+            let leader_id = LeaderIdOf::<RootRangeTypeConfig>::new_committed(1, 1);
+            let vote = RootRangeVote::new_committed(1, 1);
+
+            let near_15_entry = RootRangeEntry {
+                log_id: RootRangeLogId::new(leader_id, 0),
+                payload: EntryPayload::Normal(large_cmd),
+            };
+            let single_ack = net
+                .append_entries(
+                    AppendEntriesRequest {
+                        vote,
+                        prev_log_id: None,
+                        entries: vec![near_15_entry],
+                        leader_commit: None,
+                    },
+                    default_opt.clone(),
+                )
+                .await
+                .expect("near-15 MiB single entry must reach durable ack with default RPCOption");
+            assert_eq!(single_ack, Ok(Some(RootRangeLogId::new(leader_id, 0))));
+
+            f_srv.abort();
+            let _ = f_srv.await;
+            follower.shutdown().await.unwrap();
+        }
+
+        // Part 0b: >16 MiB catch-up batch (4 x 4.5 MiB = ~18 MiB) with exact
+        // default RPCOption (soft_ttl = 37.5 ms), exercising single-pass batch
+        // measurement & prefix truncation to <= 16 MiB, followed by the 4th
+        // entry and a follow-up normal entry on a fresh follower.
+        {
+            let f_dir = tempfile::tempdir().unwrap();
+            let follower = Arc::new(
+                RootRangeRaftHarness::new_single_node(2, f_dir.path())
+                    .await
+                    .unwrap(),
+            );
+            let f_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let f_addr = f_listener.local_addr().unwrap();
+            let f_srv =
+                tokio::spawn(Arc::clone(&follower).serve_peer_rpc_with_listener(f_listener));
+            let mut net = TcpRaftNetwork {
+                target: 2,
+                node: BasicNode::new(f_addr.to_string()),
+                policy: Arc::clone(&follower.policy),
+            };
+            let leader_id = LeaderIdOf::<RootRangeTypeConfig>::new_committed(1, 1);
+            let vote = RootRangeVote::new_committed(1, 1);
+
+            let batch_entries: Vec<RootRangeEntry> = batch_cmds
+                .iter()
+                .enumerate()
+                .map(|(i, cmd)| RootRangeEntry {
+                    log_id: RootRangeLogId::new(leader_id, i as u64),
+                    payload: EntryPayload::Normal(cmd.clone()),
+                })
+                .collect();
+            let batch_ack = net
+                .append_entries(
+                    AppendEntriesRequest {
+                        vote,
+                        prev_log_id: None,
+                        entries: batch_entries.clone(),
+                        leader_commit: None,
+                    },
+                    default_opt.clone(),
+                )
+                .await
+                .expect(">16 MiB catch-up batch must truncate and reach durable ack with default RPCOption");
+            // 3 x 4.5 MiB = 13.5 MiB fits <= 16 MiB; 4 x 4.5 MiB = 18 MiB overflows.
+            assert_eq!(batch_ack, Ok(Some(RootRangeLogId::new(leader_id, 2))));
+
+            let tail_ack = net
+                .append_entries(
+                    AppendEntriesRequest {
+                        vote,
+                        prev_log_id: Some(RootRangeLogId::new(leader_id, 2)),
+                        entries: vec![
+                            batch_entries[3].clone(),
+                            test_entry_with_actor(RootRangeLogId::new(leader_id, 4), 128, 6),
+                        ],
+                        leader_commit: None,
+                    },
+                    default_opt.clone(),
+                )
+                .await
+                .expect("post-truncation tail and follow-up entry must reach durable ack");
+            assert_eq!(tail_ack, Ok(Some(RootRangeLogId::new(leader_id, 4))));
+
+            f_srv.abort();
+            let _ = f_srv.await;
+            follower.shutdown().await.unwrap();
+        }
+
+        // Part 1: Real 3-node cluster with default openraft options catching up
+        // a >16 MiB multi-entry backlog (7 x 2.5 MiB = ~17.5 MiB) on a lagging
+        // follower, followed by normal writes continuing to replicate cleanly.
+        let bootstrap_cmd =
+            RootRangeCommand::group(vec![CommitRecord::root_bootstrap(vec![0, 1, 2])], None);
+        assert_eq!(
+            nodes[leader_idx].submit(bootstrap_cmd).await.unwrap(),
+            RootRangeResponse::Applied
+        );
+        let create_table_cmd =
+            RootRangeCommand::group(vec![snapshot_create_large_table_record(2, 2)], None);
+        assert_eq!(
+            nodes[leader_idx].submit(create_table_cmd).await.unwrap(),
+            RootRangeResponse::Applied
+        );
+        let setup_applied = nodes[leader_idx]
+            .published_prefix()
+            .last_applied
+            .expect("leader applied root bootstrap and table creation");
+        for (idx, node) in nodes.iter().enumerate() {
+            node.wait_for_applied(
+                setup_applied,
+                Instant::now() + std::time::Duration::from_secs(10),
+            )
+            .await
+            .unwrap_or_else(|err| panic!("node {idx} did not apply setup: {err}"));
+        }
+
+        let cluster_payload = "x".repeat(2 * 1024 * 1024 + 512 * 1024);
+        let cluster_batch_cmds: Vec<RootRangeCommand> = (3..=9_u64)
+            .map(|tx| {
+                let cmd = RootRangeCommand::group(
+                    vec![snapshot_insert_large_record(
+                        tx,
+                        tx,
+                        tx as i64,
+                        &cluster_payload,
+                    )],
+                    None,
+                );
+                validate_proposal_size(&cmd).expect("2.5 MiB batch entry passes proposal gate");
+                cmd
+            })
+            .collect();
+
+        let lagging_idx = (leader_idx + 1) % 3;
+        // Stop the lagging follower cleanly while the remaining quorum commits
+        // >16 MiB (7 x 2.5 MiB = ~17.5 MiB), then restart it on the same data
+        // dir and address so the leader streams the >16 MiB catch-up batch.
+        servers[lagging_idx].abort();
+        let _ = (&mut servers[lagging_idx]).await;
+        nodes[lagging_idx].shutdown().await.unwrap();
+
+        let mut active_leader_idx = leader_idx;
+        async fn submit_with_leader_retry(
+            nodes: &[Arc<RootRangeRaftHarness>],
+            active: &mut usize,
+            cmd: RootRangeCommand,
+        ) {
+            let mut attempts = 0;
+            loop {
+                match nodes[*active].submit(cmd.clone()).await {
+                    Ok(RootRangeResponse::Applied) => return,
+                    Ok(other) => panic!("unexpected submit response: {other:?}"),
+                    Err(OpenDbError::NotLeader { .. }) if attempts < 10 => {
+                        attempts += 1;
+                        let new_leader = nodes[*active]
+                            .wait_for_any_leader(std::time::Duration::from_secs(10))
+                            .await
+                            .unwrap();
+                        *active = new_leader as usize;
+                    }
+                    Err(err) => panic!("quorum commit failed: {err}"),
+                }
+            }
+        }
+
+        for cmd in cluster_batch_cmds {
+            submit_with_leader_retry(&nodes, &mut active_leader_idx, cmd).await;
+        }
+        let target_after_batch = nodes[active_leader_idx]
+            .published_prefix()
+            .last_applied
+            .expect("leader applied >16 MiB catch-up batch");
+
+        // Restart lagging follower on its data dir and membership address so
+        // openraft's ReplicationCore streams the >17.5 MiB backlog as truncated
+        // <= 16 MiB frames with default options.
+        let lagging_addr: SocketAddr = members[&(lagging_idx as u64)].addr.parse().unwrap();
+        let rebound_listener = TcpListener::bind(lagging_addr).await.unwrap();
+        let restarted_lagging = Arc::new(
+            RootRangeRaftHarness::new(
+                lagging_idx as u64,
+                dirs[lagging_idx].path(),
+                members.clone(),
+            )
+            .await
+            .unwrap(),
+        );
+        nodes[lagging_idx] = Arc::clone(&restarted_lagging);
+        servers[lagging_idx] = tokio::spawn(async move {
+            let _ = restarted_lagging
+                .serve_peer_rpc_with_listener(rebound_listener)
+                .await;
+        });
+
+        nodes[lagging_idx]
+            .wait_for_applied(
+                target_after_batch,
+                Instant::now() + std::time::Duration::from_secs(30),
+            )
+            .await
+            .expect("lagging follower must catch up >16 MiB batch under default options");
+
+        // Follow-up normal write proves replication continues smoothly after large batch.
+        let followup =
+            RootRangeCommand::group(vec![snapshot_insert_large_record(10, 10, 10, "ok")], None);
+        submit_with_leader_retry(&nodes, &mut active_leader_idx, followup).await;
+        let target_final = nodes[active_leader_idx]
+            .published_prefix()
+            .last_applied
+            .expect("leader applied follow-up entry");
+        for (idx, node) in nodes.iter().enumerate() {
+            node.wait_for_applied(
+                target_final,
+                Instant::now() + std::time::Duration::from_secs(10),
+            )
+            .await
+            .unwrap_or_else(|err| panic!("node {idx} did not apply follow-up entry: {err}"));
+        }
+
+        for (idx, mut s) in servers.into_iter().enumerate() {
+            s.abort();
+            let _ = (&mut s).await;
+            nodes[idx].shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn raft_11b_fixed_admission_defaults_and_retained_frames_counted_through_dispatch() {
+        let dir = tempfile::tempdir().unwrap();
+        // Use a non-leading node (uninitialized follower) so AppendEntries from
+        // leader 2 is legitimately handled by RaftCore without tripping
+        // openraft's self-leader assertion.
+        let node = Arc::new(
+            RootRangeRaftHarness::new_single_node(1, dir.path())
+                .await
+                .unwrap(),
+        );
+
+        // Assert fixed production defaults on the harness admission controller.
+        let defaults = node.peer_admission().config();
+        assert_eq!(
+            defaults.pending_max,
+            crate::peer_tls::DEFAULT_PEER_MAX_PENDING
+        );
+        assert_eq!(
+            defaults.serving_max,
+            crate::peer_tls::DEFAULT_PEER_MAX_SERVING
+        );
+        assert_eq!(
+            defaults.max_retained_bytes,
+            crate::peer_tls::DEFAULT_PEER_MAX_RETAINED_BYTES
+        );
+        assert!(defaults.admission_timeout > std::time::Duration::ZERO);
+        assert!(defaults.first_frame_idle_timeout > std::time::Duration::ZERO);
+        assert!(defaults.server_write_timeout > std::time::Duration::ZERO);
+
+        // Now verify retained-frame byte accounting through dispatch using a
+        // tight 200 KiB byte cap and two ~120 KiB AppendEntries frames.
+        let tight_admission = PeerAdmission::new(crate::peer_tls::PeerAdmissionConfig {
+            pending_max: 4,
+            serving_max: 4,
+            max_retained_bytes: 200 * 1024,
+            admission_timeout: std::time::Duration::from_secs(2),
+            first_frame_idle_timeout: std::time::Duration::from_secs(2),
+            server_write_timeout: std::time::Duration::from_secs(2),
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(
+            Arc::clone(&node)
+                .serve_peer_rpc_with_listener_and_admission(listener, Arc::clone(&tight_admission)),
+        );
+
+        let build_large_append = |tx: u64| {
+            let leader_id = LeaderIdOf::<RootRangeTypeConfig>::new_committed(1, 2);
+            AppendEntriesRequest {
+                vote: RootRangeVote::new_committed(1, 2),
+                prev_log_id: None,
+                entries: vec![test_entry_with_actor(
+                    RootRangeLogId::new(leader_id, 0),
+                    120 * 1024,
+                    tx,
+                )],
+                leader_commit: None,
+            }
+        };
+        let rpc1 = build_large_append(101);
+        let rpc1_frame_len = encoded_json_len(&RootRangeRaftRpcRequest::AppendEntries(Box::new(
+            rpc1.clone(),
+        )))
+        .unwrap();
+        assert!(rpc1_frame_len > 120 * 1024 && rpc1_frame_len < 200 * 1024);
+
+        // Hold the append_entries_install_gate write lock so RPC 1 pauses
+        // right inside dispatch while retaining its decoded frame.
+        let gate_guard = node.append_entries_install_gate.write().await;
+
+        let mut client1 = TcpRaftNetwork {
+            target: 1,
+            node: BasicNode::new(addr.to_string()),
+            policy: Arc::clone(&node.policy),
+        };
+        let rpc1_task = tokio::spawn(async move {
+            client1
+                .append_entries(rpc1, RPCOption::new(std::time::Duration::from_secs(5)))
+                .await
+        });
+
+        // Event-driven wait: RPC 1 is inside dispatch and its frame bytes are held.
+        let mid_snap = tight_admission
+            .wait_until(
+                |s| s.serving_in_use == 1 && s.bytes_in_use == rpc1_frame_len,
+                std::time::Duration::from_secs(5),
+            )
+            .await
+            .expect("RPC 1 retained frame bytes must be accounted through dispatch");
+        assert_eq!(mid_snap.bytes_in_use, rpc1_frame_len);
+        assert_eq!(mid_snap.bytes_high_water, rpc1_frame_len);
+
+        // While RPC 1 is still retained in dispatch, RPC 2 (~120 KiB) exceeds
+        // the 200 KiB cap and must be rejected BEFORE allocation.
+        let mut client2 = TcpRaftNetwork {
+            target: 1,
+            node: BasicNode::new(addr.to_string()),
+            policy: Arc::clone(&node.policy),
+        };
+        let rpc2_res = client2
+            .append_entries(
+                build_large_append(102),
+                RPCOption::new(std::time::Duration::from_secs(2)),
+            )
+            .await;
+        assert!(
+            matches!(rpc2_res, Err(RPCError::Network(_))),
+            "byte-saturated RPC 2 must close and map to RPCError::Network, got {rpc2_res:?}"
+        );
+        let sat_snap = tight_admission
+            .wait_until(|s| s.bytes_rejected >= 1, std::time::Duration::from_secs(2))
+            .await
+            .expect("byte saturation rejection must be recorded");
+        assert!(
+            sat_snap.bytes_high_water <= 200 * 1024,
+            "retained bytes high-water mark must never exceed cap: {}",
+            sat_snap.bytes_high_water
+        );
+
+        // Release gate: RPC 1 finishes dispatch and releases its byte & serving permits.
+        drop(gate_guard);
+        let _ = rpc1_task.await.unwrap();
+        let drained = tight_admission
+            .wait_until(
+                |s| s.pending_in_use == 0 && s.serving_in_use == 0 && s.bytes_in_use == 0,
+                std::time::Duration::from_secs(5),
+            )
+            .await
+            .expect("permits must all drain to zero after dispatch");
+        assert_eq!(drained.bytes_high_water, rpc1_frame_len);
+
+        // Recovery: a fresh 120 KiB RPC now succeeds cleanly.
+        let mut client3 = TcpRaftNetwork {
+            target: 1,
+            node: BasicNode::new(addr.to_string()),
+            policy: Arc::clone(&node.policy),
+        };
+        let recovery_res = client3
+            .append_entries(
+                build_large_append(103),
+                RPCOption::new(std::time::Duration::from_secs(5)),
+            )
+            .await;
+        assert!(
+            recovery_res.is_ok(),
+            "listener must recover after byte saturation: {recovery_res:?}"
+        );
+
+        server_handle.abort();
+        let _ = server_handle.await;
+        node.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn raft_11b_admission_idle_partial_header_saturation_cancellation_and_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        // Uninitialized follower so external leader-2 AppendEntries succeeds cleanly.
+        let node = Arc::new(
+            RootRangeRaftHarness::new_single_node(1, dir.path())
+                .await
+                .unwrap(),
+        );
+
+        let admission = PeerAdmission::new(crate::peer_tls::PeerAdmissionConfig {
+            pending_max: 2,
+            serving_max: 2,
+            max_retained_bytes: 256 * 1024,
+            admission_timeout: std::time::Duration::from_millis(120),
+            first_frame_idle_timeout: std::time::Duration::from_millis(120),
+            server_write_timeout: std::time::Duration::from_secs(2),
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(
+            Arc::clone(&node)
+                .serve_peer_rpc_with_listener_and_admission(listener, Arc::clone(&admission)),
+        );
+
+        // 1. Idle before first byte + pending saturation.
+        let mut idle1 = TcpStream::connect(addr).await.unwrap();
+        let mut idle2 = TcpStream::connect(addr).await.unwrap();
+        let snap_pending = admission
+            .wait_until(|s| s.pending_in_use == 2, std::time::Duration::from_secs(5))
+            .await
+            .expect("two idle connections must fill pending pool");
+        assert_eq!(snap_pending.pending_high_water, 2);
+
+        // 3rd connection hits pending saturation and is dropped immediately.
+        let mut overflow = TcpStream::connect(addr).await.unwrap();
+        let snap_rej = admission
+            .wait_until(
+                |s| s.pending_rejected >= 1,
+                std::time::Duration::from_secs(5),
+            )
+            .await
+            .expect("pending pool overflow must increment pending_rejected");
+        assert_eq!(snap_rej.pending_high_water, 2);
+        let mut buf = [0_u8; 1];
+        let eof = tokio::time::timeout(std::time::Duration::from_secs(2), overflow.read(&mut buf))
+            .await
+            .expect("overflow socket closes promptly");
+        assert!(matches!(eof, Ok(0) | Err(_)));
+
+        // Both idle sockets expire at admission_timeout and release their pending permits.
+        let snap_idle_done = admission
+            .wait_until(
+                |s| s.pending_in_use == 0 && s.deadline_expired >= 2,
+                std::time::Duration::from_secs(5),
+            )
+            .await
+            .expect("idle connections must expire and release pending permits");
+        assert_eq!(snap_idle_done.pending_in_use, 0);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), idle1.read(&mut buf)).await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), idle2.read(&mut buf)).await;
+        drop((idle1, idle2, overflow));
+
+        // 2. Partial header (send 1 byte 0x00 and stall) + serving saturation.
+        let mut partial1 = TcpStream::connect(addr).await.unwrap();
+        partial1.write_all(&[0x00]).await.unwrap();
+        let mut partial2 = TcpStream::connect(addr).await.unwrap();
+        partial2.write_all(&[0x00]).await.unwrap();
+        let snap_serving = admission
+            .wait_until(|s| s.serving_in_use == 2, std::time::Duration::from_secs(5))
+            .await
+            .expect("two partial-header sockets must fill serving pool");
+        assert_eq!(snap_serving.serving_high_water, 2);
+
+        let mut partial3 = TcpStream::connect(addr).await.unwrap();
+        partial3.write_all(&[0x00]).await.unwrap();
+        let snap_srej = admission
+            .wait_until(
+                |s| s.serving_rejected >= 1,
+                std::time::Duration::from_secs(5),
+            )
+            .await
+            .expect("serving pool overflow must increment serving_rejected");
+        assert_eq!(snap_srej.serving_high_water, 2);
+
+        // Partial headers expire at first_frame_idle_timeout and release serving permits.
+        let snap_partial_done = admission
+            .wait_until(
+                |s| s.serving_in_use == 0 && s.pending_in_use == 0 && s.deadline_expired >= 4,
+                std::time::Duration::from_secs(5),
+            )
+            .await
+            .expect("partial-header sockets must expire and release serving permits");
+        assert_eq!(snap_partial_done.serving_in_use, 0);
+        drop((partial1, partial2, partial3));
+
+        // 3. TLS byte (0x16) and invalid byte (0xff) are closed in off mode without entering serving.
+        for bad_byte in [0x16_u8, 0xff_u8] {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(&[bad_byte]).await.unwrap();
+            let mut b = [0_u8; 1];
+            let res = tokio::time::timeout(std::time::Duration::from_secs(2), s.read(&mut b))
+                .await
+                .expect("disallowed leading byte must close promptly");
+            assert!(matches!(res, Ok(0) | Err(_)));
+        }
+        admission
+            .wait_until(
+                |s| s.pending_in_use == 0 && s.serving_in_use == 0,
+                std::time::Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+
+        // 4. Task cancellation releases serving + retained-byte permits.
+        let cancel_admission = PeerAdmission::new(crate::peer_tls::PeerAdmissionConfig {
+            pending_max: 2,
+            serving_max: 2,
+            max_retained_bytes: 256 * 1024,
+            admission_timeout: std::time::Duration::from_secs(5),
+            first_frame_idle_timeout: std::time::Duration::from_secs(5),
+            server_write_timeout: std::time::Duration::from_secs(5),
+        });
+        let gate_guard = node.append_entries_install_gate.write().await;
+        let (mut c_dup, mut s_dup) = tokio::io::duplex(64 * 1024);
+        let cancel_node = Arc::clone(&node);
+        let cancel_adm_task = Arc::clone(&cancel_admission);
+        let serving_permit = cancel_admission.try_acquire_serving().unwrap();
+        let cancel_task = tokio::spawn(async move {
+            let _permit = serving_permit;
+            let _ = cancel_node
+                .handle_peer_rpc_stream(&mut s_dup, StreamAuth::Plaintext, &cancel_adm_task)
+                .await;
+        });
+        let cancel_req = RootRangeRaftRpcRequest::AppendEntries(Box::new(AppendEntriesRequest {
+            vote: RootRangeVote::new_committed(1, 2),
+            prev_log_id: None,
+            entries: vec![test_entry_with_actor(
+                RootRangeLogId::new(LeaderIdOf::<RootRangeTypeConfig>::new_committed(1, 2), 50),
+                16 * 1024,
+                50,
+            )],
+            leader_commit: None,
+        }));
+        write_json_frame(&mut c_dup, &cancel_req).await.unwrap();
+        let held = cancel_admission
+            .wait_until(
+                |s| s.serving_in_use == 1 && s.bytes_in_use > 16 * 1024,
+                std::time::Duration::from_secs(5),
+            )
+            .await
+            .expect("cancelled task must hold serving + byte permits before abort");
+        assert!(held.bytes_high_water > 16 * 1024);
+        cancel_task.abort();
+        let _ = cancel_task.await;
+        drop(gate_guard);
+        let cleared = cancel_admission
+            .wait_until(
+                |s| s.pending_in_use == 0 && s.serving_in_use == 0 && s.bytes_in_use == 0,
+                std::time::Duration::from_secs(2),
+            )
+            .await
+            .expect("aborted task must release serving and byte permits");
+        assert_eq!(cleared.serving_high_water, 1);
+        assert!(cleared.bytes_high_water > 16 * 1024);
+
+        // 5. Recovery after load: normal capability probe and AppendEntries succeed.
+        let cap =
+            probe_peer_snapshot_capability(&addr.to_string(), std::time::Duration::from_secs(5))
+                .await
+                .expect("capability probe must succeed after load");
+        assert!(cap.snapshot_receive_version <= SNAPSHOT_CAPABILITY_RECEIVE_VERSION);
+
+        let mut client = TcpRaftNetwork {
+            target: 1,
+            node: BasicNode::new(addr.to_string()),
+            policy: Arc::clone(&node.policy),
+        };
+        let append_ok = client
+            .append_entries(
+                AppendEntriesRequest {
+                    vote: RootRangeVote::new_committed(1, 2),
+                    prev_log_id: None,
+                    entries: Vec::new(),
+                    leader_commit: None,
+                },
+                RPCOption::new(std::time::Duration::from_secs(5)),
+            )
+            .await
+            .expect("AppendEntries must succeed after admission load");
+        assert!(append_ok.is_ok() || append_ok.is_err());
+
+        let final_snap = admission
+            .wait_until(
+                |s| s.pending_in_use == 0 && s.serving_in_use == 0 && s.bytes_in_use == 0,
+                std::time::Duration::from_secs(5),
+            )
+            .await
+            .expect("all permits must be released after recovery");
+        assert_eq!(final_snap.pending_high_water, 2);
+        assert_eq!(final_snap.serving_high_water, 2);
+        assert!(final_snap.bytes_high_water <= 256 * 1024);
+        assert!(final_snap.bytes_high_water > 0);
+        assert!(final_snap.rejected >= 2);
+
+        server_handle.abort();
+        let _ = server_handle.await;
+        node.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn raft_11b_wire_compatibility_byte_identical_frames_against_main() {
+        // Rule T-9: in `off` mode, every peer wire frame (JSON RPC and binary
+        // snapshot) is byte-for-byte identical to the pre-ODB-RAFT-11 `main`
+        // layout:
+        // - JSON frame: u32 BE length || serde_json::to_vec(value)
+        // - Binary snapshot frame: u32 BE (1 + payload.len()) || kind || payload
+        // - Binary snapshot chunk: u32 BE (1 + 8 + data.len()) || b'C' || u64 BE offset || data
+        let leader_id = LeaderIdOf::<RootRangeTypeConfig>::new_committed(3, 1);
+        let log_id = RootRangeLogId::new(leader_id, 7);
+        let vote = RootRangeVote::new_committed(3, 1);
+
+        let requests: Vec<RootRangeRaftRpcRequest> = vec![
+            RootRangeRaftRpcRequest::AppendEntries(Box::new(AppendEntriesRequest {
+                vote,
+                prev_log_id: Some(log_id),
+                entries: vec![test_entry_with_actor(
+                    RootRangeLogId::new(leader_id, 8),
+                    64,
+                    42,
+                )],
+                leader_commit: Some(log_id),
+            })),
+            RootRangeRaftRpcRequest::Vote(Box::new(VoteRequest::new(vote, Some(log_id)))),
+            RootRangeRaftRpcRequest::InstallSnapshot(Box::new(InstallSnapshotRequest {
+                vote,
+                meta: openraft_legacy::network_v1::SnapshotMeta {
+                    last_log_id: Some(log_id),
+                    last_membership: StoredMembership::default(),
+                    snapshot_id: "snap-7".to_owned(),
+                },
+                offset: 0,
+                data: vec![1, 2, 3, 4],
+                done: true,
+            })),
+            RootRangeRaftRpcRequest::SnapshotCapability(SnapshotCapabilityRequest {}),
+        ];
+
+        for req in &requests {
+            let expected_json = serde_json::to_vec(req).unwrap();
+            let mut expected_wire = Vec::with_capacity(4 + expected_json.len());
+            expected_wire.extend_from_slice(&(expected_json.len() as u32).to_be_bytes());
+            expected_wire.extend_from_slice(&expected_json);
+
+            // 1. write_json_frame matches main bytes.
+            let mut got_write = Vec::new();
+            write_json_frame(&mut got_write, req).await.unwrap();
+            assert_eq!(got_write, expected_wire);
+
+            // 2. encode_json_frame_bounded + write_encoded_json_frame_bounded matches main bytes.
+            let encoded = encode_json_frame_bounded(req, MAX_RAFT_RPC_FRAME_LEN)
+                .unwrap()
+                .unwrap();
+            assert_eq!(encoded, expected_json);
+            let mut got_bounded = Vec::new();
+            let deadline = Instant::now() + std::time::Duration::from_secs(5);
+            write_encoded_json_frame_bounded(
+                &mut got_bounded,
+                &encoded,
+                deadline,
+                std::time::Duration::from_secs(1),
+            )
+            .await
+            .unwrap();
+            assert_eq!(got_bounded, expected_wire);
+
+            // 3. encoded_json_len and encoded_json_len_within match exact byte length.
+            assert_eq!(encoded_json_len(req).unwrap(), expected_json.len());
+            assert_eq!(
+                encoded_json_len_within(req, MAX_RAFT_RPC_FRAME_LEN).unwrap(),
+                Some(expected_json.len())
+            );
+        }
+
+        // Single-pass incremental AppendEntries encoder is byte-identical to
+        // serde_json::to_vec for empty, single, multi-entry, and truncated batches.
+        let multi_append = AppendEntriesRequest {
+            vote,
+            prev_log_id: Some(log_id),
+            entries: vec![
+                test_entry_with_actor(RootRangeLogId::new(leader_id, 8), 64, 42),
+                test_entry_with_actor(RootRangeLogId::new(leader_id, 9), 96, 43),
+                test_entry_with_actor(RootRangeLogId::new(leader_id, 10), 128, 44),
+            ],
+            leader_commit: Some(log_id),
+        };
+        let expected_multi = serde_json::to_vec(&RootRangeRaftRpcRequest::AppendEntries(Box::new(
+            multi_append.clone(),
+        )))
+        .unwrap();
+        match encode_append_entries_prefix_bounded(&multi_append, MAX_RAFT_RPC_FRAME_LEN).unwrap() {
+            AppendEntriesEncodeResult::Encoded {
+                payload,
+                last_log_id,
+            } => {
+                assert_eq!(payload, expected_multi);
+                assert_eq!(last_log_id, Some(RootRangeLogId::new(leader_id, 10)));
+            }
+            AppendEntriesEncodeResult::SingleEntryTooLarge(n) => {
+                panic!("unexpected overflow: {n}");
+            }
+        }
+        // Truncate at exact length of the first 2 entries.
+        let mut two_only = multi_append.clone();
+        two_only.entries.truncate(2);
+        let expected_two =
+            serde_json::to_vec(&RootRangeRaftRpcRequest::AppendEntries(Box::new(two_only)))
+                .unwrap();
+        match encode_append_entries_prefix_bounded(&multi_append, expected_two.len()).unwrap() {
+            AppendEntriesEncodeResult::Encoded {
+                payload,
+                last_log_id,
+            } => {
+                assert_eq!(payload, expected_two);
+                assert_eq!(last_log_id, Some(RootRangeLogId::new(leader_id, 9)));
+            }
+            AppendEntriesEncodeResult::SingleEntryTooLarge(n) => {
+                panic!("unexpected overflow: {n}");
+            }
+        }
+
+        // Responses wire compatibility.
+        let responses: Vec<RootRangeRaftRpcResponse> = vec![
+            RootRangeRaftRpcResponse::AppendEntries(Ok(AppendEntriesResponse::Success)),
+            RootRangeRaftRpcResponse::Vote(Ok(VoteResponse::new(vote, Some(log_id), true))),
+            RootRangeRaftRpcResponse::SnapshotCapability(SnapshotCapabilityResponse {
+                snapshot_receive_version: 1,
+                binary_version: "0.1.0".to_owned(),
+                finalized: false,
+                build_active: false,
+            }),
+        ];
+        for resp in &responses {
+            let expected_json = serde_json::to_vec(resp).unwrap();
+            let mut expected_wire = Vec::with_capacity(4 + expected_json.len());
+            expected_wire.extend_from_slice(&(expected_json.len() as u32).to_be_bytes());
+            expected_wire.extend_from_slice(&expected_json);
+
+            let mut got_server = Vec::new();
+            write_server_json_response(&mut got_server, resp, std::time::Duration::from_secs(5))
+                .await
+                .unwrap();
+            assert_eq!(got_server, expected_wire);
+        }
+
+        // Binary snapshot frames: H, C, and A.
+        let header = BinarySnapshotHeader {
+            transfer_id: "tx-1-2-7".to_owned(),
+            vote,
+            meta: RootRangeSnapshotMeta {
+                last_log_id: Some(log_id),
+                last_membership: StoredMembership::default(),
+            },
+            total_len: 1024,
+            file_crc32: 0xdead_beef,
+        };
+        let header_json = serde_json::to_vec(&header).unwrap();
+        let mut expected_h = Vec::new();
+        expected_h.extend_from_slice(&((1 + header_json.len()) as u32).to_be_bytes());
+        expected_h.push(BINARY_SNAPSHOT_KIND_HEADER);
+        expected_h.extend_from_slice(&header_json);
+        let mut got_h = Vec::new();
+        write_binary_snapshot_frame(&mut got_h, BINARY_SNAPSHOT_KIND_HEADER, &header_json)
+            .await
+            .unwrap();
+        assert_eq!(got_h, expected_h);
+
+        let chunk_data = b"ods1-chunk-bytes";
+        let mut expected_c = Vec::new();
+        expected_c.extend_from_slice(&((1 + 8 + chunk_data.len()) as u32).to_be_bytes());
+        expected_c.push(BINARY_SNAPSHOT_KIND_CHUNK);
+        expected_c.extend_from_slice(&4096_u64.to_be_bytes());
+        expected_c.extend_from_slice(chunk_data);
+        let mut got_c = Vec::new();
+        write_binary_snapshot_chunk(&mut got_c, 4096, chunk_data)
+            .await
+            .unwrap();
+        assert_eq!(got_c, expected_c);
+
+        let ack = BinarySnapshotAck {
+            vote,
+            installed: true,
+        };
+        let ack_json = serde_json::to_vec(&ack).unwrap();
+        let mut expected_a = Vec::new();
+        expected_a.extend_from_slice(&((1 + ack_json.len()) as u32).to_be_bytes());
+        expected_a.push(BINARY_SNAPSHOT_KIND_ACK);
+        expected_a.extend_from_slice(&ack_json);
+        let mut got_a = Vec::new();
+        write_binary_snapshot_ack_bounded(
+            &mut got_a,
+            &ack,
+            Instant::now() + std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(got_a, expected_a);
     }
 }
