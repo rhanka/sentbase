@@ -66,9 +66,9 @@ path (11h), no forwarding (11i), and no k8s changes (11j).
   - [x] Outbound plaintext counted region with cancellation through response read, decode, D-3 update, and cache write; deterministic test hooks.
   - [x] Wire `peer_hello_prober_loop` to live cutover and fleet confirmation using effective and committed `PeerMembershipRecord`.
   - [x] Wire D-22 reverse probes, `add_learner` gating, and post-admission refresh.
-- [ ] **Lot 5 — Node-side strict startup wiring (`config.rs`, `peer_tls_config.rs`, `main.rs`)**
-  - [ ] Add `OPENDB_PEER_TLS_ENFORCE` and `OPENDB_PEER_TLS_ACK_REGRESSION`.
-  - [ ] Lift `strict` refusal in `--peer-tls-check` and startup; run full §10.6 classification before directory mutation/bind and apply durable latch before bind.
+- [x] **Lot 5 — Node-side strict startup wiring (`config.rs`, `peer_tls_config.rs`, `main.rs`)**
+  - [x] Add `OPENDB_PEER_TLS_ENFORCE` and `OPENDB_PEER_TLS_ACK_REGRESSION`.
+  - [x] Lift `strict` refusal in `--peer-tls-check` and startup; run full §10.6 classification before directory mutation/bind and apply durable latch before bind.
 - [ ] **Lot 6 — Acceptance tests**
   - [ ] Barrier suite (deterministic interleavings with gates/pauses, no sleeps).
   - [ ] Evidence and fleet suite (joint configs, reload, regression, continuity, `fleetWriteError`, epoch stability).

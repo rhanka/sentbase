@@ -177,11 +177,25 @@ pub struct NodeConfig {
     )]
     pub raft_snapshot_min_free_bytes: u64,
 
-    /// Peer transport TLS mode (`off`, `permissive`, or `strict`; lot 11c supports
-    /// `off` and `permissive` only). Unset defaults to `off` with a warning on
-    /// existing Raft directories and is refused on empty Raft directories (OQ-3).
+    /// Peer transport TLS mode (`off`, `permissive`, or `strict`). Unset defaults
+    /// to `off` with a warning on existing Raft directories and is refused on empty
+    /// Raft directories (OQ-3).
     #[arg(long, env = "OPENDB_PEER_TLS_MODE")]
     pub peer_tls_mode: Option<opendb_consensus::peer_tls::PeerTlsMode>,
+
+    /// Enforcement trigger mode for `strict` peer TLS (`confirmed` or `immediate`).
+    /// `immediate` is accepted only when `OPENDB_PEER_TLS_MODE=strict` (§7).
+    #[arg(
+        long,
+        env = "OPENDB_PEER_TLS_ENFORCE",
+        default_value_t = opendb_consensus::peer_tls::PeerTlsEnforceMode::Confirmed
+    )]
+    pub peer_tls_enforce: opendb_consensus::peer_tls::PeerTlsEnforceMode,
+
+    /// Acknowledges one recorded fleet regression by its identifier after the
+    /// D-15 incident procedure (§7, §10.4).
+    #[arg(long, env = "OPENDB_PEER_TLS_ACK_REGRESSION")]
+    pub peer_tls_ack_regression: Option<String>,
 
     /// Cluster name encoded in peer TLS URI SAN identities (§6.2, §7).
     /// Required when `OPENDB_PEER_TLS_MODE` is not `off`.

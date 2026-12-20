@@ -9,11 +9,13 @@ use anyhow::{Context, bail};
 use chrono::{DateTime, Utc};
 use opendb_consensus::peer_tls::{
     CertExpiryState, DEFAULT_PEER_ADMISSION_TIMEOUT, DEFAULT_PEER_FIRST_FRAME_IDLE_TIMEOUT,
-    MAX_PEER_TLS_RELOAD_SECS, PeerTlsError, PeerTlsMode, PeerTlsRuntime, RawLocalMaterial,
-    StartupDecision, StartupDirClass, cleanup_stale_peer_temp_files,
-    evaluate_startup_classification_11c, extract_cert_validity_secs, extract_leaf_spki_der,
+    DirSyncFailure, LatchWriteCrashPoint, MAX_PEER_TLS_RELOAD_SECS, PeerTlsEnforceMode,
+    PeerTlsError, PeerTlsMode, PeerTlsRuntime, RawLocalMaterial, StartupClassification11f,
+    StartupDecision11f, StartupDirClass, cleanup_stale_peer_temp_files,
+    evaluate_startup_classification, extract_cert_validity_secs, extract_leaf_spki_der,
     inspect_startup_dir, is_valid_dns1123_label, is_valid_dns1123_subdomain,
-    write_peer_identity_durable,
+    read_and_validate_latch_file, reestablish_latch_durability,
+    write_peer_enforced_latch_durable, write_peer_identity_durable,
 };
 use ring::digest::{SHA256, digest};
 use rustls_pki_types::{CertificateDer, UnixTime};
@@ -538,7 +540,7 @@ fn resolve_peer_tls_mode(config: &NodeConfig) -> anyhow::Result<PeerTlsMode> {
                 inspect_startup_dir(&config.data_dir).map_err(|err| anyhow::anyhow!("{err}"))?;
             if dir_class == StartupDirClass::Empty {
                 bail!(
-                    "OPENDB_PEER_TLS_MODE must be set explicitly (off or permissive) when starting Raft mode on an empty data directory ({}) (OQ-3)",
+                    "OPENDB_PEER_TLS_MODE must be set explicitly (off, permissive, or strict) when starting Raft mode on an empty data directory ({}) (OQ-3)",
                     config.data_dir.display()
                 );
             }
@@ -560,9 +562,9 @@ pub(crate) fn run_peer_tls_check_at(
 ) -> anyhow::Result<PeerTlsCheckReport> {
     validate_reload_secs(config.peer_tls_reload_secs)?;
     let mode = resolve_peer_tls_mode(config)?;
-    if mode == PeerTlsMode::Strict {
+    if config.peer_tls_enforce == PeerTlsEnforceMode::Immediate && mode != PeerTlsMode::Strict {
         bail!(
-            "OPENDB_PEER_TLS_MODE=strict is not yet enabled in lot 11e (available in lots 11f/11g); use off or permissive"
+            "OPENDB_PEER_TLS_ENFORCE=immediate is accepted only with OPENDB_PEER_TLS_MODE=strict (§7)"
         );
     }
     if mode == PeerTlsMode::Off {
@@ -635,7 +637,7 @@ pub(crate) fn run_peer_tls_check(config: &NodeConfig) -> anyhow::Result<PeerTlsC
 /// deferred startup action to apply once `data_dir` is created.
 pub(crate) struct PreparedPeerTls {
     pub(crate) runtime: Arc<PeerTlsRuntime>,
-    pub(crate) decision: StartupDecision,
+    pub(crate) classification: StartupClassification11f,
     pub(crate) cluster: Option<String>,
 }
 
@@ -650,9 +652,9 @@ pub(crate) fn prepare_peer_tls_startup_at(
     validate_reload_secs(config.peer_tls_reload_secs)?;
     let mode = resolve_peer_tls_mode(config)?;
 
-    if mode == PeerTlsMode::Strict {
+    if config.peer_tls_enforce == PeerTlsEnforceMode::Immediate && mode != PeerTlsMode::Strict {
         bail!(
-            "OPENDB_PEER_TLS_MODE=strict is not yet enabled in lot 11e (available in lots 11f/11g); use off or permissive"
+            "OPENDB_PEER_TLS_ENFORCE=immediate is accepted only with OPENDB_PEER_TLS_MODE=strict (§7)"
         );
     }
 
@@ -662,72 +664,133 @@ pub(crate) fn prepare_peer_tls_startup_at(
         bail!("OPENDB_CLUSTER_NAME {cluster:?} is not a valid lowercase DNS-1123 subdomain");
     }
 
-    // Load & validate material before classifying or touching the data directory.
-    let runtime = if mode == PeerTlsMode::Permissive {
-        let loaded = load_and_validate_material_at(config, now)?;
-        let cluster = config
-            .cluster_name
-            .as_deref()
-            .expect("validated above")
-            .to_owned();
-        let rt = PeerTlsRuntime::permissive_with_raw_material(
-            config.node_id,
-            cluster,
-            config.peer_tls_node_name_prefix.clone(),
-            loaded.raw,
-            now,
-        )
-        .map_err(|err| anyhow::anyhow!("initialize peer TLS runtime: {err}"))?;
-        rt.configure_reload_and_cutoff(
-            config.peer_tls_reload_secs,
-            DEFAULT_PEER_ADMISSION_TIMEOUT,
-            DEFAULT_PEER_FIRST_FRAME_IDLE_TIMEOUT,
-        );
-        rt
-    } else {
-        PeerTlsRuntime::off(config.node_id)
-    };
+    let now_unix_ms = i64::try_from(now.as_secs())
+        .context("evaluation time overflows i64")?
+        .saturating_mul(1000);
 
-    // §10.6: classify `<data_dir>` before creating/mutating it (and never after writing).
-    let (_, decision) = evaluate_startup_classification_11c(
+    // §10.6: classify `<data_dir>` BEFORE loading/mutating or creating anything.
+    // On refusal, nothing is created or modified.
+    let classification = evaluate_startup_classification(
         &config.data_dir,
         mode,
+        config.peer_tls_enforce,
         config.node_id,
         config.cluster_name.as_deref(),
+        now_unix_ms,
     )
     .map_err(|err| anyhow::anyhow!("{err}"))?;
 
+    let runtime = match mode {
+        PeerTlsMode::Permissive => {
+            let loaded = load_and_validate_material_at(config, now)?;
+            let cluster = config
+                .cluster_name
+                .as_deref()
+                .expect("validated above")
+                .to_owned();
+            let rt = PeerTlsRuntime::permissive_with_raw_material(
+                config.node_id,
+                cluster,
+                config.peer_tls_node_name_prefix.clone(),
+                loaded.raw,
+                now,
+            )
+            .map_err(|err| anyhow::anyhow!("initialize peer TLS runtime: {err}"))?;
+            rt.configure_reload_and_cutoff(
+                config.peer_tls_reload_secs,
+                DEFAULT_PEER_ADMISSION_TIMEOUT,
+                DEFAULT_PEER_FIRST_FRAME_IDLE_TIMEOUT,
+            );
+            rt
+        }
+        PeerTlsMode::Strict => {
+            let loaded = load_and_validate_material_at(config, now)?;
+            let cluster = config
+                .cluster_name
+                .as_deref()
+                .expect("validated above")
+                .to_owned();
+            let rt = PeerTlsRuntime::strict_with_raw_material(
+                config.node_id,
+                cluster,
+                config.peer_tls_node_name_prefix.clone(),
+                loaded.raw,
+                config.peer_tls_enforce,
+                config.peer_tls_ack_regression.clone(),
+                Some(config.data_dir.clone()),
+                now,
+            )
+            .map_err(|err| anyhow::anyhow!("initialize strict peer TLS runtime: {err}"))?;
+            rt.configure_reload_and_cutoff(
+                config.peer_tls_reload_secs,
+                DEFAULT_PEER_ADMISSION_TIMEOUT,
+                DEFAULT_PEER_FIRST_FRAME_IDLE_TIMEOUT,
+            );
+            rt
+        }
+        PeerTlsMode::Off => PeerTlsRuntime::off(config.node_id),
+    };
+
     Ok(PreparedPeerTls {
         runtime,
-        decision,
+        classification,
         cluster: config.cluster_name.clone(),
     })
 }
 
-/// Applies the deferred §10.6 identity write and stale-temp cleanup AFTER
-/// `prepare_peer_tls_startup` and `create_dir_all(&config.data_dir)` succeed.
+/// Applies the deferred §10.6 identity and enforcement-latch writes (and stale-temp
+/// cleanup) AFTER `prepare_peer_tls_startup` and `create_dir_all(&config.data_dir)`
+/// succeed, and BEFORE any socket is bound.
+///
+/// Fresh, `immediate`, and enforcing restarts never bind without a durable latch.
 pub(crate) fn finalize_peer_tls_identity(
     data_dir: &Path,
     node_id: u64,
     prepared: &PreparedPeerTls,
 ) -> anyhow::Result<()> {
     cleanup_stale_peer_temp_files(data_dir);
-    match prepared.decision {
-        StartupDecision::Proceed => Ok(()),
-        StartupDecision::WriteIdentity => {
-            let cluster = prepared
-                .cluster
-                .as_deref()
-                .context("cluster name required to write peer-identity.json")?;
+    let cluster = prepared
+        .cluster
+        .as_deref()
+        .or_else(|| {
+            prepared
+                .classification
+                .latch_to_write
+                .as_ref()
+                .map(|l| l.cluster.as_str())
+        });
+    let apply_latch = |latch: &opendb_consensus::peer_tls::PeerEnforcedLatchFile| -> anyhow::Result<()> {
+        write_peer_enforced_latch_durable(
+            data_dir,
+            latch,
+            LatchWriteCrashPoint::None,
+            DirSyncFailure::None,
+        )
+        .map_err(|outcome| {
+            anyhow::anyhow!(
+                "refusing to bind: enforcement latch write failed ({}); fix the disk and retry — strict startup never runs permissive",
+                outcome.error.unwrap_or_default()
+            )
+        })?;
+        let persisted = read_and_validate_latch_file(data_dir, &latch.cluster, node_id)
+            .map_err(|err| anyhow::anyhow!("re-read enforcement latch: {err}"))?;
+        prepared
+            .runtime
+            .initialize_from_durable_latch(&persisted)
+            .map_err(|err| anyhow::anyhow!("activate enforcement latch: {err}"))?;
+        Ok(())
+    };
+    match &prepared.classification.decision {
+        StartupDecision11f::Proceed | StartupDecision11f::ProceedPhase2Unlatched => Ok(()),
+        StartupDecision11f::WriteIdentity => {
+            let cluster = cluster.context("cluster name required to write peer-identity.json")?;
             write_peer_identity_durable(data_dir, cluster, node_id)
                 .map_err(|err| anyhow::anyhow!("{err}"))?;
             Ok(())
         }
-        StartupDecision::AdoptLegacyIdentity => {
-            let cluster = prepared
-                .cluster
-                .as_deref()
-                .context("cluster name required for legacy adoption of peer-identity.json")?;
+        StartupDecision11f::AdoptLegacyIdentity => {
+            let cluster =
+                cluster.context("cluster name required for legacy adoption of peer-identity.json")?;
             tracing::warn!(
                 data_dir = %data_dir.display(),
                 cluster,
@@ -736,6 +799,56 @@ pub(crate) fn finalize_peer_tls_identity(
             );
             write_peer_identity_durable(data_dir, cluster, node_id)
                 .map_err(|err| anyhow::anyhow!("{err}"))?;
+            Ok(())
+        }
+        StartupDecision11f::WriteIdentityThenLatch => {
+            let cluster = cluster.context("cluster name required to write peer-identity.json")?;
+            write_peer_identity_durable(data_dir, cluster, node_id)
+                .map_err(|err| anyhow::anyhow!("{err}"))?;
+            let latch = prepared
+                .classification
+                .latch_to_write
+                .as_ref()
+                .context("internal error: WriteIdentityThenLatch missing latch record")?;
+            apply_latch(latch)
+        }
+        StartupDecision11f::AdoptLegacyIdentityThenLatch => {
+            let cluster =
+                cluster.context("cluster name required for legacy adoption of peer-identity.json")?;
+            tracing::warn!(
+                data_dir = %data_dir.display(),
+                cluster,
+                node_id,
+                "legacy adoption with immediate strict enforcement: writing peer-identity.json and latch (§10.6 D-21)"
+            );
+            write_peer_identity_durable(data_dir, cluster, node_id)
+                .map_err(|err| anyhow::anyhow!("{err}"))?;
+            let latch = prepared
+                .classification
+                .latch_to_write
+                .as_ref()
+                .context("internal error: AdoptLegacyIdentityThenLatch missing latch record")?;
+            apply_latch(latch)
+        }
+        StartupDecision11f::WriteLatch | StartupDecision11f::WriteLatchImmediate => {
+            let latch = prepared
+                .classification
+                .latch_to_write
+                .as_ref()
+                .context("internal error: latch decision missing latch record")?;
+            apply_latch(latch)
+        }
+        StartupDecision11f::ProceedEnforcing(latch) => {
+            let durable = reestablish_latch_durability(data_dir, &latch.cluster, node_id)
+                .map_err(|err| {
+                    anyhow::anyhow!(
+                        "refusing to bind: could not re-establish durability of enforcement latch: {err}"
+                    )
+                })?;
+            prepared
+                .runtime
+                .initialize_from_durable_latch(&durable)
+                .map_err(|err| anyhow::anyhow!("activate enforcement latch: {err}"))?;
             Ok(())
         }
     }
@@ -895,16 +1008,50 @@ mod tests {
         let err = run_peer_tls_check_at(&cfg_reuse, fixture_now()).expect_err("key reuse fails");
         assert!(err.to_string().contains("OPENDB_PGWIRE_TLS_KEY"), "{err:#}");
 
-        // Strict mode refused in lot 11e.
-        let cfg_strict = parse_config_isolated([
+        // Strict mode now accepted in lot 11g (requires valid material; immediate rejected on non-strict).
+        let cfg_strict_ok = parse_config_isolated([
+            "opendb-node",
+            "--node-id=0",
+            "--peer-tls-mode=strict",
+            "--cluster-name=prod-cluster",
+            "--peer-tls-cert",
+            cert.to_str().unwrap(),
+            "--peer-tls-key",
+            key.to_str().unwrap(),
+            "--peer-tls-ca",
+            ca.to_str().unwrap(),
+            "--peer-tls-check",
+        ]);
+        let report =
+            run_peer_tls_check_at(&cfg_strict_ok, fixture_now()).expect("strict check succeeds");
+        assert_eq!(report.mode, PeerTlsMode::Strict);
+
+        let cfg_imm_perm = parse_config_isolated([
+            "opendb-node",
+            "--node-id=0",
+            "--peer-tls-mode=permissive",
+            "--peer-tls-enforce=immediate",
+            "--cluster-name=prod-cluster",
+            "--peer-tls-cert",
+            cert.to_str().unwrap(),
+            "--peer-tls-key",
+            key.to_str().unwrap(),
+            "--peer-tls-ca",
+            ca.to_str().unwrap(),
+            "--peer-tls-check",
+        ]);
+        let err =
+            run_peer_tls_check_at(&cfg_imm_perm, fixture_now()).expect_err("immediate non-strict");
+        assert!(err.to_string().contains("OPENDB_PEER_TLS_ENFORCE"), "{err:#}");
+
+        let cfg_strict_no_mat = parse_config_isolated([
             "opendb-node",
             "--node-id=0",
             "--peer-tls-mode=strict",
             "--cluster-name=prod-cluster",
             "--peer-tls-check",
         ]);
-        let err = run_peer_tls_check_at(&cfg_strict, fixture_now()).expect_err("strict refused");
-        assert!(err.to_string().contains("11e"), "{err:#}");
+        assert!(run_peer_tls_check_at(&cfg_strict_no_mat, fixture_now()).is_err());
     }
 
     #[test]
@@ -942,7 +1089,7 @@ mod tests {
         let prepared =
             prepare_peer_tls_startup_at(&cfg_legacy, fixture_now()).expect("legacy defaults off");
         assert_eq!(prepared.runtime.mode(), PeerTlsMode::Off);
-        assert_eq!(prepared.decision, StartupDecision::Proceed);
+        assert_eq!(prepared.classification.decision, StartupDecision11f::Proceed);
         assert!(!rr.join("peer-identity.json").exists());
     }
 
