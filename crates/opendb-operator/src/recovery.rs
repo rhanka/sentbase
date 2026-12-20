@@ -380,6 +380,62 @@ mod fetcher_tests {
         assert_eq!(status.last_replayed_tx_id, Some(1));
     }
 
+    /// Lot 11d: nested additive fields inside a known block are ignored.
+    #[tokio::test]
+    async fn http_fetcher_ignores_nested_additive_field_in_range_catalog() {
+        let port = spawn_fake_status_server(
+            r#"{"rootDescriptorKnown":true,"walReplayCompleted":true,"lastReplayedTxId":2,"lastReplayedTs":2,"archiveMetadataReplayed":true,"latestRecoveryArtifact":null,"rangeCatalog":{"activeRangeCount":2,"lastSplitTxId":2,"lastMergeTxId":null,"futureNested":{"deep":[1,2]}}}"#,
+            200,
+        )
+        .await;
+
+        let fetcher = HttpRecoveryStatusFetcher::new(Duration::from_secs(2));
+        let status = fetcher
+            .fetch("opendb-0", "127.0.0.1", port)
+            .await
+            .expect("nested additive field must be ignored");
+
+        let catalog = status.range_catalog.expect("range catalog populated");
+        assert_eq!(catalog.active_range_count, 2);
+        assert_eq!(catalog.last_split_tx_id, Some(2));
+    }
+
+    /// Lot 11d: a required-field failure is still reported.
+    #[tokio::test]
+    async fn http_fetcher_reports_missing_required_field() {
+        let port = spawn_fake_status_server(
+            r#"{"walReplayCompleted":true,"archiveMetadataReplayed":true}"#,
+            200,
+        )
+        .await;
+
+        let fetcher = HttpRecoveryStatusFetcher::new(Duration::from_secs(2));
+        let error = fetcher
+            .fetch("opendb-0", "127.0.0.1", port)
+            .await
+            .expect_err("missing required field must fail decode");
+
+        assert!(matches!(error, FetchError::Decode(_)));
+    }
+
+    /// Lot 11d: a type failure is still reported.
+    #[tokio::test]
+    async fn http_fetcher_reports_type_failure() {
+        let port = spawn_fake_status_server(
+            r#"{"rootDescriptorKnown":"yes","walReplayCompleted":true,"archiveMetadataReplayed":true}"#,
+            200,
+        )
+        .await;
+
+        let fetcher = HttpRecoveryStatusFetcher::new(Duration::from_secs(2));
+        let error = fetcher
+            .fetch("opendb-0", "127.0.0.1", port)
+            .await
+            .expect_err("wrong type must fail decode");
+
+        assert!(matches!(error, FetchError::Decode(_)));
+    }
+
     #[tokio::test]
     async fn http_fetcher_accepts_legacy_status_without_range_catalog() {
         let port = spawn_fake_status_server(
@@ -415,6 +471,75 @@ mod fetcher_tests {
         assert_eq!(catalog.active_range_count, 2);
         assert_eq!(catalog.last_split_tx_id, Some(2));
         assert!(catalog.last_merge_tx_id.is_none());
+    }
+
+    /// Lot 11d: an oversized header block is refused while reading.
+    #[tokio::test]
+    async fn http_fetcher_refuses_oversized_headers_while_reading() {
+        let mut response = String::from("HTTP/1.1 200 OK\r\n");
+        for index in 0..MAX_STATUS_HEADER_BYTES {
+            response.push_str(&format!("x-pad-{index}: v\r\n"));
+        }
+        response.push_str("\r\n{}");
+        let port = spawn_raw_status_server(response).await;
+
+        let fetcher = HttpRecoveryStatusFetcher::new(Duration::from_secs(5));
+        let error = fetcher
+            .fetch("opendb-0", "127.0.0.1", port)
+            .await
+            .expect_err("oversized headers must be refused");
+
+        assert!(matches!(error, FetchError::Oversized("header")));
+        assert_eq!(summarize_fetch_error(&error), FetchErrorSummary::Oversized);
+    }
+
+    /// Lot 11d: an oversized body is refused while reading, not after
+    /// buffering: the reader caps the body at MAX_STATUS_BODY_BYTES and
+    /// refuses as soon as more bytes arrive.
+    #[tokio::test]
+    async fn http_fetcher_refuses_oversized_body_while_reading() {
+        let body = "x".repeat(MAX_STATUS_BODY_BYTES + 1);
+        let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let port = spawn_raw_status_server(response).await;
+
+        let fetcher = HttpRecoveryStatusFetcher::new(Duration::from_secs(5));
+        let error = fetcher
+            .fetch("opendb-0", "127.0.0.1", port)
+            .await
+            .expect_err("oversized body must be refused");
+
+        assert!(matches!(error, FetchError::Oversized("body")));
+    }
+
+    /// Lot 11d: a body exactly at the cap still decodes (the cap is a
+    /// bound, not an off-by-one refusal).
+    #[tokio::test]
+    async fn http_fetcher_accepts_body_at_the_cap() {
+        // A JSON string body padded with whitespace to exactly the cap.
+        let mut body = String::from(
+            r#"{"rootDescriptorKnown":true,"walReplayCompleted":true,"archiveMetadataReplayed":true}"#,
+        );
+        while body.len() < MAX_STATUS_BODY_BYTES {
+            body.push(' ');
+        }
+        assert_eq!(body.len(), MAX_STATUS_BODY_BYTES);
+        let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        // The fake server takes a &'static str; leak this one test body.
+        let port = spawn_raw_status_server(response).await;
+
+        let fetcher = HttpRecoveryStatusFetcher::new(Duration::from_secs(5));
+        let status = fetcher
+            .fetch("opendb-0", "127.0.0.1", port)
+            .await
+            .expect("body at the cap must decode");
+
+        assert!(status.root_descriptor_known);
     }
 }
 
