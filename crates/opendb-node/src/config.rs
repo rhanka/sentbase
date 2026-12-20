@@ -679,7 +679,7 @@ pub(crate) mod tests {
         path::Path,
         sync::{
             Arc, Barrier, Mutex,
-            atomic::{AtomicBool, Ordering},
+            atomic::{AtomicUsize, Ordering},
         },
     };
 
@@ -693,7 +693,8 @@ pub(crate) mod tests {
     /// call `with_env_lock`, `with_env_var`, `with_env_overrides`,
     /// `parse_config_isolated` or `try_parse_config_isolated` — any of them
     /// would deadlock trying to re-acquire the same lock. Use exactly one of
-    /// these helpers per test, never nest them.
+    /// these helpers per test, never nest them; to parse while already
+    /// holding the lock, call the lock-free `try_parse_config_isolated_locked`.
     ///
     /// A panic inside any of these helpers poisons `ENV_LOCK`; the lock is
     /// recovered with `PoisonError::into_inner` so one panicking test does not
@@ -744,6 +745,20 @@ pub(crate) mod tests {
         }
     }
 
+    /// Lock-free inner parse for callers that already hold `ENV_LOCK`:
+    /// scrubs every `OPENDB_*` variable (restored on drop, including on
+    /// panic) and parses. Must only be called while `ENV_LOCK` is held —
+    /// it takes no lock itself, so calling it unlocked would race other
+    /// env-mutating tests (ODB-RAFT-23 review r2 P2).
+    fn try_parse_config_isolated_locked<I, T>(args: I) -> Result<NodeConfig, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<OsString> + Clone,
+    {
+        let _scrubbed = ScrubbedEnv::scrub();
+        NodeConfig::try_parse_from(args)
+    }
+
     /// Parses a `NodeConfig` from `args` with the process environment at rest:
     /// holds `ENV_LOCK`, temporarily removes every `OPENDB_*` variable so a
     /// concurrent env-mutating test cannot leak a value into the clap parse
@@ -753,16 +768,13 @@ pub(crate) mod tests {
     /// Tests that set their own `OPENDB_*` overrides keep using
     /// `with_env_var` / `with_env_overrides`, which hold the same lock. Do
     /// not call these helpers while already holding `ENV_LOCK` (the mutex is
-    /// not reentrant).
+    /// not reentrant); use `try_parse_config_isolated_locked` instead.
     pub(crate) fn try_parse_config_isolated<I, T>(args: I) -> Result<NodeConfig, clap::Error>
     where
         I: IntoIterator<Item = T>,
         T: Into<OsString> + Clone,
     {
-        with_env_lock(|| {
-            let _scrubbed = ScrubbedEnv::scrub();
-            NodeConfig::try_parse_from(args)
-        })
+        with_env_lock(|| try_parse_config_isolated_locked(args))
     }
 
     /// `try_parse_config_isolated` for tests that expect the parse to succeed.
@@ -780,22 +792,24 @@ pub(crate) mod tests {
     /// Every parse must see `join == false` and the advertised self address.
     ///
     /// A `Barrier` releases the workers and the mutator at the same instant and
-    /// an `AtomicBool` stop flag keeps the mutator cycling until every worker
-    /// has finished, so the mutation truly overlaps the parses instead of
-    /// finishing before some workers start. The mutator holds `OPENDB_JOIN=true`
-    /// across a `thread::yield_now()` so the leaked value is observable for a
-    /// wide window, not only in the set/remove gap.
+    /// an `AtomicUsize` counter of still-running workers keeps the mutator
+    /// cycling until the LAST worker has finished (a stop flag flipped by the
+    /// first worker to finish would let lagging workers parse without active
+    /// mutation — ODB-RAFT-23 review r2 P3), so the mutation truly overlaps
+    /// the parses instead of finishing before some workers start. The mutator
+    /// holds `OPENDB_JOIN=true` across a `thread::yield_now()` so the leaked
+    /// value is observable for a wide window, not only in the set/remove gap.
     #[test]
     fn parses_stay_isolated_while_other_tests_mutate_open_db_env() {
         const WORKERS: usize = 4;
         const PARSES_PER_WORKER: usize = 50;
 
         let barrier = Arc::new(Barrier::new(WORKERS + 1));
-        let stop = Arc::new(AtomicBool::new(false));
+        let remaining = Arc::new(AtomicUsize::new(WORKERS));
         let mut workers = Vec::new();
         for _ in 0..WORKERS {
             let barrier = Arc::clone(&barrier);
-            let stop = Arc::clone(&stop);
+            let remaining = Arc::clone(&remaining);
             workers.push(std::thread::spawn(move || {
                 barrier.wait();
                 for _ in 0..PARSES_PER_WORKER {
@@ -813,14 +827,15 @@ pub(crate) mod tests {
                         "OPENDB_JOIN leaked and kept placeholder-self:7000 verbatim"
                     );
                 }
-                stop.store(true, Ordering::SeqCst);
+                remaining.fetch_sub(1, Ordering::SeqCst);
             }));
         }
 
         // Mutator: cycle OPENDB_JOIN=true under ENV_LOCK, holding the value
         // across a yield so concurrent unlocked parses would observe it.
+        // Runs until every worker has finished its parses.
         barrier.wait();
-        while !stop.load(Ordering::SeqCst) {
+        while remaining.load(Ordering::SeqCst) > 0 {
             with_env_var("OPENDB_JOIN", "true", || {
                 std::thread::yield_now();
             });
@@ -835,25 +850,25 @@ pub(crate) mod tests {
     /// is already present in the ambient process environment (not set by a
     /// concurrent test) must still be invisible to `parse_config_isolated`,
     /// proving the helper scrubs rather than merely serializing on `ENV_LOCK`.
+    ///
+    /// Review r2 P2: the whole set / parse / restore sequence runs under a
+    /// single `ENV_LOCK` hold via `with_env_var`, which restores the previous
+    /// value of `OPENDB_JOIN` on drop — including when the parse panics — so
+    /// the variable is never live in the process environment across a lock
+    /// gap. The parse goes through the lock-free inner helper
+    /// `try_parse_config_isolated_locked` (nesting `parse_config_isolated`
+    /// would deadlock on the non-reentrant mutex).
     #[test]
     fn isolated_parse_scrubs_ambient_open_db_env() {
-        // Set OPENDB_JOIN=true in the ambient environment under ENV_LOCK,
-        // then release the lock before parsing (parse_config_isolated takes
-        // the lock itself; nesting would deadlock).
-        with_env_lock(|| {
-            // SAFETY: serialized with ENV_LOCK; removed again below.
-            unsafe { env::set_var("OPENDB_JOIN", "true") };
-        });
-        let config = parse_config_isolated(["opendb-node", "--node-id=1"]);
-        with_env_lock(|| {
-            // SAFETY: serialized with ENV_LOCK.
-            unsafe { env::remove_var("OPENDB_JOIN") };
-        });
+        with_env_var("OPENDB_JOIN", "true", || {
+            let config = try_parse_config_isolated_locked(["opendb-node", "--node-id=1"])
+                .expect("parse config with an ambient OPENDB_JOIN=true");
 
-        assert!(
-            !config.join,
-            "parse_config_isolated must scrub an ambient OPENDB_JOIN=true"
-        );
+            assert!(
+                !config.join,
+                "parse_config_isolated must scrub an ambient OPENDB_JOIN=true"
+            );
+        });
     }
 
     #[test]

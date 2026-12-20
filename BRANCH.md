@@ -56,9 +56,10 @@ concurrency stress test.
   `serve_on(...)` test calls become `serve_on_with_copy_limits(..., CopyLimits::default(), ...)`.
   Production `serve_on` (pgwire.rs:401-408) is untouched and still reads `from_env()`.
   No production code path changes; no new dependency.
-- **Rollback**: revert the pgwire.rs hunks (`git checkout origin/main -- <file>` would also
-  drop prior test-module state, so revert by re-applying the inverse 14-hunk edit); the
-  branch remains valid without it, only the review r1 P2 stays open.
+- **Rollback**: `git checkout origin/main -- crates/opendb-node/src/pgwire.rs` cleanly
+  reverts only BR23-EX1 (pgwire.rs was not modified before commit `1391be9`, so no prior
+  test-module state is dropped); the branch remains valid without it, only the review r1
+  P2 stays open.
 
 ## Plan / Todo (lot-based)
 - [x] **Lot 0 — Baseline & constraints**
@@ -110,4 +111,26 @@ concurrency stress test.
     --test-threads=16` (20/20 PASS, 7080 test executions, 0 failures); disk floor checked
     before each compile.
   - [x] Commit via `make commit MSG="..."` with `BRANCH.md` ticked; "Review r1 fixes" section
+    appended to `.h2a/RAFT23-REPORT.md`; `make clean-target` at the end.
+- [x] **Lot 5 — Review r2 fixes (Gemini Helium, `.h2a/REVIEW-raft23-helium-r2.md`)**
+  - [x] P2: `isolated_parse_scrubs_ambient_open_db_env` no longer sets `OPENDB_JOIN` across
+    a lock gap. New lock-free inner helper `try_parse_config_isolated_locked` (scrub + parse,
+    no lock acquisition); `try_parse_config_isolated` delegates to it under `with_env_lock`.
+    The test now runs the whole set / parse / restore sequence inside a single
+    `with_env_var("OPENDB_JOIN", "true", ...)`, which holds `ENV_LOCK` throughout and
+    restores the previous value on drop — including on panic (review r2 P2 items 1-3).
+  - [x] P3: stress-test stop condition is now an `AtomicUsize` counter of still-running
+    workers (`remaining.fetch_sub(1)` at worker end, mutator loops `while remaining.load()
+    > 0`), so the mutator stops only after the LAST worker finishes, not the first.
+  - [x] P3: doc inaccuracies fixed — `BRANCH.md` BR23-EX1 rollback note corrected
+    (`git checkout origin/main -- crates/opendb-node/src/pgwire.rs` cleanly reverts only
+    BR23-EX1; pgwire.rs was untouched before `1391be9`), and the report's line numbers for
+    the 9 remaining direct `NodeConfig::try_parse_from` calls updated to the current tree.
+  - [x] Lot gate: `make lint` (PASS), stress loop 10x `make test-node` with
+    `--test-threads=16` (10/10 PASS, 354 tests per run = 3540 executions, 0 failures; both
+    new tests passed every run), `make check` (PASS, exit 0, 1111 tests, 0 failed),
+    `make scope-check` (OK, 6 paths), `make check-no-python` (PASS), `make check-attribution
+    ATTRIBUTION_RANGE=origin/main..HEAD` (PASS); disk floor (52 GB) checked before each
+    compile, never below 84 GB free.
+  - [x] Commit via `make commit MSG="..."` with `BRANCH.md` ticked; "Review r2 fixes" section
     appended to `.h2a/RAFT23-REPORT.md`; `make clean-target` at the end.
