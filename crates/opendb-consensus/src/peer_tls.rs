@@ -5323,6 +5323,91 @@ fn sync_dir_best_effort(dir: &Path) -> Result<(), String> {
         .map_err(|err| format!("fsync directory {}: {err}", dir.display()))
 }
 
+/// A durability step performed by the durable writers, recorded in the
+/// per-thread log for the lot 11f crash-boundary harness (review r1 P1-2).
+/// The harness asserts the exact step sequence of each write, so removing a
+/// durability step (temp file sync, install, directory fsync) makes the
+/// corresponding test fail — the property the review asks to verify by
+/// mutation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DurabilityStep {
+    /// `create_dir_all(<root-range>)` ran because the directory did not exist.
+    CreatedRootRange,
+    /// `sync_all` of the temp file completed.
+    SyncedTempFile,
+    /// The entry was installed at its final path (hard link + unlink on
+    /// Unix, rename elsewhere).
+    InstalledEntry,
+    /// Directory fsync of `root-range` completed.
+    SyncedRootRange,
+    /// Directory fsync of `data_dir` completed.
+    SyncedDataDir,
+    /// Directory fsync of `data_dir.parent()` completed.
+    SyncedParentDir,
+}
+
+#[cfg(test)]
+thread_local! {
+    static DURABILITY_STEPS: std::cell::RefCell<Vec<DurabilityStep>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Records a durability step in the per-thread log. A no-op outside test
+/// builds: the log exists only for the crash-boundary harness.
+#[cfg(test)]
+fn record_durability_step(step: DurabilityStep) {
+    DURABILITY_STEPS.with(|steps| steps.borrow_mut().push(step));
+}
+
+#[cfg(not(test))]
+fn record_durability_step(_step: DurabilityStep) {}
+
+/// Returns the per-thread durability-step log (test hook, review r1 P1-2).
+#[cfg(test)]
+pub fn durability_steps() -> Vec<DurabilityStep> {
+    DURABILITY_STEPS.with(|steps| steps.borrow().clone())
+}
+
+/// Clears the per-thread durability-step log (test hook).
+#[cfg(test)]
+pub fn clear_durability_steps() {
+    DURABILITY_STEPS.with(|steps| steps.borrow_mut().clear());
+}
+
+/// Directory fsync that records the step on success, so the harness log
+/// reflects exactly the syncs that completed.
+fn sync_dir_logged(dir: &Path, step: DurabilityStep) -> Result<(), String> {
+    sync_dir_best_effort(dir)?;
+    record_durability_step(step);
+    Ok(())
+}
+
+/// Crash-boundary injection points for the durable identity write (§10.6,
+/// review r1 P1-2): the harness drives `write_peer_identity_durable` itself
+/// at each boundary instead of hand-building the disk images, so removing a
+/// durability step (temp, file sync, install, directory syncs) makes the
+/// corresponding boundary test fail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum IdentityWriteCrashPoint {
+    /// No injection: the write runs to completion.
+    #[default]
+    None,
+    /// Crash after `create_dir_all(&root_range)`, before any directory sync.
+    AfterDirCreate,
+    /// Crash after the temp file is created, before its content is written.
+    AfterTempCreate,
+    /// Crash after the temp content is written, before the file `sync_all`.
+    AfterTempWrite,
+    /// Crash after the temp file `sync_all`, before the install.
+    AfterTempSync,
+    /// Crash after the install (hard link / rename), before the directory
+    /// syncs: the identity entry is visible but not yet durable.
+    AfterInstall,
+    /// Crash after the `root-range` directory sync, before the `data_dir`
+    /// sync.
+    AfterRootRangeSync,
+}
+
 /// First-writer durable installation of `<data_dir>/root-range/peer-identity.json` (§10.6).
 ///
 /// Writes to a temp file, calls `sync_all`, installs atomically (refusing to
@@ -5338,6 +5423,26 @@ pub fn write_peer_identity_durable(
     cluster: &str,
     node_id: u64,
 ) -> Result<PathBuf, String> {
+    write_peer_identity_durable_with_crash(
+        data_dir,
+        cluster,
+        node_id,
+        IdentityWriteCrashPoint::None,
+        DirSyncFailure::None,
+    )
+}
+
+/// [`write_peer_identity_durable`] with injectable crash boundaries and
+/// directory-sync failures (lot 11f crash-boundary harness, review r1 P1-2).
+/// On an injected crash the disk image left behind is exactly the prefix of
+/// the write up to that boundary, as a real power loss would leave it.
+pub fn write_peer_identity_durable_with_crash(
+    data_dir: &Path,
+    cluster: &str,
+    node_id: u64,
+    crash_point: IdentityWriteCrashPoint,
+    dir_sync_failure: DirSyncFailure,
+) -> Result<PathBuf, String> {
     if !is_valid_dns1123_subdomain(cluster) {
         return Err(PeerTlsError::InvalidClusterName.to_string());
     }
@@ -5347,6 +5452,12 @@ pub fn write_peer_identity_durable(
     if created_root_range {
         std::fs::create_dir_all(&root_range)
             .map_err(|err| format!("create {}: {err}", root_range.display()))?;
+        record_durability_step(DurabilityStep::CreatedRootRange);
+    }
+    if created_root_range && crash_point == IdentityWriteCrashPoint::AfterDirCreate {
+        return Err(
+            "injected crash after create_dir_all, before any directory sync".to_owned(),
+        );
     }
     let id_path = root_range.join(PEER_IDENTITY_FILENAME);
     if std::fs::symlink_metadata(&id_path).is_ok() {
@@ -5370,13 +5481,29 @@ pub fn write_peer_identity_durable(
         .create_new(true)
         .open(&tmp_path)
         .map_err(|err| format!("create temp {}: {err}", tmp_path.display()))?;
-    if let Err(err) = std::io::Write::write_all(&mut file, &payload).and_then(|()| file.sync_all())
-    {
+    if crash_point == IdentityWriteCrashPoint::AfterTempCreate {
+        drop(file);
+        return Err("injected crash after temp create, before temp write".to_owned());
+    }
+    if let Err(err) = std::io::Write::write_all(&mut file, &payload) {
         drop(file);
         let _ = std::fs::remove_file(&tmp_path);
-        return Err(format!("write/sync temp {}: {err}", tmp_path.display()));
+        return Err(format!("write temp {}: {err}", tmp_path.display()));
     }
+    if crash_point == IdentityWriteCrashPoint::AfterTempWrite {
+        drop(file);
+        return Err("injected crash after temp write, before file sync".to_owned());
+    }
+    if let Err(err) = file.sync_all() {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("sync temp {}: {err}", tmp_path.display()));
+    }
+    record_durability_step(DurabilityStep::SyncedTempFile);
     drop(file);
+    if crash_point == IdentityWriteCrashPoint::AfterTempSync {
+        return Err("injected crash after temp file sync, before install".to_owned());
+    }
 
     // Refuse overwrite atomically on Unix via hard_link + unlink, fallback rename elsewhere.
     #[cfg(unix)]
@@ -5398,16 +5525,38 @@ pub fn write_peer_identity_durable(
             return Err(format!("rename temp into {}: {err}", id_path.display()));
         }
     }
+    record_durability_step(DurabilityStep::InstalledEntry);
+    if crash_point == IdentityWriteCrashPoint::AfterInstall {
+        return Err("injected crash after install, before directory sync".to_owned());
+    }
 
-    sync_dir_best_effort(&root_range)?;
+    if dir_sync_failure == DirSyncFailure::FailRootRangeSync {
+        return Err(format!(
+            "injected failure syncing directory {}",
+            root_range.display()
+        ));
+    }
+    sync_dir_logged(&root_range, DurabilityStep::SyncedRootRange)?;
+    if crash_point == IdentityWriteCrashPoint::AfterRootRangeSync {
+        return Err("injected crash after root-range sync, before data_dir sync".to_owned());
+    }
     // Unconditional: a previous attempt may have crashed after
     // `create_dir_all(&root_range)` and before this sync, leaving the
     // `root-range` entry unsynced inside `data_dir` (review r1 P1-1).
-    sync_dir_best_effort(data_dir)?;
-    if created_data_dir
-        && let Some(parent) = data_dir.parent()
-    {
-        sync_dir_best_effort(parent)?;
+    if dir_sync_failure == DirSyncFailure::FailDataDirSync {
+        return Err(format!(
+            "injected failure syncing directory {}",
+            data_dir.display()
+        ));
+    }
+    sync_dir_logged(data_dir, DurabilityStep::SyncedDataDir)?;
+    if created_data_dir {
+        if dir_sync_failure == DirSyncFailure::FailParentSync {
+            return Err("injected failure syncing the parent of data_dir".to_owned());
+        }
+        if let Some(parent) = data_dir.parent() {
+            sync_dir_logged(parent, DurabilityStep::SyncedParentDir)?;
+        }
     }
     Ok(id_path)
 }
@@ -5615,6 +5764,11 @@ pub fn read_and_validate_latch_file(
 pub enum LatchWriteCrashPoint {
     /// No injection: the write runs to completion.
     None,
+    /// Crash after `create_dir_all(&root_range)`, before any directory sync:
+    /// the `root-range` directory entry may be lost on power loss because
+    /// neither `data_dir` nor its parent was synced yet (review r1 P1-2:
+    /// directory-creation boundary).
+    AfterDirCreate,
     /// Crash after the temp file is created, before its content is written.
     AfterTempCreate,
     /// Crash after the temp content is written, before the file `sync_all`.
@@ -5626,6 +5780,24 @@ pub enum LatchWriteCrashPoint {
     AfterRename,
     /// Crash after the directory sync, before the caller publishes.
     AfterDirSync,
+}
+
+/// Injected directory-sync failure for the durable writers (review r1 P1-2):
+/// simulates an fsync that fails after the rename, so the harness can prove
+/// the "if durability cannot be established" path keeps the node unbound
+/// (§10.3). `None` runs every sync for real.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum DirSyncFailure {
+    /// No injection: every directory sync runs for real.
+    #[default]
+    None,
+    /// The `root-range` directory sync fails.
+    FailRootRangeSync,
+    /// The `data_dir` directory sync fails.
+    FailDataDirSync,
+    /// The `data_dir.parent()` sync fails (only reachable when `data_dir`
+    /// itself was created by the writer).
+    FailParentSync,
 }
 
 /// Outcome of a durable latch write that was interrupted at a crash boundary.
@@ -5726,10 +5898,15 @@ fn fill_random_bytes(buf: &mut [u8]) -> std::io::Result<()> {
 /// The temp file is left in place on pre-rename crashes, exactly as a real
 /// power loss would; stale temp files are removed by
 /// [`cleanup_stale_peer_temp_files`] only after classification succeeded.
+///
+/// `dir_sync_failure` injects a failing directory sync (review r1 P1-2) so
+/// the harness can prove the "if durability cannot be established" path
+/// (§10.3) keeps a fresh/immediate node unbound.
 pub fn write_peer_enforced_latch_durable(
     data_dir: &Path,
     latch: &PeerEnforcedLatchFile,
     crash_point: LatchWriteCrashPoint,
+    dir_sync_failure: DirSyncFailure,
 ) -> Result<PathBuf, LatchWriteOutcome> {
     let fail = |crashed_at: LatchWriteCrashPoint,
                 entry_present: bool,
@@ -5760,6 +5937,20 @@ pub fn write_peer_enforced_latch_durable(
             false,
             false,
             format!("create {}: {err}", root_range.display()),
+        );
+    }
+    if created_root_range {
+        record_durability_step(DurabilityStep::CreatedRootRange);
+    }
+    if created_root_range && crash_point == LatchWriteCrashPoint::AfterDirCreate {
+        // Directory-creation boundary (review r1 P1-2): the `root-range`
+        // entry exists in `data_dir` but neither `data_dir` nor its parent
+        // was synced, so a power loss here can lose the directory itself.
+        return fail(
+            crash_point,
+            false,
+            false,
+            "injected crash after create_dir_all, before any directory sync".to_owned(),
         );
     }
     let latch_path = root_range.join(PEER_ENFORCED_FILENAME);
@@ -5841,6 +6032,7 @@ pub fn write_peer_enforced_latch_durable(
             format!("sync temp {}: {err}", tmp_path.display()),
         );
     }
+    record_durability_step(DurabilityStep::SyncedTempFile);
     drop(file);
     if crash_point == LatchWriteCrashPoint::AfterTempSync {
         return fail(
@@ -5879,6 +6071,7 @@ pub fn write_peer_enforced_latch_durable(
             );
         }
     }
+    record_durability_step(DurabilityStep::InstalledEntry);
     if crash_point == LatchWriteCrashPoint::AfterRename {
         return fail(
             crash_point,
@@ -5888,20 +6081,45 @@ pub fn write_peer_enforced_latch_durable(
         );
     }
 
-    if let Err(err) = sync_dir_best_effort(&root_range) {
+    if dir_sync_failure == DirSyncFailure::FailRootRangeSync {
+        return fail(
+            LatchWriteCrashPoint::None,
+            true,
+            false,
+            format!("injected failure syncing directory {}", root_range.display()),
+        );
+    }
+    if let Err(err) = sync_dir_logged(&root_range, DurabilityStep::SyncedRootRange) {
         return fail(LatchWriteCrashPoint::None, true, false, err);
     }
     // Unconditional: a previous attempt may have crashed after
     // `create_dir_all(&root_range)` and before this sync, leaving the
     // `root-range` entry unsynced inside `data_dir` (review r1 P1-1).
-    if let Err(err) = sync_dir_best_effort(data_dir) {
+    if dir_sync_failure == DirSyncFailure::FailDataDirSync {
+        return fail(
+            LatchWriteCrashPoint::None,
+            true,
+            false,
+            format!("injected failure syncing directory {}", data_dir.display()),
+        );
+    }
+    if let Err(err) = sync_dir_logged(data_dir, DurabilityStep::SyncedDataDir) {
         return fail(LatchWriteCrashPoint::None, true, false, err);
     }
-    if created_data_dir
-        && let Some(parent) = data_dir.parent()
-        && let Err(err) = sync_dir_best_effort(parent)
-    {
-        return fail(LatchWriteCrashPoint::None, true, false, err);
+    if created_data_dir {
+        if dir_sync_failure == DirSyncFailure::FailParentSync {
+            return fail(
+                LatchWriteCrashPoint::None,
+                true,
+                false,
+                "injected failure syncing the parent of data_dir".to_owned(),
+            );
+        }
+        if let Some(parent) = data_dir.parent()
+            && let Err(err) = sync_dir_logged(parent, DurabilityStep::SyncedParentDir)
+        {
+            return fail(LatchWriteCrashPoint::None, true, false, err);
+        }
     }
     if crash_point == LatchWriteCrashPoint::AfterDirSync {
         return fail(
@@ -5926,8 +6144,8 @@ pub fn reestablish_latch_durability(
 ) -> Result<PeerEnforcedLatchFile, String> {
     let latch = read_and_validate_latch_file(data_dir, expected_cluster, expected_node_id)?;
     let root_range = data_dir.join(ROOT_RANGE_SUBDIR);
-    sync_dir_best_effort(&root_range)?;
-    sync_dir_best_effort(data_dir)?;
+    sync_dir_logged(&root_range, DurabilityStep::SyncedRootRange)?;
+    sync_dir_logged(data_dir, DurabilityStep::SyncedDataDir)?;
     Ok(latch)
 }
 
