@@ -655,6 +655,147 @@ mod fetcher_tests {
 
         assert!(status.root_descriptor_known);
     }
+
+    /// Lot 11d review r1 (P2): a header block exactly at the cap, with its
+    /// terminator as the last bytes, is accepted; one byte past the cap is
+    /// refused. Both directions pin the boundary.
+    #[tokio::test]
+    async fn http_fetcher_header_cap_boundary() {
+        // Header block of exactly MAX_STATUS_HEADER_BYTES bytes: the status
+        // line, one padding header line, then the empty line that terminates
+        // the block (\r\n\r\n as the last 4 bytes).
+        let status_line = "HTTP/1.1 200 OK\r\n";
+        let pad_header = "x-pad: ";
+        let block_tail = "\r\n\r\n";
+        let pad_len =
+            MAX_STATUS_HEADER_BYTES - status_line.len() - pad_header.len() - block_tail.len();
+        let mut at_cap = String::from(status_line);
+        at_cap.push_str(pad_header);
+        at_cap.push_str(&"x".repeat(pad_len));
+        at_cap.push_str(block_tail);
+        assert_eq!(at_cap.len(), MAX_STATUS_HEADER_BYTES);
+        assert!(at_cap.ends_with("\r\n\r\n"));
+        let port = spawn_raw_status_server(format!("{at_cap}{}", valid_body())).await;
+        let fetcher = HttpRecoveryStatusFetcher::new(Duration::from_secs(5));
+        fetcher
+            .fetch("opendb-0", "127.0.0.1", port)
+            .await
+            .expect("header block exactly at the cap must be accepted");
+
+        // One byte past the cap: the terminator's last byte sits beyond the
+        // cap, so the header is refused while reading.
+        let mut over_cap = String::from(status_line);
+        over_cap.push_str(pad_header);
+        over_cap.push_str(&"x".repeat(pad_len + 1));
+        over_cap.push_str(block_tail);
+        assert_eq!(over_cap.len(), MAX_STATUS_HEADER_BYTES + 1);
+        let port = spawn_raw_status_server(format!("{over_cap}{}", valid_body())).await;
+        let error = fetcher
+            .fetch("opendb-0", "127.0.0.1", port)
+            .await
+            .expect_err("header block one byte past the cap must be refused");
+        assert!(matches!(error, FetchError::Oversized("header")));
+    }
+
+    /// Lot 11d review r1 (P2): a non-200 status is reported from the header
+    /// alone, before any body byte is read — even when the body is
+    /// oversized or never finishes.
+    #[tokio::test]
+    async fn http_fetcher_reports_non_200_before_reading_the_body() {
+        let port = spawn_status_server(move |mut stream| async move {
+            let _ = stream
+                .write_all(b"HTTP/1.1 503 OK\r\ncontent-length: 999999999\r\n\r\n")
+                .await;
+            // Stall with the socket open: the body never arrives and never
+            // ends. Only a status check before the body read returns 503.
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        })
+        .await;
+
+        let fetcher = HttpRecoveryStatusFetcher::new(Duration::from_secs(10));
+        let started = std::time::Instant::now();
+        let error = fetcher
+            .fetch("opendb-0", "127.0.0.1", port)
+            .await
+            .expect_err("non-200 must be reported from the header");
+
+        assert!(matches!(error, FetchError::HttpStatus(503)));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "status must be reported before the body read (took {:?})",
+            started.elapsed()
+        );
+    }
+
+    /// Lot 11d review r1 (P2): a server that stalls mid-response hits the
+    /// fetch timeout.
+    #[tokio::test]
+    async fn http_fetcher_times_out_on_a_stalled_response() {
+        let port = spawn_status_server(move |mut stream| async move {
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n{")
+                .await;
+            // Stall mid-body, socket open, no EOF.
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        })
+        .await;
+
+        let fetcher = HttpRecoveryStatusFetcher::new(Duration::from_millis(500));
+        let error = fetcher
+            .fetch("opendb-0", "127.0.0.1", port)
+            .await
+            .expect_err("a stalled response must time out");
+
+        assert!(matches!(error, FetchError::Timeout));
+        assert_eq!(summarize_fetch_error(&error), FetchErrorSummary::Timeout);
+    }
+
+    /// Lot 11d review r1 (P2): each required field fails the decode when
+    /// missing or mistyped — `walReplayCompleted`, `archiveMetadataReplayed`
+    /// and the nested `rangeCatalog.activeRangeCount`.
+    #[tokio::test]
+    async fn http_fetcher_reports_missing_or_mistyped_required_fields() {
+        let cases: [(&str, &str); 6] = [
+            (
+                "missing walReplayCompleted",
+                r#"{"rootDescriptorKnown":true,"archiveMetadataReplayed":true}"#,
+            ),
+            (
+                "mistyped walReplayCompleted",
+                r#"{"rootDescriptorKnown":true,"walReplayCompleted":"yes","archiveMetadataReplayed":true}"#,
+            ),
+            (
+                "missing archiveMetadataReplayed",
+                r#"{"rootDescriptorKnown":true,"walReplayCompleted":true}"#,
+            ),
+            (
+                "mistyped archiveMetadataReplayed",
+                r#"{"rootDescriptorKnown":true,"walReplayCompleted":true,"archiveMetadataReplayed":1}"#,
+            ),
+            (
+                "missing rangeCatalog.activeRangeCount",
+                r#"{"rootDescriptorKnown":true,"walReplayCompleted":true,"archiveMetadataReplayed":true,"rangeCatalog":{"lastSplitTxId":null}}"#,
+            ),
+            (
+                "mistyped rangeCatalog.activeRangeCount",
+                r#"{"rootDescriptorKnown":true,"walReplayCompleted":true,"archiveMetadataReplayed":true,"rangeCatalog":{"activeRangeCount":"two"}}"#,
+            ),
+        ];
+
+        let fetcher = HttpRecoveryStatusFetcher::new(Duration::from_secs(2));
+        for (case, body) in cases {
+            let port = spawn_fake_status_server(body, 200).await;
+            let error = fetcher
+                .fetch("opendb-0", "127.0.0.1", port)
+                .await
+                .expect_err(case);
+            assert!(
+                matches!(error, FetchError::Decode(_)),
+                "{case} must fail the decode, got {error:?}"
+            );
+            assert_eq!(summarize_fetch_error(&error), FetchErrorSummary::Decode);
+        }
+    }
 }
 
 #[cfg(test)]
