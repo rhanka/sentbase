@@ -627,6 +627,22 @@ impl RootRange {
         }
     }
 
+    /// §13 `/status` `raft` block (ODB-RAFT-11e). Returns `None` in standalone mode.
+    pub async fn raft_status(&self) -> Option<crate::peer_tls::RaftStatus> {
+        match &self.proposal_path {
+            RootRangeProposalPath::OpenRaft(raft) => Some(raft.raft_status().await),
+            RootRangeProposalPath::Local(_) => None,
+        }
+    }
+
+    /// §13 `/status` `peerTls` block (ODB-RAFT-11e). Returns `None` in standalone mode.
+    pub async fn peer_tls_status(&self) -> Option<crate::peer_tls::PeerTlsStatus> {
+        match &self.proposal_path {
+            RootRangeProposalPath::OpenRaft(raft) => Some(raft.peer_tls_status().await),
+            RootRangeProposalPath::Local(_) => None,
+        }
+    }
+
     pub fn check_proposal_leader(&self) -> OpenDbResult<()> {
         match &self.proposal_path {
             RootRangeProposalPath::OpenRaft(raft) => raft.as_leader_id().map(|_| ()),

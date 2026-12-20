@@ -50,10 +50,10 @@ Implement lot 11e of ODB-RAFT-11 (`docs/specs/2026-12-19-raft-peer-mtls-design.m
   - [x] `authorize_stream_admission` (superseded `material_generation` and verifier-clock `earliest_not_after_unix_secs` check, no grace allowance).
   - [x] `PeerHelloPayload`, `PeerHello` evidence tracking (outbound/inbound halves, monotonic freshness, `request_seq` late-result discard, invalidation on membership/reload/generation/failure).
   - [x] §13 `RaftStatus` and `PeerTlsStatus` structs, `build_status`, tracing events.
-- [ ] **Lot 2 — Raft listener/prober/status wiring (`raft.rs`, `root_range.rs`)**
-  - [ ] Per-stream admission checks before JSON RPC dispatch, binary snapshot header, each binary snapshot chunk, and pre-`install_full_snapshot` admission (admitted installs finish).
-  - [ ] `PeerHello` RPC request/response variant, TLS-only server handler with T-4 check, client `probe_peer_hello` (TLS-only, no plaintext retry), background `PeerHello` prober task (10 s default, wakes on membership/reload/shutdown).
-  - [ ] `raft_status()` and `peer_tls_status()` exposed via `RootRangeRaftHarness` and `RootRange`.
+- [x] **Lot 2 — Raft listener/prober/status wiring (`raft.rs`, `root_range.rs`)**
+  - [x] Per-stream admission checks before JSON RPC dispatch, binary snapshot header, each binary snapshot chunk, and pre-`install_full_snapshot` admission (admitted installs finish).
+  - [x] `PeerHello` RPC request/response variant, TLS-only server handler with T-4 check, client `probe_peer_hello` (TLS-only, no plaintext retry), background `PeerHello` prober task (10 s default, wakes on membership/reload/shutdown).
+  - [x] `raft_status()` and `peer_tls_status()` exposed via `RootRangeRaftHarness` and `RootRange`.
 - [ ] **Lot 3 — Node config, atomic reload loop, SIGHUP & `/status` (`opendb-node`)**
   - [ ] `OPENDB_PEER_TLS_RELOAD_SECS` (`0` or `1..=300`, default `30`) validated before data-dir mutation or bind.
   - [ ] Single-pointer atomic directory loader (resolve symlink, read all 3 files from resolved dir, re-resolve and discard on change, key-separation check against pgwire).
