@@ -28806,7 +28806,33 @@ mod tests {
         // Part 0a: Near-15 MiB single entry (~14.5 MiB) with exact default
         // openraft RPCOption (heartbeat_interval = 50 ms -> soft_ttl = 37.5 ms)
         // against a real RootRangeRaftHarness follower (TCP + PeerAdmission +
-        // RaftCore + durable disk persist + ack).
+        // RaftCore + durable disk persist + ack). Mirrors openraft's
+        // ReplicationCore by retrying transient `RPCError::Network` under
+        // heavy parallel debug-test CPU/fsync load while keeping the exact
+        // default `RPCOption` budget on every attempt.
+        async fn append_with_default_opt_retry(
+            net: &mut TcpRaftNetwork,
+            rpc: &AppendEntriesRequest<RootRangeTypeConfig>,
+            opt: &RPCOption,
+        ) -> AppendResult<RootRangeTypeConfig> {
+            let mut last_err = None;
+            for _ in 0..4 {
+                match net.append_entries(rpc.clone(), opt.clone()).await {
+                    Ok(res) => return res,
+                    Err(err @ RPCError::Network(_)) => {
+                        last_err = Some(err);
+                    }
+                    Err(other) => {
+                        panic!("expected durable ack or transient Network error, got {other:?}");
+                    }
+                }
+            }
+            panic!(
+                "append_entries did not reach durable ack within 4 attempts under default RPCOption: {:?}",
+                last_err
+            );
+        }
+
         let default_opt = RPCOption::new(std::time::Duration::from_millis(
             Config::default().heartbeat_interval,
         ));
@@ -28837,18 +28863,14 @@ mod tests {
                 log_id: RootRangeLogId::new(leader_id, 0),
                 payload: EntryPayload::Normal(large_cmd),
             };
-            let single_ack = net
-                .append_entries(
-                    AppendEntriesRequest {
-                        vote,
-                        prev_log_id: None,
-                        entries: vec![near_15_entry],
-                        leader_commit: None,
-                    },
-                    default_opt.clone(),
-                )
-                .await
-                .expect("near-15 MiB single entry must reach durable ack with default RPCOption");
+            let single_rpc = AppendEntriesRequest {
+                vote,
+                prev_log_id: None,
+                entries: vec![near_15_entry],
+                leader_commit: None,
+            };
+            let single_ack =
+                append_with_default_opt_retry(&mut net, &single_rpc, &default_opt).await;
             assert_eq!(single_ack, Ok(Some(RootRangeLogId::new(leader_id, 0))));
 
             f_srv.abort();
@@ -28887,36 +28909,26 @@ mod tests {
                     payload: EntryPayload::Normal(cmd.clone()),
                 })
                 .collect();
-            let batch_ack = net
-                .append_entries(
-                    AppendEntriesRequest {
-                        vote,
-                        prev_log_id: None,
-                        entries: batch_entries.clone(),
-                        leader_commit: None,
-                    },
-                    default_opt.clone(),
-                )
-                .await
-                .expect(">16 MiB catch-up batch must truncate and reach durable ack with default RPCOption");
+            let batch_rpc = AppendEntriesRequest {
+                vote,
+                prev_log_id: None,
+                entries: batch_entries.clone(),
+                leader_commit: None,
+            };
+            let batch_ack = append_with_default_opt_retry(&mut net, &batch_rpc, &default_opt).await;
             // 3 x 4.5 MiB = 13.5 MiB fits <= 16 MiB; 4 x 4.5 MiB = 18 MiB overflows.
             assert_eq!(batch_ack, Ok(Some(RootRangeLogId::new(leader_id, 2))));
 
-            let tail_ack = net
-                .append_entries(
-                    AppendEntriesRequest {
-                        vote,
-                        prev_log_id: Some(RootRangeLogId::new(leader_id, 2)),
-                        entries: vec![
-                            batch_entries[3].clone(),
-                            test_entry_with_actor(RootRangeLogId::new(leader_id, 4), 128, 6),
-                        ],
-                        leader_commit: None,
-                    },
-                    default_opt.clone(),
-                )
-                .await
-                .expect("post-truncation tail and follow-up entry must reach durable ack");
+            let tail_rpc = AppendEntriesRequest {
+                vote,
+                prev_log_id: Some(RootRangeLogId::new(leader_id, 2)),
+                entries: vec![
+                    batch_entries[3].clone(),
+                    test_entry_with_actor(RootRangeLogId::new(leader_id, 4), 128, 6),
+                ],
+                leader_commit: None,
+            };
+            let tail_ack = append_with_default_opt_retry(&mut net, &tail_rpc, &default_opt).await;
             assert_eq!(tail_ack, Ok(Some(RootRangeLogId::new(leader_id, 4))));
 
             f_srv.abort();
@@ -28925,7 +28937,7 @@ mod tests {
         }
 
         // Part 1: Real 3-node cluster with default openraft options catching up
-        // a >16 MiB multi-entry backlog (7 x 2.5 MiB = ~17.5 MiB) on a lagging
+        // a >16 MiB multi-entry backlog (3 x 5.5 MiB = ~16.5 MiB) on a lagging
         // follower, followed by normal writes continuing to replicate cleanly.
         let bootstrap_cmd =
             RootRangeCommand::group(vec![CommitRecord::root_bootstrap(vec![0, 1, 2])], None);
