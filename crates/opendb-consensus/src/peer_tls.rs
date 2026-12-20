@@ -5305,9 +5305,14 @@ fn sync_dir_best_effort(dir: &Path) -> Result<(), String> {
 
 /// First-writer durable installation of `<data_dir>/root-range/peer-identity.json` (§10.6).
 ///
-/// Writes to a temp file, calls `sync_all`, renames atomically (refusing to overwrite an
-/// existing identity file), and fsyncs the `root-range` directory (and `data_dir` if
-/// `root-range` was just created).
+/// Writes to a temp file, calls `sync_all`, installs atomically (refusing to
+/// overwrite an existing identity file), then fsyncs the `root-range`
+/// directory, `data_dir` unconditionally, and `data_dir.parent()` when
+/// `data_dir` itself was created by this call. The unconditional `data_dir`
+/// fsync covers a previous attempt that crashed after `create_dir_all` and
+/// before the directory sync: on restart `root-range` already exists, and
+/// only an unconditional sync re-establishes the durability of the
+/// `root-range` entry inside `data_dir` (review r1 P1-1).
 pub fn write_peer_identity_durable(
     data_dir: &Path,
     cluster: &str,
@@ -5317,6 +5322,7 @@ pub fn write_peer_identity_durable(
         return Err(PeerTlsError::InvalidClusterName.to_string());
     }
     let root_range = data_dir.join(ROOT_RANGE_SUBDIR);
+    let created_data_dir = !data_dir.exists();
     let created_root_range = !root_range.exists();
     if created_root_range {
         std::fs::create_dir_all(&root_range)
@@ -5374,8 +5380,14 @@ pub fn write_peer_identity_durable(
     }
 
     sync_dir_best_effort(&root_range)?;
-    if created_root_range {
-        sync_dir_best_effort(data_dir)?;
+    // Unconditional: a previous attempt may have crashed after
+    // `create_dir_all(&root_range)` and before this sync, leaving the
+    // `root-range` entry unsynced inside `data_dir` (review r1 P1-1).
+    sync_dir_best_effort(data_dir)?;
+    if created_data_dir
+        && let Some(parent) = data_dir.parent()
+    {
+        sync_dir_best_effort(parent)?;
     }
     Ok(id_path)
 }
@@ -5557,9 +5569,10 @@ pub fn generate_enforcement_epoch() -> String {
 }
 
 /// Durably writes `<data_dir>/root-range/peer-tls-enforced.json` (§10.3
-/// step 5): temp file, `sync_all` of the file, atomic rename, `sync_all` of
-/// the `root-range` directory (and of `data_dir` when `root-range` was just
-/// created). The rename is the irreversible point.
+/// step 5): temp file, `sync_all` of the file, atomic no-overwrite install,
+/// `sync_all` of the `root-range` directory, of `data_dir` unconditionally
+/// and of `data_dir.parent()` when `data_dir` itself was created. The
+/// install is the irreversible point.
 ///
 /// `crash_point` injects a simulated crash between two steps; on injection
 /// the function returns a [`LatchWriteOutcome`] describing the exact disk
@@ -5594,6 +5607,7 @@ pub fn write_peer_enforced_latch_durable(
         );
     }
     let root_range = data_dir.join(ROOT_RANGE_SUBDIR);
+    let created_data_dir = !data_dir.exists();
     let created_root_range = !root_range.exists();
     if created_root_range && let Err(err) = std::fs::create_dir_all(&root_range) {
         return fail(
@@ -5692,14 +5706,33 @@ pub fn write_peer_enforced_latch_durable(
         );
     }
 
-    if let Err(err) = std::fs::rename(&tmp_path, &latch_path) {
+    // No-overwrite install, atomic on Unix via hard_link + unlink (review r1
+    // P2-1: a symlink_metadata check followed by rename leaves a TOCTOU
+    // window where a concurrent writer could overwrite an existing latch).
+    #[cfg(unix)]
+    {
+        if let Err(err) = std::fs::hard_link(&tmp_path, &latch_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return fail(
+                LatchWriteCrashPoint::None,
+                std::fs::symlink_metadata(&latch_path).is_ok(),
+                false,
+                format!("install {PEER_ENFORCED_FILENAME} at {}: {err}", latch_path.display()),
+            );
+        }
         let _ = std::fs::remove_file(&tmp_path);
-        return fail(
-            LatchWriteCrashPoint::None,
-            false,
-            false,
-            format!("rename temp into {}: {err}", latch_path.display()),
-        );
+    }
+    #[cfg(not(unix))]
+    {
+        if let Err(err) = std::fs::rename(&tmp_path, &latch_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return fail(
+                LatchWriteCrashPoint::None,
+                false,
+                false,
+                format!("rename temp into {}: {err}", latch_path.display()),
+            );
+        }
     }
     if crash_point == LatchWriteCrashPoint::AfterRename {
         return fail(
@@ -5713,7 +5746,16 @@ pub fn write_peer_enforced_latch_durable(
     if let Err(err) = sync_dir_best_effort(&root_range) {
         return fail(LatchWriteCrashPoint::None, true, false, err);
     }
-    if created_root_range && let Err(err) = sync_dir_best_effort(data_dir) {
+    // Unconditional: a previous attempt may have crashed after
+    // `create_dir_all(&root_range)` and before this sync, leaving the
+    // `root-range` entry unsynced inside `data_dir` (review r1 P1-1).
+    if let Err(err) = sync_dir_best_effort(data_dir) {
+        return fail(LatchWriteCrashPoint::None, true, false, err);
+    }
+    if created_data_dir
+        && let Some(parent) = data_dir.parent()
+        && let Err(err) = sync_dir_best_effort(parent)
+    {
         return fail(LatchWriteCrashPoint::None, true, false, err);
     }
     if crash_point == LatchWriteCrashPoint::AfterDirSync {

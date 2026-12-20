@@ -671,14 +671,10 @@ impl RootRange {
                     "OPENDB_CLUSTER_NAME is required to write peer-identity.json".to_owned()
                 })?;
                 // Identity first: installed durably by its first writer
-                // before anything else is written (§10.6).
-                if !data_dir
-                    .join(crate::peer_tls::ROOT_RANGE_SUBDIR)
-                    .join(crate::peer_tls::PEER_IDENTITY_FILENAME)
-                    .exists()
-                {
-                    write_peer_identity_durable(data_dir, cluster, expected_node_id)?;
-                }
+                // before anything else is written (§10.6). The durable
+                // writer itself refuses to overwrite an existing identity,
+                // so the pre-check is redundant (review r1 P2-5).
+                write_peer_identity_durable(data_dir, cluster, expected_node_id)?;
                 let latch = classification.latch_to_write.clone().ok_or_else(|| {
                     "internal error: latch decision without a latch record".to_owned()
                 })?;
