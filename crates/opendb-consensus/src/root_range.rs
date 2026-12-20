@@ -4661,6 +4661,139 @@ mod peer_tls_11f_tests {
 
     // -- §10.6 matrix: every row x every column ------------------------------
 
+    /// §7 / review r1 P1-3: `expected_cluster` presence and DNS-1123 validity
+    /// are refused inside the evaluator, before any `Ok` row, so the caller
+    /// never reaches a mutation (temp-file cleanup, identity/latch write).
+    #[test]
+    fn expected_cluster_validated_before_any_ok_row() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        // Missing cluster: refused in permissive and strict on rows that
+        // would otherwise return Ok (Empty, RaftStateOnly, identity rows).
+        let empty = tmp.path().join("missing-empty");
+        for mode in [PeerTlsMode::Permissive, PeerTlsMode::Strict] {
+            let err = evaluate_startup_classification(
+                &empty,
+                mode,
+                PeerTlsEnforceMode::Confirmed,
+                NODE_ID,
+                None,
+                NOW_MS,
+            )
+            .expect_err("missing cluster refused");
+            assert!(
+                err.contains("OPENDB_CLUSTER_NAME is required"),
+                "error names the missing setting in {mode}: {err}"
+            );
+        }
+        // `off` does not require the cluster (§10.6: "must match if set").
+        let c = evaluate_startup_classification(
+            &empty,
+            PeerTlsMode::Off,
+            PeerTlsEnforceMode::Confirmed,
+            NODE_ID,
+            None,
+            NOW_MS,
+        )
+        .expect("off proceeds without a cluster");
+        assert_eq!(c.decision, StartupDecision11f::Proceed);
+
+        let raft_only = tmp.path().join("missing-raft");
+        write_raft_state(&raft_only);
+        for mode in [PeerTlsMode::Permissive, PeerTlsMode::Strict] {
+            for enforce in [PeerTlsEnforceMode::Confirmed, PeerTlsEnforceMode::Immediate] {
+                assert!(
+                    evaluate_startup_classification(
+                        &raft_only,
+                        mode,
+                        enforce,
+                        NODE_ID,
+                        None,
+                        NOW_MS,
+                    )
+                    .is_err(),
+                    "missing cluster refused in {mode}/{enforce} on RaftStateOnly"
+                );
+            }
+        }
+
+        let id_only = tmp.path().join("missing-id");
+        write_identity(&id_only, CLUSTER, NODE_ID);
+        for mode in [PeerTlsMode::Permissive, PeerTlsMode::Strict] {
+            assert!(
+                evaluate_startup_classification(
+                    &id_only,
+                    mode,
+                    PeerTlsEnforceMode::Confirmed,
+                    NODE_ID,
+                    None,
+                    NOW_MS,
+                )
+                .is_err(),
+                "missing cluster refused in {mode} on IdentityOnly"
+            );
+        }
+
+        // Invalid DNS-1123 cluster: refused before any Ok row.
+        for bad in ["Invalid_Cluster", "-leading-dash", "trailing-dash-", "a..b", ""] {
+            let dir = tmp.path().join(format!("bad-{}", bad.len()));
+            let err = evaluate_startup_classification(
+                &dir,
+                PeerTlsMode::Permissive,
+                PeerTlsEnforceMode::Confirmed,
+                NODE_ID,
+                Some(bad),
+                NOW_MS,
+            )
+            .expect_err("invalid cluster refused");
+            assert!(
+                err.contains("DNS-1123"),
+                "error names the DNS-1123 rule for {bad:?}: {err}"
+            );
+            let err = evaluate_startup_classification(
+                &dir,
+                PeerTlsMode::Strict,
+                PeerTlsEnforceMode::Confirmed,
+                NODE_ID,
+                Some(bad),
+                NOW_MS,
+            )
+            .expect_err("invalid cluster refused in strict");
+            assert!(err.contains("DNS-1123"), "strict names DNS-1123 for {bad:?}: {err}");
+        }
+
+        // The refusal happens before any mutation: a directory with a stale
+        // temp file keeps it when the cluster is missing (the harness must
+        // not reach cleanup_stale_peer_temp_files).
+        let dir = tmp.path().join("no-mutation");
+        let rr = dir.join(ROOT_RANGE_SUBDIR);
+        std::fs::create_dir_all(&rr).expect("create root-range");
+        std::fs::write(rr.join("peer-identity.json.tmp"), b"stale").expect("stale temp");
+        let before = snapshot_tree(&dir);
+        assert!(
+            RootRange::classify_startup_11f(
+                &dir,
+                PeerTlsMode::Permissive,
+                PeerTlsEnforceMode::Confirmed,
+                NODE_ID,
+                None,
+                NOW_MS,
+                LatchWriteCrashPoint::None,
+            )
+            .is_err(),
+            "harness refuses a missing cluster"
+        );
+        assert_eq!(
+            before,
+            snapshot_tree(&dir),
+            "missing-cluster refusal mutates nothing (no temp-file cleanup)"
+        );
+        assert!(
+            rr.join("peer-identity.json.tmp").exists(),
+            "stale temp file kept on the refusal path"
+        );
+    }
+
     #[test]
     fn section_10_6_row_empty_all_columns() {
         let tmp = tempfile::tempdir().expect("tempdir");
