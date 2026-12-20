@@ -3784,7 +3784,7 @@ impl RootRangeRaftHarness {
         if install_result.is_ok() {
             incoming_guard.finish(header.total_len);
         }
-        install_result.map_err(PeerListenerError::from)
+        install_result
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3799,7 +3799,7 @@ impl RootRangeRaftHarness {
         configured_bootstrap: Vec<OpenDbRaftNodeId>,
         deadline: Instant,
         server_write_timeout: std::time::Duration,
-    ) -> OpenDbResult<()>
+    ) -> Result<(), PeerListenerError>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
@@ -3816,7 +3816,9 @@ impl RootRangeRaftHarness {
         {
             drop(file);
             cleanup_staging(staging_path).await;
-            return Err(OpenDbError::Storage(format!("sync staged snapshot: {err}")));
+            return Err(PeerListenerError::Storage(OpenDbError::Storage(format!(
+                "sync staged snapshot: {err}"
+            ))));
         }
 
         // Full strict decode + header/meta/bootstrap cross-check on a
@@ -3897,14 +3899,14 @@ impl RootRangeRaftHarness {
                 }
                 drop(file);
                 cleanup_staging(staging_path).await;
-                return Err(err);
+                return Err(err.into());
             }
             Err(join_err) => {
                 drop(file);
                 cleanup_staging(staging_path).await;
-                return Err(OpenDbError::Storage(format!(
+                return Err(PeerListenerError::Storage(OpenDbError::Storage(format!(
                     "staged snapshot validation task failed: {join_err}"
-                )));
+                ))));
             }
         }
 
@@ -3931,10 +3933,10 @@ impl RootRangeRaftHarness {
             Err(_) => {
                 drop(file);
                 cleanup_staging(staging_path).await;
-                return Err(OpenDbError::Storage(
+                return Err(PeerListenerError::Storage(OpenDbError::Storage(
                     "timed out waiting to serialize snapshot install against AppendEntries"
                         .to_owned(),
-                ));
+                )));
             }
         };
 
@@ -3977,18 +3979,18 @@ impl RootRangeRaftHarness {
                 drop(install_gate);
                 drop(file);
                 cleanup_staging(staging_path).await;
-                return Err(OpenDbError::Storage(format!(
+                return Err(PeerListenerError::Storage(OpenDbError::Storage(format!(
                     "inspect raft state before install_full_snapshot: {err}"
-                )));
+                ))));
             }
             Err(_) => {
                 drop(install_gate);
                 drop(file);
                 cleanup_staging(staging_path).await;
-                return Err(OpenDbError::Storage(
+                return Err(PeerListenerError::Storage(OpenDbError::Storage(
                     "timed out inspecting raft state while holding snapshot install gate"
                         .to_owned(),
-                ));
+                )));
             }
         };
         if local_vote > header.vote {
@@ -4012,9 +4014,9 @@ impl RootRangeRaftHarness {
             drop(install_gate);
             drop(file);
             cleanup_staging(staging_path).await;
-            return Err(OpenDbError::Storage(
+            return Err(PeerListenerError::Storage(OpenDbError::Storage(
                 "refusing snapshot install while this node is actively leading".to_owned(),
-            ));
+            )));
         }
         // Panic precondition 1 (`following_handler/mod.rs:306`):
         // snapshot leader ID must not be beyond the installing vote's
@@ -4023,10 +4025,10 @@ impl RootRangeRaftHarness {
             drop(install_gate);
             drop(file);
             cleanup_staging(staging_path).await;
-            return Err(OpenDbError::Storage(format!(
+            return Err(PeerListenerError::Storage(OpenDbError::Storage(format!(
                 "refusing snapshot whose last_log_id {snap_log_id} is beyond installing vote {}",
                 header.vote
-            )));
+            ))));
         }
         // Panic precondition 2 (`following_handler/mod.rs:319`):
         // when the snapshot is ahead of `local_committed`, its index
@@ -4038,9 +4040,9 @@ impl RootRangeRaftHarness {
             drop(install_gate);
             drop(file);
             cleanup_staging(staging_path).await;
-            return Err(OpenDbError::Storage(format!(
+            return Err(PeerListenerError::Storage(OpenDbError::Storage(format!(
                 "refusing snapshot {snap_log_id} ahead of local committed {committed} without a greater index"
-            )));
+            ))));
         }
         // Do not hand a staged snapshot into openraft if local storage
         // is already frozen for recovery (bounded by `gate_deadline`).
@@ -4052,18 +4054,18 @@ impl RootRangeRaftHarness {
                 drop(install_gate);
                 drop(file);
                 cleanup_staging(staging_path).await;
-                return Err(OpenDbError::Storage(
+                return Err(PeerListenerError::Storage(OpenDbError::Storage(
                     "timed out locking store state while holding snapshot install gate".to_owned(),
-                ));
+                )));
             }
         };
         if apply_failed {
             drop(install_gate);
             drop(file);
             cleanup_staging(staging_path).await;
-            return Err(OpenDbError::Storage(
+            return Err(PeerListenerError::Storage(OpenDbError::Storage(
                 "refusing snapshot install while store requires recovery".to_owned(),
-            ));
+            )));
         }
         // Capture the policy gate decision ONCE immediately before calling
         // openraft: a mid-transfer gate flip refuses connection-side here,
@@ -4076,22 +4078,27 @@ impl RootRangeRaftHarness {
             drop(install_gate);
             drop(file);
             cleanup_staging(staging_path).await;
-            return Err(OpenDbError::Storage(
+            return Err(PeerListenerError::Storage(OpenDbError::Storage(
                 "refusing snapshot install after snapshots_permitted gate was disabled mid-transfer"
                     .to_owned(),
-            ));
+            )));
         }
 
         // §12.1: final stream authorization check BEFORE admitting the install
-        // into `raft.install_full_snapshot`. Once admitted below, the install
-        // runs to completion even if expiry or CA removal occurs afterwards.
+        // into `raft.install_full_snapshot`. Typed as a transport error (Rule S-8)
+        // so a certificate cutoff or superseded generation can never be
+        // misclassified as `OpenDbError::Storage`. Once admitted below, the
+        // install runs to completion even if expiry or CA removal occurs afterwards.
         if let Err(err) = self.peer_tls.authorize_stream_admission(auth) {
             drop(install_gate);
             drop(file);
             cleanup_staging(staging_path).await;
-            return Err(OpenDbError::Storage(format!(
-                "refusing snapshot install after stream authorization expired: {err}"
-            )));
+            return Err(PeerListenerError::Transport(
+                PeerTransportError::persistent(
+                    err,
+                    "stream no longer authorized for snapshot install",
+                ),
+            ));
         }
 
         #[cfg(test)]
@@ -4160,6 +4167,7 @@ impl RootRangeRaftHarness {
                     server_write_timeout,
                 )
                 .await
+                .map_err(PeerListenerError::from)
             }
             Err(err) => {
                 // Fatal from `install_full_snapshot` after full
@@ -4167,9 +4175,9 @@ impl RootRangeRaftHarness {
                 // `apply_failed` exactly like today's apply posture
                 // (design §8.2) and abort without sending an ack.
                 self.store.state.0.lock().await.apply_failed = true;
-                Err(OpenDbError::Storage(format!(
+                Err(PeerListenerError::Storage(OpenDbError::Storage(format!(
                     "install_full_snapshot failed after validation: {err}"
-                )))
+                ))))
             }
         }
     }
@@ -33742,6 +33750,197 @@ mod peer_tls_11e_tests {
 
         srv1.abort();
         let _ = n0.shutdown().await;
+        let _ = n1.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn pre_install_auth_cutoff_returns_transport_error_not_storage() {
+        let clock = AdjustableTimeProvider::new(T0);
+        let ca_kp = load_fixture_keypair("node-99.pem", "node-99-key.pem");
+        let ca_cert = make_ca_cert("ca-a", 1, T0 - DAY, T0 + 180 * DAY, &ca_kp);
+        let recv_kp = load_fixture_keypair("node-1.pem", "node-1-key.pem");
+        let recv_leaf = make_leaf_cert(
+            "node-1",
+            "opendb://prod/node/1",
+            1,
+            T0 - DAY,
+            T0 + 30 * DAY,
+            &recv_kp,
+            "ca-a",
+            &ca_kp,
+        );
+        let recv_mat = RawLocalMaterial::validate_with_signing_key(
+            vec![recv_leaf],
+            Arc::clone(&recv_kp.signing_key),
+            vec![ca_cert],
+            "prod",
+            1,
+            None,
+            clock.now_unix_time(),
+        )
+        .unwrap();
+        let recv_rt = PeerTlsRuntime::permissive_with_raw_material_and_time_provider(
+            1,
+            "prod",
+            None,
+            recv_mat,
+            Arc::clone(&clock) as Arc<dyn TimeProvider>,
+            clock.now_unix_time(),
+        )
+        .unwrap();
+
+        let members: BTreeMap<OpenDbRaftNodeId, BasicNode> = BTreeMap::from([
+            (0, BasicNode::new("127.0.0.1:1".to_owned())),
+            (1, BasicNode::new("127.0.0.1:2".to_owned())),
+        ]);
+        let dir1 = tempfile::tempdir().unwrap();
+        let mut snap_cfg = SnapshotConfig::default_for_build();
+        snap_cfg.snapshots_permitted = true;
+        snap_cfg.transfer_timeout_secs = 30;
+        let n1 = Arc::new(
+            RootRangeRaftHarness::new_with_snapshot_config_and_peer_tls(
+                1,
+                dir1.path(),
+                members,
+                snap_cfg,
+                Arc::clone(&recv_rt),
+            )
+            .await
+            .unwrap(),
+        );
+
+        let last_log = RootRangeLogId::new(RootRangeCommittedLeaderId::new(1, 0), 1);
+        let membership = StoredMembership::new(
+            Some(last_log),
+            openraft::Membership::new_with_defaults(vec![BTreeSet::from([0, 1])], []),
+        );
+        let replay = SemanticReplay::default();
+        let bootstrap = [0_u64, 1_u64];
+        let source = snapshot::SnapshotSource {
+            last_log_id: last_log,
+            last_membership: membership.clone(),
+            bootstrap_replica_node_ids: &bootstrap,
+            builder_node_id: 0,
+            replay: &replay,
+        };
+        let mut data = Vec::new();
+        snapshot::encode(&source, &mut data).unwrap();
+        let file_crc32 = u32::from_le_bytes(data[data.len() - 4..].try_into().unwrap());
+        let hdr = BinarySnapshotHeader {
+            transfer_id: "tx-pre-install-cutoff".to_owned(),
+            vote: VoteOf::<RootRangeTypeConfig>::new_committed(2, 0),
+            meta: openraft::storage::SnapshotMeta {
+                last_log_id: Some(last_log),
+                last_membership: membership,
+            },
+            total_len: data.len() as u64,
+            file_crc32,
+        };
+
+        // Case 1: certificate expired before install_full_snapshot admission.
+        let staging_exp = dir1.path().join("staged-expired.snap");
+        std::fs::write(&staging_exp, &data).unwrap();
+        let file_exp = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&staging_exp)
+            .await
+            .unwrap();
+        let expiry_t = T0 + 10;
+        clock.set_secs(expiry_t);
+        let expired_auth = crate::peer_tls::StreamAuth::Tls(crate::peer_tls::TlsStreamAuth {
+            peer: crate::peer_tls::PeerIdentity {
+                cluster: "prod".to_owned(),
+                node_id: 0,
+            },
+            channel: PeerChannel::Peer,
+            material_generation: recv_rt.material_generation(),
+            earliest_not_after_unix_secs: expiry_t,
+        });
+        let (mut server_stream, _client_stream) = tokio::io::duplex(1024);
+        let auth_fail_before = recv_rt.stats().auth_failures_in;
+        let res_exp = n1
+            .validate_and_install_staged_snapshot(
+                &mut server_stream,
+                &expired_auth,
+                hdr.clone(),
+                last_log,
+                staging_exp.clone(),
+                file_exp,
+                bootstrap.to_vec(),
+                Instant::now() + std::time::Duration::from_secs(10),
+                std::time::Duration::from_secs(5),
+            )
+            .await;
+        match res_exp {
+            Err(PeerListenerError::Transport(err)) => {
+                assert_eq!(
+                    err.kind,
+                    crate::peer_tls::PeerTransportErrorKind::Persistent
+                );
+                assert_eq!(err.peer_tls_error, Some(PeerTlsError::LeafExpired));
+            }
+            other => panic!("expected PeerListenerError::Transport(LeafExpired), got {other:?}"),
+        }
+        assert!(recv_rt.stats().auth_failures_in > auth_fail_before);
+        assert!(!staging_exp.exists(), "staging file must be cleaned up");
+        assert!(
+            !n1.store.state.0.lock().await.apply_failed,
+            "transport cutoff must never mark store apply_failed"
+        );
+
+        // Case 2: superseded material generation before install_full_snapshot admission.
+        let staging_sup = dir1.path().join("staged-superseded.snap");
+        std::fs::write(&staging_sup, &data).unwrap();
+        let file_sup = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&staging_sup)
+            .await
+            .unwrap();
+        let superseded_auth = crate::peer_tls::StreamAuth::Tls(crate::peer_tls::TlsStreamAuth {
+            peer: crate::peer_tls::PeerIdentity {
+                cluster: "prod".to_owned(),
+                node_id: 0,
+            },
+            channel: PeerChannel::Peer,
+            material_generation: recv_rt.material_generation().saturating_sub(1),
+            earliest_not_after_unix_secs: T0 + 10_000,
+        });
+        let (mut server_stream, _client_stream) = tokio::io::duplex(1024);
+        let auth_fail_before = recv_rt.stats().auth_failures_in;
+        let res_sup = n1
+            .validate_and_install_staged_snapshot(
+                &mut server_stream,
+                &superseded_auth,
+                hdr,
+                last_log,
+                staging_sup.clone(),
+                file_sup,
+                bootstrap.to_vec(),
+                Instant::now() + std::time::Duration::from_secs(10),
+                std::time::Duration::from_secs(5),
+            )
+            .await;
+        match res_sup {
+            Err(PeerListenerError::Transport(err)) => {
+                assert_eq!(
+                    err.kind,
+                    crate::peer_tls::PeerTransportErrorKind::Persistent
+                );
+                assert_eq!(err.peer_tls_error, Some(PeerTlsError::SupersededGeneration));
+            }
+            other => {
+                panic!("expected PeerListenerError::Transport(SupersededGeneration), got {other:?}")
+            }
+        }
+        assert!(recv_rt.stats().auth_failures_in > auth_fail_before);
+        assert!(!staging_sup.exists(), "staging file must be cleaned up");
+        assert!(
+            !n1.store.state.0.lock().await.apply_failed,
+            "superseded generation must never mark store apply_failed"
+        );
+
         let _ = n1.shutdown().await;
     }
 }
