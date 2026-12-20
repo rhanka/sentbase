@@ -61,24 +61,45 @@ path into openraft (Rule S-8) plus a deterministic regression test.
 - [ ] **Lot 0 — Baseline & constraints**
   - [x] Confirm worktree `tmp/raft22` on `fix/raft-shutdown-test-liveness` (from origin/main).
   - [x] Declare this `BRANCH.md` scope before editing.
-- [ ] **Lot 1 — Root cause, evidence first**
-  - [ ] Read the full shutdown path end to end: `RootRangeRaftHarness::shutdown`
+- [x] **Lot 1 — Root cause, evidence first**
+  - [x] Read the full shutdown path end to end: `RootRangeRaftHarness::shutdown`
     (raft.rs:3588), `RootRangePeerServer::shutdown` (root_range.rs:2080), the SM worker
     join (`sm_exited` / `SignaledStateMachine::drop`), the background-build handle join
     loop, `WalWriter::shutdown` (wal_writer.rs:144), openraft 0.10.2 `Raft::shutdown`
     and `core/sm/worker.rs`.
-  - [ ] For each await on the path, state what wakes it and whether that wake can be
+  - [x] For each await on the path, state what wakes it and whether that wake can be
     lost or never sent.
-  - [ ] Classify (a) vs (b) with file:line evidence.
-- [ ] **Lot 2 — Remedy**
-  - [ ] If (a): make the test robust — event-driven waits, generous bounded timeout,
-    diagnostic dump on timeout naming which join is pending.
+  - [x] Classify (a) vs (b) with file:line evidence. **Classification: (a) slowness
+    under load.** Every await on the path has a wake source that cannot be lost
+    (register-then-recheck patterns verified in the WalWriter loop, the `sm_exited`
+    wait, the forwarder and the prober; the SM command channel senders are core-owned
+    or weak so the channel closes at core exit; the build-handle list cannot re-arm
+    because builds spawn only from the joined SM worker). The failure is aggregate
+    latency of uninterruptible spawn_blocking + fsync steps under load average 35-43
+    exceeding the fixed 15 s timeout.
+- [x] **Lot 2 — Remedy**
+  - [x] If (a): make the test robust — event-driven waits (`wait_apply_parked`,
+    step-timeline blocking observation), generous bounded timeout (60 s), diagnostic
+    dump on timeout naming the pending join (`shutdown_diagnostic_dump` + per-step
+    `record_shutdown_step` timeline + `WalWriter::handle_pending`).
   - [ ] If (b): production fix with no new Err path into openraft (Rule S-8) plus a
-    deterministic regression test forcing the interleaving.
-  - [ ] Lot gate: `make lint` + targeted test run.
-- [ ] **Lot 3 — Loop evidence**
-  - [ ] Loop the test at least 50 times; record pass/fail counts.
-  - [ ] Loop at least 10 times while another `make test` runs on the machine; record counts.
+    deterministic regression test forcing the interleaving. — Not applicable: (a).
+  - [x] Lot gate: `make lint` + targeted test run. (targeted run green; lint in Lot 4)
+- [x] **Lot 3 — Loop evidence**
+  - [x] Loop the test at least 50 times; record pass/fail counts.
+    **50 iterations: 49 pass, 1 fail — the single failure (iteration 22) was at
+    fixture startup (`wait_for_leader` 10 s timeout in
+    `start_single_node_snapshot_harness`, raft.rs:12350, "single node elects
+    itself"), before the shutdown path is reached: a pre-existing load
+    sensitivity of the shared fixture, not the shutdown quiescence wait. The
+    machine load average was 17-20 during this loop (other tenants).**
+  - [x] Loop at least 10 times while another `make test` runs on the machine;
+    record counts. **12 iterations concurrent with a full workspace
+    `make test`: 12 pass, 0 fail, at load average 48.89 (above the 35-43 of
+    the original failures). The concurrent full `make test` itself showed 13
+    failures in other untouched raft tests (leader-election/install-gate
+    timing flakes); all 13 passed on rerun without concurrent load — noted
+    per the load-flake instruction.**
 - [ ] **Lot 4 — Final validation**
   - [ ] Gates one at a time under the fleet/build locks: `make lint`, `make test`,
     `make test-test-forward`, `make check`, `make scope-check`, `make check-no-python`,
