@@ -1,0 +1,16 @@
+{
+  "archiveMetadataReplayed": false,
+  "forwardTestMode": false,
+  "lastReplayedTs": null,
+  "lastReplayedTxId": null,
+  "latestRecoveryArtifact": "artifact-7",
+  "rangeCatalog": {
+    "activeRangeCount": 0,
+    "lastMergeTxId": null,
+    "lastSplitTxId": null
+  },
+  "rootDescriptorKnown": true,
+  "snapshotTestMode": false,
+  "walHealthy": false,
+  "walReplayCompleted": false
+}
