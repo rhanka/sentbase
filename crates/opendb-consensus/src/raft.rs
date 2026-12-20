@@ -2291,10 +2291,7 @@ impl RootRangeRaftHarness {
     /// observe the parked apply event-driven instead of sleeping
     /// (mirrors `wait_snapshot_build_parked` for the build lane).
     #[cfg(any(test, feature = "test-forward-auth"))]
-    pub(crate) async fn wait_apply_parked(
-        &self,
-        timeout: std::time::Duration,
-    ) -> OpenDbResult<()> {
+    pub(crate) async fn wait_apply_parked(&self, timeout: std::time::Duration) -> OpenDbResult<()> {
         let deadline = Instant::now() + timeout;
         while !self.store.apply_parked.load(Ordering::SeqCst) {
             if Instant::now() >= deadline {
@@ -14322,9 +14319,11 @@ mod tests {
                     }
                     let steps: Vec<&'static str> = match harness.shutdown_steps.lock() {
                         Ok(guard) => guard.iter().map(|(step, _)| *step).collect(),
-                        Err(poisoned) => {
-                            poisoned.into_inner().iter().map(|(step, _)| *step).collect()
-                        }
+                        Err(poisoned) => poisoned
+                            .into_inner()
+                            .iter()
+                            .map(|(step, _)| *step)
+                            .collect(),
                     };
                     if steps.contains(&"sm_worker_wait:enter") {
                         return true;
@@ -14356,9 +14355,7 @@ mod tests {
         let shutdown_result =
             tokio::time::timeout(std::time::Duration::from_secs(60), shutdown_handle).await;
         match shutdown_result {
-            Ok(joined) => joined
-                .expect("shutdown task joins")
-                .expect("shutdown ok"),
+            Ok(joined) => joined.expect("shutdown task joins").expect("shutdown ok"),
             Err(_) => panic!(
                 "shutdown completes after gates released: {}",
                 harness.shutdown_diagnostic_dump().await
