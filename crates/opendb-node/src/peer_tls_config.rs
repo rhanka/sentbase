@@ -744,7 +744,7 @@ pub(crate) fn finalize_peer_tls_identity(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::Parser;
+    use crate::config::tests::parse_config_isolated;
     use std::path::PathBuf;
     use std::time::Duration;
 
@@ -780,7 +780,7 @@ mod tests {
         let (_certs, cert, key, ca) = stage_permissive_dir("node-0");
         let data = tempfile::tempdir().expect("data tempdir");
         let non_existent = data.path().join("never-created");
-        let cfg = NodeConfig::try_parse_from([
+        let cfg = parse_config_isolated([
             "opendb-node",
             "--node-id=0",
             "--data-dir",
@@ -794,8 +794,7 @@ mod tests {
             "--peer-tls-ca",
             ca.to_str().unwrap(),
             "--peer-tls-check",
-        ])
-        .expect("parse config");
+        ]);
 
         let report = run_peer_tls_check_at(&cfg, fixture_now()).expect("peer-tls-check passes");
         assert_eq!(report.mode, PeerTlsMode::Permissive);
@@ -827,7 +826,7 @@ mod tests {
         std::fs::copy(&ca, &ca_elsewhere).expect("copy ca");
 
         // Different directories refused.
-        let cfg_diff_dir = NodeConfig::try_parse_from([
+        let cfg_diff_dir = parse_config_isolated([
             "opendb-node",
             "--node-id=0",
             "--peer-tls-mode=permissive",
@@ -839,13 +838,12 @@ mod tests {
             "--peer-tls-ca",
             ca_elsewhere.to_str().unwrap(),
             "--peer-tls-check",
-        ])
-        .expect("parse diff dir config");
+        ]);
         let err = run_peer_tls_check_at(&cfg_diff_dir, fixture_now()).expect_err("diff dir fails");
         assert!(err.to_string().contains("same directory"), "{err:#}");
 
         // Wrong node ID refused.
-        let cfg_wrong_node = NodeConfig::try_parse_from([
+        let cfg_wrong_node = parse_config_isolated([
             "opendb-node",
             "--node-id=1",
             "--peer-tls-mode=permissive",
@@ -857,12 +855,11 @@ mod tests {
             "--peer-tls-ca",
             ca.to_str().unwrap(),
             "--peer-tls-check",
-        ])
-        .expect("parse wrong node config");
+        ]);
         assert!(run_peer_tls_check_at(&cfg_wrong_node, fixture_now()).is_err());
 
         // Wrong cluster refused.
-        let cfg_wrong_cluster = NodeConfig::try_parse_from([
+        let cfg_wrong_cluster = parse_config_isolated([
             "opendb-node",
             "--node-id=0",
             "--peer-tls-mode=permissive",
@@ -874,12 +871,11 @@ mod tests {
             "--peer-tls-ca",
             ca.to_str().unwrap(),
             "--peer-tls-check",
-        ])
-        .expect("parse wrong cluster config");
+        ]);
         assert!(run_peer_tls_check_at(&cfg_wrong_cluster, fixture_now()).is_err());
 
         // Reusing pgwire key (same public key in pgwire cert) refused (§6.1).
-        let cfg_reuse = NodeConfig::try_parse_from([
+        let cfg_reuse = parse_config_isolated([
             "opendb-node",
             "--node-id=0",
             "--peer-tls-mode=permissive",
@@ -895,20 +891,18 @@ mod tests {
             "--pgwire-tls-key",
             key.to_str().unwrap(),
             "--peer-tls-check",
-        ])
-        .expect("parse key reuse config");
+        ]);
         let err = run_peer_tls_check_at(&cfg_reuse, fixture_now()).expect_err("key reuse fails");
         assert!(err.to_string().contains("OPENDB_PGWIRE_TLS_KEY"), "{err:#}");
 
         // Strict mode refused in lot 11e.
-        let cfg_strict = NodeConfig::try_parse_from([
+        let cfg_strict = parse_config_isolated([
             "opendb-node",
             "--node-id=0",
             "--peer-tls-mode=strict",
             "--cluster-name=prod-cluster",
             "--peer-tls-check",
-        ])
-        .expect("parse strict config");
+        ]);
         let err = run_peer_tls_check_at(&cfg_strict, fixture_now()).expect_err("strict refused");
         assert!(err.to_string().contains("11e"), "{err:#}");
     }
@@ -917,15 +911,14 @@ mod tests {
     fn oq3_requires_explicit_mode_on_empty_raft_dir_and_warns_on_existing_dir() {
         let data = tempfile::tempdir().expect("tempdir");
         let empty = data.path().join("empty-raft");
-        let cfg_empty = NodeConfig::try_parse_from([
+        let cfg_empty = parse_config_isolated([
             "opendb-node",
             "--node-id=0",
             "--data-dir",
             empty.to_str().unwrap(),
             "--initial-peers",
             "0=127.0.0.1:7000",
-        ])
-        .expect("parse empty raft config");
+        ]);
         let err = match prepare_peer_tls_startup_at(&cfg_empty, fixture_now()) {
             Ok(_) => panic!("OQ-3 must refuse unset mode on empty Raft dir"),
             Err(err) => err,
@@ -938,15 +931,14 @@ mod tests {
         let rr = legacy.join("root-range");
         std::fs::create_dir_all(&rr).expect("create root-range");
         std::fs::write(rr.join("raft-state.json"), "{}").expect("write marker");
-        let cfg_legacy = NodeConfig::try_parse_from([
+        let cfg_legacy = parse_config_isolated([
             "opendb-node",
             "--node-id=0",
             "--data-dir",
             legacy.to_str().unwrap(),
             "--initial-peers",
             "0=127.0.0.1:7000",
-        ])
-        .expect("parse legacy raft config");
+        ]);
         let prepared =
             prepare_peer_tls_startup_at(&cfg_legacy, fixture_now()).expect("legacy defaults off");
         assert_eq!(prepared.runtime.mode(), PeerTlsMode::Off);
@@ -958,7 +950,7 @@ mod tests {
     fn peer_tls_check_applies_oq3_when_mode_unset() {
         let data = tempfile::tempdir().expect("tempdir");
         let empty = data.path().join("empty-raft-check");
-        let cfg_empty = NodeConfig::try_parse_from([
+        let cfg_empty = parse_config_isolated([
             "opendb-node",
             "--node-id=0",
             "--data-dir",
@@ -966,8 +958,7 @@ mod tests {
             "--initial-peers",
             "0=127.0.0.1:7000",
             "--peer-tls-check",
-        ])
-        .expect("parse empty raft check config");
+        ]);
         let err = run_peer_tls_check_at(&cfg_empty, fixture_now())
             .expect_err("OQ-3 must refuse unset mode in --peer-tls-check on empty Raft dir");
         assert!(err.to_string().contains("OPENDB_PEER_TLS_MODE"), "{err:#}");
@@ -981,7 +972,7 @@ mod tests {
         let rr = legacy.join("root-range");
         std::fs::create_dir_all(&rr).expect("create root-range");
         std::fs::write(rr.join("raft-state.json"), "{}").expect("write marker");
-        let cfg_legacy = NodeConfig::try_parse_from([
+        let cfg_legacy = parse_config_isolated([
             "opendb-node",
             "--node-id=0",
             "--data-dir",
@@ -989,8 +980,7 @@ mod tests {
             "--initial-peers",
             "0=127.0.0.1:7000",
             "--peer-tls-check",
-        ])
-        .expect("parse legacy raft check config");
+        ]);
         let report =
             run_peer_tls_check_at(&cfg_legacy, fixture_now()).expect("legacy check defaults off");
         assert_eq!(report.mode, PeerTlsMode::Off);
@@ -1057,7 +1047,7 @@ mod tests {
 
             let data_dir = dir.path().join("data");
             let make_cfg = |reload_secs: &str| {
-                NodeConfig::try_parse_from([
+                parse_config_isolated([
                     "opendb-node",
                     "--node-id=0",
                     "--data-dir",
@@ -1073,7 +1063,6 @@ mod tests {
                     "--peer-tls-ca",
                     link.join("ca.pem").to_str().unwrap(),
                 ])
-                .expect("parse cfg")
             };
 
             let cfg = make_cfg("30");

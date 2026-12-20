@@ -301,6 +301,7 @@ impl HealthResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::tests::with_env_lock;
 
     #[test]
     fn ready_returns_unavailable_until_state_is_marked_ready() {
@@ -721,8 +722,11 @@ mod tests {
         // Regeneration is opt-in and exact: only `OPENDB_STATUS_FIXTURES_REGENERATE=1`
         // rewrites the committed fixtures; any other value (including `=0`,
         // `=false` or an empty value) leaves them untouched and keeps the
-        // drift assertion active.
-        let regenerate = matches!(std::env::var(REGENERATE_ENV).as_deref(), Ok("1"));
+        // drift assertion active. The read holds ENV_LOCK so it cannot
+        // observe a half-applied OPENDB_* mutation from a concurrent test
+        // (ODB-RAFT-23).
+        let regenerate =
+            with_env_lock(|| matches!(std::env::var(REGENERATE_ENV).as_deref(), Ok("1")));
         for (name, body) in &cases {
             let path = fixture_dir.join(name);
             // Fixture files carry a trailing newline; the comparison is on
