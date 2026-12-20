@@ -10157,8 +10157,13 @@ async fn probe_peer_snapshot_capability(
                 DialOptions::authority_probe(),
             )
             .await?;
-        write_encoded_json_frame_bounded_transport(&mut stream, &payload, budget.deadline(), timeout)
-            .await?;
+        write_encoded_json_frame_bounded_transport(
+            &mut stream,
+            &payload,
+            budget.deadline(),
+            timeout,
+        )
+        .await?;
         match read_json_frame_bounded_with_deadline_transport::<RootRangeRaftRpcResponse, _>(
             &mut stream,
             MAX_SNAPSHOT_CAPABILITY_FRAME_LEN,
@@ -10941,6 +10946,7 @@ where
     read_json_frame_bounded(stream, MAX_RAFT_RPC_FRAME_LEN).await
 }
 
+#[cfg(test)]
 async fn read_json_frame_bounded<T, S>(stream: &mut S, max_len: usize) -> OpenDbResult<T>
 where
     S: AsyncRead + Unpin,
@@ -11105,6 +11111,7 @@ where
     Ok((kind[0], payload, byte_permit))
 }
 
+#[cfg(test)]
 async fn read_json_frame_after_first_byte_bounded<T, S>(
     stream: &mut S,
     first_byte: u8,
@@ -11425,6 +11432,7 @@ where
         .map_err(|err| OpenDbError::Storage(err.to_string()))
 }
 
+#[cfg(test)]
 async fn write_json_frame<S, T>(stream: &mut S, value: &T) -> OpenDbResult<()>
 where
     S: AsyncWrite + Unpin,
@@ -30638,23 +30646,21 @@ mod peer_tls_11c_tests {
                 stream.read_exact(&mut buf).await.expect("read retry reply");
                 assert_eq!(&buf, b"ok");
                 let now = Instant::now();
-                assert_eq!(client.stats().plaintext_retries, before + expected_in_window);
-                assert!(client.is_retry_memory_active(0, &addr, now));
                 assert_eq!(
-                    client.retry_window_count(0, &addr, now),
-                    expected_in_window
+                    client.stats().plaintext_retries,
+                    before + expected_in_window
                 );
+                assert!(client.is_retry_memory_active(0, &addr, now));
+                assert_eq!(client.retry_window_count(0, &addr, now), expected_in_window);
             }
             // Retry memory expires after RETRY_MEMORY_TTL.
-            assert!(
-                !client.is_retry_memory_active(
-                    0,
-                    &addr,
-                    Instant::now()
-                        + crate::peer_tls::RETRY_MEMORY_TTL
-                        + std::time::Duration::from_secs(1),
-                )
-            );
+            assert!(!client.is_retry_memory_active(
+                0,
+                &addr,
+                Instant::now()
+                    + crate::peer_tls::RETRY_MEMORY_TTL
+                    + std::time::Duration::from_secs(1),
+            ));
             // Next exchange still attempts TLS first even while memory is active,
             // completes over TLS with no plaintext retry, and clears the memory.
             let tls_stream = client

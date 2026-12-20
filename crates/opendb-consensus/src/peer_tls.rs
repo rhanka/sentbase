@@ -2458,9 +2458,9 @@ impl PeerTlsRuntime {
         if current_epoch != auth_epoch_before {
             return None;
         }
-        guard
-            .plaintext_retry_memory
-            .retain(|_, entry| now.saturating_duration_since(entry.window_started_at) <= RETRY_MEMORY_TTL);
+        guard.plaintext_retry_memory.retain(|_, entry| {
+            now.saturating_duration_since(entry.window_started_at) <= RETRY_MEMORY_TTL
+        });
         let key = (target_id, addr.to_owned(), self.material_generation);
         if let Some(entry) = guard.plaintext_retry_memory.get_mut(&key)
             && entry.auth_epoch == current_epoch
