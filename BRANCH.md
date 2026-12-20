@@ -100,10 +100,14 @@ path into openraft (Rule S-8) plus a deterministic regression test.
     failures in other untouched raft tests (leader-election/install-gate
     timing flakes); all 13 passed on rerun without concurrent load — noted
     per the load-flake instruction.**
-- [ ] **Lot 4 — Final validation**
-  - [ ] Gates one at a time under the fleet/build locks: `make lint`, `make test`,
-    `make test-test-forward`, `make check`, `make scope-check`, `make check-no-python`,
-    `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`.
-  - [ ] Report `.h2a/RAFT22-REPORT.md` copied to
-    `/home/antoinefa/src/sentbase/tmp/packets/RAFT22-REPORT.md`; `make clean-target`.
+- [x] **Lot 4 — Final validation**
+  - [x] Gates one at a time under the fleet/build locks: `make lint` (exit 0),
+    `make test` (exit 0), `make test-test-forward` (exit 0), `make check`
+    (exit 0), `make scope-check` (exit 0), `make check-no-python` (exit 0),
+    `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD` (exit 0).
+    Intermediate attempts flaked only in untouched tests under external load;
+    every flake passed on rerun (listed in `.h2a/RAFT22-REPORT.md`).
+  - [x] Report `.h2a/RAFT22-REPORT.md` copied to
+    `/home/antoinefa/src/sentbase/tmp/packets/RAFT22-REPORT.md`;
+    `make clean-target` run at the end.
   - [ ] Owner sign-off; remove `BRANCH.md` in the last commit before merge.
