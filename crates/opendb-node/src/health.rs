@@ -229,7 +229,7 @@ fn response_for_path(path: &str, state: &HealthState, wal_healthy: bool) -> Heal
             reason: "OK",
             body: serde_json::to_string(&status_body(state, wal_healthy))
                 .expect("serialize recovery status")
-                    + "\n",
+                + "\n",
         },
         _ => HealthResponse {
             status_code: 404,
@@ -535,7 +535,7 @@ mod tests {
         let fixture_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
 
         // Case 1: current version — every block present, raft-backed node.
-        let mut current = HealthState::new(true);
+        let current = HealthState::new(true);
         current.set_recovery_status(RecoveryStatus {
             root_descriptor_known: true,
             wal_replay_completed: true,
@@ -603,7 +603,7 @@ mod tests {
 
         // Case 2: missing optional blocks — not raft-backed, so `snapshot`
         // and `snapshotCluster` are absent from the body.
-        let mut missing_blocks = HealthState::new(false);
+        let missing_blocks = HealthState::new(false);
         missing_blocks.set_recovery_status(RecoveryStatus {
             root_descriptor_known: true,
             wal_replay_completed: false,
@@ -624,8 +624,7 @@ mod tests {
             let mut value = serde_json::to_value(status_body(&current, true))
                 .expect("serialize current status body");
             value["rangeCatalog"]["futureNestedField"] = serde_json::json!({ "deep": [1, 2] });
-            value["futureTopLevelBlock"] =
-                serde_json::json!({ "nested": { "additive": true } });
+            value["futureTopLevelBlock"] = serde_json::json!({ "nested": { "additive": true } });
             value
         };
 
