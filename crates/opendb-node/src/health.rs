@@ -650,8 +650,19 @@ mod tests {
             },
         )));
 
-        // Case 2: missing optional blocks — not raft-backed, so `snapshot`
-        // and `snapshotCluster` are absent from the body.
+        current.set_raft_status(Some(RaftStatus {
+            leader_id: Some(1),
+            cluster_committed_index: Some(42),
+            local_committed_index: Some(41),
+            last_applied_index: Some(40),
+            membership_log_id: Some("1:0:1".to_owned()),
+            voters: vec![0, 1, 2],
+            learners: vec![3],
+        }));
+        current.set_peer_tls_status(Some(sample_peer_tls_status()));
+
+        // Case 2: missing optional blocks — not raft-backed, so `snapshot`,
+        // `snapshotCluster`, `raft` and `peerTls` are absent from the body.
         let missing_blocks = HealthState::new(false);
         missing_blocks.set_recovery_status(RecoveryStatus {
             root_descriptor_known: true,
@@ -738,26 +749,14 @@ mod tests {
         }
     }
 
-    #[test]
-    fn status_emits_raft_and_peer_tls_blocks_field_by_field() {
+    fn sample_peer_tls_status() -> PeerTlsStatus {
         use opendb_consensus::peer_tls::{
             PeerTlsAdmissionStatus, PeerTlsCertificateStatus, PeerTlsInboundStatus,
             PeerTlsIntermediateStatus, PeerTlsOutboundStatus, PeerTlsPeerStatus,
-            PeerTlsRegressionStatus, PeerTlsReloadStatus, PeerTlsStatus, PeerTlsTrustAnchorStatus,
-            RaftStatus,
+            PeerTlsRegressionStatus, PeerTlsReloadStatus, PeerTlsTrustAnchorStatus,
         };
 
-        let state = HealthState::new(false);
-        state.set_raft_status(Some(RaftStatus {
-            leader_id: Some(1),
-            cluster_committed_index: Some(42),
-            local_committed_index: Some(41),
-            last_applied_index: Some(40),
-            membership_log_id: Some("1:0:1".to_owned()),
-            voters: vec![0, 1, 2],
-            learners: vec![3],
-        }));
-        state.set_peer_tls_status(Some(PeerTlsStatus {
+        PeerTlsStatus {
             mode: "permissive".to_owned(),
             enforced: false,
             enforcement_epoch: None,
@@ -839,7 +838,22 @@ mod tests {
                 cert_not_after_unix_ms: Some(1_707_776_000_000),
                 last_error: None,
             }],
+        }
+    }
+
+    #[test]
+    fn status_emits_raft_and_peer_tls_blocks_field_by_field() {
+        let state = HealthState::new(false);
+        state.set_raft_status(Some(RaftStatus {
+            leader_id: Some(1),
+            cluster_committed_index: Some(42),
+            local_committed_index: Some(41),
+            last_applied_index: Some(40),
+            membership_log_id: Some("1:0:1".to_owned()),
+            voters: vec![0, 1, 2],
+            learners: vec![3],
         }));
+        state.set_peer_tls_status(Some(sample_peer_tls_status()));
 
         let resp = response_for_path("/status", &state, true);
         assert_eq!(resp.status_code, 200);

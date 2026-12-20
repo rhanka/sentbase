@@ -22,6 +22,9 @@ Implement lot 11e of ODB-RAFT-11 (`docs/specs/2026-12-19-raft-peer-mtls-design.m
   - `crates/opendb-node/src/peer_tls_config.rs`
   - `crates/opendb-node/src/health.rs`
   - `crates/opendb-node/src/main.rs`
+  - `crates/opendb-node/tests/fixtures/**`
+  - `crates/opendb-operator/src/recovery.rs`
+  - `crates/opendb-operator/tests/fixtures/**`
 - **Forbidden Paths (must not change in this branch)**:
   - `Makefile`
   - `Cargo.toml`
@@ -29,15 +32,15 @@ Implement lot 11e of ODB-RAFT-11 (`docs/specs/2026-12-19-raft-peer-mtls-design.m
   - `.github/workflows/**`
   - `.githooks/**`
   - `LICENSE`
-  - `crates/opendb-operator/**`
   - `deploy/**`
 - **Conditional Paths (allowed only with explicit exception when not already listed in Allowed Paths)**:
-  - None expected.
+  - `crates/opendb-operator/**` (only fixture sync + decode assertion allowed via `BR11e-EX1`)
 - **Exception process**:
   - Declare exception ID `BR11e-EXn` in `## Feedback Loop` before touching any conditional/forbidden path.
   - Include reason, impact, and rollback strategy.
 
 ## Feedback Loop
+- `BR11e-EX1`: Post-build rebase onto lot 11d (`origin/main`, PR #146) requires regenerating `crates/opendb-node/tests/fixtures/status-{current,nested-additive}.json`, syncing the byte-identical operator copies under `crates/opendb-operator/tests/fixtures/`, and adding an additive decode assertion in `crates/opendb-operator/src/recovery.rs`. Impact: test fixtures and operator test assertion only (zero operator production-code changes). Rollback: revert the rebase fixture-sync commit.
 - `deferred`: Stager copy pointer-swap test (`11e` mentions "during the stager's copy"): the stager init container is delivered in lot 11j (`deploy/k8s/base/*` is outside 11e scope). The node-side pointer-swap-during-read test IS implemented in 11e.
 - `note`: Independent renames of the three PEM paths into a non-symlink directory are documented as unsupported per spec §12.1 (atomic single-pointer symlink required).
 
@@ -59,13 +62,14 @@ Implement lot 11e of ODB-RAFT-11 (`docs/specs/2026-12-19-raft-peer-mtls-design.m
   - [x] Single-pointer atomic directory loader (resolve symlink, read all 3 files from resolved dir, re-resolve and discard on change, key-separation check against pgwire).
   - [x] Serialized reload + independent time tick loop handling `SIGHUP` and polling (with `0` disabling polling only).
   - [x] Wire `raft` and `peerTls` blocks into `HealthState` and `/status` (omitted on standalone nodes).
-- [ ] **Lot 4 — Acceptance tests & report**
+- [x] **Lot 4 — Acceptance tests & report**
   - [x] Same-key renewal; refused invalid reloads (mismatched pair, empty bundle, wrong node) with old generation serving; pointer swap during read discarded.
   - [x] Unchanged bundle crossing expiry; future anchor becoming valid; failed replacement; recovery while isolated after every leaf expired; polling disabled reports `trustCutoffBoundSecs: null`.
   - [x] Live stream expiry with accurate and 50 s-slow verifier (chunk at T+70 s refused by both, install admitted before cutoff finishes) for both leaf expiry and intermediate expiry.
   - [x] CA removal during authenticated transfer (internal test): admitted install completes, no new work on old generation.
   - [x] `PeerHello` both directions, process & material generations, late results discarded, plaintext `PeerHello` closed.
   - [x] Status blocks (`raft` and `peerTls`) asserted field by field.
+  - [x] Rebase onto lot 11d (PR #146): regenerate `/status` golden fixtures with `OPENDB_STATUS_FIXTURES_REGENERATE=1`, keep operator copies byte-identical, and assert additive decode tolerance for `raft` and `peerTls`.
   - [x] Write `.h2a/RAFT11E-REPORT.md`.
 - [x] **Lot 5 — Final validation**
   - [x] `make lint`

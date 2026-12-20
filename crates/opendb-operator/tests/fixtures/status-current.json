@@ -4,6 +4,110 @@
   "lastReplayedTs": 100,
   "lastReplayedTxId": 10,
   "latestRecoveryArtifact": null,
+  "peerTls": {
+    "admission": {
+      "pendingInUse": 1,
+      "pendingMax": 64,
+      "rejected": 3,
+      "servingInUse": 2,
+      "servingMax": 64
+    },
+    "certificate": {
+      "fingerprintSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "identity": "opendb://prod/node/0",
+      "notAfterUnixMs": 1707776000000,
+      "notBeforeUnixMs": 1700000000000,
+      "state": "ok"
+    },
+    "cluster": "prod",
+    "enforced": false,
+    "enforcedAtUnixMs": null,
+    "enforcementBlockedBy": [],
+    "enforcementBlockedReason": "mode-not-strict",
+    "enforcementEpoch": null,
+    "fips": false,
+    "fleetPendingMembers": [],
+    "fleetState": "unconfirmed",
+    "fleetWriteError": null,
+    "inbound": {
+      "authFailures": 1,
+      "deadlineExpired": 0,
+      "handshakeFailures": 2,
+      "plaintextAccepted": 0,
+      "plaintextQuiesced": 0,
+      "plaintextRejected": 1,
+      "tlsAccepted": 10
+    },
+    "intermediates": [
+      {
+        "fingerprintSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "notAfterUnixMs": 1710000000000,
+        "state": "ok"
+      }
+    ],
+    "latchError": null,
+    "materialGeneration": 2,
+    "mode": "permissive",
+    "nodeId": 0,
+    "outbound": {
+      "authFailures": 0,
+      "handshakeFailures": 1,
+      "plaintextRetries": 0,
+      "tlsConnected": 9
+    },
+    "peers": [
+      {
+        "binaryVersion": "0.1.0",
+        "certNotAfterUnixMs": 1707776000000,
+        "inbound": "tls-ok",
+        "inboundAgeMs": 130,
+        "lastError": null,
+        "nodeId": 1,
+        "outbound": "tls-ok",
+        "outboundAgeMs": 120,
+        "peerEnforced": false,
+        "peerMode": "permissive",
+        "peerProcessGeneration": 888,
+        "role": "voter"
+      }
+    ],
+    "processGeneration": 999,
+    "regression": {
+      "by": 2,
+      "id": "reg-1",
+      "sinceUnixMs": 1700000000000
+    },
+    "reload": {
+      "failures": 0,
+      "lastAttemptUnixMs": 1700000001000,
+      "lastError": null,
+      "lastSuccessUnixMs": 1700000001000
+    },
+    "trustAnchors": [
+      {
+        "fingerprintSha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "inUse": true,
+        "notAfterUnixMs": 1800000000000,
+        "state": "ok"
+      }
+    ],
+    "trustCutoffBoundSecs": 45
+  },
+  "raft": {
+    "clusterCommittedIndex": 42,
+    "lastAppliedIndex": 40,
+    "leaderId": 1,
+    "learners": [
+      3
+    ],
+    "localCommittedIndex": 41,
+    "membershipLogId": "1:0:1",
+    "voters": [
+      0,
+      1,
+      2
+    ]
+  },
   "rangeCatalog": {
     "activeRangeCount": 1,
     "lastMergeTxId": null,

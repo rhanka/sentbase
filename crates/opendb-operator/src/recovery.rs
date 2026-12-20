@@ -925,7 +925,20 @@ mod envelope_fixture_tests {
 
     #[test]
     fn decodes_node_fixture_current_version() {
-        let status = decode(&load_fixture("status-current.json")).expect("current fixture decodes");
+        let raw = load_fixture("status-current.json");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&raw).expect("current fixture is valid JSON");
+        // Lot 11e added `raft` and `peerTls` blocks to the real `/status`
+        // body; verify the fixture actually carries them and the operator
+        // decoder tolerates (ignores) them as additive blocks.
+        assert!(parsed.get("raft").is_some_and(serde_json::Value::is_object));
+        assert!(
+            parsed
+                .get("peerTls")
+                .is_some_and(serde_json::Value::is_object)
+        );
+
+        let status = decode(&raw).expect("current fixture decodes");
         assert!(status.root_descriptor_known);
         assert!(status.wal_replay_completed);
         assert_eq!(status.last_replayed_tx_id, Some(10));
@@ -953,13 +966,23 @@ mod envelope_fixture_tests {
 
     #[test]
     fn decodes_node_fixture_nested_additive_fields() {
-        let status =
-            decode(&load_fixture("status-nested-additive.json")).expect("nested additive decodes");
+        let raw = load_fixture("status-nested-additive.json");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&raw).expect("nested additive fixture is valid JSON");
+        assert!(parsed.get("raft").is_some_and(serde_json::Value::is_object));
+        assert!(
+            parsed
+                .get("peerTls")
+                .is_some_and(serde_json::Value::is_object)
+        );
+
+        let status = decode(&raw).expect("nested additive decodes");
         assert_eq!(status.last_replayed_tx_id, Some(10));
         let catalog = status.range_catalog.expect("range catalog present");
         assert_eq!(catalog.active_range_count, 1);
-        // `futureNestedField` inside rangeCatalog and `futureTopLevelBlock`
-        // at the top level are additive and ignored.
+        // `futureNestedField` inside rangeCatalog, `futureTopLevelBlock` at
+        // the top level, and the lot 11e `raft`/`peerTls` blocks are additive
+        // and ignored.
     }
 
     #[test]
