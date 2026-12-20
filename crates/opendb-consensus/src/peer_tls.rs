@@ -9,14 +9,14 @@
 //! parameter so negative and boundary cases are tested deterministically against
 //! committed fixtures.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::collections::hash_map::RandomState;
 use std::fmt;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -24,7 +24,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, oneshot, watch};
 use tokio::time::Instant;
 use tokio_rustls::rustls::client::danger::{
     HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
@@ -1995,6 +1995,7 @@ impl AsyncWrite for CountingTcpStream {
 pub struct PeerStream {
     inner: PeerStreamInner,
     auth: StreamAuth,
+    plaintext_guard: Option<OutboundPlaintextGuard>,
 }
 
 #[derive(Debug)]
@@ -2009,6 +2010,7 @@ impl PeerStream {
         Self {
             inner: PeerStreamInner::Plaintext(stream),
             auth: StreamAuth::Plaintext,
+            plaintext_guard: None,
         }
     }
 
@@ -2019,6 +2021,7 @@ impl PeerStream {
         Self {
             inner: PeerStreamInner::ClientTls(Box::new(stream)),
             auth: StreamAuth::Tls(auth),
+            plaintext_guard: None,
         }
     }
 
@@ -2029,7 +2032,18 @@ impl PeerStream {
         Self {
             inner: PeerStreamInner::ServerTls(Box::new(stream)),
             auth: StreamAuth::Tls(auth),
+            plaintext_guard: None,
         }
+    }
+
+    pub fn with_plaintext_guard(mut self, guard: OutboundPlaintextGuard) -> Self {
+        self.plaintext_guard = Some(guard);
+        self
+    }
+
+    /// Returns the cancellation epoch for an outbound plaintext exchange, if any (§10.3).
+    pub fn plaintext_epoch(&self) -> Option<&Arc<PlaintextEpoch>> {
+        self.plaintext_guard.as_ref().map(|g| g.epoch())
     }
 
     /// Returns the immutable authorization record bound at accept/dial (Rule T-10).
@@ -2772,10 +2786,277 @@ impl Default for PeerHelloRecord {
     }
 }
 
+/// Default drain deadline for quiescing plaintext work during §10.3 cutover.
+pub const DEFAULT_CUTOVER_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Minimum interval between reverse `PeerHello` probes triggered by one caller (D-22).
+pub const REVERSE_PROBE_MIN_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Shared cancellation epoch for active plaintext inbound/outbound tasks (§10.3).
+/// When cutover closes admission, the current epoch is cancelled; if cutover
+/// aborts before the rename, admission reopens with a fresh uncancelled epoch.
+/// After rename, the cancelled epoch stays in place permanently.
+#[derive(Debug, Default)]
+pub struct PlaintextEpoch {
+    cancelled: AtomicBool,
+    notify: Notify,
+}
+
+impl PlaintextEpoch {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            cancelled: AtomicBool::new(false),
+            notify: Notify::new(),
+        })
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    /// Resolves when this epoch is cancelled (register-then-recheck safe).
+    pub async fn cancelled(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// RAII registration guard for an active inbound plaintext connection task (§10.3 step 2).
+/// Dropping the guard removes the task from the active set and drops its completion
+/// `oneshot::Sender<()>`, unblocking the cutover join.
+pub struct InboundPlaintextGuard {
+    id: u64,
+    epoch: Arc<PlaintextEpoch>,
+    strict: Arc<Mutex<StrictRuntimeState>>,
+    stats: Arc<PeerTlsCounters>,
+    quiesced: AtomicBool,
+    _done_tx: oneshot::Sender<()>,
+}
+
+impl fmt::Debug for InboundPlaintextGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InboundPlaintextGuard")
+            .field("id", &self.id)
+            .field("cancelled", &self.epoch.is_cancelled())
+            .finish()
+    }
+}
+
+impl InboundPlaintextGuard {
+    pub fn epoch(&self) -> &Arc<PlaintextEpoch> {
+        &self.epoch
+    }
+
+    pub fn mark_quiesced(&self) {
+        if !self.quiesced.swap(true, Ordering::AcqRel) {
+            self.stats
+                .plaintext_quiesced
+                .fetch_add(1, Ordering::AcqRel);
+        }
+    }
+}
+
+impl Drop for InboundPlaintextGuard {
+    fn drop(&mut self) {
+        if self.epoch.is_cancelled() && !self.quiesced.swap(true, Ordering::AcqRel) {
+            self.stats
+                .plaintext_quiesced
+                .fetch_add(1, Ordering::AcqRel);
+        }
+        let mut st = self.strict.lock().unwrap_or_else(|e| e.into_inner());
+        st.active_inbound_plaintext.remove(&self.id);
+    }
+}
+
+/// RAII guard for an active outbound plaintext exchange (§10.3 step 2).
+/// Kept alive through send, flush, response read, decode, D-3 update, and cache write.
+pub struct OutboundPlaintextGuard {
+    epoch: Arc<PlaintextEpoch>,
+    strict: Arc<Mutex<StrictRuntimeState>>,
+    drained_notify: Arc<Notify>,
+}
+
+impl fmt::Debug for OutboundPlaintextGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OutboundPlaintextGuard")
+            .field("cancelled", &self.epoch.is_cancelled())
+            .finish()
+    }
+}
+
+impl OutboundPlaintextGuard {
+    pub fn epoch(&self) -> &Arc<PlaintextEpoch> {
+        &self.epoch
+    }
+}
+
+impl Drop for OutboundPlaintextGuard {
+    fn drop(&mut self) {
+        let now_zero = {
+            let mut st = self.strict.lock().unwrap_or_else(|e| e.into_inner());
+            st.active_outbound_plaintext = st.active_outbound_plaintext.saturating_sub(1);
+            st.active_outbound_plaintext == 0
+        };
+        if now_zero {
+            self.drained_notify.notify_waiters();
+        }
+    }
+}
+
+/// Outcome of one §10.3 cutover attempt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CutoverOutcome {
+    AlreadyEnforced,
+    NotStrict,
+    MissingDataDir,
+    AwaitingMembership,
+    AwaitingPeerEvidence { blocked_by: Vec<u64> },
+    AbortedDrainTimeout,
+    AbortedStateChanged,
+    LatchWriteFailedBeforeRename { error: String },
+    LatchSyncPendingAfterRename { error: String },
+    Latched { enforcement_epoch: String },
+}
+
+/// Outcome of one §10.4 fleet latch rewrite attempt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FleetRewriteOutcome {
+    NoChange,
+    Confirmed,
+    DowngradePersisted,
+    DiscardedStale,
+    AwaitingEvidence { pending_members: Vec<u64> },
+    AwaitingRegressionAck { regression_id: String },
+    WriteFailed { error: String },
+}
+
+/// Candidate-only observation half for D-22 `add_learner` admission.
+/// Kept completely apart from fleet `PeerHelloState`.
+#[derive(Clone, Debug)]
+struct CandidateHalfObservation {
+    observed_at: Instant,
+    enforced: bool,
+    process_generation: u64,
+    material_generation: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+struct CandidateEvidenceRecord {
+    outbound: Option<CandidateHalfObservation>,
+    inbound: Option<CandidateHalfObservation>,
+}
+
+#[derive(Debug)]
+struct CandidateEvidenceState {
+    entries: HashMap<(u64, String), CandidateEvidenceRecord>,
+    reverse_probe_inflight: BTreeSet<u64>,
+    reverse_probe_last_at: HashMap<u64, Instant>,
+    min_reverse_probe_interval: Duration,
+}
+
+impl Default for CandidateEvidenceState {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            reverse_probe_inflight: BTreeSet::new(),
+            reverse_probe_last_at: HashMap::new(),
+            min_reverse_probe_interval: REVERSE_PROBE_MIN_INTERVAL,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct StrictRuntimeState {
+    latch_durable: bool,
+    cutover_published: bool,
+    plaintext_admission_closed: bool,
+    cutover_in_progress: bool,
+    renamed_irreversible: bool,
+    enforcement_epoch: Option<String>,
+    enforced_at_unix_ms: Option<i64>,
+    latch_error: Option<String>,
+    fleet: PeerFleetState,
+    fleet_write_error: Option<String>,
+    fleet_write_dirty: bool,
+    fleet_write_seq: u64,
+    last_observed_effective: Option<PeerMembershipRecord>,
+    last_observed_committed: Option<PeerMembershipRecord>,
+    plaintext_epoch: Arc<PlaintextEpoch>,
+    next_inbound_id: u64,
+    active_inbound_plaintext: HashMap<u64, oneshot::Receiver<()>>,
+    active_outbound_plaintext: usize,
+    drain_timeout: Duration,
+    #[cfg(test)]
+    dir_sync_failure: DirSyncFailure,
+    #[cfg(test)]
+    latch_crash_point: LatchWriteCrashPoint,
+    #[cfg(test)]
+    fleet_dir_sync_failure: DirSyncFailure,
+}
+
+impl Default for StrictRuntimeState {
+    fn default() -> Self {
+        Self {
+            latch_durable: false,
+            cutover_published: false,
+            plaintext_admission_closed: false,
+            cutover_in_progress: false,
+            renamed_irreversible: false,
+            enforcement_epoch: None,
+            enforced_at_unix_ms: None,
+            latch_error: None,
+            fleet: PeerFleetState::Unconfirmed {},
+            fleet_write_error: None,
+            fleet_write_dirty: false,
+            fleet_write_seq: 0,
+            last_observed_effective: None,
+            last_observed_committed: None,
+            plaintext_epoch: PlaintextEpoch::new(),
+            next_inbound_id: 0,
+            active_inbound_plaintext: HashMap::new(),
+            active_outbound_plaintext: 0,
+            drain_timeout: DEFAULT_CUTOVER_DRAIN_TIMEOUT,
+            #[cfg(test)]
+            dir_sync_failure: DirSyncFailure::None,
+            #[cfg(test)]
+            latch_crash_point: LatchWriteCrashPoint::None,
+            #[cfg(test)]
+            fleet_dir_sync_failure: DirSyncFailure::None,
+        }
+    }
+}
+
+/// Optional deterministic async hooks for lot 11g race tests (no sleeps).
+#[cfg(test)]
+pub(crate) type AsyncTestHook =
+    Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;
+
+#[cfg(test)]
+#[derive(Default)]
+struct PeerTlsTestHooks {
+    pre_rename_revalidate: Option<AsyncTestHook>,
+    post_latch_sync_before_fleet: Option<AsyncTestHook>,
+    pre_fleet_confirm_write: Option<AsyncTestHook>,
+    post_fleet_sync_before_publish: Option<AsyncTestHook>,
+}
+
 #[derive(Debug, Default)]
 struct PeerHelloState {
     next_request_seq: u64,
     last_membership_log_id: Option<String>,
+    last_membership_record: Option<PeerMembershipRecord>,
     last_local_material_generation: u64,
     peers: HashMap<u64, PeerHelloRecord>,
 }
@@ -2786,11 +3067,39 @@ impl PeerHelloState {
         let gen_changed = self.last_local_material_generation != local_material_generation;
         if membership_changed || gen_changed {
             self.last_membership_log_id = membership_log_id.map(str::to_owned);
+            self.last_membership_record = None;
             self.last_local_material_generation = local_material_generation;
             for rec in self.peers.values_mut() {
                 rec.outbound.clear_to_unknown();
                 rec.inbound.clear_to_unknown();
             }
+        }
+    }
+
+    fn sync_membership_record(
+        &mut self,
+        record: Option<&PeerMembershipRecord>,
+        local_material_generation: u64,
+    ) {
+        let log_id = record.map(|r| r.log_id.as_str());
+        let log_id_changed = self.last_membership_log_id.as_deref() != log_id;
+        let gen_changed = self.last_local_material_generation != local_material_generation;
+        let record_changed = match (&self.last_membership_record, record) {
+            (Some(prev), Some(next)) => prev != next,
+            (None, Some(_)) => false,
+            (Some(_), None) => true,
+            (None, None) => false,
+        };
+        if record_changed || log_id_changed || gen_changed {
+            self.last_membership_log_id = log_id.map(str::to_owned);
+            self.last_membership_record = record.cloned();
+            self.last_local_material_generation = local_material_generation;
+            for rec in self.peers.values_mut() {
+                rec.outbound.clear_to_unknown();
+                rec.inbound.clear_to_unknown();
+            }
+        } else if self.last_membership_record.is_none() && record.is_some() {
+            self.last_membership_record = record.cloned();
         }
     }
 
@@ -2858,6 +3167,9 @@ struct PeerTlsDynamicState {
 /// §8.3 retry memory, and §9 persistent refusal cache (lots 11c/11e+).
 pub struct PeerTlsRuntime {
     mode: PeerTlsMode,
+    enforce_mode: PeerTlsEnforceMode,
+    ack_regression: Option<String>,
+    data_dir: Option<PathBuf>,
     cluster: Option<String>,
     node_id: u64,
     allowed_prefix: Option<String>,
@@ -2867,9 +3179,17 @@ pub struct PeerTlsRuntime {
     stats: Arc<PeerTlsCounters>,
     state: Arc<Mutex<RetryAndRefusalState>>,
     peer_hello: Arc<Mutex<PeerHelloState>>,
+    candidate_evidence: Arc<Mutex<CandidateEvidenceState>>,
+    strict_state: Arc<Mutex<StrictRuntimeState>>,
+    outbound_drained_notify: Arc<Notify>,
+    plaintext_closed: AtomicBool,
+    enforced: AtomicBool,
+    latch_write_lock: Arc<tokio::sync::Mutex<()>>,
     reload_notify: Arc<Notify>,
     #[cfg(test)]
     pre_retry_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    test_hooks: tokio::sync::Mutex<PeerTlsTestHooks>,
 }
 
 impl fmt::Debug for PeerTlsRuntime {
@@ -2893,6 +3213,9 @@ impl PeerTlsRuntime {
     pub fn off(node_id: u64) -> Arc<Self> {
         Arc::new(Self {
             mode: PeerTlsMode::Off,
+            enforce_mode: PeerTlsEnforceMode::Confirmed,
+            ack_regression: None,
+            data_dir: None,
             cluster: None,
             node_id,
             allowed_prefix: None,
@@ -2920,9 +3243,17 @@ impl PeerTlsRuntime {
             stats: Arc::new(PeerTlsCounters::default()),
             state: Arc::new(Mutex::new(RetryAndRefusalState::default())),
             peer_hello: Arc::new(Mutex::new(PeerHelloState::default())),
+            candidate_evidence: Arc::new(Mutex::new(CandidateEvidenceState::default())),
+            strict_state: Arc::new(Mutex::new(StrictRuntimeState::default())),
+            outbound_drained_notify: Arc::new(Notify::new()),
+            plaintext_closed: AtomicBool::new(false),
+            enforced: AtomicBool::new(false),
+            latch_write_lock: Arc::new(tokio::sync::Mutex::new(())),
             reload_notify: Arc::new(Notify::new()),
             #[cfg(test)]
             pre_retry_hook: Mutex::new(None),
+            #[cfg(test)]
+            test_hooks: tokio::sync::Mutex::new(PeerTlsTestHooks::default()),
         })
     }
 
@@ -3000,6 +3331,9 @@ impl PeerTlsRuntime {
         let now_ms = time_provider.current_time().map(unix_time_to_unix_ms);
         Ok(Arc::new(Self {
             mode: PeerTlsMode::Permissive,
+            enforce_mode: PeerTlsEnforceMode::Confirmed,
+            ack_regression: None,
+            data_dir: None,
             cluster: Some(cluster),
             node_id,
             allowed_prefix,
@@ -3028,9 +3362,17 @@ impl PeerTlsRuntime {
             stats: Arc::new(PeerTlsCounters::default()),
             state: Arc::new(Mutex::new(RetryAndRefusalState::default())),
             peer_hello: Arc::new(Mutex::new(PeerHelloState::default())),
+            candidate_evidence: Arc::new(Mutex::new(CandidateEvidenceState::default())),
+            strict_state: Arc::new(Mutex::new(StrictRuntimeState::default())),
+            outbound_drained_notify: Arc::new(Notify::new()),
+            plaintext_closed: AtomicBool::new(false),
+            enforced: AtomicBool::new(false),
+            latch_write_lock: Arc::new(tokio::sync::Mutex::new(())),
             reload_notify: Arc::new(Notify::new()),
             #[cfg(test)]
             pre_retry_hook: Mutex::new(None),
+            #[cfg(test)]
+            test_hooks: tokio::sync::Mutex::new(PeerTlsTestHooks::default()),
         }))
     }
 
@@ -3125,6 +3467,9 @@ impl PeerTlsRuntime {
         );
         Ok(Arc::new(Self {
             mode: PeerTlsMode::Permissive,
+            enforce_mode: PeerTlsEnforceMode::Confirmed,
+            ack_regression: None,
+            data_dir: None,
             cluster: Some(cluster),
             node_id,
             allowed_prefix,
@@ -3153,9 +3498,165 @@ impl PeerTlsRuntime {
             stats: Arc::new(PeerTlsCounters::default()),
             state: Arc::new(Mutex::new(RetryAndRefusalState::default())),
             peer_hello: Arc::new(Mutex::new(PeerHelloState::default())),
+            candidate_evidence: Arc::new(Mutex::new(CandidateEvidenceState::default())),
+            strict_state: Arc::new(Mutex::new(StrictRuntimeState::default())),
+            outbound_drained_notify: Arc::new(Notify::new()),
+            plaintext_closed: AtomicBool::new(false),
+            enforced: AtomicBool::new(false),
+            latch_write_lock: Arc::new(tokio::sync::Mutex::new(())),
             reload_notify: Arc::new(Notify::new()),
             #[cfg(test)]
             pre_retry_hook: Mutex::new(None),
+            #[cfg(test)]
+            test_hooks: tokio::sync::Mutex::new(PeerTlsTestHooks::default()),
+        }))
+    }
+
+    /// Creates a `strict` runtime backed by [`RawLocalMaterial`] and a data directory
+    /// for the §10.3 enforcement latch and §10.4 fleet state machine (ODB-RAFT-11g).
+    pub fn strict_with_raw_material(
+        node_id: u64,
+        cluster: impl Into<String>,
+        allowed_prefix: Option<String>,
+        raw_material: RawLocalMaterial,
+        enforce_mode: PeerTlsEnforceMode,
+        ack_regression: Option<String>,
+        data_dir: Option<PathBuf>,
+        now: UnixTime,
+    ) -> Result<Arc<Self>, PeerTlsError> {
+        Self::strict_with_raw_material_and_time_provider(
+            node_id,
+            cluster,
+            allowed_prefix,
+            raw_material,
+            enforce_mode,
+            ack_regression,
+            data_dir,
+            Arc::new(DefaultTimeProvider),
+            now,
+        )
+    }
+
+    /// Same as [`Self::strict_with_raw_material`] with an explicit `TimeProvider` (tests).
+    #[allow(clippy::too_many_arguments)]
+    pub fn strict_with_raw_material_and_time_provider(
+        node_id: u64,
+        cluster: impl Into<String>,
+        allowed_prefix: Option<String>,
+        raw_material: RawLocalMaterial,
+        enforce_mode: PeerTlsEnforceMode,
+        ack_regression: Option<String>,
+        data_dir: Option<PathBuf>,
+        time_provider: Arc<dyn TimeProvider>,
+        now: UnixTime,
+    ) -> Result<Arc<Self>, PeerTlsError> {
+        let cluster = cluster.into();
+        if !is_valid_dns1123_subdomain(&cluster) {
+            return Err(PeerTlsError::InvalidClusterName);
+        }
+        if let Some(prefix) = allowed_prefix.as_deref()
+            && !is_valid_dns1123_label(prefix)
+        {
+            return Err(PeerTlsError::InvalidNodeNamePrefix);
+        }
+        if raw_material.identity.cluster != cluster {
+            return Err(PeerTlsError::ClusterMismatch);
+        }
+        if raw_material.identity.node_id != node_id {
+            return Err(PeerTlsError::NodeIdMismatch);
+        }
+        let evaluated = raw_material.evaluate_at(now)?;
+        let (client_config, server_config) = if evaluated.usable {
+            let temp = ValidatedLocalMaterial {
+                identity: raw_material.identity.clone(),
+                leaf_not_before_unix_secs: raw_material.leaf_not_before_unix_secs,
+                leaf_not_after_unix_secs: raw_material.leaf_not_after_unix_secs,
+                earliest_not_after_unix_secs: raw_material.leaf_not_after_unix_secs,
+                anchor_validities: raw_material
+                    .anchors
+                    .iter()
+                    .map(|a| ValidatedAnchor {
+                        not_before_unix_secs: a.not_before_unix_secs,
+                        not_after_unix_secs: a.not_after_unix_secs,
+                    })
+                    .collect(),
+                roots: evaluated.roots,
+                certified_key: Arc::clone(&raw_material.certified_key),
+            };
+            (
+                Some(build_client_config_with_time_provider(
+                    &temp,
+                    PeerChannel::Peer,
+                    Arc::clone(&time_provider),
+                )?),
+                Some(build_server_config_with_time_provider(
+                    &temp,
+                    PeerChannel::Peer,
+                    Arc::clone(&time_provider),
+                )?),
+            )
+        } else {
+            (None, None)
+        };
+        let now_ms = unix_time_to_unix_ms(now);
+        let raw_arc = Arc::new(raw_material);
+        let process_generation = generate_process_generation();
+        tracing::info!(
+            event = "peer_tls.material.loaded",
+            node_id,
+            cluster,
+            mode = "strict",
+            enforce_mode = enforce_mode.as_str(),
+            material_generation = 1_u64,
+            process_generation,
+            leaf_fingerprint_sha256 = %raw_arc.leaf_fingerprint_sha256,
+            bundle_fingerprint_sha256 = %raw_arc.bundle_fingerprint_sha256,
+            "peer TLS material loaded"
+        );
+        Ok(Arc::new(Self {
+            mode: PeerTlsMode::Strict,
+            enforce_mode,
+            ack_regression: ack_regression.filter(|s| !s.is_empty()),
+            data_dir,
+            cluster: Some(cluster),
+            node_id,
+            allowed_prefix,
+            process_generation,
+            dynamic: RwLock::new(PeerTlsDynamicState {
+                active: ActiveMaterialSnapshot {
+                    material_generation: 1,
+                    leaf_not_before_unix_secs: raw_arc.leaf_not_before_unix_secs,
+                    leaf_not_after_unix_secs: raw_arc.leaf_not_after_unix_secs,
+                    leaf_state: evaluated.leaf_state,
+                    intermediate_states: evaluated.intermediate_states,
+                    anchor_states: evaluated.anchor_states,
+                    active_anchor_fingerprints: evaluated.active_anchor_fingerprints,
+                    legacy_material: None,
+                    raw_material: Some(raw_arc),
+                    client_config,
+                    server_config,
+                },
+                reload: ReloadState {
+                    last_success_unix_ms: Some(now_ms),
+                    last_attempt_unix_ms: Some(now_ms),
+                    ..ReloadState::default()
+                },
+            }),
+            time_provider,
+            stats: Arc::new(PeerTlsCounters::default()),
+            state: Arc::new(Mutex::new(RetryAndRefusalState::default())),
+            peer_hello: Arc::new(Mutex::new(PeerHelloState::default())),
+            candidate_evidence: Arc::new(Mutex::new(CandidateEvidenceState::default())),
+            strict_state: Arc::new(Mutex::new(StrictRuntimeState::default())),
+            outbound_drained_notify: Arc::new(Notify::new()),
+            plaintext_closed: AtomicBool::new(false),
+            enforced: AtomicBool::new(false),
+            latch_write_lock: Arc::new(tokio::sync::Mutex::new(())),
+            reload_notify: Arc::new(Notify::new()),
+            #[cfg(test)]
+            pre_retry_hook: Mutex::new(None),
+            #[cfg(test)]
+            test_hooks: tokio::sync::Mutex::new(PeerTlsTestHooks::default()),
         }))
     }
 
@@ -3657,6 +4158,10 @@ impl PeerTlsRuntime {
         self.mode
     }
 
+    pub const fn enforce_mode(&self) -> PeerTlsEnforceMode {
+        self.enforce_mode
+    }
+
     pub const fn node_id(&self) -> u64 {
         self.node_id
     }
@@ -3669,6 +4174,10 @@ impl PeerTlsRuntime {
         self.cluster.as_deref()
     }
 
+    pub fn data_dir(&self) -> Option<&Path> {
+        self.data_dir.as_deref()
+    }
+
     pub fn material_generation(&self) -> u64 {
         self.dynamic
             .read()
@@ -3677,9 +4186,225 @@ impl PeerTlsRuntime {
             .material_generation
     }
 
-    /// Always `false` in lots 11c/11e (`off` and `permissive` claim no enforcement, Rule T-8).
-    pub const fn peer_auth_enforced(&self) -> bool {
-        false
+    /// True iff `mode == strict && latch_durable && cutover_published` (§10.3, Rule T-7).
+    /// Monotonic within one process: only ever transitions `false -> true`.
+    pub fn peer_auth_enforced(&self) -> bool {
+        self.enforced.load(Ordering::Acquire)
+    }
+
+    /// True when plaintext inbound/outbound admission is closed (during cutover,
+    /// after the irreversible rename, or while enforcing).
+    pub fn is_plaintext_closed(&self) -> bool {
+        self.plaintext_closed.load(Ordering::Acquire)
+    }
+
+    /// Returns the active plaintext cancellation epoch (§10.3).
+    pub fn current_plaintext_epoch(&self) -> Arc<PlaintextEpoch> {
+        Arc::clone(
+            &self
+                .strict_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .plaintext_epoch,
+        )
+    }
+
+    /// Initializes enforcement state from a durable latch loaded or written at startup
+    /// (§10.6). Called BEFORE binding the peer RPC listener on fresh, immediate, and
+    /// enforcing restarts so `peer_auth_enforced()` is already `true` and plaintext is
+    /// closed before the first socket is accepted.
+    pub fn initialize_from_durable_latch(&self, latch: &PeerEnforcedLatchFile) -> Result<(), String> {
+        if self.mode != PeerTlsMode::Strict {
+            return Err("cannot initialize enforcement latch on non-strict runtime".to_owned());
+        }
+        validate_latch_record(latch)?;
+        if self.cluster.as_deref() != Some(latch.cluster.as_str()) {
+            return Err(format!(
+                "latch cluster {:?} does not match runtime cluster {:?}",
+                latch.cluster, self.cluster
+            ));
+        }
+        if latch.node_id != self.node_id {
+            return Err(format!(
+                "latch node_id {} does not match runtime node_id {}",
+                latch.node_id, self.node_id
+            ));
+        }
+        self.plaintext_closed.store(true, Ordering::Release);
+        {
+            let mut st = self.strict_state.lock().unwrap_or_else(|e| e.into_inner());
+            st.plaintext_admission_closed = true;
+            st.renamed_irreversible = true;
+            st.latch_durable = true;
+            st.cutover_published = true;
+            st.cutover_in_progress = false;
+            st.latch_error = None;
+            st.enforcement_epoch = Some(latch.enforcement_epoch.clone());
+            st.enforced_at_unix_ms = Some(latch.enforced_at_unix_ms);
+            st.fleet = latch.fleet.clone();
+            st.plaintext_epoch.cancel();
+        }
+        {
+            let mut rs = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            rs.plaintext_retry_memory.clear();
+        }
+        self.enforced.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Registers an active inbound plaintext task under the current epoch (§10.3 step 2).
+    /// Returns `None` if plaintext admission is closed.
+    pub fn try_register_inbound_plaintext(&self) -> Option<InboundPlaintextGuard> {
+        if self.is_plaintext_closed() {
+            return None;
+        }
+        let mut st = self.strict_state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.plaintext_admission_closed || st.renamed_irreversible {
+            return None;
+        }
+        st.next_inbound_id = st.next_inbound_id.saturating_add(1);
+        let id = st.next_inbound_id;
+        let epoch = Arc::clone(&st.plaintext_epoch);
+        let (done_tx, done_rx) = oneshot::channel();
+        st.active_inbound_plaintext.insert(id, done_rx);
+        drop(st);
+        Some(InboundPlaintextGuard {
+            id,
+            epoch,
+            strict: Arc::clone(&self.strict_state),
+            stats: Arc::clone(&self.stats),
+            quiesced: AtomicBool::new(false),
+            _done_tx: done_tx,
+        })
+    }
+
+    /// Enters the counted outbound plaintext region (§10.3 step 2).
+    /// Returns `None` if plaintext admission is closed.
+    pub fn try_enter_outbound_plaintext(&self) -> Option<OutboundPlaintextGuard> {
+        if self.is_plaintext_closed() {
+            return None;
+        }
+        let mut st = self.strict_state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.plaintext_admission_closed || st.renamed_irreversible {
+            return None;
+        }
+        st.active_outbound_plaintext = st.active_outbound_plaintext.saturating_add(1);
+        let epoch = Arc::clone(&st.plaintext_epoch);
+        drop(st);
+        Some(OutboundPlaintextGuard {
+            epoch,
+            strict: Arc::clone(&self.strict_state),
+            drained_notify: Arc::clone(&self.outbound_drained_notify),
+        })
+    }
+
+    pub fn active_inbound_plaintext_count(&self) -> usize {
+        self.strict_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_inbound_plaintext
+            .len()
+    }
+
+    pub fn active_outbound_plaintext_count(&self) -> usize {
+        self.strict_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_outbound_plaintext
+    }
+
+    pub fn enforcement_epoch(&self) -> Option<String> {
+        self.strict_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .enforcement_epoch
+            .clone()
+    }
+
+    pub fn fleet_state_snapshot(&self) -> PeerFleetState {
+        self.strict_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .fleet
+            .clone()
+    }
+
+    pub fn fleet_write_error(&self) -> Option<String> {
+        self.strict_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .fleet_write_error
+            .clone()
+    }
+
+    pub fn latch_error(&self) -> Option<String> {
+        self.strict_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .latch_error
+            .clone()
+    }
+
+    /// §10.4 predicate evaluated against the given effective and committed records.
+    pub fn peer_fleet_enforced_for(
+        &self,
+        effective: Option<&PeerMembershipRecord>,
+        committed: Option<&PeerMembershipRecord>,
+    ) -> bool {
+        if !self.peer_auth_enforced() {
+            return false;
+        }
+        let st = self.strict_state.lock().unwrap_or_else(|e| e.into_inner());
+        match &st.fleet {
+            PeerFleetState::Confirmed { membership } => {
+                membership_is_non_empty(membership)
+                    && membership_contains_node(membership, self.node_id)
+                    && effective == Some(membership)
+                    && committed == Some(membership)
+            }
+            PeerFleetState::Unconfirmed {} | PeerFleetState::Suspended { .. } => false,
+        }
+    }
+
+    /// §10.4 predicate evaluated against the latest observed effective and committed records.
+    pub fn peer_fleet_enforced(&self) -> bool {
+        if !self.peer_auth_enforced() {
+            return false;
+        }
+        let st = self.strict_state.lock().unwrap_or_else(|e| e.into_inner());
+        match &st.fleet {
+            PeerFleetState::Confirmed { membership } => {
+                membership_is_non_empty(membership)
+                    && membership_contains_node(membership, self.node_id)
+                    && st.last_observed_effective.as_ref() == Some(membership)
+                    && st.last_observed_committed.as_ref() == Some(membership)
+            }
+            PeerFleetState::Unconfirmed {} | PeerFleetState::Suspended { .. } => false,
+        }
+    }
+
+    /// Returns `true` if a fleet confirmation rewrite should be attempted.
+    pub fn should_attempt_fleet_confirm(&self) -> bool {
+        if !self.peer_auth_enforced() {
+            return false;
+        }
+        let st = self.strict_state.lock().unwrap_or_else(|e| e.into_inner());
+        match &st.fleet {
+            PeerFleetState::Unconfirmed {} => true,
+            PeerFleetState::Suspended { regression_id, .. } => {
+                self.ack_regression.as_deref() == Some(regression_id.as_str())
+            }
+            PeerFleetState::Confirmed { .. } => false,
+        }
+    }
+
+    fn current_fleet_state_label(&self) -> &'static str {
+        let st = self.strict_state.lock().unwrap_or_else(|e| e.into_inner());
+        match &st.fleet {
+            PeerFleetState::Unconfirmed {} => "unconfirmed",
+            PeerFleetState::Confirmed { .. } => "confirmed",
+            PeerFleetState::Suspended { .. } => "suspended",
+        }
     }
 
     /// Builds this node's `PeerHelloPayload` (§10.3).
@@ -3695,11 +4420,99 @@ impl PeerTlsRuntime {
             advertised_addr: advertised_addr.to_owned(),
             mode: self.mode.as_str().to_owned(),
             enforced: self.peer_auth_enforced(),
-            fleet_state: "unconfirmed".to_owned(),
+            fleet_state: self.current_fleet_state_label().to_owned(),
             process_generation: self.process_generation,
             material_generation: self.material_generation(),
             binary_version: binary_version.to_owned(),
         }
+    }
+
+    /// Observes the current effective and committed membership records (§10.4 continuity).
+    /// Any departure from a `Confirmed` whole record immediately downgrades in memory to
+    /// `Unconfirmed` and marks the latch rewrite dirty so features turn off at once.
+    pub fn observe_membership(
+        &self,
+        effective: Option<PeerMembershipRecord>,
+        committed: Option<PeerMembershipRecord>,
+    ) -> bool {
+        let mat_gen = self.material_generation();
+        {
+            let mut ph = self.peer_hello.lock().unwrap_or_else(|e| e.into_inner());
+            ph.sync_membership_record(effective.as_ref(), mat_gen);
+        }
+        let mut st = self.strict_state.lock().unwrap_or_else(|e| e.into_inner());
+        let downgraded = if let PeerFleetState::Confirmed { ref membership } = st.fleet {
+            let matches = membership_is_non_empty(membership)
+                && membership_contains_node(membership, self.node_id)
+                && effective.as_ref() == Some(membership)
+                && committed.as_ref() == Some(membership);
+            if !matches {
+                st.fleet = PeerFleetState::Unconfirmed {};
+                st.fleet_write_dirty = true;
+                st.fleet_write_seq = st.fleet_write_seq.saturating_add(1);
+                tracing::warn!(
+                    event = "peer_tls.fleet.unconfirmed",
+                    node_id = self.node_id,
+                    "membership continuity broken; fleet state set to unconfirmed"
+                );
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        st.last_observed_effective = effective;
+        st.last_observed_committed = committed;
+        downgraded
+    }
+
+    /// Records a member regression if the fleet is currently `Confirmed` and the fresh
+    /// authenticated observation reports `enforced == false` (§10.4).
+    /// Enforces Rule T-7 stale ordering: if we already applied `enforced == true` for the
+    /// exact same `(peer_id, process_generation)`, a late `enforced == false` for that same
+    /// process generation is stale and does not suspend.
+    fn maybe_record_fleet_regression(
+        &self,
+        peer_id: u64,
+        reported_enforced: bool,
+        stale_same_pg_false: bool,
+    ) -> bool {
+        if reported_enforced || stale_same_pg_false {
+            return false;
+        }
+        let now_unix_ms = self
+            .time_provider
+            .current_time()
+            .map(unix_time_to_unix_ms)
+            .unwrap_or(0);
+        let mut st = self.strict_state.lock().unwrap_or_else(|e| e.into_inner());
+        let is_confirmed_member = match &st.fleet {
+            PeerFleetState::Confirmed { membership } => {
+                membership_contains_node(membership, peer_id)
+            }
+            PeerFleetState::Unconfirmed {} | PeerFleetState::Suspended { .. } => false,
+        };
+        if !is_confirmed_member {
+            return false;
+        }
+        let regression_id = generate_enforcement_epoch();
+        st.fleet = PeerFleetState::Suspended {
+            regression_id: regression_id.clone(),
+            by: peer_id,
+            since_unix_ms: now_unix_ms,
+        };
+        st.fleet_write_dirty = true;
+        st.fleet_write_seq = st.fleet_write_seq.saturating_add(1);
+        tracing::error!(
+            event = "peer_tls.fleet.regression",
+            node_id = self.node_id,
+            by = peer_id,
+            regression_id = %regression_id,
+            since_unix_ms = now_unix_ms,
+            "fleet regression detected: confirmed member reported enforced=false"
+        );
+        true
     }
 
     /// Reserves a monotonic sequence number before sending an outbound `PeerHello` to `target_id`.
@@ -3730,38 +4543,52 @@ impl PeerTlsRuntime {
         if local_material_generation != current_gen {
             return false;
         }
-        let mut ph = self.peer_hello.lock().unwrap_or_else(|e| e.into_inner());
-        ph.sync_context(membership_log_id, current_gen);
-        let rec = ph.peers.entry(target_id).or_default();
-        if request_seq < rec.last_applied_seq {
-            return false;
-        }
-        rec.last_applied_seq = request_seq;
-
-        // If the remote process/material generation changed relative to the inbound half,
-        // discard the stale inbound half (§10.3).
-        if rec
-            .inbound
-            .peer_process_generation
-            .is_some_and(|pg| pg != payload.process_generation)
-            || rec
-                .inbound
-                .peer_material_generation
-                .is_some_and(|mg| mg != payload.material_generation)
+        let stale_same_pg_false;
         {
-            rec.inbound.clear_to_unknown();
+            let mut ph = self.peer_hello.lock().unwrap_or_else(|e| e.into_inner());
+            ph.sync_context(membership_log_id, current_gen);
+            let rec = ph.peers.entry(target_id).or_default();
+            if request_seq < rec.last_applied_seq {
+                return false;
+            }
+            // Rule T-7: within one process generation `enforced` only turns true;
+            // a false arriving after true for the same process generation is stale.
+            stale_same_pg_false = !payload.enforced
+                && ((rec.outbound.peer_process_generation == Some(payload.process_generation)
+                    && rec.outbound.peer_enforced == Some(true))
+                    || (rec.inbound.peer_process_generation == Some(payload.process_generation)
+                        && rec.inbound.peer_enforced == Some(true)));
+            if stale_same_pg_false {
+                return false;
+            }
+            rec.last_applied_seq = request_seq;
+
+            // If the remote process/material generation changed relative to the inbound half,
+            // discard the stale inbound half (§10.3).
+            if rec
+                .inbound
+                .peer_process_generation
+                .is_some_and(|pg| pg != payload.process_generation)
+                || rec
+                    .inbound
+                    .peer_material_generation
+                    .is_some_and(|mg| mg != payload.material_generation)
+            {
+                rec.inbound.clear_to_unknown();
+            }
+            rec.outbound = PeerHelloHalfObservation {
+                observed_at: Some(now),
+                state: "tls-ok",
+                peer_mode: Some(payload.mode.clone()),
+                peer_enforced: Some(payload.enforced),
+                peer_process_generation: Some(payload.process_generation),
+                peer_material_generation: Some(payload.material_generation),
+                binary_version: Some(payload.binary_version.clone()),
+                cert_not_after_unix_secs: Some(cert_not_after_unix_secs),
+                last_error: None,
+            };
         }
-        rec.outbound = PeerHelloHalfObservation {
-            observed_at: Some(now),
-            state: "tls-ok",
-            peer_mode: Some(payload.mode.clone()),
-            peer_enforced: Some(payload.enforced),
-            peer_process_generation: Some(payload.process_generation),
-            peer_material_generation: Some(payload.material_generation),
-            binary_version: Some(payload.binary_version.clone()),
-            cert_not_after_unix_secs: Some(cert_not_after_unix_secs),
-            last_error: None,
-        };
+        self.maybe_record_fleet_regression(target_id, payload.enforced, stale_same_pg_false);
         true
     }
 
@@ -3819,32 +4646,868 @@ impl PeerTlsRuntime {
         if local_material_generation != current_gen {
             return false;
         }
+        let stale_same_pg_false;
+        {
+            let mut ph = self.peer_hello.lock().unwrap_or_else(|e| e.into_inner());
+            ph.sync_context(membership_log_id, current_gen);
+            let rec = ph.peers.entry(peer_id).or_default();
+            // Rule T-7: within one process generation `enforced` only turns true;
+            // a false arriving after true for the same process generation is stale.
+            stale_same_pg_false = !payload.enforced
+                && ((rec.inbound.peer_process_generation == Some(payload.process_generation)
+                    && rec.inbound.peer_enforced == Some(true))
+                    || (rec.outbound.peer_process_generation == Some(payload.process_generation)
+                        && rec.outbound.peer_enforced == Some(true)));
+            if stale_same_pg_false {
+                return false;
+            }
+            if rec
+                .outbound
+                .peer_process_generation
+                .is_some_and(|pg| pg != payload.process_generation)
+                || rec
+                    .outbound
+                    .peer_material_generation
+                    .is_some_and(|mg| mg != payload.material_generation)
+            {
+                rec.outbound.clear_to_unknown();
+            }
+            rec.inbound = PeerHelloHalfObservation {
+                observed_at: Some(now),
+                state: "tls-ok",
+                peer_mode: Some(payload.mode.clone()),
+                peer_enforced: Some(payload.enforced),
+                peer_process_generation: Some(payload.process_generation),
+                peer_material_generation: Some(payload.material_generation),
+                binary_version: Some(payload.binary_version.clone()),
+                cert_not_after_unix_secs: Some(cert_not_after_unix_secs),
+                last_error: None,
+            };
+        }
+        self.maybe_record_fleet_regression(peer_id, payload.enforced, stale_same_pg_false);
+        true
+    }
+
+    /// Evaluates §10.3 cutover evidence for every other member of `membership`.
+    /// Returns the sorted list of member IDs missing fresh qualifying evidence
+    /// (both halves fresh, mode `permissive` or `strict`, matching remote
+    /// `processGeneration` and `materialGeneration`, matching membership log ID
+    /// and local `materialGeneration`).
+    pub fn missing_cutover_evidence(
+        &self,
+        membership: &PeerMembershipRecord,
+        now: Instant,
+    ) -> Vec<u64> {
+        let current_gen = self.material_generation();
         let mut ph = self.peer_hello.lock().unwrap_or_else(|e| e.into_inner());
-        ph.sync_context(membership_log_id, current_gen);
-        let rec = ph.peers.entry(peer_id).or_default();
+        ph.sync_membership_record(Some(membership), current_gen);
+        let mut blocked = Vec::new();
+        for addr_entry in &membership.addresses {
+            let peer_id = addr_entry.node_id;
+            if peer_id == self.node_id {
+                continue;
+            }
+            let ok = ph.peers.get(&peer_id).is_some_and(|rec| {
+                let out_fresh = rec
+                    .outbound
+                    .observed_at
+                    .is_some_and(|t| now.saturating_duration_since(t) <= PEER_HELLO_FRESHNESS_WINDOW);
+                let in_fresh = rec
+                    .inbound
+                    .observed_at
+                    .is_some_and(|t| now.saturating_duration_since(t) <= PEER_HELLO_FRESHNESS_WINDOW);
+                let out_mode_ok = matches!(
+                    rec.outbound.peer_mode.as_deref(),
+                    Some("permissive") | Some("strict")
+                );
+                let in_mode_ok = matches!(
+                    rec.inbound.peer_mode.as_deref(),
+                    Some("permissive") | Some("strict")
+                );
+                out_fresh
+                    && in_fresh
+                    && rec.outbound.state == "tls-ok"
+                    && rec.inbound.state == "tls-ok"
+                    && out_mode_ok
+                    && in_mode_ok
+                    && rec.outbound.peer_process_generation.is_some()
+                    && rec.outbound.peer_process_generation == rec.inbound.peer_process_generation
+                    && rec.outbound.peer_material_generation.is_some()
+                    && rec.outbound.peer_material_generation == rec.inbound.peer_material_generation
+            });
+            if !ok {
+                blocked.push(peer_id);
+            }
+        }
+        blocked.sort_unstable();
+        blocked.dedup();
+        blocked
+    }
+
+    /// Evaluates §10.4 fleet confirmation evidence for every other member of `membership`.
+    /// Same bidirectional requirements as §10.3, plus `enforced == true` on both halves.
+    pub fn missing_fleet_evidence(
+        &self,
+        membership: &PeerMembershipRecord,
+        now: Instant,
+    ) -> Vec<u64> {
+        let current_gen = self.material_generation();
+        let mut ph = self.peer_hello.lock().unwrap_or_else(|e| e.into_inner());
+        ph.sync_membership_record(Some(membership), current_gen);
+        let mut pending = Vec::new();
+        for addr_entry in &membership.addresses {
+            let peer_id = addr_entry.node_id;
+            if peer_id == self.node_id {
+                continue;
+            }
+            let ok = ph.peers.get(&peer_id).is_some_and(|rec| {
+                let out_fresh = rec
+                    .outbound
+                    .observed_at
+                    .is_some_and(|t| now.saturating_duration_since(t) <= PEER_HELLO_FRESHNESS_WINDOW);
+                let in_fresh = rec
+                    .inbound
+                    .observed_at
+                    .is_some_and(|t| now.saturating_duration_since(t) <= PEER_HELLO_FRESHNESS_WINDOW);
+                out_fresh
+                    && in_fresh
+                    && rec.outbound.state == "tls-ok"
+                    && rec.inbound.state == "tls-ok"
+                    && rec.outbound.peer_enforced == Some(true)
+                    && rec.inbound.peer_enforced == Some(true)
+                    && rec.outbound.peer_process_generation.is_some()
+                    && rec.outbound.peer_process_generation == rec.inbound.peer_process_generation
+                    && rec.outbound.peer_material_generation.is_some()
+                    && rec.outbound.peer_material_generation == rec.inbound.peer_material_generation
+            });
+            if !ok {
+                pending.push(peer_id);
+            }
+        }
+        pending.sort_unstable();
+        pending.dedup();
+        pending
+    }
+
+    /// Executes the 6-step §10.3 live cutover barrier.
+    ///
+    /// `current_membership` is called twice (initial check and Step 4 re-read immediately
+    /// before the rename) so concurrent openraft membership changes are caught deterministically.
+    pub async fn attempt_cutover<F>(&self, current_membership: F) -> CutoverOutcome
+    where
+        F: Fn() -> Option<PeerMembershipRecord>,
+    {
+        if self.mode != PeerTlsMode::Strict {
+            return CutoverOutcome::NotStrict;
+        }
+        if self.peer_auth_enforced() {
+            return CutoverOutcome::AlreadyEnforced;
+        }
+        let Some(data_dir) = self.data_dir.clone() else {
+            return CutoverOutcome::MissingDataDir;
+        };
+        let Some(cluster) = self.cluster.clone() else {
+            return CutoverOutcome::NotStrict;
+        };
+
+        let _lock = self.latch_write_lock.lock().await;
+        if self.peer_auth_enforced() {
+            return CutoverOutcome::AlreadyEnforced;
+        }
+
+        // If a prior attempt already passed the irreversible rename, NEVER reopen plaintext:
+        // only re-establish directory-sync durability and publish (§10.3 Durability table).
+        let already_renamed = self
+            .strict_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .renamed_irreversible;
+        if already_renamed {
+            match reestablish_latch_durability(&data_dir, &cluster, self.node_id) {
+                Ok(latch) => {
+                    let _ = self.initialize_from_durable_latch(&latch);
+                    tracing::info!(
+                        event = "peer_tls.enforcement.latched",
+                        node_id = self.node_id,
+                        enforcement_epoch = %latch.enforcement_epoch,
+                        "re-established durability of post-rename latch and published enforcement"
+                    );
+                    return CutoverOutcome::Latched {
+                        enforcement_epoch: latch.enforcement_epoch,
+                    };
+                }
+                Err(err) => {
+                    let mut st = self.strict_state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.latch_error = Some(err.clone());
+                    return CutoverOutcome::LatchSyncPendingAfterRename { error: err };
+                }
+            }
+        }
+
+        let Some(initial_membership) = current_membership() else {
+            return CutoverOutcome::AwaitingMembership;
+        };
+        if !membership_is_non_empty(&initial_membership)
+            || !membership_contains_node(&initial_membership, self.node_id)
+        {
+            return CutoverOutcome::AwaitingMembership;
+        }
+        let initial_gen = self.material_generation();
+        let blocked = self.missing_cutover_evidence(&initial_membership, Instant::now());
+        if !blocked.is_empty() {
+            return CutoverOutcome::AwaitingPeerEvidence {
+                blocked_by: blocked,
+            };
+        }
+
+        // Step 1: Close plaintext admission, inbound and outbound (including §8.3 retry).
+        let (drain_timeout, done_rxs) = {
+            let mut st = self.strict_state.lock().unwrap_or_else(|e| e.into_inner());
+            st.cutover_in_progress = true;
+            st.plaintext_admission_closed = true;
+            self.plaintext_closed.store(true, Ordering::Release);
+            st.plaintext_epoch.cancel();
+            let rxs: Vec<oneshot::Receiver<()>> = st
+                .active_inbound_plaintext
+                .drain()
+                .map(|(_, rx)| rx)
+                .collect();
+            (st.drain_timeout, rxs)
+        };
+        tracing::info!(
+            event = "peer_tls.cutover.started",
+            node_id = self.node_id,
+            membership_log_id = %initial_membership.log_id,
+            material_generation = initial_gen,
+            "starting live cutover barrier"
+        );
+
+        let reopen_admission = || {
+            let mut st = self.strict_state.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.renamed_irreversible {
+                st.plaintext_epoch = PlaintextEpoch::new();
+                st.plaintext_admission_closed = false;
+                st.cutover_in_progress = false;
+                self.plaintext_closed.store(false, Ordering::Release);
+            }
+        };
+
+        // Step 2: Quiesce — join every cancelled inbound plaintext task and wait for
+        // active outbound plaintext count to reach zero. No lock is held while awaiting.
+        let quiesce = async {
+            for rx in done_rxs {
+                let _ = rx.await;
+            }
+            loop {
+                let notified = self.outbound_drained_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.active_outbound_plaintext_count() == 0 {
+                    break;
+                }
+                notified.await;
+            }
+        };
+        if tokio::time::timeout(drain_timeout, quiesce).await.is_err() {
+            // Step 3: Drain deadline expired — reopen admission, stay in phase 2, retry later.
+            reopen_admission();
+            tracing::warn!(
+                event = "peer_tls.cutover.aborted",
+                node_id = self.node_id,
+                reason = "drain-timeout",
+                "cutover aborted: plaintext quiescence not reached before drain deadline"
+            );
+            return CutoverOutcome::AbortedDrainTimeout;
+        }
+
+        #[cfg(test)]
+        let pre_rename_hook = self.test_hooks.lock().await.pre_rename_revalidate.clone();
+        #[cfg(test)]
+        if let Some(hook) = pre_rename_hook {
+            hook().await;
+        }
+
+        // Step 4: Re-read membership, evidence, and material generation before the rename.
+        let recheck_membership = current_membership();
+        let recheck_gen = self.material_generation();
+        let state_moved = recheck_gen != initial_gen
+            || recheck_membership.as_ref() != Some(&initial_membership)
+            || !self
+                .missing_cutover_evidence(&initial_membership, Instant::now())
+                .is_empty();
+        if state_moved {
+            reopen_admission();
+            tracing::warn!(
+                event = "peer_tls.cutover.aborted",
+                node_id = self.node_id,
+                reason = "state-changed",
+                "cutover aborted: membership, evidence, or material generation changed before rename"
+            );
+            return CutoverOutcome::AbortedStateChanged;
+        }
+
+        // Step 5: Write the latch (temp, sync_all, rename, directory sync).
+        // The rename is the irreversible point.
+        let now_unix_ms = self
+            .time_provider
+            .current_time()
+            .map(unix_time_to_unix_ms)
+            .unwrap_or(0);
+        let enforcement_epoch = generate_enforcement_epoch();
+        let latch = PeerEnforcedLatchFile {
+            enforced: true,
+            cluster,
+            node_id: self.node_id,
+            enforcement_epoch: enforcement_epoch.clone(),
+            enforced_at_unix_ms: now_unix_ms,
+            fleet: PeerFleetState::Unconfirmed {},
+        };
+        #[cfg(test)]
+        let (crash_point, dir_sync_failure) = {
+            let st = self.strict_state.lock().unwrap_or_else(|e| e.into_inner());
+            (st.latch_crash_point, st.dir_sync_failure)
+        };
+        #[cfg(not(test))]
+        let (crash_point, dir_sync_failure) = (LatchWriteCrashPoint::None, DirSyncFailure::None);
+
+        match write_peer_enforced_latch_durable(&data_dir, &latch, crash_point, dir_sync_failure) {
+            Ok(_) => {
+                #[cfg(test)]
+                let post_sync_hook = self
+                    .test_hooks
+                    .lock()
+                    .await
+                    .post_latch_sync_before_fleet
+                    .clone();
+                #[cfg(test)]
+                if let Some(hook) = post_sync_hook {
+                    hook().await;
+                }
+
+                // Step 6: After directory sync succeeds, publish peer_auth_enforced().
+                {
+                    let mut st = self.strict_state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.renamed_irreversible = true;
+                    st.latch_durable = true;
+                    st.cutover_published = true;
+                    st.cutover_in_progress = false;
+                    st.latch_error = None;
+                    st.enforcement_epoch = Some(enforcement_epoch.clone());
+                    st.enforced_at_unix_ms = Some(now_unix_ms);
+                    st.fleet = PeerFleetState::Unconfirmed {};
+                }
+                {
+                    let mut rs = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    rs.plaintext_retry_memory.clear();
+                }
+                self.enforced.store(true, Ordering::Release);
+                tracing::info!(
+                    event = "peer_tls.enforcement.latched",
+                    node_id = self.node_id,
+                    enforcement_epoch = %enforcement_epoch,
+                    "live cutover completed and enforcement latched"
+                );
+                CutoverOutcome::Latched { enforcement_epoch }
+            }
+            Err(outcome) if outcome.entry_present => {
+                // Rename completed: irreversible point! Plaintext stays closed forever,
+                // nothing published until directory sync succeeds.
+                let err = outcome
+                    .error
+                    .unwrap_or_else(|| "latch directory sync failed after rename".to_owned());
+                {
+                    let mut st = self.strict_state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.renamed_irreversible = true;
+                    st.latch_durable = false;
+                    st.cutover_published = false;
+                    st.cutover_in_progress = false;
+                    st.enforcement_epoch = Some(enforcement_epoch);
+                    st.enforced_at_unix_ms = Some(now_unix_ms);
+                    st.latch_error = Some(err.clone());
+                }
+                tracing::error!(
+                    event = "peer_tls.cutover.aborted",
+                    node_id = self.node_id,
+                    reason = "post-rename-sync-failed",
+                    error = %err,
+                    "latch rename succeeded but directory sync failed; plaintext remains closed"
+                );
+                CutoverOutcome::LatchSyncPendingAfterRename { error: err }
+            }
+            Err(outcome) => {
+                // Failed before rename: reopen admission, stay in phase 2, retry later.
+                let err = outcome
+                    .error
+                    .unwrap_or_else(|| "latch write failed before rename".to_owned());
+                {
+                    let mut st = self.strict_state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.latch_error = Some(err.clone());
+                }
+                reopen_admission();
+                tracing::warn!(
+                    event = "peer_tls.cutover.aborted",
+                    node_id = self.node_id,
+                    reason = "pre-rename-write-failed",
+                    error = %err,
+                    "latch write failed before rename; reopened plaintext admission"
+                );
+                CutoverOutcome::LatchWriteFailedBeforeRename { error: err }
+            }
+        }
+    }
+
+    /// Persists any pending in-memory fleet downgrade (`unconfirmed` or `suspended`)
+    /// via a serialized rewrite keeping `enforcement_epoch` unchanged (§10.4).
+    pub async fn flush_pending_fleet_write(&self) -> FleetRewriteOutcome {
+        let _lock = self.latch_write_lock.lock().await;
+        if !self.peer_auth_enforced() {
+            return FleetRewriteOutcome::NoChange;
+        }
+        let Some(data_dir) = self.data_dir.clone() else {
+            return FleetRewriteOutcome::NoChange;
+        };
+        let Some(cluster) = self.cluster.clone() else {
+            return FleetRewriteOutcome::NoChange;
+        };
+        let (dirty, seq, epoch, enforced_at_unix_ms, fleet, dir_sync_failure) = {
+            let st = self.strict_state.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.fleet_write_dirty {
+                return FleetRewriteOutcome::NoChange;
+            }
+            let Some(epoch) = st.enforcement_epoch.clone() else {
+                return FleetRewriteOutcome::NoChange;
+            };
+            let enforced_at = st.enforced_at_unix_ms.unwrap_or(0);
+            #[cfg(test)]
+            let dsf = st.fleet_dir_sync_failure;
+            #[cfg(not(test))]
+            let dsf = DirSyncFailure::None;
+            (
+                st.fleet_write_dirty,
+                st.fleet_write_seq,
+                epoch,
+                enforced_at,
+                st.fleet.clone(),
+                dsf,
+            )
+        };
+        if !dirty {
+            return FleetRewriteOutcome::NoChange;
+        }
+        // Only downgrade states are flushed here; confirmations go through `attempt_fleet_confirm`.
+        if matches!(fleet, PeerFleetState::Confirmed { .. }) {
+            return FleetRewriteOutcome::NoChange;
+        }
+        let latch = PeerEnforcedLatchFile {
+            enforced: true,
+            cluster,
+            node_id: self.node_id,
+            enforcement_epoch: epoch.clone(),
+            enforced_at_unix_ms,
+            fleet,
+        };
+        match rewrite_peer_enforced_latch_durable(&data_dir, &latch, &epoch, dir_sync_failure) {
+            Ok(_) => {
+                let mut st = self.strict_state.lock().unwrap_or_else(|e| e.into_inner());
+                st.fleet_write_error = None;
+                if st.fleet_write_seq == seq {
+                    st.fleet_write_dirty = false;
+                }
+                FleetRewriteOutcome::DowngradePersisted
+            }
+            Err(err) => {
+                let mut st = self.strict_state.lock().unwrap_or_else(|e| e.into_inner());
+                st.fleet_write_error = Some(err.clone());
+                st.fleet_write_dirty = true;
+                tracing::error!(
+                    event = "peer_tls.fleet.write_failed",
+                    node_id = self.node_id,
+                    error = %err,
+                    "failed to persist fleet downgrade; keeping downgraded state in memory"
+                );
+                FleetRewriteOutcome::WriteFailed { error: err }
+            }
+        }
+    }
+
+    /// Attempts a serialized, synced §10.4 fleet confirmation rewrite.
+    ///
+    /// Withholds publication if membership, `fleet_write_seq`, material generation,
+    /// or evidence changed before the write or during the directory sync.
+    pub async fn attempt_fleet_confirm<F>(&self, current_view: F) -> FleetRewriteOutcome
+    where
+        F: Fn() -> (Option<PeerMembershipRecord>, Option<PeerMembershipRecord>),
+    {
+        let _lock = self.latch_write_lock.lock().await;
+        if !self.peer_auth_enforced() {
+            return FleetRewriteOutcome::NoChange;
+        }
+        let Some(data_dir) = self.data_dir.clone() else {
+            return FleetRewriteOutcome::NoChange;
+        };
+        let Some(cluster) = self.cluster.clone() else {
+            return FleetRewriteOutcome::NoChange;
+        };
+        let (seq_before, epoch, enforced_at_unix_ms, current_fleet, dir_sync_failure) = {
+            let st = self.strict_state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(epoch) = st.enforcement_epoch.clone() else {
+                return FleetRewriteOutcome::NoChange;
+            };
+            #[cfg(test)]
+            let dsf = st.fleet_dir_sync_failure;
+            #[cfg(not(test))]
+            let dsf = DirSyncFailure::None;
+            (
+                st.fleet_write_seq,
+                epoch,
+                st.enforced_at_unix_ms.unwrap_or(0),
+                st.fleet.clone(),
+                dsf,
+            )
+        };
+
+        match &current_fleet {
+            PeerFleetState::Confirmed { .. } => return FleetRewriteOutcome::NoChange,
+            PeerFleetState::Suspended { regression_id, .. } => {
+                if self.ack_regression.as_deref() != Some(regression_id.as_str()) {
+                    return FleetRewriteOutcome::AwaitingRegressionAck {
+                        regression_id: regression_id.clone(),
+                    };
+                }
+            }
+            PeerFleetState::Unconfirmed {} => {}
+        }
+
+        let (eff_opt, comm_opt) = current_view();
+        let (Some(eff), Some(comm)) = (eff_opt, comm_opt) else {
+            return FleetRewriteOutcome::NoChange;
+        };
+        if eff != comm || !membership_is_non_empty(&eff) || !membership_contains_node(&eff, self.node_id)
+        {
+            return FleetRewriteOutcome::NoChange;
+        }
+        let captured_gen = self.material_generation();
+        let pending = self.missing_fleet_evidence(&eff, Instant::now());
+        if !pending.is_empty() {
+            return FleetRewriteOutcome::AwaitingEvidence {
+                pending_members: pending,
+            };
+        }
+
+        #[cfg(test)]
+        let pre_write_hook = self.test_hooks.lock().await.pre_fleet_confirm_write.clone();
+        #[cfg(test)]
+        if let Some(hook) = pre_write_hook {
+            hook().await;
+        }
+
+        // Re-check before writing: discard stale confirmation if anything moved.
+        let (eff_now, comm_now) = current_view();
+        let stale_before_write = {
+            let st = self.strict_state.lock().unwrap_or_else(|e| e.into_inner());
+            st.fleet_write_seq != seq_before
+        } || self.material_generation() != captured_gen
+            || eff_now.as_ref() != Some(&eff)
+            || comm_now.as_ref() != Some(&eff)
+            || !self.missing_fleet_evidence(&eff, Instant::now()).is_empty();
+        if stale_before_write {
+            return FleetRewriteOutcome::DiscardedStale;
+        }
+
+        let latch = PeerEnforcedLatchFile {
+            enforced: true,
+            cluster,
+            node_id: self.node_id,
+            enforcement_epoch: epoch.clone(),
+            enforced_at_unix_ms,
+            fleet: PeerFleetState::Confirmed {
+                membership: eff.clone(),
+            },
+        };
+        match rewrite_peer_enforced_latch_durable(&data_dir, &latch, &epoch, dir_sync_failure) {
+            Ok(_) => {
+                #[cfg(test)]
+                let post_sync_hook = self
+                    .test_hooks
+                    .lock()
+                    .await
+                    .post_fleet_sync_before_publish
+                    .clone();
+                #[cfg(test)]
+                if let Some(hook) = post_sync_hook {
+                    hook().await;
+                }
+
+                // Re-check after sync: withhold publication if anything changed during sync.
+                let (eff_after, comm_after) = current_view();
+                let evidence_still_ok = self.missing_fleet_evidence(&eff, Instant::now()).is_empty();
+                let mut st = self.strict_state.lock().unwrap_or_else(|e| e.into_inner());
+                let changed_during_sync = st.fleet_write_seq != seq_before
+                    || self.material_generation() != captured_gen
+                    || eff_after.as_ref() != Some(&eff)
+                    || comm_after.as_ref() != Some(&eff)
+                    || !evidence_still_ok;
+                if changed_during_sync {
+                    // Disk now holds a stale confirmation; immediately overwrite back to the
+                    // current non-confirmed in-memory state so disk matches memory.
+                    let rollback_fleet = match &st.fleet {
+                        PeerFleetState::Confirmed { .. } => PeerFleetState::Unconfirmed {},
+                        other => other.clone(),
+                    };
+                    st.fleet = rollback_fleet.clone();
+                    st.fleet_write_dirty = true;
+                    st.fleet_write_seq = st.fleet_write_seq.saturating_add(1);
+                    let rollback_latch = PeerEnforcedLatchFile {
+                        enforced: true,
+                        cluster: latch.cluster,
+                        node_id: self.node_id,
+                        enforcement_epoch: epoch.clone(),
+                        enforced_at_unix_ms,
+                        fleet: rollback_fleet,
+                    };
+                    let rollback_seq = st.fleet_write_seq;
+                    drop(st);
+                    if let Ok(_) = rewrite_peer_enforced_latch_durable(
+                        &data_dir,
+                        &rollback_latch,
+                        &epoch,
+                        dir_sync_failure,
+                    ) {
+                        let mut st = self.strict_state.lock().unwrap_or_else(|e| e.into_inner());
+                        if st.fleet_write_seq == rollback_seq {
+                            st.fleet_write_dirty = false;
+                            st.fleet_write_error = None;
+                        }
+                    }
+                    return FleetRewriteOutcome::DiscardedStale;
+                }
+                st.fleet = PeerFleetState::Confirmed {
+                    membership: eff.clone(),
+                };
+                st.last_observed_effective = Some(eff);
+                st.last_observed_committed = Some(comm);
+                st.fleet_write_error = None;
+                st.fleet_write_dirty = false;
+                tracing::info!(
+                    event = "peer_tls.fleet.confirmed",
+                    node_id = self.node_id,
+                    enforcement_epoch = %epoch,
+                    "fleet enforcement confirmed"
+                );
+                FleetRewriteOutcome::Confirmed
+            }
+            Err(err) => {
+                let mut st = self.strict_state.lock().unwrap_or_else(|e| e.into_inner());
+                st.fleet_write_error = Some(err.clone());
+                FleetRewriteOutcome::WriteFailed { error: err }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // D-22 Candidate admission evidence (separate from fleet evidence)
+    // -----------------------------------------------------------------------
+
+    /// Records an outbound `PeerHello` observation for a candidate `(node_id, addr)`.
+    pub fn record_candidate_outbound(
+        &self,
+        node_id: u64,
+        addr: &str,
+        payload: &PeerHelloPayload,
+        now: Instant,
+    ) {
+        let mut ce = self
+            .candidate_evidence
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rec = ce.entries.entry((node_id, addr.to_owned())).or_default();
+        if rec
+            .inbound
+            .as_ref()
+            .is_some_and(|h| {
+                h.process_generation != payload.process_generation
+                    || h.material_generation != payload.material_generation
+            })
+        {
+            rec.inbound = None;
+        }
+        rec.outbound = Some(CandidateHalfObservation {
+            observed_at: now,
+            enforced: payload.enforced,
+            process_generation: payload.process_generation,
+            material_generation: payload.material_generation,
+        });
+    }
+
+    /// Records an inbound `PeerHello` observation for a candidate `(node_id, addr)`.
+    pub fn record_candidate_inbound(
+        &self,
+        node_id: u64,
+        addr: &str,
+        payload: &PeerHelloPayload,
+        now: Instant,
+    ) {
+        let mut ce = self
+            .candidate_evidence
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rec = ce.entries.entry((node_id, addr.to_owned())).or_default();
         if rec
             .outbound
-            .peer_process_generation
-            .is_some_and(|pg| pg != payload.process_generation)
-            || rec
-                .outbound
-                .peer_material_generation
-                .is_some_and(|mg| mg != payload.material_generation)
+            .as_ref()
+            .is_some_and(|h| {
+                h.process_generation != payload.process_generation
+                    || h.material_generation != payload.material_generation
+            })
         {
-            rec.outbound.clear_to_unknown();
+            rec.outbound = None;
         }
-        rec.inbound = PeerHelloHalfObservation {
-            observed_at: Some(now),
-            state: "tls-ok",
-            peer_mode: Some(payload.mode.clone()),
-            peer_enforced: Some(payload.enforced),
-            peer_process_generation: Some(payload.process_generation),
-            peer_material_generation: Some(payload.material_generation),
-            binary_version: Some(payload.binary_version.clone()),
-            cert_not_after_unix_secs: Some(cert_not_after_unix_secs),
-            last_error: None,
+        rec.inbound = Some(CandidateHalfObservation {
+            observed_at: now,
+            enforced: payload.enforced,
+            process_generation: payload.process_generation,
+            material_generation: payload.material_generation,
+        });
+    }
+
+    /// True iff fresh bidirectional D-22 candidate evidence exists for `(node_id, addr)`
+    /// with both halves reporting `enforced: true` and matching process/material generations.
+    pub fn has_fresh_candidate_evidence(&self, node_id: u64, addr: &str, now: Instant) -> bool {
+        let ce = self
+            .candidate_evidence
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(rec) = ce.entries.get(&(node_id, addr.to_owned())) else {
+            return false;
         };
+        let (Some(out), Some(inb)) = (&rec.outbound, &rec.inbound) else {
+            return false;
+        };
+        out.enforced
+            && inb.enforced
+            && out.process_generation == inb.process_generation
+            && out.material_generation == inb.material_generation
+            && now.saturating_duration_since(out.observed_at) <= PEER_HELLO_FRESHNESS_WINDOW
+            && now.saturating_duration_since(inb.observed_at) <= PEER_HELLO_FRESHNESS_WINDOW
+    }
+
+    /// True iff this node holds any fresh outbound evidence (member or candidate) for `peer_id`.
+    pub fn has_fresh_outbound_evidence_for_peer(
+        &self,
+        peer_id: u64,
+        advertised_addr: &str,
+        now: Instant,
+    ) -> bool {
+        let member_fresh = {
+            let ph = self.peer_hello.lock().unwrap_or_else(|e| e.into_inner());
+            ph.peers.get(&peer_id).is_some_and(|rec| {
+                rec.outbound.state == "tls-ok"
+                    && rec.outbound.observed_at.is_some_and(|t| {
+                        now.saturating_duration_since(t) <= PEER_HELLO_FRESHNESS_WINDOW
+                    })
+            })
+        };
+        if member_fresh {
+            return true;
+        }
+        let ce = self
+            .candidate_evidence
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ce.entries
+            .get(&(peer_id, advertised_addr.to_owned()))
+            .and_then(|rec| rec.outbound.as_ref())
+            .is_some_and(|h| {
+                now.saturating_duration_since(h.observed_at) <= PEER_HELLO_FRESHNESS_WINDOW
+            })
+    }
+
+    /// Attempts to reserve a deduplicated, rate-bounded D-22 reverse probe slot for `caller_id`.
+    pub fn try_begin_reverse_probe(&self, caller_id: u64, now: Instant) -> bool {
+        let mut ce = self
+            .candidate_evidence
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if ce.reverse_probe_inflight.contains(&caller_id) {
+            return false;
+        }
+        if let Some(last) = ce.reverse_probe_last_at.get(&caller_id)
+            && now.saturating_duration_since(*last) < ce.min_reverse_probe_interval
+        {
+            return false;
+        }
+        ce.reverse_probe_inflight.insert(caller_id);
+        ce.reverse_probe_last_at.insert(caller_id, now);
         true
+    }
+
+    /// Releases a D-22 reverse probe dedup slot for `caller_id`.
+    pub fn finish_reverse_probe(&self, caller_id: u64) {
+        self.candidate_evidence
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reverse_probe_inflight
+            .remove(&caller_id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_cutover_drain_timeout(&self, timeout: Duration) {
+        self.strict_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain_timeout = timeout;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_dir_sync_failure(&self, failure: DirSyncFailure) {
+        self.strict_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .dir_sync_failure = failure;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_latch_crash_point(&self, crash_point: LatchWriteCrashPoint) {
+        self.strict_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .latch_crash_point = crash_point;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_fleet_dir_sync_failure(&self, failure: DirSyncFailure) {
+        self.strict_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .fleet_dir_sync_failure = failure;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn set_pre_rename_revalidate_hook(&self, hook: Option<AsyncTestHook>) {
+        self.test_hooks.lock().await.pre_rename_revalidate = hook;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn set_post_latch_sync_hook(&self, hook: Option<AsyncTestHook>) {
+        self.test_hooks.lock().await.post_latch_sync_before_fleet = hook;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn set_pre_fleet_confirm_write_hook(&self, hook: Option<AsyncTestHook>) {
+        self.test_hooks.lock().await.pre_fleet_confirm_write = hook;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn set_post_fleet_sync_hook(&self, hook: Option<AsyncTestHook>) {
+        self.test_hooks.lock().await.post_fleet_sync_before_publish = hook;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_min_reverse_probe_interval(&self, interval: Duration) {
+        self.candidate_evidence
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .min_reverse_probe_interval = interval;
     }
 
     /// Builds the §13 `peerTls` status block for `/status`.
@@ -3979,18 +5642,86 @@ impl PeerTlsRuntime {
                 .collect()
         };
 
+        let (
+            enforced,
+            cutover_in_progress,
+            latch_error,
+            enforcement_epoch,
+            enforced_at_unix_ms,
+            eff_snapshot,
+            fleet_snapshot,
+            fleet_write_error,
+        ) = {
+            let st = self.strict_state.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                self.peer_auth_enforced(),
+                st.cutover_in_progress,
+                st.latch_error.clone(),
+                st.enforcement_epoch.clone(),
+                st.enforced_at_unix_ms,
+                st.last_observed_effective.clone(),
+                st.fleet.clone(),
+                st.fleet_write_error.clone(),
+            )
+        };
+        let (enforcement_blocked_reason, enforcement_blocked_by) = if enforced {
+            (None, Vec::new())
+        } else if self.mode != PeerTlsMode::Strict {
+            (Some("mode-not-strict".to_owned()), Vec::new())
+        } else if cutover_in_progress {
+            (Some("cutover-in-progress".to_owned()), Vec::new())
+        } else if latch_error.is_some() {
+            (Some("latch-error".to_owned()), Vec::new())
+        } else if let Some(ref m) = eff_snapshot
+            && membership_is_non_empty(m)
+            && membership_contains_node(m, self.node_id)
+        {
+            let missing = self.missing_cutover_evidence(m, now_instant);
+            (Some("awaiting-peer-confirmation".to_owned()), missing)
+        } else {
+            (Some("unknown-membership".to_owned()), Vec::new())
+        };
+        let (fleet_state, fleet_pending_members, regression) = match &fleet_snapshot {
+            PeerFleetState::Unconfirmed {} => {
+                let pending = if enforced
+                    && let Some(ref m) = eff_snapshot
+                    && membership_is_non_empty(m)
+                    && membership_contains_node(m, self.node_id)
+                {
+                    self.missing_fleet_evidence(m, now_instant)
+                } else {
+                    Vec::new()
+                };
+                ("unconfirmed".to_owned(), pending, None)
+            }
+            PeerFleetState::Confirmed { .. } => ("confirmed".to_owned(), Vec::new(), None),
+            PeerFleetState::Suspended {
+                regression_id,
+                by,
+                since_unix_ms,
+            } => (
+                "suspended".to_owned(),
+                Vec::new(),
+                Some(PeerTlsRegressionStatus {
+                    id: regression_id.clone(),
+                    by: *by,
+                    since_unix_ms: *since_unix_ms,
+                }),
+            ),
+        };
+
         PeerTlsStatus {
             mode: self.mode.as_str().to_owned(),
-            enforced: self.peer_auth_enforced(),
-            enforcement_epoch: None,
-            enforced_at_unix_ms: None,
-            enforcement_blocked_reason: Some("mode-not-strict".to_owned()),
-            enforcement_blocked_by: Vec::new(),
-            latch_error: None,
-            fleet_state: "unconfirmed".to_owned(),
-            fleet_pending_members: Vec::new(),
-            fleet_write_error: None,
-            regression: None,
+            enforced,
+            enforcement_epoch,
+            enforced_at_unix_ms,
+            enforcement_blocked_reason,
+            enforcement_blocked_by,
+            latch_error,
+            fleet_state,
+            fleet_pending_members,
+            fleet_write_error,
+            regression,
             cluster: self.cluster.clone(),
             node_id: self.node_id,
             fips: false,
@@ -4402,6 +6133,11 @@ impl PeerTlsRuntime {
         opts: DialOptions,
     ) -> Result<PeerStream, PeerTransportError> {
         if self.mode == PeerTlsMode::Off {
+            let Some(pt_guard) = self.try_enter_outbound_plaintext() else {
+                return Err(PeerTransportError::transient(
+                    "plaintext outbound admission closed",
+                ));
+            };
             let now = Instant::now();
             if budget.is_expired_at(now) {
                 return Err(PeerTransportError::transient(format!(
@@ -4425,7 +6161,7 @@ impl PeerTlsRuntime {
             self.stats
                 .plaintext_connected
                 .fetch_add(1, Ordering::AcqRel);
-            return Ok(PeerStream::plaintext(stream));
+            return Ok(PeerStream::plaintext(stream).with_plaintext_guard(pt_guard));
         }
 
         let active = self.active_snapshot();
@@ -4597,8 +6333,14 @@ impl PeerTlsRuntime {
         };
 
         // §8.3 plaintext retry check: only on zero-byte close/reset, never on
-        // authority-granting probes in shipping builds, inside original deadline.
+        // authority-granting probes in shipping builds, never when plaintext is
+        // closed (cutover/enforcing), and on `strict` nodes never after the target
+        // has already had an authenticated TLS success.
+        let strict_target_already_authed =
+            self.mode == PeerTlsMode::Strict && auth_epoch_before > 0;
         let retry_allowed = opts.allow_plaintext_retry
+            && !self.is_plaintext_closed()
+            && !strict_target_already_authed
             && !(opts.is_authority_probe && !cfg!(feature = "test-forward-auth"))
             && tls_err.is_zero_byte_close_or_reset()
             && !budget.is_expired_at(Instant::now());
@@ -4626,14 +6368,25 @@ impl PeerTlsRuntime {
             ));
         }
 
+        let Some(pt_guard) = self.try_enter_outbound_plaintext() else {
+            return Err(PeerTransportError::transient(
+                "plaintext outbound admission closed for cutover",
+            ));
+        };
+
         let retry_now = Instant::now();
         if budget.is_expired_at(retry_now) {
             return Err(tls_err);
         }
-        let plain_stream =
-            tokio::time::timeout_at(budget.step_deadline_at(retry_now), TcpStream::connect(addr))
-                .await
-                .map_err(|_| {
+        let plain_stream = tokio::select! {
+            biased;
+            _ = pt_guard.epoch().cancelled() => {
+                return Err(PeerTransportError::transient(
+                    "plaintext retry cancelled by cutover",
+                ));
+            }
+            res = tokio::time::timeout_at(budget.step_deadline_at(retry_now), TcpStream::connect(addr)) => {
+                res.map_err(|_| {
                     PeerTransportError::transient(format!(
                         "plaintext retry connect to peer {target_id} at {addr} timed out"
                     ))
@@ -4642,8 +6395,16 @@ impl PeerTlsRuntime {
                     PeerTransportError::transient(format!(
                         "plaintext retry connect to peer {target_id} at {addr}: {err}"
                     ))
-                })?;
+                })?
+            }
+        };
         let _ = plain_stream.set_nodelay(true);
+
+        if pt_guard.epoch().is_cancelled() || self.is_plaintext_closed() {
+            return Err(PeerTransportError::transient(
+                "plaintext retry cancelled by cutover",
+            ));
+        }
 
         let Some(first_in_window) =
             self.record_retry_memory(target_id, addr, auth_epoch_before, material_generation)
@@ -4670,7 +6431,7 @@ impl PeerTlsRuntime {
         self.stats
             .plaintext_connected
             .fetch_add(1, Ordering::AcqRel);
-        Ok(PeerStream::plaintext(plain_stream))
+        Ok(PeerStream::plaintext(plain_stream).with_plaintext_guard(pt_guard))
     }
 }
 
@@ -6377,6 +8138,128 @@ pub fn reestablish_latch_durability(
         sync_dir_logged(parent, DurabilityStep::SyncedParentDir)?;
     }
     Ok(latch)
+}
+
+/// Builds a canonical §10.4 [`PeerMembershipRecord`] with sorted voter sets,
+/// sorted learners, and addresses sorted by `node_id`.
+pub fn canonical_membership_record(
+    log_id: String,
+    mut voter_sets: Vec<Vec<u64>>,
+    mut learners: Vec<u64>,
+    mut addresses: Vec<PeerMemberAddress>,
+) -> PeerMembershipRecord {
+    for set in &mut voter_sets {
+        set.sort_unstable();
+        set.dedup();
+    }
+    voter_sets.sort_unstable();
+    learners.sort_unstable();
+    learners.dedup();
+    addresses.sort_unstable_by_key(|a| a.node_id);
+    PeerMembershipRecord {
+        log_id,
+        voter_sets,
+        learners,
+        addresses,
+    }
+}
+
+/// True iff `membership` has at least one non-empty voter set and no empty voter set.
+pub fn membership_is_non_empty(membership: &PeerMembershipRecord) -> bool {
+    !membership.voter_sets.is_empty() && membership.voter_sets.iter().all(|s| !s.is_empty())
+}
+
+/// True iff `node_id` appears in any voter set or in `learners`.
+pub fn membership_contains_node(membership: &PeerMembershipRecord, node_id: u64) -> bool {
+    membership
+        .voter_sets
+        .iter()
+        .any(|s| s.contains(&node_id))
+        || membership.learners.contains(&node_id)
+}
+
+/// Atomically rewrites `<data_dir>/root-range/peer-tls-enforced.json` for a
+/// serialized §10.4 fleet state transition while preserving `enforcement_epoch`,
+/// `enforced_at_unix_ms`, `cluster`, and `node_id`.
+///
+/// Validates all §10.4 whole-record invariants via [`validate_latch_record`] and
+/// enforces `MAX_PEER_ENFORCED_FILE_LEN` before writing.
+pub fn rewrite_peer_enforced_latch_durable(
+    data_dir: &Path,
+    latch: &PeerEnforcedLatchFile,
+    expected_epoch: &str,
+    dir_sync_failure: DirSyncFailure,
+) -> Result<PathBuf, String> {
+    validate_latch_record(latch)?;
+    let existing = read_and_validate_latch_file(data_dir, &latch.cluster, latch.node_id)?;
+    if existing.enforcement_epoch != expected_epoch || latch.enforcement_epoch != expected_epoch {
+        return Err(format!(
+            "refusing fleet rewrite of {PEER_ENFORCED_FILENAME}: enforcement_epoch mismatch (existing={:?}, expected={expected_epoch:?}, new={:?})",
+            existing.enforcement_epoch, latch.enforcement_epoch
+        ));
+    }
+    if existing.enforced_at_unix_ms != latch.enforced_at_unix_ms {
+        return Err(format!(
+            "refusing fleet rewrite of {PEER_ENFORCED_FILENAME}: enforced_at_unix_ms must stay unchanged"
+        ));
+    }
+    let payload = serde_json::to_vec_pretty(latch)
+        .map_err(|err| format!("serialize {PEER_ENFORCED_FILENAME}: {err}"))?;
+    if payload.len() > MAX_PEER_ENFORCED_FILE_LEN {
+        return Err(format!(
+            "refusing to persist {PEER_ENFORCED_FILENAME}: serialized payload is {} bytes, over the {MAX_PEER_ENFORCED_FILE_LEN}-byte limit",
+            payload.len()
+        ));
+    }
+    let root_range = data_dir.join(ROOT_RANGE_SUBDIR);
+    let latch_path = root_range.join(PEER_ENFORCED_FILENAME);
+    let tmp_path = root_range.join("peer-tls-enforced.json.tmp");
+    let _ = std::fs::remove_file(&tmp_path);
+
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|err| format!("create temp {}: {err}", tmp_path.display()))?;
+    if let Err(err) = std::io::Write::write_all(&mut file, &payload) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("write temp {}: {err}", tmp_path.display()));
+    }
+    if let Err(err) = file.sync_all() {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("sync temp {}: {err}", tmp_path.display()));
+    }
+    record_durability_step(DurabilityStep::SyncedTempFile);
+    drop(file);
+    std::fs::rename(&tmp_path, &latch_path).map_err(|err| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!("rename temp into {}: {err}", latch_path.display())
+    })?;
+    record_durability_step(DurabilityStep::InstalledEntry);
+
+    if dir_sync_failure == DirSyncFailure::FailRootRangeSync {
+        return Err(format!(
+            "injected failure syncing directory {}",
+            root_range.display()
+        ));
+    }
+    sync_dir_logged(&root_range, DurabilityStep::SyncedRootRange)?;
+    if dir_sync_failure == DirSyncFailure::FailDataDirSync {
+        return Err(format!(
+            "injected failure syncing directory {}",
+            data_dir.display()
+        ));
+    }
+    sync_dir_logged(data_dir, DurabilityStep::SyncedDataDir)?;
+    if dir_sync_failure == DirSyncFailure::FailParentSync {
+        return Err("injected failure syncing the parent of data_dir".to_owned());
+    }
+    if let Some(parent) = data_dir_parent_to_sync(data_dir) {
+        sync_dir_logged(parent, DurabilityStep::SyncedParentDir)?;
+    }
+    Ok(latch_path)
 }
 
 #[cfg(test)]
