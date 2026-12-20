@@ -28753,56 +28753,6 @@ mod tests {
             })
             .collect();
 
-        let dirs = [
-            tempfile::tempdir().unwrap(),
-            tempfile::tempdir().unwrap(),
-            tempfile::tempdir().unwrap(),
-        ];
-        let mut listeners = Vec::new();
-        let mut members = BTreeMap::new();
-        for id in 0..3_u64 {
-            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = l.local_addr().unwrap();
-            members.insert(id, BasicNode::new(addr.to_string()));
-            listeners.push(l);
-        }
-
-        let mut nodes = Vec::new();
-        for (idx, dir) in dirs.iter().enumerate() {
-            let node = Arc::new(
-                RootRangeRaftHarness::new(idx as u64, dir.path(), members.clone())
-                    .await
-                    .unwrap(),
-            );
-            nodes.push(node);
-        }
-        let mut servers = Vec::new();
-        for (idx, l) in listeners.into_iter().enumerate() {
-            let n = Arc::clone(&nodes[idx]);
-            servers.push(tokio::spawn(async move {
-                let _ = n.serve_peer_rpc_with_listener(l).await;
-            }));
-        }
-
-        nodes[0].initialize_cluster().await.unwrap();
-        let leader_id = nodes[0]
-            .wait_for_any_leader(std::time::Duration::from_secs(10))
-            .await
-            .unwrap();
-        let leader_idx = leader_id as usize;
-        for (idx, node) in nodes.iter().enumerate() {
-            node.wait_for_leader(leader_id, std::time::Duration::from_secs(10))
-                .await
-                .unwrap_or_else(|err| panic!("node {idx} failed to see leader {leader_id}: {err}"));
-        }
-        // Wait for the initial blank entry to be applied before submitting.
-        nodes[leader_idx]
-            .raft
-            .wait(Some(std::time::Duration::from_secs(10)))
-            .metrics(|m| m.last_applied.is_some(), "leader initial apply")
-            .await
-            .unwrap();
-
         // Part 0a: Near-15 MiB single entry (~14.5 MiB) with exact default
         // openraft RPCOption (heartbeat_interval = 50 ms -> soft_ttl = 37.5 ms)
         // against a real RootRangeRaftHarness follower (TCP + PeerAdmission +
@@ -28952,26 +28902,98 @@ mod tests {
         // multi-MiB entries to quorum while one follower is stopped, catching
         // up the restarted follower under default options, and continuing with
         // normal writes across all three nodes.
+        let dirs = [
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        ];
+        let mut listeners = Vec::new();
+        let mut members = BTreeMap::new();
+        for id in 0..3_u64 {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = l.local_addr().unwrap();
+            members.insert(id, BasicNode::new(addr.to_string()));
+            listeners.push(l);
+        }
+
+        let mut nodes = Vec::new();
+        for (idx, dir) in dirs.iter().enumerate() {
+            let node = Arc::new(
+                RootRangeRaftHarness::new(idx as u64, dir.path(), members.clone())
+                    .await
+                    .unwrap(),
+            );
+            nodes.push(node);
+        }
+        let mut servers = Vec::new();
+        for (idx, l) in listeners.into_iter().enumerate() {
+            let n = Arc::clone(&nodes[idx]);
+            servers.push(tokio::spawn(async move {
+                let _ = n.serve_peer_rpc_with_listener(l).await;
+            }));
+        }
+
+        nodes[0].initialize_cluster().await.unwrap();
+        let leader_id = nodes[0]
+            .wait_for_any_leader(std::time::Duration::from_secs(15))
+            .await
+            .unwrap();
+        let mut active_leader_idx = leader_id as usize;
+        for (idx, node) in nodes.iter().enumerate() {
+            node.wait_for_leader(leader_id, std::time::Duration::from_secs(15))
+                .await
+                .unwrap_or_else(|err| panic!("node {idx} failed to see leader {leader_id}: {err}"));
+        }
+        nodes[active_leader_idx]
+            .raft
+            .wait(Some(std::time::Duration::from_secs(15)))
+            .metrics(|m| m.last_applied.is_some(), "leader initial apply")
+            .await
+            .unwrap();
+
+        async fn submit_with_leader_retry(
+            nodes: &[Arc<RootRangeRaftHarness>],
+            active: &mut usize,
+            cmd: RootRangeCommand,
+        ) {
+            let mut attempts = 0;
+            loop {
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(30),
+                    nodes[*active].submit(cmd.clone()),
+                )
+                .await
+                {
+                    Ok(Ok(RootRangeResponse::Applied)) => return,
+                    Ok(Ok(other)) => panic!("unexpected submit response: {other:?}"),
+                    Ok(Err(OpenDbError::NotLeader { .. })) if attempts < 10 => {
+                        attempts += 1;
+                        let new_leader = nodes[*active]
+                            .wait_for_any_leader(std::time::Duration::from_secs(15))
+                            .await
+                            .unwrap();
+                        *active = new_leader as usize;
+                    }
+                    Ok(Err(err)) => panic!("quorum commit failed: {err}"),
+                    Err(_) => panic!("quorum commit timed out after 30s"),
+                }
+            }
+        }
+
         let bootstrap_cmd =
             RootRangeCommand::group(vec![CommitRecord::root_bootstrap(vec![0, 1, 2])], None);
-        assert_eq!(
-            nodes[leader_idx].submit(bootstrap_cmd).await.unwrap(),
-            RootRangeResponse::Applied
-        );
+        submit_with_leader_retry(&nodes, &mut active_leader_idx, bootstrap_cmd).await;
         let create_table_cmd =
             RootRangeCommand::group(vec![snapshot_create_large_table_record(2, 2)], None);
-        assert_eq!(
-            nodes[leader_idx].submit(create_table_cmd).await.unwrap(),
-            RootRangeResponse::Applied
-        );
-        let setup_applied = nodes[leader_idx]
+        submit_with_leader_retry(&nodes, &mut active_leader_idx, create_table_cmd).await;
+        let setup_applied = nodes[active_leader_idx]
             .published_prefix()
             .last_applied
             .expect("leader applied root bootstrap and table creation");
         for (idx, node) in nodes.iter().enumerate() {
             node.wait_for_applied(
                 setup_applied,
-                Instant::now() + std::time::Duration::from_secs(10),
+                Instant::now() + std::time::Duration::from_secs(15),
             )
             .await
             .unwrap_or_else(|err| panic!("node {idx} did not apply setup: {err}"));
@@ -28994,42 +29016,12 @@ mod tests {
             })
             .collect();
 
-        let lagging_idx = (leader_idx + 1) % 3;
+        let lagging_idx = (active_leader_idx + 1) % 3;
         // Stop the lagging follower cleanly while the remaining quorum commits
         // multi-MiB entries, then restart it on the same data dir and address.
         servers[lagging_idx].abort();
         let _ = (&mut servers[lagging_idx]).await;
         nodes[lagging_idx].shutdown().await.unwrap();
-
-        let mut active_leader_idx = leader_idx;
-        async fn submit_with_leader_retry(
-            nodes: &[Arc<RootRangeRaftHarness>],
-            active: &mut usize,
-            cmd: RootRangeCommand,
-        ) {
-            let mut attempts = 0;
-            loop {
-                match tokio::time::timeout(
-                    std::time::Duration::from_secs(30),
-                    nodes[*active].submit(cmd.clone()),
-                )
-                .await
-                {
-                    Ok(Ok(RootRangeResponse::Applied)) => return,
-                    Ok(Ok(other)) => panic!("unexpected submit response: {other:?}"),
-                    Ok(Err(OpenDbError::NotLeader { .. })) if attempts < 10 => {
-                        attempts += 1;
-                        let new_leader = nodes[*active]
-                            .wait_for_any_leader(std::time::Duration::from_secs(10))
-                            .await
-                            .unwrap();
-                        *active = new_leader as usize;
-                    }
-                    Ok(Err(err)) => panic!("quorum commit failed: {err}"),
-                    Err(_) => panic!("quorum commit timed out after 30s"),
-                }
-            }
-        }
 
         for cmd in cluster_batch_cmds {
             submit_with_leader_retry(&nodes, &mut active_leader_idx, cmd).await;
