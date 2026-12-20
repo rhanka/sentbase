@@ -682,6 +682,94 @@ pub(crate) mod tests {
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
+    /// Runs `test` while holding `ENV_LOCK`, so the closure can read the
+    /// process environment (or mutate it through `with_env_overrides`) without
+    /// racing another test that parses `NodeConfig`.
+    pub(crate) fn with_env_lock<R>(test: impl FnOnce() -> R) -> R {
+        let _lock = ENV_LOCK.lock().unwrap();
+        test()
+    }
+
+    /// Parses a `NodeConfig` from `args` with the process environment at rest:
+    /// holds `ENV_LOCK`, temporarily removes every `OPENDB_*` variable so a
+    /// concurrent env-mutating test cannot leak a value into the clap parse
+    /// (ODB-RAFT-23), then restores them before releasing the lock.
+    ///
+    /// Tests that set their own `OPENDB_*` overrides keep using
+    /// `with_env_var` / `with_env_overrides`, which hold the same lock. Do
+    /// not call these helpers while already holding `ENV_LOCK` (the mutex is
+    /// not reentrant).
+    pub(crate) fn try_parse_config_isolated<I, T>(args: I) -> Result<NodeConfig, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<OsString> + Clone,
+    {
+        with_env_lock(|| {
+            let saved: Vec<(OsString, OsString)> = env::vars_os()
+                .filter(|(key, _)| key.to_str().is_some_and(|key| key.starts_with("OPENDB_")))
+                .collect();
+            // SAFETY: This test helper serializes process environment mutation
+            // with ENV_LOCK and restores every removed variable before
+            // releasing the lock.
+            unsafe {
+                for (key, _) in &saved {
+                    env::remove_var(key);
+                }
+            }
+            let parsed = NodeConfig::try_parse_from(args);
+            // SAFETY: same serialization as above.
+            unsafe {
+                for (key, value) in saved {
+                    env::set_var(key, value);
+                }
+            }
+            parsed
+        })
+    }
+
+    /// `try_parse_config_isolated` for tests that expect the parse to succeed.
+    pub(crate) fn parse_config_isolated<I, T>(args: I) -> NodeConfig
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<OsString> + Clone,
+    {
+        try_parse_config_isolated(args).expect("parse config with a scrubbed OPENDB_* environment")
+    }
+
+    /// Stress guard for ODB-RAFT-23: hammers `OPENDB_JOIN` (the variable that
+    /// leaked into `root_range_peers_use_advertise_addr_for_self` on CI) under
+    /// `ENV_LOCK` while other threads parse through `parse_config_isolated`.
+    /// Every parse must see `join == false` and the advertised self address.
+    #[test]
+    fn parses_stay_isolated_while_other_tests_mutate_open_db_env() {
+        let mut workers = Vec::new();
+        for _ in 0..4 {
+            workers.push(std::thread::spawn(|| {
+                for _ in 0..50 {
+                    let config = parse_config_isolated([
+                        "opendb-node",
+                        "--node-id=opendb-1",
+                        "--advertise-addr=opendb-1.custom-peer:7000",
+                        "--initial-peers",
+                        "0=opendb-0.opendb-peer:7000,1=placeholder-self:7000",
+                    ]);
+                    assert!(!config.join, "OPENDB_JOIN leaked into an isolated parse");
+                    assert_eq!(
+                        config.root_range_peers()[1].addr,
+                        "opendb-1.custom-peer:7000",
+                        "advertise address leaked"
+                    );
+                }
+            }));
+        }
+        for _ in 0..200 {
+            with_env_var("OPENDB_JOIN", "true", || {});
+        }
+        for worker in workers {
+            worker.join().expect("isolated parse worker panicked");
+        }
+    }
+
     #[test]
     fn parses_bare_numeric_node_id() {
         assert_eq!(parse_node_id("1").unwrap(), 1);
@@ -713,7 +801,7 @@ pub(crate) mod tests {
 
     #[test]
     fn clap_uses_node_id_parser() {
-        let config = NodeConfig::try_parse_from(["opendb-node", "--node-id=opendb-12"]).unwrap();
+        let config = parse_config_isolated(["opendb-node", "--node-id=opendb-12"]);
 
         assert_eq!(config.node_id, 12);
     }
@@ -729,10 +817,7 @@ pub(crate) mod tests {
 
     #[test]
     fn clap_defaults_the_pgwire_tls_policy_to_plaintext() {
-        // Read with the environment at rest: the test below selects `require`
-        // through a variable while holding the same lock.
-        let _lock = ENV_LOCK.lock().unwrap();
-        let config = NodeConfig::try_parse_from(["opendb-node", "--node-id=1"]).unwrap();
+        let config = parse_config_isolated(["opendb-node", "--node-id=1"]);
 
         assert_eq!(config.pgwire_tls_mode, TlsMode::Allow);
         assert_eq!(config.pgwire_tls_cert, None);
@@ -742,14 +827,13 @@ pub(crate) mod tests {
 
     #[test]
     fn clap_reads_the_pgwire_tls_pair_and_mode() {
-        let config = NodeConfig::try_parse_from([
+        let config = parse_config_isolated([
             "opendb-node",
             "--node-id=1",
             "--pgwire-tls-cert=/etc/opendb/tls/server-cert.pem",
             "--pgwire-tls-key=/etc/opendb/tls/server-key.pem",
             "--pgwire-tls-mode=require",
-        ])
-        .unwrap();
+        ]);
 
         assert_eq!(config.pgwire_tls_mode, TlsMode::Require);
         assert_eq!(
@@ -764,12 +848,11 @@ pub(crate) mod tests {
 
     #[test]
     fn clap_reads_the_pgwire_verifier_file() {
-        let config = NodeConfig::try_parse_from([
+        let config = parse_config_isolated([
             "opendb-node",
             "--node-id=1",
             "--pgwire-verifier-file=/etc/opendb/pgwire/verifiers.json",
-        ])
-        .unwrap();
+        ]);
 
         assert_eq!(
             config.pgwire_verifier_file.as_deref(),
@@ -805,7 +888,7 @@ pub(crate) mod tests {
     #[test]
     fn rejects_an_unknown_pgwire_tls_mode() {
         let error =
-            NodeConfig::try_parse_from(["opendb-node", "--node-id=1", "--pgwire-tls-mode=on"])
+            try_parse_config_isolated(["opendb-node", "--node-id=1", "--pgwire-tls-mode=on"])
                 .expect_err("an unknown mode");
 
         assert!(
@@ -854,22 +937,20 @@ pub(crate) mod tests {
     #[test]
     fn derives_root_range_authority_from_static_kube_peers() {
         let peers = "0=opendb-0.opendb-peer.opendb-system.svc.cluster.local:7000,1=opendb-1.opendb-peer.opendb-system.svc.cluster.local:7000,2=opendb-2.opendb-peer.opendb-system.svc.cluster.local:7000";
-        let leader = NodeConfig::try_parse_from([
+        let leader = parse_config_isolated([
             "opendb-node",
             "--node-id=0",
             "--initial-peers",
             peers,
             "--bootstrap-node-id=0",
-        ])
-        .unwrap();
-        let follower = NodeConfig::try_parse_from([
+        ]);
+        let follower = parse_config_isolated([
             "opendb-node",
             "--node-id=2",
             "--initial-peers",
             peers,
             "--bootstrap-node-id=0",
-        ])
-        .unwrap();
+        ]);
 
         assert_eq!(
             leader.root_range_authority().unwrap(),
@@ -886,14 +967,13 @@ pub(crate) mod tests {
 
     #[test]
     fn rejects_multi_node_authority_when_self_is_missing_from_initial_peers() {
-        let config = NodeConfig::try_parse_from([
+        let config = parse_config_isolated([
             "opendb-node",
             "--node-id=9",
             "--initial-peers",
             "0=opendb-0.opendb-peer.opendb-system.svc.cluster.local:7000,1=opendb-1.opendb-peer.opendb-system.svc.cluster.local:7000,2=opendb-2.opendb-peer.opendb-system.svc.cluster.local:7000",
             "--bootstrap-node-id=0",
-        ])
-        .unwrap();
+        ]);
 
         let result = config.root_range_authority();
 
@@ -906,14 +986,13 @@ pub(crate) mod tests {
 
     #[test]
     fn rejects_single_peer_config_instead_of_falling_back_to_standalone() {
-        let config = NodeConfig::try_parse_from([
+        let config = parse_config_isolated([
             "opendb-node",
             "--node-id=9",
             "--initial-peers",
             "0=opendb-0.opendb-peer.opendb-system.svc.cluster.local:7000",
             "--bootstrap-node-id=0",
-        ])
-        .unwrap();
+        ]);
 
         let result = config.root_range_authority();
 
@@ -926,14 +1005,13 @@ pub(crate) mod tests {
 
     #[test]
     fn derives_follower_authority_from_statefulset_pod_name_and_static_peers() {
-        let config = NodeConfig::try_parse_from([
+        let config = parse_config_isolated([
             "opendb-node",
             "--node-id=opendb-2",
             "--initial-peers",
             "0=opendb-0.opendb-peer.opendb-system.svc.cluster.local:7000,1=opendb-1.opendb-peer.opendb-system.svc.cluster.local:7000,2=opendb-2.opendb-peer.opendb-system.svc.cluster.local:7000",
             "--bootstrap-node-id=0",
-        ])
-        .unwrap();
+        ]);
 
         assert_eq!(
             config.root_range_authority().unwrap(),
@@ -946,13 +1024,12 @@ pub(crate) mod tests {
 
     #[test]
     fn exposes_root_range_peers_for_openraft_runtime() {
-        let config = NodeConfig::try_parse_from([
+        let config = parse_config_isolated([
             "opendb-node",
             "--node-id=opendb-1",
             "--initial-peers",
             "0=opendb-0.opendb-peer.opendb-system.svc.cluster.local:7000,1=opendb-1.opendb-peer.opendb-system.svc.cluster.local:7000",
-        ])
-        .unwrap();
+        ]);
 
         assert!(config.uses_openraft());
         assert_eq!(
@@ -972,14 +1049,13 @@ pub(crate) mod tests {
 
     #[test]
     fn root_range_peers_use_advertise_addr_for_self() {
-        let config = NodeConfig::try_parse_from([
+        let config = parse_config_isolated([
             "opendb-node",
             "--node-id=opendb-1",
             "--advertise-addr=opendb-1.custom-peer:7000",
             "--initial-peers",
             "0=opendb-0.opendb-peer:7000,1=placeholder-self:7000",
-        ])
-        .unwrap();
+        ]);
 
         assert_eq!(
             config.root_range_peers(),
@@ -998,14 +1074,13 @@ pub(crate) mod tests {
 
     #[test]
     fn validates_bootstrap_node_id_for_openraft_runtime() {
-        let config = NodeConfig::try_parse_from([
+        let config = parse_config_isolated([
             "opendb-node",
             "--node-id=0",
             "--initial-peers",
             "0=opendb-0.opendb-peer:7000,1=opendb-1.opendb-peer:7000",
             "--bootstrap-node-id=9",
-        ])
-        .unwrap();
+        ]);
 
         let result = config.validate_openraft_runtime();
 
@@ -1020,14 +1095,13 @@ pub(crate) mod tests {
     #[test]
     fn join_mode_accepts_existing_peers_without_self_and_refuses_empty_peers() {
         let existing = "0=opendb-0.peer:7000,1=opendb-1.peer:7000,2=opendb-2.peer:7000";
-        let join_cfg = NodeConfig::try_parse_from([
+        let join_cfg = parse_config_isolated([
             "opendb-node",
             "--node-id=3",
             "--join",
             "--initial-peers",
             existing,
-        ])
-        .unwrap();
+        ]);
         assert!(join_cfg.join);
         assert!(join_cfg.uses_openraft());
         join_cfg
@@ -1041,14 +1115,13 @@ pub(crate) mod tests {
         );
 
         // Non-zero genesis IDs (default bootstrap_node_id=0 absent) are valid in join mode.
-        let non_zero_genesis = NodeConfig::try_parse_from([
+        let non_zero_genesis = parse_config_isolated([
             "opendb-node",
             "--node-id=13",
             "--join",
             "--initial-peers",
             "10=host-10:7000,11=host-11:7000,12=host-12:7000",
-        ])
-        .unwrap();
+        ]);
         non_zero_genesis
             .validate_openraft_runtime()
             .expect("join mode does not require default bootstrap_node_id in existing peers");
@@ -1067,8 +1140,7 @@ pub(crate) mod tests {
         });
 
         // Join mode without OPENDB_INITIAL_PEERS is refused.
-        let empty_join =
-            NodeConfig::try_parse_from(["opendb-node", "--node-id=3", "--join"]).unwrap();
+        let empty_join = parse_config_isolated(["opendb-node", "--node-id=3", "--join"]);
         let err = empty_join
             .validate_openraft_runtime()
             .expect_err("join mode requires non-empty initial_peers");
@@ -1079,8 +1151,7 @@ pub(crate) mod tests {
 
         // Genesis mode (without --join) still refuses missing self.
         let genesis_missing_self =
-            NodeConfig::try_parse_from(["opendb-node", "--node-id=3", "--initial-peers", existing])
-                .unwrap();
+            parse_config_isolated(["opendb-node", "--node-id=3", "--initial-peers", existing]);
         assert!(!genesis_missing_self.join);
         assert!(genesis_missing_self.validate_openraft_runtime().is_err());
     }
@@ -1189,9 +1260,7 @@ pub(crate) mod tests {
     #[test]
     fn production_forward_switch_fails_startup_gate() {
         // Design §3.10: OPENDB_FORWARD_WRITES=on is refused before bind.
-        let config =
-            NodeConfig::try_parse_from(["opendb-node", "--node-id=0", "--forward-writes=on"])
-                .unwrap();
+        let config = parse_config_isolated(["opendb-node", "--node-id=0", "--forward-writes=on"]);
         let error = config
             .validate_forwarding_gates()
             .expect_err("prod forward refused");
@@ -1200,7 +1269,7 @@ pub(crate) mod tests {
             "unexpected error: {error}"
         );
 
-        let off = NodeConfig::try_parse_from(["opendb-node", "--node-id=0"]).unwrap();
+        let off = parse_config_isolated(["opendb-node", "--node-id=0"]);
         off.validate_forwarding_gates()
             .expect("forwarding off passes the gate");
         assert!(!off.forward_test_enabled().expect("test flag off"));
@@ -1211,8 +1280,7 @@ pub(crate) mod tests {
     fn test_forward_switch_is_refused_in_the_release_binary() {
         // Design §3.10/§4: the shipped binary rejects the test flag.
         let config =
-            NodeConfig::try_parse_from(["opendb-node", "--node-id=0", "--test-forward-writes=on"])
-                .unwrap();
+            parse_config_isolated(["opendb-node", "--node-id=0", "--test-forward-writes=on"]);
         let error = config
             .validate_forwarding_gates()
             .expect_err("fixture build required");
@@ -1224,14 +1292,13 @@ pub(crate) mod tests {
 
     #[test]
     fn forward_peers_derive_from_initial_peers_and_forward_port() {
-        let config = NodeConfig::try_parse_from([
+        let config = parse_config_isolated([
             "opendb-node",
             "--node-id=1",
             "--initial-peers",
             "0=host-a:7000,1=host-b:7000",
             "--forward-addr=0.0.0.0:7401",
-        ])
-        .unwrap();
+        ]);
         assert_eq!(
             config.forward_peers(),
             vec![
@@ -1285,12 +1352,11 @@ pub(crate) mod tests {
     #[test]
     fn snapshot_config_rejects_invalid_knobs_before_bind() {
         // Zero log threshold.
-        let cfg = NodeConfig::try_parse_from([
+        let cfg = parse_config_isolated([
             "opendb-node",
             "--node-id=0",
             "--raft-snapshot-log-threshold=0",
-        ])
-        .unwrap();
+        ]);
         assert!(
             cfg.validate_snapshot_gates()
                 .expect_err("zero log threshold")
@@ -1299,12 +1365,11 @@ pub(crate) mod tests {
         );
 
         // Zero chunk bytes.
-        let cfg = NodeConfig::try_parse_from([
+        let cfg = parse_config_isolated([
             "opendb-node",
             "--node-id=0",
             "--raft-snapshot-chunk-bytes=0",
-        ])
-        .unwrap();
+        ]);
         assert!(
             cfg.validate_snapshot_gates()
                 .expect_err("zero chunk bytes")
@@ -1314,12 +1379,11 @@ pub(crate) mod tests {
 
         // Chunk bytes above MAX_SNAPSHOT_CHUNK_BYTES (16 MiB - 13).
         let oversized = (MAX_SNAPSHOT_CHUNK_BYTES + 1).to_string();
-        let cfg = NodeConfig::try_parse_from([
+        let cfg = parse_config_isolated([
             "opendb-node",
             "--node-id=0",
             &format!("--raft-snapshot-chunk-bytes={oversized}"),
-        ])
-        .unwrap();
+        ]);
         assert!(
             cfg.validate_snapshot_gates()
                 .expect_err("oversized chunk bytes")
@@ -1329,24 +1393,22 @@ pub(crate) mod tests {
 
         // Exact boundary MAX_SNAPSHOT_CHUNK_BYTES is accepted.
         let exact_max = MAX_SNAPSHOT_CHUNK_BYTES.to_string();
-        let cfg = NodeConfig::try_parse_from([
+        let cfg = parse_config_isolated([
             "opendb-node",
             "--node-id=0",
             &format!("--raft-snapshot-chunk-bytes={exact_max}"),
-        ])
-        .unwrap();
+        ]);
         assert_eq!(
             cfg.validate_snapshot_gates().unwrap().chunk_bytes,
             MAX_SNAPSHOT_CHUNK_BYTES
         );
 
         // Zero transfer timeout.
-        let cfg = NodeConfig::try_parse_from([
+        let cfg = parse_config_isolated([
             "opendb-node",
             "--node-id=0",
             "--raft-snapshot-transfer-timeout-secs=0",
-        ])
-        .unwrap();
+        ]);
         assert!(
             cfg.validate_snapshot_gates()
                 .expect_err("zero transfer timeout")
@@ -1356,7 +1418,7 @@ pub(crate) mod tests {
 
         // Invalid on/off switch values.
         for flag in ["--raft-snapshots=maybe", "--test-raft-snapshots=bogus"] {
-            let cfg = NodeConfig::try_parse_from(["opendb-node", "--node-id=0", flag]).unwrap();
+            let cfg = parse_config_isolated(["opendb-node", "--node-id=0", flag]);
             assert!(
                 cfg.validate_snapshot_gates().is_err(),
                 "{flag} must fail switch parsing"
@@ -1370,8 +1432,7 @@ pub(crate) mod tests {
         // D-10: shipping build refuses OPENDB_RAFT_SNAPSHOTS=on,
         // OPENDB_TEST_RAFT_SNAPSHOTS=on, and both together before bind.
         let master_only =
-            NodeConfig::try_parse_from(["opendb-node", "--node-id=0", "--raft-snapshots=on"])
-                .unwrap();
+            parse_config_isolated(["opendb-node", "--node-id=0", "--raft-snapshots=on"]);
         let err = master_only
             .validate_snapshot_gates()
             .expect_err("shipping build refuses OPENDB_RAFT_SNAPSHOTS=on");
@@ -1381,8 +1442,7 @@ pub(crate) mod tests {
         );
 
         let test_only =
-            NodeConfig::try_parse_from(["opendb-node", "--node-id=0", "--test-raft-snapshots=on"])
-                .unwrap();
+            parse_config_isolated(["opendb-node", "--node-id=0", "--test-raft-snapshots=on"]);
         let err = test_only
             .validate_snapshot_gates()
             .expect_err("shipping build refuses OPENDB_TEST_RAFT_SNAPSHOTS=on");
@@ -1391,25 +1451,23 @@ pub(crate) mod tests {
             "unexpected error: {err}"
         );
 
-        let both = NodeConfig::try_parse_from([
+        let both = parse_config_isolated([
             "opendb-node",
             "--node-id=0",
             "--test-raft-snapshots=on",
             "--raft-snapshots=on",
-        ])
-        .unwrap();
+        ]);
         assert!(
             both.validate_snapshot_gates().is_err(),
             "shipping build refuses both switches on"
         );
 
-        let both_off = NodeConfig::try_parse_from([
+        let both_off = parse_config_isolated([
             "opendb-node",
             "--node-id=0",
             "--test-raft-snapshots=off",
             "--raft-snapshots=off",
-        ])
-        .unwrap();
+        ]);
         let cfg = both_off
             .validate_snapshot_gates()
             .expect("both off allowed");
@@ -1423,8 +1481,7 @@ pub(crate) mod tests {
     fn snapshot_gate_matrix_in_fixture_build() {
         // Master on while test switch off is refused.
         let master_only =
-            NodeConfig::try_parse_from(["opendb-node", "--node-id=0", "--raft-snapshots=on"])
-                .unwrap();
+            parse_config_isolated(["opendb-node", "--node-id=0", "--raft-snapshots=on"]);
         let err = master_only
             .validate_snapshot_gates()
             .expect_err("master on without test switch must fail");
@@ -1434,13 +1491,12 @@ pub(crate) mod tests {
         );
 
         // Test switch on + master off => permitted (install-capable), build_configured = false.
-        let install_only = NodeConfig::try_parse_from([
+        let install_only = parse_config_isolated([
             "opendb-node",
             "--node-id=0",
             "--test-raft-snapshots=on",
             "--raft-snapshots=off",
-        ])
-        .unwrap();
+        ]);
         let cfg = install_only
             .validate_snapshot_gates()
             .expect("test on + master off allowed");
@@ -1449,13 +1505,12 @@ pub(crate) mod tests {
         assert!(install_only.snapshot_test_enabled().unwrap());
 
         // Test switch on + master on => permitted + armed (build_configured = true).
-        let armed = NodeConfig::try_parse_from([
+        let armed = parse_config_isolated([
             "opendb-node",
             "--node-id=0",
             "--test-raft-snapshots=on",
             "--raft-snapshots=on",
-        ])
-        .unwrap();
+        ]);
         let cfg = armed
             .validate_snapshot_gates()
             .expect("both switches on allowed in fixture build");
@@ -1464,13 +1519,12 @@ pub(crate) mod tests {
         assert!(armed.snapshot_test_enabled().unwrap());
 
         // Both off => not permitted.
-        let disabled = NodeConfig::try_parse_from([
+        let disabled = parse_config_isolated([
             "opendb-node",
             "--node-id=0",
             "--test-raft-snapshots=off",
             "--raft-snapshots=off",
-        ])
-        .unwrap();
+        ]);
         let cfg = disabled
             .validate_snapshot_gates()
             .expect("both off allowed");

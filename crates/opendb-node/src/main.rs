@@ -452,6 +452,7 @@ impl From<DatabaseRecoveryStatus> for health::RecoveryStatus {
 #[cfg(test)]
 mod wal_commit_delay_tests {
     use super::*;
+    use crate::config::tests::parse_config_isolated;
 
     #[test]
     fn defaults_to_zero_and_accepts_values_through_the_maximum() {
@@ -567,7 +568,7 @@ mod wal_commit_delay_tests {
     #[tokio::test]
     async fn open_root_range_in_join_mode_skips_initialize_and_cannot_latch_without_voters() {
         let dir = tempfile::tempdir().expect("join tempdir");
-        let cfg = NodeConfig::try_parse_from([
+        let cfg = parse_config_isolated([
             "opendb-node",
             "--node-id=3",
             "--join",
@@ -575,8 +576,7 @@ mod wal_commit_delay_tests {
             dir.path().to_str().unwrap(),
             "--initial-peers",
             "0=127.0.0.1:1,1=127.0.0.1:2,2=127.0.0.1:3",
-        ])
-        .expect("parse join config");
+        ]);
 
         let mut snap_cfg = SnapshotConfig::default_for_build();
         snap_cfg.snapshots_permitted = true;

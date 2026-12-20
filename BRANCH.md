@@ -1,0 +1,73 @@
+# Fix: opendb-node test parses of NodeConfig leak process env (ODB-RAFT-23)
+
+## Objective
+CI of PR #147 failed `config::tests::root_range_peers_use_advertise_addr_for_self`: a test
+parses `NodeConfig` without holding `ENV_LOCK`, so `OPENDB_*` variables set by concurrent
+env-mutating tests leak into the clap parse. Make every test-only parse of `NodeConfig` in
+`opendb-node` hold `ENV_LOCK` and parse with a scrubbed environment, and prove the fix with a
+concurrency stress test.
+
+## Scope / Guardrails
+- Scope limited to test code in `crates/opendb-node` (`config.rs`, `peer_tls_config.rs`,
+  `main.rs`, `health.rs` tests) plus this `BRANCH.md` and the `.h2a/RAFT23-REPORT.md` report.
+- Make-only workflow; branch work in worktree `tmp/raft23`.
+- Commits via `make commit`; no AI/agent attribution (hook + CI).
+- Zero Python. All new text in English.
+- No production code change: every edit sits inside `#[cfg(test)]` modules.
+
+## Branch Scope Boundaries (MANDATORY)
+- **Allowed Paths (implementation scope)**:
+  - `crates/opendb-node/src/config.rs` (test module only)
+  - `crates/opendb-node/src/peer_tls_config.rs` (test module only)
+  - `crates/opendb-node/src/main.rs` (test module only)
+  - `crates/opendb-node/src/health.rs` (test module only)
+  - `BRANCH.md`
+  - `.h2a/RAFT23-REPORT.md`
+- **Forbidden Paths (must not change in this branch)**:
+  - `Makefile`
+  - `Cargo.toml`
+  - `Cargo.lock`
+  - `.github/workflows/**`
+  - `.githooks/**`
+  - `LICENSE`
+  - `docker-compose*.yml`, `Dockerfile*`, `rust-toolchain.toml`, `tools/check-attribution.sh`
+  - any non-test (production) code path in `crates/opendb-node/src/**`
+- **Conditional Paths (allowed only with explicit exception when not already listed in Allowed Paths)**:
+  - none declared
+- **Exception process**:
+  - Declare exception ID `BR23-EXn` in `## Feedback Loop` before touching any conditional/forbidden path.
+  - Include reason, impact, and rollback strategy.
+
+## Feedback Loop
+- subagent/agent: `blocked` / `deferred` / `cancelled` / `attention`
+- conductor/owner: `clarification` / `acknowledge` / `refuse`
+- agent note: `harness` CLI is not installed on this host (`command -v harness` fails,
+  `@sentropic/harness` absent from the global npm root); `make scope-check` (which bootstraps
+  the harness tool through the pinned toolchain image) is run before every commit instead.
+
+## Plan / Todo (lot-based)
+- [x] **Lot 0 — Baseline & constraints**
+  - [x] Confirm worktree `tmp/raft23` on branch `fix/node-config-test-env-race` (equals `origin/main`, clean tree).
+  - [x] Confirm scope boundaries; no `BR23-EXn` exception needed (test modules only).
+  - [x] Disk floor checked before each compile (stop below 52 GB free on `/`).
+- [x] **Lot 1 — Isolated parse helper and conversion of every unlocked test parse**
+  - [x] Add `parse_config_isolated` (+ `with_env_lock`) to `config.rs` tests: take `ENV_LOCK`,
+    remove every `OPENDB_*` variable, parse, restore.
+  - [x] Convert every test parse in `config.rs` that lacks its own env overrides.
+  - [x] Convert the test parses in `peer_tls_config.rs` and `main.rs`; hold `ENV_LOCK` around
+    the `OPENDB_STATUS_FIXTURES_REGENERATE` read in `health.rs` tests.
+  - [x] Add a stress test that mutates `OPENDB_*` under `ENV_LOCK` while other threads parse
+    through `parse_config_isolated`, proving no leak.
+  - [x] Lot gate: `make lint` + `make test` + `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`
+- [x] **Lot 2 — Stress proof**
+  - [x] Run the opendb-node suite with `--test-threads=16` repeated 20 times (through
+    `make test-node`-equivalent cargo invocation inside the pinned toolchain, since the
+    Makefile is a forbidden path); record pass/fail counts in `.h2a/RAFT23-REPORT.md`.
+    Result: 20/20 runs passed, 353 tests x 20 runs = 7060 test executions, 0 failures.
+- [x] **Lot 3 — Final validation**
+  - [x] `make check` (passed; intermittent pre-existing opendb-consensus raft timing flakes
+    under host load were confirmed on the pristine baseline too — see report)
+  - [x] `make scope-check`, `make check-no-python`,
+    `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`
+  - [x] Commit via `make commit MSG="..."` with `BRANCH.md` ticked; report at
+    `.h2a/RAFT23-REPORT.md`; `make clean-target` at the end.
