@@ -176,6 +176,38 @@ pub struct NodeConfig {
         value_parser = parse_byte_size
     )]
     pub raft_snapshot_min_free_bytes: u64,
+
+    /// Peer transport TLS mode (`off`, `permissive`, or `strict`; lot 11c supports
+    /// `off` and `permissive` only). Unset defaults to `off` with a warning on
+    /// existing Raft directories and is refused on empty Raft directories (OQ-3).
+    #[arg(long, env = "OPENDB_PEER_TLS_MODE")]
+    pub peer_tls_mode: Option<opendb_consensus::peer_tls::PeerTlsMode>,
+
+    /// Cluster name encoded in peer TLS URI SAN identities (§6.2, §7).
+    /// Required when `OPENDB_PEER_TLS_MODE` is not `off`.
+    #[arg(long, env = "OPENDB_CLUSTER_NAME")]
+    pub cluster_name: Option<String>,
+
+    /// Peer TLS certificate chain PEM file (leaf first). Required when mode != `off`.
+    #[arg(long, env = "OPENDB_PEER_TLS_CERT")]
+    pub peer_tls_cert: Option<PathBuf>,
+
+    /// Peer TLS private key PEM file (one unencrypted block, owner-only). Required when mode != `off`.
+    #[arg(long, env = "OPENDB_PEER_TLS_KEY")]
+    pub peer_tls_key: Option<PathBuf>,
+
+    /// Peer TLS trusted CA bundle PEM file (1..=16 anchors). Required when mode != `off`.
+    #[arg(long, env = "OPENDB_PEER_TLS_CA")]
+    pub peer_tls_ca: Option<PathBuf>,
+
+    /// Optional exact pod-name prefix accepted in peer TLS URI SAN identities (§6.2).
+    #[arg(long, env = "OPENDB_PEER_TLS_NODE_NAME_PREFIX")]
+    pub peer_tls_node_name_prefix: Option<String>,
+
+    /// Validate peer TLS settings and material, print identity/fingerprints/validity,
+    /// and exit without creating the data directory or binding any socket (§7, §12.3).
+    #[arg(long, default_value_t = false)]
+    pub peer_tls_check: bool,
 }
 
 impl NodeConfig {

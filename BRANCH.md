@@ -68,10 +68,10 @@ in `opendb-node`, `--peer-tls-check`, and the OQ-4 measurement target.
 - [x] **Lot 2 — Consensus peer TLS runtime, dialer, listener & T-4/T-5**
   - [x] Add `PeerTlsMode`, `PeerTlsRuntime`, `PeerStream`, typed error classification (§9), counting zero-byte retry dialer (§8.3), persistent refusal cache (<= 1 s), and `PeerIdentityFile` + `StartupClass` (`off`/`permissive`, §10.6) in `peer_tls.rs`.
   - [x] Wire `PeerTlsRuntime` through `root_range.rs` and `raft.rs` (listener first-byte dispatch + TLS accept under admission deadline, all 3 dial sites including `full_snapshot` and `probe_peer_snapshot_capability`, T-4 sender consistency before vote observation, §9 error mapping).
-- [ ] **Lot 3 — Node shared PEM loader, config, OQ-3, startup classification & `--peer-tls-check`**
-  - [ ] Move descriptor checks and PEM scanner to `crates/opendb-node/src/secret_file.rs` and `pem_file.rs`; re-export/import from `pgwire/tls.rs`.
-  - [ ] Add `peer_tls_config.rs` (file loading from single dir, pgwire key reuse check, `--peer-tls-check` with SHA-256 fingerprints via existing `ring`).
-  - [ ] Wire `OPENDB_PEER_TLS_*` settings, OQ-3 explicit choice on empty Raft dir, pre-create startup classification (`off`/`permissive`), and `--peer-tls-check` in `config.rs` and `main.rs`; pass `--peer-tls-mode=off` in `tests/cluster/snapshot-join.test.ts`.
+- [x] **Lot 3 — Node shared PEM loader, config, OQ-3, startup classification & `--peer-tls-check`**
+  - [x] Move descriptor checks and PEM scanner to `crates/opendb-node/src/secret_file.rs` and `pem_file.rs`; re-export/import from `pgwire/tls.rs`.
+  - [x] Add `peer_tls_config.rs` (file loading from single dir, pgwire key reuse check, `--peer-tls-check` with SHA-256 fingerprints via existing `ring`).
+  - [x] Wire `OPENDB_PEER_TLS_*` settings, OQ-3 explicit choice on empty Raft dir, pre-create startup classification (`off`/`permissive`), and `--peer-tls-check` in `config.rs` and `main.rs`; pass `--peer-tls-mode=off` in `tests/cluster/snapshot-join.test.ts`.
 - [ ] **Lot 4 — Acceptance tests & OQ-4 measurement target**
   - [ ] Add unit/integration tests for 3-node permissive TLS cluster, all §8.3 retry cases, large-entry gate over TLS, T-4 mismatches & legitimate higher vote, §9 Raft rows + recovery, TLS snapshot transfer (`test-forward-auth`), §10.6 identity file & startup matrix, and `--peer-tls-check`.
   - [ ] Add `#[ignore]` OQ-4 measurement harness and `measure-peer-tls` Makefile target (`BR11c-EX1`).

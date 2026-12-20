@@ -25,7 +25,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde::Deserialize;
 
-use super::secret_file;
+use crate::secret_file;
 
 /// The prefix of PostgreSQL's verifier text form.
 const SCRAM_PREFIX: &str = "SCRAM-SHA-256$";
