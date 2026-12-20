@@ -2175,6 +2175,8 @@ static PERF_PEER_TLS_RELOAD: opendb_common::perf_timing::PerfCounter =
 
 static NEXT_PROCESS_GENERATION_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Generates a nonzero ephemeral process-generation tag for `PeerHello`.
+/// Not stable across restarts by design; callers must never persist it expecting stability.
 fn generate_process_generation() -> u64 {
     let seq = NEXT_PROCESS_GENERATION_SEQ.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
@@ -2189,6 +2191,12 @@ fn generate_process_generation() -> u64 {
 }
 
 /// Computes lowercase hex SHA-256 of `bytes` using the pinned `ring` provider inside `rustls`.
+///
+/// `opendb-consensus/Cargo.toml` intentionally omits a direct `ring` dependency (`BR11a-EX1`),
+/// and `rustls` 0.23.46 keeps `crypto::ring::hash` crate-private without exposing a standalone
+/// hash field on `CryptoProvider`. Reaching `hash_provider` through the public
+/// `TLS13_AES_128_GCM_SHA256` cipher-suite constant avoids adding a new dependency edge while
+/// staying on public documented APIs. Pinned by `sha256_hex_matches_known_vectors`.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let suite = rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256
         .tls13()
@@ -3885,6 +3893,8 @@ impl PeerTlsRuntime {
                 .collect();
             (Some(cert_status), inter_status, anchor_status)
         } else if let Some(legacy) = active.legacy_material {
+            // Legacy 11c `permissive` constructor path (unused in production node startup):
+            // `ValidatedLocalMaterial` does not retain raw DERs, so fingerprints are empty.
             let cert_status = PeerTlsCertificateStatus {
                 identity: legacy.identity.to_string(),
                 fingerprint_sha256: String::new(),
@@ -8610,5 +8620,17 @@ mod peer_tls_11e_tests {
         );
         assert_eq!(status_after_mc.peers[0].outbound, "unknown");
         assert_eq!(status_after_mc.peers[0].inbound, "unknown");
+    }
+
+    #[test]
+    fn sha256_hex_matches_known_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
     }
 }
