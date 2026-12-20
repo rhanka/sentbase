@@ -50,9 +50,9 @@ Implement lot 11f of ODB-RAFT-11 (`docs/specs/2026-12-19-raft-peer-mtls-design.m
 - [x] **Lot 2 — Full §10.6 classification (`peer_tls.rs`)**
   - [x] `PeerTlsEnforceMode` (`confirmed`/`immediate`), `StartupDecision11f` strict variants, `evaluate_startup_classification` covering every row and column of §10.6 (11c evaluator kept for compatibility).
   - [x] Strict rows: fresh (identity then latch, unbound until durable), identity-only (latch), identity+latch no raft state (enforcing empty node), raft state no identity (refuse unless `immediate`), raft state + identity (phase 2 / immediate), raft state + identity + latch (enforcing), latch-without-identity / bad files / foreign cluster or node (refuse, no mutation).
-- [ ] **Lot 3 — Internal harness (`root_range.rs`)**
-  - [ ] `RootRange::open_raft_backed_startup_11f`: classify, apply decision durably, re-establish latch durability before bind; refuses to bind without a durable latch on fresh and `immediate` paths.
-  - [ ] `StartupBinding` reporting `bound`/`unbound` and the latch record.
+- [x] **Lot 3 — Internal harness (`root_range.rs`)**
+  - [x] `RootRange::classify_startup_11f`: classify, apply decision durably, re-establish latch durability before bind; refuses to bind without a durable latch on fresh and `immediate` paths.
+  - [x] `StartupBinding11f` reporting `bound_enforcing`/`durable_latch` and the latch record.
 - [ ] **Lot 4 — Acceptance tests**
   - [ ] Both disk images at every boundary of the latch write, of the identity write and of directory creation; each boundary proven to classify correctly on restart.
   - [ ] Every row and column of §10.6, each with no mutation on refusal (directory tree compared before/after: names, sizes, contents).
