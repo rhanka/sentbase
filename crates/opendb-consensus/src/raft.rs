@@ -28952,8 +28952,8 @@ mod tests {
             .unwrap_or_else(|err| panic!("node {idx} did not apply setup: {err}"));
         }
 
-        let cluster_payload = "x".repeat(2 * 1024 * 1024 + 512 * 1024);
-        let cluster_batch_cmds: Vec<RootRangeCommand> = (3..=9_u64)
+        let cluster_payload = "x".repeat(5 * 1024 * 1024 + 512 * 1024);
+        let cluster_batch_cmds: Vec<RootRangeCommand> = (3..=5_u64)
             .map(|tx| {
                 let cmd = RootRangeCommand::group(
                     vec![snapshot_insert_large_record(
@@ -28964,14 +28964,14 @@ mod tests {
                     )],
                     None,
                 );
-                validate_proposal_size(&cmd).expect("2.5 MiB batch entry passes proposal gate");
+                validate_proposal_size(&cmd).expect("5.5 MiB batch entry passes proposal gate");
                 cmd
             })
             .collect();
 
         let lagging_idx = (leader_idx + 1) % 3;
         // Stop the lagging follower cleanly while the remaining quorum commits
-        // >16 MiB (7 x 2.5 MiB = ~17.5 MiB), then restart it on the same data
+        // >16 MiB (3 x 5.5 MiB = ~16.5 MiB), then restart it on the same data
         // dir and address so the leader streams the >16 MiB catch-up batch.
         servers[lagging_idx].abort();
         let _ = (&mut servers[lagging_idx]).await;
@@ -28985,10 +28985,15 @@ mod tests {
         ) {
             let mut attempts = 0;
             loop {
-                match nodes[*active].submit(cmd.clone()).await {
-                    Ok(RootRangeResponse::Applied) => return,
-                    Ok(other) => panic!("unexpected submit response: {other:?}"),
-                    Err(OpenDbError::NotLeader { .. }) if attempts < 10 => {
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(30),
+                    nodes[*active].submit(cmd.clone()),
+                )
+                .await
+                {
+                    Ok(Ok(RootRangeResponse::Applied)) => return,
+                    Ok(Ok(other)) => panic!("unexpected submit response: {other:?}"),
+                    Ok(Err(OpenDbError::NotLeader { .. })) if attempts < 10 => {
                         attempts += 1;
                         let new_leader = nodes[*active]
                             .wait_for_any_leader(std::time::Duration::from_secs(10))
@@ -28996,7 +29001,8 @@ mod tests {
                             .unwrap();
                         *active = new_leader as usize;
                     }
-                    Err(err) => panic!("quorum commit failed: {err}"),
+                    Ok(Err(err)) => panic!("quorum commit failed: {err}"),
+                    Err(_) => panic!("quorum commit timed out after 30s"),
                 }
             }
         }
@@ -29010,7 +29016,7 @@ mod tests {
             .expect("leader applied >16 MiB catch-up batch");
 
         // Restart lagging follower on its data dir and membership address so
-        // openraft's ReplicationCore streams the >17.5 MiB backlog as truncated
+        // openraft's ReplicationCore streams the >16.5 MiB backlog as truncated
         // <= 16 MiB frames with default options.
         let lagging_addr: SocketAddr = members[&(lagging_idx as u64)].addr.parse().unwrap();
         let rebound_listener = TcpListener::bind(lagging_addr).await.unwrap();
@@ -29040,7 +29046,7 @@ mod tests {
 
         // Follow-up normal write proves replication continues smoothly after large batch.
         let followup =
-            RootRangeCommand::group(vec![snapshot_insert_large_record(10, 10, 10, "ok")], None);
+            RootRangeCommand::group(vec![snapshot_insert_large_record(6, 6, 6, "ok")], None);
         submit_with_leader_retry(&nodes, &mut active_leader_idx, followup).await;
         let target_final = nodes[active_leader_idx]
             .published_prefix()
