@@ -79,4 +79,5 @@ Implement lot 11e of ODB-RAFT-11 (`docs/specs/2026-12-19-raft-peer-mtls-design.m
   - [x] `make scope-check`
   - [x] `make check-no-python`
   - [x] `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`
+  - [x] Review r1 fixes (`d22b18d` P2-1 transport error typing + test, `8a68eeb` P2-2 `sha256_hex` comment + pinned vector + P3 comments, P2-3 verified in `73b4490`)
   - [x] `make clean-target`
