@@ -118,7 +118,9 @@ concurrency stress test.
     no lock acquisition); `try_parse_config_isolated` delegates to it under `with_env_lock`.
     The test now runs the whole set / parse / restore sequence inside a single
     `with_env_var("OPENDB_JOIN", "true", ...)`, which holds `ENV_LOCK` throughout and
-    restores the previous value on drop — including on panic (review r2 P2 items 1-3).
+    restores the previous value through `with_env_overrides`' catch-unwind restore path —
+    including on panic (review r2 P2 items 1-3; wording corrected in review r3 P3, the
+    outer helper is not a `Drop` guard — the inner scrub is, via `ScrubbedEnv`).
   - [x] P3: stress-test stop condition is now an `AtomicUsize` counter of still-running
     workers (`remaining.fetch_sub(1)` at worker end, mutator loops `while remaining.load()
     > 0`), so the mutator stops only after the LAST worker finishes, not the first.
@@ -134,3 +136,24 @@ concurrency stress test.
     compile, never below 84 GB free.
   - [x] Commit via `make commit MSG="..."` with `BRANCH.md` ticked; "Review r2 fixes" section
     appended to `.h2a/RAFT23-REPORT.md`; `make clean-target` at the end.
+- [x] **Lot 6 — Review r3 fixes (Gemini Helium, `.h2a/REVIEW-raft23-helium-r3.md`)**
+  - [x] P2: stress test can no longer hang on a worker panic. The `remaining` counter is
+    decremented from a `DecrementOnDrop` guard bound at the top of the worker closure
+    (a panicking worker still counts down), the mutator loop is bounded by a 120 s
+    deadline with an `assert_eq!(remaining, 0)` after it, and the worker panic is
+    re-raised by `join().expect(...)` — a regression fails the test instead of hanging
+    until job timeout.
+  - [x] P3: doc wording corrected — `with_env_var`/`with_env_overrides` restore the
+    previous value through a catch-unwind restore path, not "on drop" (the true `Drop`
+    guard is the inner `ScrubbedEnv`); fixed in `config.rs` (test doc comment) and
+    `BRANCH.md` Lot 5 P2 note.
+  - [x] Lot gate: `make lint` (PASS), stress loop 5x `make test-node` with
+    `--test-threads=16` (5/5 PASS, 354 tests per run = 1770 executions, 0 failures; both
+    stress tests passed every run), `make check` (PASS on 3rd attempt, exit 0, all
+    suites green; attempts 1-2 hit the pre-existing opendb-consensus raft timing flakes
+    — 10 then 3 failures, different tests each run, zero consensus changes in branch),
+    `make scope-check` (OK, 6 paths), `make check-attribution
+    ATTRIBUTION_RANGE=origin/main..HEAD` (PASS); disk floor (52 GB) checked before each
+    compile, never below 78 GB free.
+  - [x] Commit via `make commit MSG="..."` with `BRANCH.md` ticked; "Review r3 fixes"
+    section appended to `.h2a/RAFT23-REPORT.md`; `make clean-target` at the end.
