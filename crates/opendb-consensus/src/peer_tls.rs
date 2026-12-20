@@ -5536,11 +5536,11 @@ pub struct LatchWriteOutcome {
     pub error: Option<String>,
 }
 
-/// Generates a random lowercase-hex enforcement epoch identifier (§10.3): 128
+/// Generates a random lowercase-hex enforcement epoch identifier (§10.3): 256
 /// bits drawn from `RandomState` keys seeded with a sequence number, the
-/// wall-clock nanoseconds and the process ID, formatted as 32 hex chars.
+/// wall-clock nanoseconds and the process ID, formatted as 64 hex chars.
 pub fn generate_enforcement_epoch() -> String {
-    let mut out = String::with_capacity(32);
+    let mut out = String::with_capacity(64);
     for _ in 0..4 {
         let mut hasher = RandomState::new().build_hasher();
         hasher.write_u64(NEXT_PROCESS_GENERATION_SEQ.fetch_add(1, Ordering::Relaxed));

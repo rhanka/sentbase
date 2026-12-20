@@ -53,10 +53,10 @@ Implement lot 11f of ODB-RAFT-11 (`docs/specs/2026-12-19-raft-peer-mtls-design.m
 - [x] **Lot 3 — Internal harness (`root_range.rs`)**
   - [x] `RootRange::classify_startup_11f`: classify, apply decision durably, re-establish latch durability before bind; refuses to bind without a durable latch on fresh and `immediate` paths.
   - [x] `StartupBinding11f` reporting `bound_enforcing`/`durable_latch` and the latch record.
-- [ ] **Lot 4 — Acceptance tests**
-  - [ ] Both disk images at every boundary of the latch write, of the identity write and of directory creation; each boundary proven to classify correctly on restart.
-  - [ ] Every row and column of §10.6, each with no mutation on refusal (directory tree compared before/after: names, sizes, contents).
-  - [ ] Fresh and `immediate` never bind without a durable latch.
+- [x] **Lot 4 — Acceptance tests**
+  - [x] Both disk images at every boundary of the latch write, of the identity write and of directory creation; each boundary proven to classify correctly on restart.
+  - [x] Every row and column of §10.6, each with no mutation on refusal (directory tree compared before/after: names, sizes, contents).
+  - [x] Fresh and `immediate` never bind without a durable latch.
 - [ ] **Lot 5 — Final validation**
   - [ ] `make lint`
   - [ ] `make test`
