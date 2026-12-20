@@ -120,55 +120,69 @@ impl RecoveryStatusFetcher for HttpRecoveryStatusFetcher {
             .await
             .map_err(|_| FetchError::Timeout)??;
 
-        let (status_code, body) = tokio::time::timeout(self.timeout, async {
+        let body = tokio::time::timeout(self.timeout, async {
             conn.write_all(request.as_bytes()).await?;
             read_bounded_response(&mut conn).await
         })
         .await
         .map_err(|_| FetchError::Timeout)??;
-        if status_code != 200 {
-            return Err(FetchError::HttpStatus(status_code));
-        }
         serde_json::from_slice::<PodRecoveryStatus>(&body).map_err(FetchError::Decode)
     }
 }
 
 /// Lot 11d: read one HTTP response with both caps enforced while reading.
 ///
-/// The header block is read byte-bounded up to [`MAX_STATUS_HEADER_BYTES`]
+/// The header block is read in bounded chunks up to [`MAX_STATUS_HEADER_BYTES`]
 /// looking for the `\r\n\r\n` terminator; a header block that grows past the
-/// cap is refused immediately. The body is then read with
-/// [`AsyncReadExt::take`] so at most [`MAX_STATUS_BODY_BYTES`] bytes are
-/// ever buffered; a body that still has bytes after the cap is refused.
-/// Neither cap is checked after the fact on an unbounded buffer.
-async fn read_bounded_response(conn: &mut TcpStream) -> Result<(u16, Vec<u8>), FetchError> {
+/// cap is refused immediately. The status code is checked right after the
+/// header block, before any body byte is read, so a non-200 answer fails as
+/// [`FetchError::HttpStatus`] even when its body is oversized or stalled.
+/// The body is then read into a buffer capped at [`MAX_STATUS_BODY_BYTES`];
+/// one extra probe byte detects a body that continues past the cap. Neither
+/// cap is checked after the fact on an unbounded buffer.
+async fn read_bounded_response(conn: &mut TcpStream) -> Result<Vec<u8>, FetchError> {
+    // Chunked reads keep the number of read calls low; the terminator scan
+    // only resumes at the previous chunk's tail, so the whole scan is O(n)
+    // over the header instead of O(n^2) byte-by-byte rescans.
     let mut header = Vec::with_capacity(4096);
+    let mut scanned = 0usize;
     let header_end = loop {
-        if let Some(position) = find_header_end(&header) {
-            break position;
+        if let Some(relative) = find_header_end(&header[scanned..]) {
+            break scanned + relative;
         }
+        // A terminator spans at most 4 bytes; keep the last 3 unscanned.
+        scanned = header.len().saturating_sub(3);
         if header.len() >= MAX_STATUS_HEADER_BYTES {
             return Err(FetchError::Oversized("header"));
         }
-        let mut byte = [0_u8; 1];
-        let read = conn.read(&mut byte).await?;
+        let mut chunk = [0_u8; 4096];
+        let wanted = chunk.len().min(MAX_STATUS_HEADER_BYTES - header.len());
+        let read = conn.read(&mut chunk[..wanted]).await?;
         if read == 0 {
             return Err(FetchError::MalformedResponse);
         }
-        header.push(byte[0]);
+        header.extend_from_slice(&chunk[..read]);
     };
 
     let status_code = parse_status_code(&header[..header_end])?;
+    if status_code != 200 {
+        return Err(FetchError::HttpStatus(status_code));
+    }
 
-    // `take` caps the buffered body at MAX_STATUS_BODY_BYTES; one extra
-    // probe byte detects a body that continues past the cap.
-    let mut body = Vec::new();
-    let mut limited = conn.take((MAX_STATUS_BODY_BYTES + 1) as u64);
+    // A chunk can carry body bytes past the terminator; they are the start
+    // of the body, not lost.
+    let mut body = header[header_end + 4..].to_vec();
+    // Read at most MAX_STATUS_BODY_BYTES in total into a capped buffer,
+    // then probe one more byte: a body that continues past the cap is
+    // refused while reading, before the oversized bytes are buffered.
+    let remaining = MAX_STATUS_BODY_BYTES.saturating_sub(body.len());
+    let mut limited = conn.take(remaining as u64);
     limited.read_to_end(&mut body).await?;
-    if body.len() > MAX_STATUS_BODY_BYTES {
+    let mut probe = [0_u8; 1];
+    if conn.read(&mut probe).await? > 0 {
         return Err(FetchError::Oversized("body"));
     }
-    Ok((status_code, body))
+    Ok(body)
 }
 
 fn find_header_end(buffer: &[u8]) -> Option<usize> {

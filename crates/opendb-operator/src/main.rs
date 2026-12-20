@@ -181,7 +181,19 @@ where
             let status = match (pod_running, pod_ip.as_deref()) {
                 (true, Some(ip)) => match fetcher.fetch(&pod_name, ip, health_port).await {
                     Ok(status) => Ok(status),
-                    Err(error) => Err(recovery::summarize_fetch_error(&error)),
+                    Err(error) => {
+                        // Keep the failure classification in the logs: the
+                        // summary alone collapses every FetchError into one
+                        // condition, and Oversized/Decode must stay
+                        // distinguishable from network I/O when debugging.
+                        tracing::warn!(
+                            pod = %pod_name,
+                            pod_ip = %ip,
+                            error = %error,
+                            "status fetch failed"
+                        );
+                        Err(recovery::summarize_fetch_error(&error))
+                    }
                 },
                 (true, None) => Err(recovery::FetchErrorSummary::Unreachable),
                 (false, _) => Err(recovery::FetchErrorSummary::Unreachable),
