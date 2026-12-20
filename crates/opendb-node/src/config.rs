@@ -786,6 +786,17 @@ pub(crate) mod tests {
         try_parse_config_isolated(args).expect("parse config with a scrubbed OPENDB_* environment")
     }
 
+    /// Decrements the stress test's remaining-worker counter when dropped, so
+    /// a worker that unwinds (failed assert) still counts down and the mutator
+    /// loop below terminates instead of hanging (ODB-RAFT-23 review r3 P2).
+    struct DecrementOnDrop(Arc<AtomicUsize>);
+
+    impl Drop for DecrementOnDrop {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
     /// Stress guard for ODB-RAFT-23: hammers `OPENDB_JOIN` (the variable that
     /// leaked into `root_range_peers_use_advertise_addr_for_self` on CI) under
     /// `ENV_LOCK` while other threads parse through `parse_config_isolated`.
@@ -799,10 +810,17 @@ pub(crate) mod tests {
     /// the parses instead of finishing before some workers start. The mutator
     /// holds `OPENDB_JOIN=true` across a `thread::yield_now()` so the leaked
     /// value is observable for a wide window, not only in the set/remove gap.
+    /// Each worker decrements the counter through a `DecrementOnDrop` guard,
+    /// so a panicking worker still counts down: the mutator loop is bounded
+    /// by a deadline and the worker's panic is re-raised by `join()` instead
+    /// of hanging the test (ODB-RAFT-23 review r3 P2).
     #[test]
     fn parses_stay_isolated_while_other_tests_mutate_open_db_env() {
         const WORKERS: usize = 4;
         const PARSES_PER_WORKER: usize = 50;
+        // Generous bound for 4 workers x 50 parses under `ENV_LOCK`; only
+        // reachable if a worker is stuck, never on a passing run.
+        const MUTATOR_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
 
         let barrier = Arc::new(Barrier::new(WORKERS + 1));
         let remaining = Arc::new(AtomicUsize::new(WORKERS));
@@ -811,6 +829,7 @@ pub(crate) mod tests {
             let barrier = Arc::clone(&barrier);
             let remaining = Arc::clone(&remaining);
             workers.push(std::thread::spawn(move || {
+                let _done = DecrementOnDrop(remaining);
                 barrier.wait();
                 for _ in 0..PARSES_PER_WORKER {
                     let config = parse_config_isolated([
@@ -827,19 +846,25 @@ pub(crate) mod tests {
                         "OPENDB_JOIN leaked and kept placeholder-self:7000 verbatim"
                     );
                 }
-                remaining.fetch_sub(1, Ordering::SeqCst);
             }));
         }
 
         // Mutator: cycle OPENDB_JOIN=true under ENV_LOCK, holding the value
         // across a yield so concurrent unlocked parses would observe it.
-        // Runs until every worker has finished its parses.
+        // Runs until every worker has finished its parses (or the deadline
+        // expires, which fails the test below instead of hanging).
         barrier.wait();
-        while remaining.load(Ordering::SeqCst) > 0 {
+        let deadline = std::time::Instant::now() + MUTATOR_DEADLINE;
+        while remaining.load(Ordering::SeqCst) > 0 && std::time::Instant::now() < deadline {
             with_env_var("OPENDB_JOIN", "true", || {
                 std::thread::yield_now();
             });
         }
+        assert_eq!(
+            remaining.load(Ordering::SeqCst),
+            0,
+            "stress mutator hit its deadline with workers still running"
+        );
 
         for worker in workers {
             worker.join().expect("isolated parse worker panicked");
@@ -853,9 +878,11 @@ pub(crate) mod tests {
     ///
     /// Review r2 P2: the whole set / parse / restore sequence runs under a
     /// single `ENV_LOCK` hold via `with_env_var`, which restores the previous
-    /// value of `OPENDB_JOIN` on drop — including when the parse panics — so
-    /// the variable is never live in the process environment across a lock
-    /// gap. The parse goes through the lock-free inner helper
+    /// value of `OPENDB_JOIN` through `with_env_overrides`' catch-unwind
+    /// restore path — including when the parse panics — so the variable is
+    /// never live in the process environment across a lock gap. (The inner
+    /// scrub itself is a true `Drop` guard, `ScrubbedEnv`.) The parse goes
+    /// through the lock-free inner helper
     /// `try_parse_config_isolated_locked` (nesting `parse_config_isolated`
     /// would deadlock on the non-reentrant mutex).
     #[test]
