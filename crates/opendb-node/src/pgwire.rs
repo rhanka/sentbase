@@ -4111,9 +4111,10 @@ mod tests {
         );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(serve_on(
+        let server = tokio::spawn(serve_on_with_copy_limits(
             listener,
             shared,
+            CopyLimits::default(),
             startup::TlsOffering::plaintext(),
             test_verifiers(),
         ));
@@ -4186,9 +4187,10 @@ mod tests {
         );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(serve_on(
+        let server = tokio::spawn(serve_on_with_copy_limits(
             listener,
             shared,
+            CopyLimits::default(),
             startup::TlsOffering::plaintext(),
             test_verifiers(),
         ));
@@ -4378,9 +4380,10 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("listener addr");
         tokio::spawn(async move {
-            let _ = serve_on(
+            let _ = serve_on_with_copy_limits(
                 listener,
                 shared,
+                CopyLimits::default(),
                 startup::TlsOffering::plaintext(),
                 test_verifiers(),
             )
@@ -4514,9 +4517,10 @@ mod tests {
         let addr = listener.local_addr().expect("pgwire addr");
         let shared = Arc::new(follower_shared);
         tokio::spawn(async move {
-            let _ = serve_on(
+            let _ = serve_on_with_copy_limits(
                 listener,
                 shared,
+                CopyLimits::default(),
                 startup::TlsOffering::plaintext(),
                 test_verifiers(),
             )
@@ -4575,9 +4579,10 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind pgwire");
         let addr = listener.local_addr().expect("pgwire addr");
         tokio::spawn(async move {
-            let _ = serve_on(
+            let _ = serve_on_with_copy_limits(
                 listener,
                 shared,
+                CopyLimits::default(),
                 startup::TlsOffering::plaintext(),
                 test_verifiers(),
             )
@@ -4647,9 +4652,10 @@ mod tests {
         let addr = listener.local_addr().expect("pgwire addr");
         let server_shared = Arc::clone(&shared);
         tokio::spawn(async move {
-            let _ = serve_on(
+            let _ = serve_on_with_copy_limits(
                 listener,
                 server_shared,
+                CopyLimits::default(),
                 startup::TlsOffering::plaintext(),
                 test_verifiers(),
             )
@@ -5106,9 +5112,10 @@ mod tests {
         let addr = listener.local_addr().expect("pgwire addr");
         let shared = Arc::new(follower_shared);
         tokio::spawn(async move {
-            let _ = serve_on(
+            let _ = serve_on_with_copy_limits(
                 listener,
                 shared,
+                CopyLimits::default(),
                 startup::TlsOffering::plaintext(),
                 test_verifiers(),
             )
@@ -5572,9 +5579,10 @@ mod tests {
             let follower_addr = pg_listener.local_addr().expect("pgwire addr");
             let pg_shared = Arc::clone(&follower_shared);
             tasks.push(tokio::spawn(async move {
-                let _ = serve_on(
+                let _ = serve_on_with_copy_limits(
                     pg_listener,
                     pg_shared,
+                    CopyLimits::default(),
                     startup::TlsOffering::plaintext(),
                     test_verifiers(),
                 )
@@ -6565,9 +6573,10 @@ mod tests {
         let addr = listener.local_addr().expect("pgwire addr");
         let shared = Arc::new(follower_shared);
         tokio::spawn(async move {
-            let _ = serve_on(
+            let _ = serve_on_with_copy_limits(
                 listener,
                 shared,
+                CopyLimits::default(),
                 startup::TlsOffering::plaintext(),
                 test_verifiers(),
             )
@@ -6639,9 +6648,10 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("listener addr");
         tokio::spawn(async move {
-            let _ = serve_on(
+            let _ = serve_on_with_copy_limits(
                 listener,
                 shared,
+                CopyLimits::default(),
                 startup::TlsOffering::plaintext(),
                 test_verifiers(),
             )
@@ -6741,9 +6751,10 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("listener addr");
         tokio::spawn(async move {
-            let _ = serve_on(
+            let _ = serve_on_with_copy_limits(
                 listener,
                 shared,
+                CopyLimits::default(),
                 startup::TlsOffering::plaintext(),
                 test_verifiers(),
             )
@@ -6851,9 +6862,10 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("listener addr");
         tokio::spawn(async move {
-            let _ = serve_on(
+            let _ = serve_on_with_copy_limits(
                 listener,
                 shared,
+                CopyLimits::default(),
                 startup::TlsOffering::plaintext(),
                 test_verifiers(),
             )
@@ -6940,9 +6952,10 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("listener addr");
         tokio::spawn(async move {
-            let _ = serve_on(
+            let _ = serve_on_with_copy_limits(
                 listener,
                 shared,
+                CopyLimits::default(),
                 startup::TlsOffering::plaintext(),
                 test_verifiers(),
             )
@@ -10978,9 +10991,10 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("listener addr");
         tokio::spawn(async move {
-            let _ = serve_on(
+            let _ = serve_on_with_copy_limits(
                 listener,
                 shared,
+                CopyLimits::default(),
                 startup::TlsOffering::plaintext(),
                 test_verifiers(),
             )

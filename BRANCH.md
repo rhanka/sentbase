@@ -21,6 +21,7 @@ concurrency stress test.
   - `crates/opendb-node/src/peer_tls_config.rs` (test module only)
   - `crates/opendb-node/src/main.rs` (test module only)
   - `crates/opendb-node/src/health.rs` (test module only)
+  - `crates/opendb-node/src/pgwire.rs` (test module only — BR23-EX1, review r1)
   - `BRANCH.md`
   - `.h2a/RAFT23-REPORT.md`
 - **Forbidden Paths (must not change in this branch)**:
@@ -44,6 +45,20 @@ concurrency stress test.
 - agent note: `harness` CLI is not installed on this host (`command -v harness` fails,
   `@sentropic/harness` absent from the global npm root); `make scope-check` (which bootstraps
   the harness tool through the pinned toolchain image) is run before every commit instead.
+
+### BR23-EX1 — pgwire.rs test module (review r1 P2)
+- **Reason**: Gemini Helium review r1 (`.h2a/REVIEW-raft23-helium.md`) found the report's
+  `CopyLimits::from_env` claim inaccurate: `pgwire::serve_on` unconditionally calls
+  `CopyLimits::from_env()` (pgwire.rs:407) and 14 tests call `pgwire::serve_on` directly,
+  reading `OPENDB_COPY_MAX_*` via `std::env::var` without `ENV_LOCK` while config.rs tests
+  `set_var`/`remove_var` concurrently. Fix requires touching the pgwire.rs test module.
+- **Impact**: test-module-only edit in `crates/opendb-node/src/pgwire.rs`: the 14 direct
+  `serve_on(...)` test calls become `serve_on_with_copy_limits(..., CopyLimits::default(), ...)`.
+  Production `serve_on` (pgwire.rs:401-408) is untouched and still reads `from_env()`.
+  No production code path changes; no new dependency.
+- **Rollback**: revert the pgwire.rs hunks (`git checkout origin/main -- <file>` would also
+  drop prior test-module state, so revert by re-applying the inverse 14-hunk edit); the
+  branch remains valid without it, only the review r1 P2 stays open.
 
 ## Plan / Todo (lot-based)
 - [x] **Lot 0 — Baseline & constraints**
@@ -71,3 +86,28 @@ concurrency stress test.
     `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`
   - [x] Commit via `make commit MSG="..."` with `BRANCH.md` ticked; report at
     `.h2a/RAFT23-REPORT.md`; `make clean-target` at the end.
+- [x] **Lot 4 — Review r1 fixes (Gemini Helium, `.h2a/REVIEW-raft23-helium.md`)**
+  - [x] P1: `try_parse_config_isolated` restores every scrubbed `OPENDB_*` variable even when
+    the parse panics — `ScrubbedEnv` drop guard (config.rs test module).
+  - [x] P2: poisoned-lock cascade — `with_env_lock` and `with_env_overrides` recover with
+    `PoisonError::into_inner` instead of `unwrap`.
+  - [x] P2: `with_env_lock` doc comment no longer invites nesting; explicit must-not-nest
+    warning (non-reentrant mutex deadlocks).
+  - [x] P2: stress test rebuilt with `Barrier` + `AtomicBool` stop flag, mutator holds
+    `OPENDB_JOIN=true` across a yield; new `isolated_parse_scrubs_ambient_open_db_env` test
+    asserts scrubbing of an ambient variable. Proven by temporarily un-isolating one parse
+    (test failed), then reverted.
+  - [x] P2: 14 pgwire test `serve_on` calls converted to `serve_on_with_copy_limits(...,
+    CopyLimits::default(), ...)` (BR23-EX1) so no test reads `OPENDB_COPY_MAX_*` without
+    `ENV_LOCK`; report corrected.
+  - [x] P3: report call-site count corrected (35 config.rs + 11 peer_tls_config.rs + 1
+    main.rs = 47, not 15).
+  - [x] Lot gate: `make lint` (PASS after `make fmt`), `make test` (8 pre-existing
+    opendb-consensus raft timing flakes; zero consensus changes in branch), `make check`
+    (PASS — full pipeline exit 0, 1111 tests passed, 0 failed), `make scope-check` (OK,
+    6 paths), `make check-no-python` (PASS), `make check-attribution
+    ATTRIBUTION_RANGE=origin/main..HEAD` (PASS), stress loop 20x `make test-node
+    --test-threads=16` (20/20 PASS, 7080 test executions, 0 failures); disk floor checked
+    before each compile.
+  - [x] Commit via `make commit MSG="..."` with `BRANCH.md` ticked; "Review r1 fixes" section
+    appended to `.h2a/RAFT23-REPORT.md`; `make clean-target` at the end.
