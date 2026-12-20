@@ -75,7 +75,7 @@ in `opendb-node`, `--peer-tls-check`, and the OQ-4 measurement target.
 - [x] **Lot 4 — Acceptance tests & OQ-4 measurement target**
   - [x] Add unit/integration tests for 3-node permissive TLS cluster, all §8.3 retry cases, large-entry gate over TLS, T-4 mismatches & legitimate higher vote, §9 Raft rows + recovery, TLS snapshot transfer (`test-forward-auth`), §10.6 identity file & startup matrix, and `--peer-tls-check`.
   - [x] Add `#[ignore]` OQ-4 measurement harness and `measure-peer-tls` Makefile target (`BR11c-EX1`).
-- [ ] **Lot 5 — Gates, measurements & report**
-  - [ ] Run `make lint`, `make test`, `make test-test-forward`, `make check`, `make scope-check`, `make check-no-python`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD` inside fleet + rust-build locks.
-  - [ ] Run `make measure-peer-tls` and record actual numbers vs OQ-4 gates.
-  - [ ] Write `.h2a/RAFT11C-REPORT.md`, commit cleanly, and run `make clean-target`.
+- [x] **Lot 5 — Gates, measurements & report**
+  - [x] Run `make lint`, `make test`, `make test-test-forward`, `make check`, `make scope-check`, `make check-no-python`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD` inside fleet + rust-build locks.
+  - [x] Run `make measure-peer-tls` and record actual numbers vs OQ-4 gates.
+  - [x] Write `.h2a/RAFT11C-REPORT.md`, commit cleanly, and run `make clean-target`.
