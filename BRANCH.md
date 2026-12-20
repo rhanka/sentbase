@@ -73,8 +73,8 @@ serializes the node's real `/status` body so drift breaks the test.
     blocks, nested additive fields and mixed versions decode; required-field and
     type failures are reported; oversized headers or body refused while reading.
   - [x] Lot gate: `make lint` + `make test` + `make test-test-forward`
-- [ ] **Lot 4 — Final validation**
-  - [ ] `make check`, `make scope-check`, `make check-no-python`,
+- [x] **Lot 4 — Final validation**
+  - [x] `make check`, `make scope-check`, `make check-no-python`,
     `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`, one at a time under the locks.
-  - [ ] Report `.h2a/RAFT11D-REPORT.md`; `make clean-target` at the end.
+  - [x] Report `.h2a/RAFT11D-REPORT.md`; `make clean-target` at the end.
   - [ ] Owner sign-off; remove `BRANCH.md` in the last commit before merge.
