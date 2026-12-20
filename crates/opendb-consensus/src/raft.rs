@@ -30502,6 +30502,106 @@ mod peer_tls_11c_tests {
             srv.await.expect("server done");
         }
 
+        // 1b. Every exchange stays TLS-first while retry memory is active:
+        // two consecutive forced zero-byte closes each produce one TLS attempt
+        // plus one plaintext retry (bounded observation window count = 1, 2),
+        // and a subsequent authenticated TLS success clears the retry memory.
+        {
+            let client = build_node_runtime(1);
+            let server_rt = build_node_runtime(0);
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr").to_string();
+            let first_bytes = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+            let first_bytes_srv = Arc::clone(&first_bytes);
+            let srv_rt = Arc::clone(&server_rt);
+            let srv = tokio::spawn(async move {
+                // Two exchanges that each force a zero-byte close on the TLS attempt
+                // and accept plaintext on the single retry.
+                for _ in 0..2 {
+                    let (s_tls, _) = listener.accept().await.expect("accept tls attempt");
+                    let mut b = [0_u8; 1];
+                    let _ = s_tls.peek(&mut b).await.expect("peek tls attempt");
+                    first_bytes_srv.lock().expect("lock").push(b[0]);
+                    drop(s_tls);
+
+                    let (mut s_plain, _) = listener.accept().await.expect("accept plain retry");
+                    let _ = s_plain.write_all(b"ok").await;
+                    let _ = s_plain.flush().await;
+                }
+                // Third exchange succeeds over mutual TLS without closing.
+                let (s_tls, _) = listener.accept().await.expect("accept final tls");
+                let mut b = [0_u8; 1];
+                let _ = s_tls.peek(&mut b).await.expect("peek final tls");
+                first_bytes_srv.lock().expect("lock").push(b[0]);
+                let _tls = srv_rt
+                    .accept_tls(
+                        s_tls,
+                        PeerChannel::Peer,
+                        Instant::now() + std::time::Duration::from_secs(2),
+                    )
+                    .await
+                    .expect("final tls accept succeeds");
+            });
+
+            let before = client.stats().plaintext_retries;
+            for expected_in_window in 1..=2 {
+                let mut stream = client
+                    .dial_peer(
+                        0,
+                        &addr,
+                        PeerChannel::Peer,
+                        budget(),
+                        DialOptions::raft_append(),
+                    )
+                    .await
+                    .expect("forced zero-byte close retries once on that exchange");
+                assert!(!stream.is_tls());
+                let mut buf = [0_u8; 2];
+                stream.read_exact(&mut buf).await.expect("read retry reply");
+                assert_eq!(&buf, b"ok");
+                let now = Instant::now();
+                assert_eq!(client.stats().plaintext_retries, before + expected_in_window);
+                assert!(client.is_retry_memory_active(0, &addr, now));
+                assert_eq!(
+                    client.retry_window_count(0, &addr, now),
+                    expected_in_window
+                );
+            }
+            // Retry memory expires after RETRY_MEMORY_TTL.
+            assert!(
+                !client.is_retry_memory_active(
+                    0,
+                    &addr,
+                    Instant::now()
+                        + crate::peer_tls::RETRY_MEMORY_TTL
+                        + std::time::Duration::from_secs(1),
+                )
+            );
+            // Next exchange still attempts TLS first even while memory is active,
+            // completes over TLS with no plaintext retry, and clears the memory.
+            let tls_stream = client
+                .dial_peer(
+                    0,
+                    &addr,
+                    PeerChannel::Peer,
+                    budget(),
+                    DialOptions::raft_append(),
+                )
+                .await
+                .expect("third exchange connects over TLS first");
+            assert!(tls_stream.is_tls());
+            assert_eq!(client.stats().plaintext_retries, before + 2);
+            let now = Instant::now();
+            assert!(!client.is_retry_memory_active(0, &addr, now));
+            assert_eq!(client.retry_window_count(0, &addr, now), 0);
+            srv.await.expect("server done");
+            assert_eq!(
+                *first_bytes.lock().expect("lock"),
+                vec![0x16, 0x16, 0x16],
+                "every exchange must attempt TLS ClientHello first"
+            );
+        }
+
         // 2. Partial TLS record -> NO plaintext retry.
         {
             let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
