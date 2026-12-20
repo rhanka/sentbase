@@ -5382,6 +5382,18 @@ fn sync_dir_logged(dir: &Path, step: DurabilityStep) -> Result<(), String> {
     Ok(())
 }
 
+/// The parent directory whose fsync makes the `data_dir` entry durable,
+/// or `None` when there is nothing to sync. A single-component relative
+/// `data_dir` (e.g. `"data"`) has `Path::parent() == Some("")`; opening
+/// that empty path fails, so it is excluded here (review r2 P1-1). The
+/// parent sync itself is unconditional in the durable writers: it is not
+/// gated on `data_dir` having been created by the current call, because a
+/// previous attempt may have crashed after creating `data_dir` and before
+/// syncing its parent.
+pub(crate) fn data_dir_parent_to_sync(data_dir: &Path) -> Option<&Path> {
+    data_dir.parent().filter(|p| !p.as_os_str().is_empty())
+}
+
 /// Crash-boundary injection points for the durable identity write (§10.6,
 /// review r1 P1-2): the harness drives `write_peer_identity_durable` itself
 /// at each boundary instead of hand-building the disk images, so removing a
@@ -5412,12 +5424,13 @@ pub enum IdentityWriteCrashPoint {
 ///
 /// Writes to a temp file, calls `sync_all`, installs atomically (refusing to
 /// overwrite an existing identity file), then fsyncs the `root-range`
-/// directory, `data_dir` unconditionally, and `data_dir.parent()` when
-/// `data_dir` itself was created by this call. The unconditional `data_dir`
-/// fsync covers a previous attempt that crashed after `create_dir_all` and
-/// before the directory sync: on restart `root-range` already exists, and
-/// only an unconditional sync re-establishes the durability of the
-/// `root-range` entry inside `data_dir` (review r1 P1-1).
+/// directory, `data_dir` unconditionally, and `data_dir.parent()`
+/// unconditionally as well (when it exists and is non-empty). Both
+/// unconditional syncs cover a previous attempt that crashed after
+/// `create_dir_all` and before the directory sync: on restart the directories
+/// already exist, and only an unconditional sync re-establishes the durability
+/// of the `root-range` entry inside `data_dir` and of the `data_dir` entry
+/// inside its parent (review r1 P1-1, review r2 P1-1).
 pub fn write_peer_identity_durable(
     data_dir: &Path,
     cluster: &str,
@@ -5447,7 +5460,6 @@ pub fn write_peer_identity_durable_with_crash(
         return Err(PeerTlsError::InvalidClusterName.to_string());
     }
     let root_range = data_dir.join(ROOT_RANGE_SUBDIR);
-    let created_data_dir = !data_dir.exists();
     let created_root_range = !root_range.exists();
     if created_root_range {
         std::fs::create_dir_all(&root_range)
@@ -5548,13 +5560,18 @@ pub fn write_peer_identity_durable_with_crash(
         ));
     }
     sync_dir_logged(data_dir, DurabilityStep::SyncedDataDir)?;
-    if created_data_dir {
-        if dir_sync_failure == DirSyncFailure::FailParentSync {
-            return Err("injected failure syncing the parent of data_dir".to_owned());
-        }
-        if let Some(parent) = data_dir.parent() {
-            sync_dir_logged(parent, DurabilityStep::SyncedParentDir)?;
-        }
+    // Unconditional (review r2 P1-1): a previous attempt may have crashed
+    // after `create_dir_all(&root_range)` created `data_dir` and before
+    // syncing `data_dir.parent()`, leaving the `data_dir` entry unsynced
+    // inside its parent. On restart `data_dir.exists()` is true, so a sync
+    // gated on creation would never run. Skipped only when the parent does
+    // not exist or is empty (single-component relative `data_dir`, where
+    // `Path::parent()` returns `Some("")` and `File::open` would fail).
+    if dir_sync_failure == DirSyncFailure::FailParentSync {
+        return Err("injected failure syncing the parent of data_dir".to_owned());
+    }
+    if let Some(parent) = data_dir_parent_to_sync(data_dir) {
+        sync_dir_logged(parent, DurabilityStep::SyncedParentDir)?;
     }
     Ok(id_path)
 }
@@ -5790,8 +5807,9 @@ pub enum DirSyncFailure {
     FailRootRangeSync,
     /// The `data_dir` directory sync fails.
     FailDataDirSync,
-    /// The `data_dir.parent()` sync fails (only reachable when `data_dir`
-    /// itself was created by the writer).
+    /// The `data_dir.parent()` sync fails. Injected unconditionally (review
+    /// r2 P1-1): the parent sync runs whether or not this call created
+    /// `data_dir`.
     FailParentSync,
 }
 
@@ -5879,7 +5897,10 @@ fn fill_random_bytes(buf: &mut [u8]) -> std::io::Result<()> {
 /// Durably writes `<data_dir>/root-range/peer-tls-enforced.json` (§10.3
 /// step 5): temp file, `sync_all` of the file, atomic no-overwrite install,
 /// `sync_all` of the `root-range` directory, of `data_dir` unconditionally
-/// and of `data_dir.parent()` when `data_dir` itself was created. The
+/// and of `data_dir.parent()` unconditionally as well, whenever the parent
+/// exists and is non-empty (review r2 P1-1: the parent sync is not gated on
+/// `data_dir` having been created by this call — a previous attempt may have
+/// crashed after creating `data_dir` and before syncing its parent). The
 /// install is the irreversible point.
 ///
 /// `crash_point` injects a simulated crash between two steps; on injection
@@ -5920,7 +5941,6 @@ pub fn write_peer_enforced_latch_durable(
         );
     }
     let root_range = data_dir.join(ROOT_RANGE_SUBDIR);
-    let created_data_dir = !data_dir.exists();
     let created_root_range = !root_range.exists();
     if created_root_range && let Err(err) = std::fs::create_dir_all(&root_range) {
         return fail(
@@ -6103,20 +6123,25 @@ pub fn write_peer_enforced_latch_durable(
     if let Err(err) = sync_dir_logged(data_dir, DurabilityStep::SyncedDataDir) {
         return fail(LatchWriteCrashPoint::None, true, false, err);
     }
-    if created_data_dir {
-        if dir_sync_failure == DirSyncFailure::FailParentSync {
-            return fail(
-                LatchWriteCrashPoint::None,
-                true,
-                false,
-                "injected failure syncing the parent of data_dir".to_owned(),
-            );
-        }
-        if let Some(parent) = data_dir.parent()
-            && let Err(err) = sync_dir_logged(parent, DurabilityStep::SyncedParentDir)
-        {
-            return fail(LatchWriteCrashPoint::None, true, false, err);
-        }
+    // Unconditional (review r2 P1-1): a previous attempt may have crashed
+    // after `create_dir_all(&root_range)` created `data_dir` and before
+    // syncing `data_dir.parent()`, leaving the `data_dir` entry unsynced
+    // inside its parent; on restart `data_dir.exists()` is true, so a sync
+    // gated on creation would never run. Skipped only when the parent does
+    // not exist or is empty (single-component relative `data_dir`, where
+    // `Path::parent()` returns `Some("")` and `File::open` would fail).
+    if dir_sync_failure == DirSyncFailure::FailParentSync {
+        return fail(
+            LatchWriteCrashPoint::None,
+            true,
+            false,
+            "injected failure syncing the parent of data_dir".to_owned(),
+        );
+    }
+    if let Some(parent) = data_dir_parent_to_sync(data_dir)
+        && let Err(err) = sync_dir_logged(parent, DurabilityStep::SyncedParentDir)
+    {
+        return fail(LatchWriteCrashPoint::None, true, false, err);
     }
     if crash_point == LatchWriteCrashPoint::AfterDirSync {
         return fail(
@@ -6133,7 +6158,11 @@ pub fn write_peer_enforced_latch_durable(
 /// not complete before a crash (§10.3 "Durability": "a visible valid latch is
 /// honored, and its durability is re-established (directory sync) before the
 /// node binds or publishes"). Performs no content mutation: only directory
-/// fsyncs. Returns the latch record on success.
+/// fsyncs of `root-range`, `data_dir` and `data_dir.parent()` (the parent
+/// sync is unconditional whenever the parent exists and is non-empty —
+/// review r2 P1-1 — so the `data_dir` entry inside its parent is durable
+/// even when a previous attempt crashed after creating `data_dir` and before
+/// syncing the parent). Returns the latch record on success.
 pub fn reestablish_latch_durability(
     data_dir: &Path,
     expected_cluster: &str,
@@ -6143,6 +6172,9 @@ pub fn reestablish_latch_durability(
     let root_range = data_dir.join(ROOT_RANGE_SUBDIR);
     sync_dir_logged(&root_range, DurabilityStep::SyncedRootRange)?;
     sync_dir_logged(data_dir, DurabilityStep::SyncedDataDir)?;
+    if let Some(parent) = data_dir_parent_to_sync(data_dir) {
+        sync_dir_logged(parent, DurabilityStep::SyncedParentDir)?;
+    }
     Ok(latch)
 }
 
