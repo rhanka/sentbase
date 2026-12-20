@@ -63,8 +63,8 @@ in `opendb-node`, `--peer-tls-check`, and the OQ-4 measurement target.
 - [ ] **Lot 0 — Baseline & scope**
   - [x] Confirm worktree `tmp/raft11c` on `feat/raft-peer-tls-permissive` (base `6f80380`).
   - [x] Declare scope boundaries and `BR11c-EX1` in `BRANCH.md`.
-- [ ] **Lot 1 — 3-node peer TLS test fixtures**
-  - [ ] Generate ephemeral-CA `node-0`, `node-1`, `node-2` (and `other-cluster` `node-0`) fixtures under `crates/opendb-consensus/src/fixtures/peer_tls/cluster/` with documented `openssl` recipe (CA keys discarded).
+- [x] **Lot 1 — 3-node peer TLS test fixtures**
+  - [x] Generate ephemeral-CA `node-0`, `node-1`, `node-2` (and `other-cluster` `node-0`) fixtures under `crates/opendb-consensus/src/fixtures/peer_tls/cluster/` with documented `openssl` recipe (CA keys discarded).
 - [ ] **Lot 2 — Consensus peer TLS runtime, dialer, listener & T-4/T-5**
   - [ ] Add `PeerTlsMode`, `PeerTlsRuntime`, `PeerStream`, typed error classification (§9), counting zero-byte retry dialer (§8.3), persistent refusal cache (<= 1 s), and `PeerIdentityFile` + `StartupClass` (`off`/`permissive`, §10.6) in `peer_tls.rs`.
   - [ ] Wire `PeerTlsRuntime` through `root_range.rs` and `raft.rs` (listener first-byte dispatch + TLS accept under admission deadline, all 3 dial sites including `full_snapshot` and `probe_peer_snapshot_capability`, T-4 sender consistency before vote observation, §9 error mapping).
