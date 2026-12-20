@@ -66,13 +66,13 @@ Implement lot 11e of ODB-RAFT-11 (`docs/specs/2026-12-19-raft-peer-mtls-design.m
   - [x] CA removal during authenticated transfer (internal test): admitted install completes, no new work on old generation.
   - [x] `PeerHello` both directions, process & material generations, late results discarded, plaintext `PeerHello` closed.
   - [x] Status blocks (`raft` and `peerTls`) asserted field by field.
-  - [ ] Write `.h2a/RAFT11E-REPORT.md`.
-- [ ] **Lot 5 — Final validation**
-  - [ ] `make lint`
-  - [ ] `make test`
-  - [ ] `make test-test-forward`
-  - [ ] `make check`
-  - [ ] `make scope-check`
-  - [ ] `make check-no-python`
-  - [ ] `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`
-  - [ ] `make clean-target`
+  - [x] Write `.h2a/RAFT11E-REPORT.md`.
+- [x] **Lot 5 — Final validation**
+  - [x] `make lint`
+  - [x] `make test`
+  - [x] `make test-test-forward` (rerun note: 8 untouched load-sensitive tests passed with reduced threads under ~22.7 load / 3 cores)
+  - [x] `make check`
+  - [x] `make scope-check`
+  - [x] `make check-no-python`
+  - [x] `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`
+  - [x] `make clean-target`
