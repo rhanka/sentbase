@@ -65,9 +65,9 @@ in `opendb-node`, `--peer-tls-check`, and the OQ-4 measurement target.
   - [x] Declare scope boundaries and `BR11c-EX1` in `BRANCH.md`.
 - [x] **Lot 1 — 3-node peer TLS test fixtures**
   - [x] Generate ephemeral-CA `node-0`, `node-1`, `node-2` (and `other-cluster` `node-0`) fixtures under `crates/opendb-consensus/src/fixtures/peer_tls/cluster/` with documented `openssl` recipe (CA keys discarded).
-- [ ] **Lot 2 — Consensus peer TLS runtime, dialer, listener & T-4/T-5**
-  - [ ] Add `PeerTlsMode`, `PeerTlsRuntime`, `PeerStream`, typed error classification (§9), counting zero-byte retry dialer (§8.3), persistent refusal cache (<= 1 s), and `PeerIdentityFile` + `StartupClass` (`off`/`permissive`, §10.6) in `peer_tls.rs`.
-  - [ ] Wire `PeerTlsRuntime` through `root_range.rs` and `raft.rs` (listener first-byte dispatch + TLS accept under admission deadline, all 3 dial sites including `full_snapshot` and `probe_peer_snapshot_capability`, T-4 sender consistency before vote observation, §9 error mapping).
+- [x] **Lot 2 — Consensus peer TLS runtime, dialer, listener & T-4/T-5**
+  - [x] Add `PeerTlsMode`, `PeerTlsRuntime`, `PeerStream`, typed error classification (§9), counting zero-byte retry dialer (§8.3), persistent refusal cache (<= 1 s), and `PeerIdentityFile` + `StartupClass` (`off`/`permissive`, §10.6) in `peer_tls.rs`.
+  - [x] Wire `PeerTlsRuntime` through `root_range.rs` and `raft.rs` (listener first-byte dispatch + TLS accept under admission deadline, all 3 dial sites including `full_snapshot` and `probe_peer_snapshot_capability`, T-4 sender consistency before vote observation, §9 error mapping).
 - [ ] **Lot 3 — Node shared PEM loader, config, OQ-3, startup classification & `--peer-tls-check`**
   - [ ] Move descriptor checks and PEM scanner to `crates/opendb-node/src/secret_file.rs` and `pem_file.rs`; re-export/import from `pgwire/tls.rs`.
   - [ ] Add `peer_tls_config.rs` (file loading from single dir, pgwire key reuse check, `--peer-tls-check` with SHA-256 fingerprints via existing `ring`).
