@@ -4553,3 +4553,935 @@ mod tests {
         join_peer.shutdown().await.unwrap();
     }
 }
+
+// ---------------------------------------------------------------------------
+// ODB-RAFT-11f acceptance tests: §10.6 matrix, crash boundaries, no-mutation
+// on refusal, durable-latch binding.
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod peer_tls_11f_tests {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+
+    use crate::peer_tls::{
+        LatchWriteCrashPoint, PEER_ENFORCED_FILENAME, PEER_IDENTITY_FILENAME,
+        PeerEnforcedLatchFile, PeerFleetState, PeerTlsEnforceMode, PeerTlsMode, ROOT_RANGE_SUBDIR,
+        StartupDecision11f, StartupDirClass, evaluate_startup_classification,
+        generate_enforcement_epoch, read_and_validate_latch_file,
+        write_peer_enforced_latch_durable, write_peer_identity_durable,
+    };
+    use crate::root_range::RootRange;
+
+    const CLUSTER: &str = "prod-cluster";
+    const NODE_ID: u64 = 0;
+    const NOW_MS: i64 = 1_769_904_000_000;
+
+    /// Snapshot of a directory tree: relative path -> (is_dir, size, contents).
+    /// Used to prove "no mutation on refusal" by comparing before and after.
+    #[derive(Debug, PartialEq, Eq)]
+    struct TreeSnapshot(BTreeMap<String, (bool, u64, Vec<u8>)>);
+
+    fn snapshot_tree(root: &Path) -> TreeSnapshot {
+        let mut map = BTreeMap::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let rel = path
+                    .strip_prefix(root)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let meta = entry.metadata().expect("entry metadata");
+                if meta.is_dir() {
+                    map.insert(rel, (true, 0, Vec::new()));
+                    stack.push(path);
+                } else {
+                    let contents = std::fs::read(&path).unwrap_or_default();
+                    map.insert(rel, (false, meta.len(), contents));
+                }
+            }
+        }
+        TreeSnapshot(map)
+    }
+
+    fn latch_path(data_dir: &Path) -> PathBuf {
+        data_dir
+            .join(ROOT_RANGE_SUBDIR)
+            .join(PEER_ENFORCED_FILENAME)
+    }
+
+    fn identity_path(data_dir: &Path) -> PathBuf {
+        data_dir
+            .join(ROOT_RANGE_SUBDIR)
+            .join(PEER_IDENTITY_FILENAME)
+    }
+
+    fn write_identity(data_dir: &Path, cluster: &str, node_id: u64) {
+        let rr = data_dir.join(ROOT_RANGE_SUBDIR);
+        std::fs::create_dir_all(&rr).expect("create root-range");
+        let json = serde_json::to_vec(&crate::peer_tls::PeerIdentityFile {
+            cluster: cluster.to_owned(),
+            node_id,
+        })
+        .expect("serialize identity");
+        std::fs::write(rr.join(PEER_IDENTITY_FILENAME), json).expect("write identity");
+    }
+
+    fn write_raft_state(data_dir: &Path) {
+        let rr = data_dir.join(ROOT_RANGE_SUBDIR);
+        std::fs::create_dir_all(&rr).expect("create root-range");
+        std::fs::write(rr.join("raft-state.json"), b"{}").expect("write raft state");
+    }
+
+    fn sample_latch(cluster: &str, node_id: u64) -> PeerEnforcedLatchFile {
+        PeerEnforcedLatchFile {
+            enforced: true,
+            cluster: cluster.to_owned(),
+            node_id,
+            enforcement_epoch: generate_enforcement_epoch(),
+            enforced_at_unix_ms: NOW_MS,
+            fleet: PeerFleetState::Unconfirmed,
+        }
+    }
+
+    fn write_latch(data_dir: &Path, latch: &PeerEnforcedLatchFile) {
+        let rr = data_dir.join(ROOT_RANGE_SUBDIR);
+        std::fs::create_dir_all(&rr).expect("create root-range");
+        let json = serde_json::to_vec_pretty(latch).expect("serialize latch");
+        std::fs::write(rr.join(PEER_ENFORCED_FILENAME), json).expect("write latch");
+    }
+
+    fn classify(
+        data_dir: &Path,
+        mode: PeerTlsMode,
+        enforce: PeerTlsEnforceMode,
+    ) -> Result<crate::peer_tls::StartupClassification11f, String> {
+        evaluate_startup_classification(data_dir, mode, enforce, NODE_ID, Some(CLUSTER), NOW_MS)
+    }
+
+    // -- §10.6 matrix: every row x every column ------------------------------
+
+    #[test]
+    fn section_10_6_row_empty_all_columns() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("empty");
+
+        // off: as today (proceed, nothing written).
+        let c = classify(&dir, PeerTlsMode::Off, PeerTlsEnforceMode::Confirmed).expect("off");
+        assert_eq!(c.dir_class, StartupDirClass::Empty);
+        assert_eq!(c.decision, StartupDecision11f::Proceed);
+        assert!(!c.bind_requires_durable_latch);
+
+        // permissive: write identity durably, proceed.
+        let c = classify(&dir, PeerTlsMode::Permissive, PeerTlsEnforceMode::Confirmed)
+            .expect("permissive");
+        assert_eq!(c.decision, StartupDecision11f::WriteIdentity);
+        assert!(c.latch_to_write.is_none());
+
+        // strict: write identity, then the latch (fresh path); unbound until durable.
+        let c = classify(&dir, PeerTlsMode::Strict, PeerTlsEnforceMode::Confirmed).expect("strict");
+        assert_eq!(c.decision, StartupDecision11f::WriteIdentityThenLatch);
+        assert!(c.bind_requires_durable_latch);
+        let latch = c.latch_to_write.expect("latch record");
+        assert!(latch.enforced);
+        assert_eq!(latch.cluster, CLUSTER);
+        assert_eq!(latch.node_id, NODE_ID);
+        assert_eq!(latch.fleet, PeerFleetState::Unconfirmed);
+        assert!(!latch.enforcement_epoch.is_empty());
+    }
+
+    #[test]
+    fn section_10_6_row_identity_only_all_columns() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("id-only");
+        write_identity(&dir, CLUSTER, NODE_ID);
+
+        // off: start; identity kept (and checked).
+        let c = classify(&dir, PeerTlsMode::Off, PeerTlsEnforceMode::Confirmed).expect("off");
+        assert_eq!(c.decision, StartupDecision11f::Proceed);
+
+        // permissive: proceed.
+        let c = classify(&dir, PeerTlsMode::Permissive, PeerTlsEnforceMode::Confirmed)
+            .expect("permissive");
+        assert_eq!(c.decision, StartupDecision11f::Proceed);
+
+        // strict: as fresh — write the latch; unbound until durable.
+        let c = classify(&dir, PeerTlsMode::Strict, PeerTlsEnforceMode::Confirmed).expect("strict");
+        assert_eq!(c.decision, StartupDecision11f::WriteLatch);
+        assert!(c.bind_requires_durable_latch);
+        assert!(c.latch_to_write.is_some());
+
+        // "Checked": node ID must match; cluster must match if set.
+        assert!(
+            evaluate_startup_classification(
+                &dir,
+                PeerTlsMode::Off,
+                PeerTlsEnforceMode::Confirmed,
+                99,
+                Some(CLUSTER),
+                NOW_MS
+            )
+            .is_err(),
+            "node_id mismatch refused in off"
+        );
+        assert!(
+            evaluate_startup_classification(
+                &dir,
+                PeerTlsMode::Off,
+                PeerTlsEnforceMode::Confirmed,
+                NODE_ID,
+                Some("other-cluster"),
+                NOW_MS
+            )
+            .is_err(),
+            "cluster mismatch refused in off when set"
+        );
+    }
+
+    #[test]
+    fn section_10_6_row_identity_and_latch_no_raft_state_all_columns() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("id-latch");
+        write_identity(&dir, CLUSTER, NODE_ID);
+        write_latch(&dir, &sample_latch(CLUSTER, NODE_ID));
+
+        // off: refuse.
+        assert!(classify(&dir, PeerTlsMode::Off, PeerTlsEnforceMode::Confirmed).is_err());
+        // permissive: refuse.
+        assert!(classify(&dir, PeerTlsMode::Permissive, PeerTlsEnforceMode::Confirmed).is_err());
+        // strict: proceed as an enforcing empty node.
+        let c = classify(&dir, PeerTlsMode::Strict, PeerTlsEnforceMode::Confirmed).expect("strict");
+        assert!(
+            matches!(c.decision, StartupDecision11f::ProceedEnforcing(_)),
+            "strict proceeds as enforcing empty node"
+        );
+        assert!(c.bind_requires_durable_latch);
+    }
+
+    #[test]
+    fn section_10_6_row_raft_state_no_identity_no_latch_all_columns() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("raft-only");
+        write_raft_state(&dir);
+
+        // off: as today; nothing written.
+        let c = classify(&dir, PeerTlsMode::Off, PeerTlsEnforceMode::Confirmed).expect("off");
+        assert_eq!(c.decision, StartupDecision11f::Proceed);
+        assert!(!identity_path(&dir).exists(), "off writes nothing");
+
+        // permissive: legacy adoption — write identity from settings, proceed.
+        let c = classify(&dir, PeerTlsMode::Permissive, PeerTlsEnforceMode::Confirmed)
+            .expect("permissive");
+        assert_eq!(c.decision, StartupDecision11f::AdoptLegacyIdentity);
+
+        // strict (confirmed): refuse.
+        assert!(
+            classify(&dir, PeerTlsMode::Strict, PeerTlsEnforceMode::Confirmed).is_err(),
+            "strict refuses a legacy directory without immediate"
+        );
+        // strict + immediate (coordinated start): adopts and latches.
+        let c = classify(&dir, PeerTlsMode::Strict, PeerTlsEnforceMode::Immediate)
+            .expect("strict immediate");
+        assert_eq!(c.decision, StartupDecision11f::AdoptLegacyIdentityThenLatch);
+        assert!(c.bind_requires_durable_latch);
+        assert!(c.latch_to_write.is_some());
+    }
+
+    #[test]
+    fn section_10_6_row_raft_state_and_identity_all_columns() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("raft-id");
+        write_identity(&dir, CLUSTER, NODE_ID);
+        write_raft_state(&dir);
+
+        // off: start; identity kept and checked.
+        let c = classify(&dir, PeerTlsMode::Off, PeerTlsEnforceMode::Confirmed).expect("off");
+        assert_eq!(c.decision, StartupDecision11f::Proceed);
+
+        // permissive: proceed.
+        let c = classify(&dir, PeerTlsMode::Permissive, PeerTlsEnforceMode::Confirmed)
+            .expect("permissive");
+        assert_eq!(c.decision, StartupDecision11f::Proceed);
+
+        // strict (confirmed): phase 2 — proceed unlatched, no bind requirement.
+        let c = classify(&dir, PeerTlsMode::Strict, PeerTlsEnforceMode::Confirmed).expect("strict");
+        assert_eq!(c.decision, StartupDecision11f::ProceedPhase2Unlatched);
+        assert!(!c.bind_requires_durable_latch);
+        assert!(c.latch_to_write.is_none());
+
+        // strict + immediate: write the latch now.
+        let c = classify(&dir, PeerTlsMode::Strict, PeerTlsEnforceMode::Immediate)
+            .expect("strict immediate");
+        assert_eq!(c.decision, StartupDecision11f::WriteLatchImmediate);
+        assert!(c.bind_requires_durable_latch);
+        assert!(c.latch_to_write.is_some());
+    }
+
+    #[test]
+    fn section_10_6_row_raft_state_identity_and_latch_all_columns() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("raft-id-latch");
+        write_identity(&dir, CLUSTER, NODE_ID);
+        write_raft_state(&dir);
+        write_latch(&dir, &sample_latch(CLUSTER, NODE_ID));
+
+        // off: refuse.
+        assert!(classify(&dir, PeerTlsMode::Off, PeerTlsEnforceMode::Confirmed).is_err());
+        // permissive: refuse.
+        assert!(classify(&dir, PeerTlsMode::Permissive, PeerTlsEnforceMode::Confirmed).is_err());
+        // strict: enforcing.
+        let c = classify(&dir, PeerTlsMode::Strict, PeerTlsEnforceMode::Confirmed).expect("strict");
+        assert!(
+            matches!(c.decision, StartupDecision11f::ProceedEnforcing(_)),
+            "strict is enforcing"
+        );
+    }
+
+    #[test]
+    fn section_10_6_row_last_refusals_all_columns() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        // Latch without identity: refuse in all columns.
+        let latch_only = tmp.path().join("latch-only");
+        let rr = latch_only.join(ROOT_RANGE_SUBDIR);
+        std::fs::create_dir_all(&rr).expect("create root-range");
+        std::fs::write(
+            rr.join(PEER_ENFORCED_FILENAME),
+            serde_json::to_vec_pretty(&sample_latch(CLUSTER, NODE_ID)).expect("serialize"),
+        )
+        .expect("write latch");
+        for mode in [
+            PeerTlsMode::Off,
+            PeerTlsMode::Permissive,
+            PeerTlsMode::Strict,
+        ] {
+            assert!(
+                classify(&latch_only, mode, PeerTlsEnforceMode::Confirmed).is_err(),
+                "latch without identity refused in {mode}"
+            );
+        }
+
+        // Identity that fails strict decoding: refuse in all columns.
+        let bad_id = tmp.path().join("bad-id");
+        let rr = bad_id.join(ROOT_RANGE_SUBDIR);
+        std::fs::create_dir_all(&rr).expect("create root-range");
+        std::fs::write(
+            rr.join(PEER_IDENTITY_FILENAME),
+            br#"{"cluster":"prod-cluster","node_id":0,"extra":1}"#,
+        )
+        .expect("write bad identity");
+        for mode in [
+            PeerTlsMode::Off,
+            PeerTlsMode::Permissive,
+            PeerTlsMode::Strict,
+        ] {
+            assert!(
+                classify(&bad_id, mode, PeerTlsEnforceMode::Confirmed).is_err(),
+                "malformed identity refused in {mode}"
+            );
+        }
+
+        // Oversized identity: refuse.
+        std::fs::write(rr.join(PEER_IDENTITY_FILENAME), vec![b'x'; 5000]).expect("oversized");
+        for mode in [
+            PeerTlsMode::Off,
+            PeerTlsMode::Permissive,
+            PeerTlsMode::Strict,
+        ] {
+            assert!(
+                classify(&bad_id, mode, PeerTlsEnforceMode::Confirmed).is_err(),
+                "oversized identity refused in {mode}"
+            );
+        }
+
+        // Identity that is not a regular file (directory): refuse.
+        let dir_id = tmp.path().join("dir-id");
+        let rr = dir_id.join(ROOT_RANGE_SUBDIR);
+        std::fs::create_dir_all(rr.join(PEER_IDENTITY_FILENAME)).expect("identity as directory");
+        for mode in [
+            PeerTlsMode::Off,
+            PeerTlsMode::Permissive,
+            PeerTlsMode::Strict,
+        ] {
+            assert!(
+                classify(&dir_id, mode, PeerTlsEnforceMode::Confirmed).is_err(),
+                "non-regular identity refused in {mode}"
+            );
+        }
+
+        // Latch that fails strict decoding: refuse in all columns.
+        let bad_latch = tmp.path().join("bad-latch");
+        write_identity(&bad_latch, CLUSTER, NODE_ID);
+        let rr = bad_latch.join(ROOT_RANGE_SUBDIR);
+        std::fs::write(rr.join(PEER_ENFORCED_FILENAME), b"not json").expect("write bad latch");
+        for mode in [
+            PeerTlsMode::Off,
+            PeerTlsMode::Permissive,
+            PeerTlsMode::Strict,
+        ] {
+            assert!(
+                classify(&bad_latch, mode, PeerTlsEnforceMode::Confirmed).is_err(),
+                "malformed latch refused in {mode}"
+            );
+        }
+
+        // Latch naming another cluster: refuse in all columns.
+        let foreign = tmp.path().join("foreign-latch");
+        write_identity(&foreign, CLUSTER, NODE_ID);
+        write_latch(&foreign, &sample_latch("other-cluster", NODE_ID));
+        for mode in [
+            PeerTlsMode::Off,
+            PeerTlsMode::Permissive,
+            PeerTlsMode::Strict,
+        ] {
+            assert!(
+                classify(&foreign, mode, PeerTlsEnforceMode::Confirmed).is_err(),
+                "latch naming another cluster refused in {mode}"
+            );
+        }
+
+        // Latch naming another node: refuse in all columns.
+        let foreign_node = tmp.path().join("foreign-node-latch");
+        write_identity(&foreign_node, CLUSTER, NODE_ID);
+        write_latch(&foreign_node, &sample_latch(CLUSTER, 99));
+        for mode in [
+            PeerTlsMode::Off,
+            PeerTlsMode::Permissive,
+            PeerTlsMode::Strict,
+        ] {
+            assert!(
+                classify(&foreign_node, mode, PeerTlsEnforceMode::Confirmed).is_err(),
+                "latch naming another node refused in {mode}"
+            );
+        }
+
+        // Identity naming another cluster/node: refuse in all columns.
+        let foreign_id = tmp.path().join("foreign-id");
+        write_identity(&foreign_id, "other-cluster", NODE_ID);
+        for mode in [
+            PeerTlsMode::Off,
+            PeerTlsMode::Permissive,
+            PeerTlsMode::Strict,
+        ] {
+            assert!(
+                classify(&foreign_id, mode, PeerTlsEnforceMode::Confirmed).is_err(),
+                "identity naming another cluster refused in {mode}"
+            );
+        }
+    }
+
+    // -- No mutation on refusal ------------------------------------------------
+
+    #[test]
+    fn refusal_mutates_nothing_tree_compared_before_and_after() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        // Build a directory that must be refused in every mode: latch without
+        // identity, plus a stale temp file and Raft state to make the tree
+        // non-trivial.
+        let dir = tmp.path().join("refused");
+        let rr = dir.join(ROOT_RANGE_SUBDIR);
+        std::fs::create_dir_all(&rr).expect("create root-range");
+        std::fs::write(rr.join("raft-state.json"), b"{}").expect("raft state");
+        std::fs::write(
+            rr.join(PEER_ENFORCED_FILENAME),
+            serde_json::to_vec_pretty(&sample_latch(CLUSTER, NODE_ID)).expect("serialize"),
+        )
+        .expect("write latch");
+        std::fs::write(rr.join("peer-identity.json.tmp"), b"stale").expect("stale temp");
+        std::fs::write(rr.join("peer-tls-enforced.json.tmp"), b"stale").expect("stale temp");
+
+        let before = snapshot_tree(&dir);
+        for mode in [
+            PeerTlsMode::Off,
+            PeerTlsMode::Permissive,
+            PeerTlsMode::Strict,
+        ] {
+            for enforce in [PeerTlsEnforceMode::Confirmed, PeerTlsEnforceMode::Immediate] {
+                assert!(
+                    classify(&dir, mode, enforce).is_err(),
+                    "refused in {mode}/{enforce}"
+                );
+                let after = snapshot_tree(&dir);
+                assert_eq!(
+                    before, after,
+                    "refusal in {mode}/{enforce} must not mutate the directory tree"
+                );
+            }
+        }
+
+        // Also via the internal harness: refusal mutates nothing.
+        let before = snapshot_tree(&dir);
+        assert!(
+            RootRange::classify_startup_11f(
+                &dir,
+                PeerTlsMode::Strict,
+                PeerTlsEnforceMode::Confirmed,
+                NODE_ID,
+                Some(CLUSTER),
+                NOW_MS,
+                LatchWriteCrashPoint::None,
+            )
+            .is_err()
+        );
+        assert_eq!(
+            before,
+            snapshot_tree(&dir),
+            "harness refusal must not mutate the directory tree"
+        );
+
+        // A malformed-identity directory refused in strict+immediate too.
+        let bad = tmp.path().join("bad");
+        let rr = bad.join(ROOT_RANGE_SUBDIR);
+        std::fs::create_dir_all(&rr).expect("create root-range");
+        std::fs::write(rr.join(PEER_IDENTITY_FILENAME), b"garbage").expect("bad identity");
+        std::fs::write(rr.join("raft-state.json"), b"{}").expect("raft state");
+        let before = snapshot_tree(&bad);
+        for mode in [
+            PeerTlsMode::Off,
+            PeerTlsMode::Permissive,
+            PeerTlsMode::Strict,
+        ] {
+            for enforce in [PeerTlsEnforceMode::Confirmed, PeerTlsEnforceMode::Immediate] {
+                assert!(classify(&bad, mode, enforce).is_err());
+                assert_eq!(before, snapshot_tree(&bad), "no mutation on refusal");
+            }
+        }
+    }
+
+    // -- Crash boundaries: both disk images at every boundary ------------------
+
+    /// Every crash boundary of the latch write, starting from an empty
+    /// directory: the write is interrupted, then restart classification must
+    /// handle the exact disk image left behind.
+    #[test]
+    fn latch_write_crash_boundaries_classify_correctly_on_restart() {
+        let boundaries = [
+            LatchWriteCrashPoint::AfterTempCreate,
+            LatchWriteCrashPoint::AfterTempWrite,
+            LatchWriteCrashPoint::AfterTempSync,
+            LatchWriteCrashPoint::AfterRename,
+            LatchWriteCrashPoint::AfterDirSync,
+        ];
+
+        for boundary in boundaries {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let dir = tmp.path().join("crash");
+            let latch = sample_latch(CLUSTER, NODE_ID);
+
+            let outcome =
+                write_peer_enforced_latch_durable(&dir, &latch, boundary).expect_err("crash");
+            let entry_present = latch_path(&dir).exists();
+            assert_eq!(
+                outcome.entry_present, entry_present,
+                "outcome.entry_present matches disk at {boundary:?}"
+            );
+
+            match boundary {
+                // Pre-rename boundaries: entry absent, temp file may remain.
+                LatchWriteCrashPoint::AfterTempCreate
+                | LatchWriteCrashPoint::AfterTempWrite
+                | LatchWriteCrashPoint::AfterTempSync => {
+                    assert!(!entry_present, "no latch entry at {boundary:?}");
+                    assert!(!outcome.durable);
+                    // Restart classification: identity absent + latch absent
+                    // (temp files ignored) => Empty class; strict fresh path
+                    // writes identity then latch again.
+                    let c = classify(&dir, PeerTlsMode::Strict, PeerTlsEnforceMode::Confirmed)
+                        .expect("restart classifies");
+                    assert_eq!(c.dir_class, StartupDirClass::Empty);
+                    assert_eq!(c.decision, StartupDecision11f::WriteIdentityThenLatch);
+                    // The stale temp file does not confuse classification. AfterTempCreate
+                    // leaves an empty temp file; the later boundaries leave a
+                    // written (and possibly synced) one.
+                    assert!(
+                        dir.join(ROOT_RANGE_SUBDIR)
+                            .join("peer-tls-enforced.json.tmp")
+                            .exists(),
+                        "temp file left behind at {boundary:?} exactly as a power loss would"
+                    );
+                }
+                // AfterRename: entry present but NOT durable (directory sync
+                // did not complete). A power loss can leave either image; the
+                // visible image here is honored and its durability
+                // re-established before bind.
+                LatchWriteCrashPoint::AfterRename => {
+                    assert!(entry_present, "latch entry visible after rename");
+                    assert!(!outcome.durable, "not yet durable after rename");
+                    // Restart: identity absent, latch present => latch
+                    // without identity => refused in every mode (§10.6 last
+                    // row) until the identity is restored; with the identity
+                    // present (fresh path wrote it first) the pair classifies
+                    // as enforcing.
+                    let c = classify(&dir, PeerTlsMode::Strict, PeerTlsEnforceMode::Confirmed);
+                    assert!(
+                        c.is_err(),
+                        "latch without identity refused on restart at AfterRename"
+                    );
+                    // Now restore the identity (the fresh path writes it
+                    // before the latch) and re-classify: enforcing.
+                    write_identity(&dir, CLUSTER, NODE_ID);
+                    let c = classify(&dir, PeerTlsMode::Strict, PeerTlsEnforceMode::Confirmed)
+                        .expect("identity+latch classifies");
+                    assert!(
+                        matches!(c.decision, StartupDecision11f::ProceedEnforcing(_)),
+                        "visible valid latch honored on restart"
+                    );
+                }
+                // AfterDirSync: entry present AND durable; the crash happened
+                // before publish, so nothing was published but the latch is
+                // honored on restart.
+                LatchWriteCrashPoint::AfterDirSync => {
+                    assert!(entry_present);
+                    assert!(outcome.durable, "durable after directory sync");
+                    write_identity(&dir, CLUSTER, NODE_ID);
+                    let c = classify(&dir, PeerTlsMode::Strict, PeerTlsEnforceMode::Confirmed)
+                        .expect("restart classifies");
+                    assert!(matches!(
+                        c.decision,
+                        StartupDecision11f::ProceedEnforcing(_)
+                    ));
+                    let read_back =
+                        read_and_validate_latch_file(&dir, CLUSTER, NODE_ID).expect("read latch");
+                    assert_eq!(read_back.enforcement_epoch, latch.enforcement_epoch);
+                }
+                LatchWriteCrashPoint::None => unreachable!("not a crash boundary"),
+            }
+        }
+    }
+
+    /// Both disk images (entry present, entry absent) at every boundary of
+    /// the latch write, driven through the internal harness on a fresh
+    /// strict start: the harness must never bind without a durable latch.
+    #[test]
+    fn fresh_strict_never_binds_without_durable_latch_at_any_boundary() {
+        let boundaries = [
+            LatchWriteCrashPoint::AfterTempCreate,
+            LatchWriteCrashPoint::AfterTempWrite,
+            LatchWriteCrashPoint::AfterTempSync,
+            LatchWriteCrashPoint::AfterRename,
+            LatchWriteCrashPoint::AfterDirSync,
+            LatchWriteCrashPoint::None,
+        ];
+
+        for boundary in boundaries {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let dir = tmp.path().join("fresh");
+
+            let result = RootRange::classify_startup_11f(
+                &dir,
+                PeerTlsMode::Strict,
+                PeerTlsEnforceMode::Confirmed,
+                NODE_ID,
+                Some(CLUSTER),
+                NOW_MS,
+                boundary,
+            );
+
+            match boundary {
+                // Pre-rename crashes leave no latch entry: the fresh path
+                // must fail startup (stay unbound), never run permissive.
+                LatchWriteCrashPoint::AfterTempCreate
+                | LatchWriteCrashPoint::AfterTempWrite
+                | LatchWriteCrashPoint::AfterTempSync => {
+                    let err = result.expect_err("fresh start must not bind without durable latch");
+                    assert!(
+                        err.contains("stays unbound") || err.contains("durable"),
+                        "error names the durability failure at {boundary:?}: {err}"
+                    );
+                    assert!(
+                        !latch_path(&dir).exists(),
+                        "no latch entry on disk at {boundary:?}"
+                    );
+                    // The identity WAS written durably first (first writer,
+                    // before anything else): restart now classifies as
+                    // IdentityOnly and the strict row writes the latch.
+                    assert!(identity_path(&dir).exists());
+                    let c = classify(&dir, PeerTlsMode::Strict, PeerTlsEnforceMode::Confirmed)
+                        .expect("restart classifies");
+                    assert!(matches!(c.dir_class, StartupDirClass::IdentityOnly(_)));
+                    assert_eq!(c.decision, StartupDecision11f::WriteLatch);
+                }
+                // AfterRename: the entry is visible; the harness honors it
+                // and re-establishes durability before bind.
+                LatchWriteCrashPoint::AfterRename => {
+                    let binding = result.expect("visible latch honored at AfterRename");
+                    assert!(binding.durable_latch);
+                    assert!(binding.bound_enforcing);
+                    assert!(latch_path(&dir).exists());
+                    assert!(identity_path(&dir).exists());
+                }
+                // AfterDirSync and None: fully durable, bound enforcing.
+                LatchWriteCrashPoint::AfterDirSync | LatchWriteCrashPoint::None => {
+                    let binding = result.expect("durable latch binds");
+                    assert!(binding.durable_latch);
+                    assert!(binding.bound_enforcing);
+                    assert!(latch_path(&dir).exists());
+                    let read_back =
+                        read_and_validate_latch_file(&dir, CLUSTER, NODE_ID).expect("read latch");
+                    assert!(read_back.enforced);
+                }
+            }
+        }
+    }
+
+    /// `immediate` never binds without a durable latch: legacy directory
+    /// (Raft state, no identity, no latch) under strict+immediate at every
+    /// crash boundary of the adopt-and-latch write.
+    #[test]
+    fn immediate_never_binds_without_durable_latch_at_any_boundary() {
+        let boundaries = [
+            LatchWriteCrashPoint::AfterTempCreate,
+            LatchWriteCrashPoint::AfterTempWrite,
+            LatchWriteCrashPoint::AfterTempSync,
+            LatchWriteCrashPoint::AfterRename,
+            LatchWriteCrashPoint::AfterDirSync,
+            LatchWriteCrashPoint::None,
+        ];
+
+        for boundary in boundaries {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let dir = tmp.path().join("immediate");
+            write_raft_state(&dir);
+
+            let result = RootRange::classify_startup_11f(
+                &dir,
+                PeerTlsMode::Strict,
+                PeerTlsEnforceMode::Immediate,
+                NODE_ID,
+                Some(CLUSTER),
+                NOW_MS,
+                boundary,
+            );
+
+            match boundary {
+                LatchWriteCrashPoint::AfterTempCreate
+                | LatchWriteCrashPoint::AfterTempWrite
+                | LatchWriteCrashPoint::AfterTempSync => {
+                    let err = result.expect_err("immediate must not bind without durable latch");
+                    assert!(
+                        err.contains("stays unbound") || err.contains("durable"),
+                        "error names the durability failure at {boundary:?}: {err}"
+                    );
+                    assert!(!latch_path(&dir).exists());
+                    // Identity was adopted durably first; restart classifies
+                    // as RaftStateAndIdentity => strict phase 2 or immediate.
+                    assert!(identity_path(&dir).exists());
+                    let c = classify(&dir, PeerTlsMode::Strict, PeerTlsEnforceMode::Immediate)
+                        .expect("restart classifies");
+                    assert!(matches!(
+                        c.dir_class,
+                        StartupDirClass::RaftStateAndIdentity(_)
+                    ));
+                    assert_eq!(c.decision, StartupDecision11f::WriteLatchImmediate);
+                }
+                LatchWriteCrashPoint::AfterRename => {
+                    let binding = result.expect("visible latch honored at AfterRename");
+                    assert!(binding.durable_latch);
+                    assert!(binding.bound_enforcing);
+                }
+                LatchWriteCrashPoint::AfterDirSync | LatchWriteCrashPoint::None => {
+                    let binding = result.expect("durable latch binds");
+                    assert!(binding.durable_latch);
+                    assert!(binding.bound_enforcing);
+                    assert!(latch_path(&dir).exists());
+                    assert!(identity_path(&dir).exists());
+                }
+            }
+        }
+    }
+
+    // -- Identity write and directory creation boundaries -----------------------
+
+    /// Both disk images at every boundary of the identity write and of
+    /// directory creation: the identity write creates `root-range` (directory
+    /// creation boundary), writes the temp file, syncs, renames, and syncs
+    /// the directory. A crash at each boundary must classify correctly on
+    /// restart.
+    #[test]
+    fn identity_write_and_directory_creation_boundaries_classify_on_restart() {
+        // Boundary 0: crash before `root-range` is created (directory
+        // creation boundary) — nothing exists; restart classifies Empty.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("d0");
+        assert!(!dir.join(ROOT_RANGE_SUBDIR).exists());
+        let c = classify(&dir, PeerTlsMode::Strict, PeerTlsEnforceMode::Confirmed)
+            .expect("empty classifies");
+        assert_eq!(c.dir_class, StartupDirClass::Empty);
+        assert_eq!(c.decision, StartupDecision11f::WriteIdentityThenLatch);
+
+        // Boundary 1: `root-range` created but identity temp not yet written.
+        let dir = tmp.path().join("d1");
+        std::fs::create_dir_all(dir.join(ROOT_RANGE_SUBDIR)).expect("create root-range");
+        let c = classify(&dir, PeerTlsMode::Strict, PeerTlsEnforceMode::Confirmed)
+            .expect("root-range-only classifies");
+        assert_eq!(
+            c.dir_class,
+            StartupDirClass::Empty,
+            "empty root-range classifies as Empty (no raft state)"
+        );
+
+        // Boundary 2: identity temp file written but not synced/renamed.
+        let dir = tmp.path().join("d2");
+        let rr = dir.join(ROOT_RANGE_SUBDIR);
+        std::fs::create_dir_all(&rr).expect("create root-range");
+        std::fs::write(rr.join("peer-identity.json.tmp"), b"{}").expect("temp file");
+        let c = classify(&dir, PeerTlsMode::Strict, PeerTlsEnforceMode::Confirmed)
+            .expect("temp-only classifies");
+        assert_eq!(
+            c.dir_class,
+            StartupDirClass::Empty,
+            "stale identity temp ignored by classification"
+        );
+        assert_eq!(c.decision, StartupDecision11f::WriteIdentityThenLatch);
+
+        // Boundary 3: identity renamed but directory not synced (entry
+        // present, durability unknown) — the visible identity is kept and
+        // checked; strict writes the latch.
+        let dir = tmp.path().join("d3");
+        write_identity(&dir, CLUSTER, NODE_ID);
+        let c = classify(&dir, PeerTlsMode::Strict, PeerTlsEnforceMode::Confirmed)
+            .expect("identity-only classifies");
+        assert!(matches!(c.dir_class, StartupDirClass::IdentityOnly(_)));
+        assert_eq!(c.decision, StartupDecision11f::WriteLatch);
+
+        // Boundary 4: identity fully durable — same classification, and the
+        // harness applies the latch write on top.
+        let dir = tmp.path().join("d4");
+        write_peer_identity_durable(&dir, CLUSTER, NODE_ID).expect("durable identity");
+        let binding = RootRange::classify_startup_11f(
+            &dir,
+            PeerTlsMode::Strict,
+            PeerTlsEnforceMode::Confirmed,
+            NODE_ID,
+            Some(CLUSTER),
+            NOW_MS,
+            LatchWriteCrashPoint::None,
+        )
+        .expect("harness applies latch on identity-only dir");
+        assert!(binding.durable_latch);
+        assert!(binding.bound_enforcing);
+        assert!(latch_path(&dir).exists());
+        // Restart again: now identity + latch, no raft state => enforcing
+        // empty node in strict, refused in off/permissive.
+        let c = classify(&dir, PeerTlsMode::Strict, PeerTlsEnforceMode::Confirmed)
+            .expect("restart classifies");
+        assert!(matches!(
+            c.decision,
+            StartupDecision11f::ProceedEnforcing(_)
+        ));
+        assert!(classify(&dir, PeerTlsMode::Off, PeerTlsEnforceMode::Confirmed).is_err());
+        assert!(classify(&dir, PeerTlsMode::Permissive, PeerTlsEnforceMode::Confirmed).is_err());
+    }
+
+    // -- Latch file strict decoding ---------------------------------------------
+
+    #[test]
+    fn latch_file_strict_decoding_refusals() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("latch-decode");
+        write_identity(&dir, CLUSTER, NODE_ID);
+        let rr = dir.join(ROOT_RANGE_SUBDIR);
+        let path = rr.join(PEER_ENFORCED_FILENAME);
+
+        // enforced=false refused.
+        let mut latch = sample_latch(CLUSTER, NODE_ID);
+        latch.enforced = false;
+        std::fs::write(&path, serde_json::to_vec_pretty(&latch).expect("serialize"))
+            .expect("write");
+        assert!(read_and_validate_latch_file(&dir, CLUSTER, NODE_ID).is_err());
+
+        // Unknown field refused (deny_unknown_fields).
+        std::fs::write(
+            &path,
+            br#"{"enforced":true,"cluster":"prod-cluster","node_id":0,"enforcement_epoch":"abc","enforced_at_unix_ms":1,"fleet":{"state":"unconfirmed"},"extra":1}"#,
+        )
+        .expect("write");
+        assert!(read_and_validate_latch_file(&dir, CLUSTER, NODE_ID).is_err());
+
+        // Invalid cluster name in the record refused.
+        let mut latch = sample_latch(CLUSTER, NODE_ID);
+        latch.cluster = "Invalid_Cluster".to_owned();
+        std::fs::write(&path, serde_json::to_vec_pretty(&latch).expect("serialize"))
+            .expect("write");
+        assert!(read_and_validate_latch_file(&dir, CLUSTER, NODE_ID).is_err());
+
+        // Empty epoch refused.
+        let mut latch = sample_latch(CLUSTER, NODE_ID);
+        latch.enforcement_epoch = String::new();
+        std::fs::write(&path, serde_json::to_vec_pretty(&latch).expect("serialize"))
+            .expect("write");
+        assert!(read_and_validate_latch_file(&dir, CLUSTER, NODE_ID).is_err());
+
+        // Oversized latch refused.
+        std::fs::write(&path, vec![b'x'; 5000]).expect("write");
+        assert!(read_and_validate_latch_file(&dir, CLUSTER, NODE_ID).is_err());
+
+        // Latch as a directory (not a regular file) refused.
+        std::fs::remove_file(&path).expect("remove");
+        std::fs::create_dir_all(&path).expect("latch as dir");
+        assert!(read_and_validate_latch_file(&dir, CLUSTER, NODE_ID).is_err());
+
+        // A valid latch round-trips.
+        std::fs::remove_dir_all(&path).expect("remove dir");
+        let latch = sample_latch(CLUSTER, NODE_ID);
+        std::fs::write(&path, serde_json::to_vec_pretty(&latch).expect("serialize"))
+            .expect("write");
+        let read_back = read_and_validate_latch_file(&dir, CLUSTER, NODE_ID).expect("valid latch");
+        assert_eq!(read_back, latch);
+    }
+
+    #[test]
+    fn latch_write_refuses_to_overwrite_existing_latch() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("overwrite");
+        let latch = sample_latch(CLUSTER, NODE_ID);
+        write_peer_enforced_latch_durable(&dir, &latch, LatchWriteCrashPoint::None)
+            .expect("first write");
+        let before = snapshot_tree(&dir);
+        let outcome = write_peer_enforced_latch_durable(
+            &dir,
+            &sample_latch(CLUSTER, NODE_ID),
+            LatchWriteCrashPoint::None,
+        )
+        .expect_err("second write refused");
+        assert!(outcome.entry_present);
+        assert_eq!(
+            before,
+            snapshot_tree(&dir),
+            "refused overwrite must not mutate the tree"
+        );
+    }
+
+    #[test]
+    fn enforce_mode_parse_and_display() {
+        assert_eq!(
+            PeerTlsEnforceMode::parse("confirmed").expect("parse"),
+            PeerTlsEnforceMode::Confirmed
+        );
+        assert_eq!(
+            PeerTlsEnforceMode::parse("immediate").expect("parse"),
+            PeerTlsEnforceMode::Immediate
+        );
+        assert!(PeerTlsEnforceMode::parse("yes").is_err());
+        assert_eq!(PeerTlsEnforceMode::Confirmed.as_str(), "confirmed");
+        assert_eq!(PeerTlsEnforceMode::Immediate.as_str(), "immediate");
+        assert_eq!(PeerTlsEnforceMode::Immediate.to_string(), "immediate");
+    }
+
+    #[test]
+    fn generate_enforcement_epoch_is_random_hex() {
+        let a = generate_enforcement_epoch();
+        let b = generate_enforcement_epoch();
+        assert_eq!(a.len(), 64, "4 x 16 hex chars = 256 bits");
+        assert!(
+            a.bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        );
+        assert_ne!(a, b, "epochs are random per enforcement history");
+    }
+}
