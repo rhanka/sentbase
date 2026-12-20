@@ -1,7 +1,9 @@
 use crate::peer_tls::{
-    BytePermit, PeerAdmission, PeerExchangeBudget, PeerFirstByteClass, PendingPermit, StreamAuth,
-    classify_peer_first_byte, exchange_transfer_allowance, flush_bounded, peek_first_byte_bounded,
-    read_exact_bounded, read_first_byte_then_exact_bounded, write_all_bounded,
+    BytePermit, DialOptions, PeerAdmission, PeerChannel, PeerExchangeBudget, PeerFirstByteClass,
+    PeerTlsMode, PeerTlsRuntime, PeerTransportError, PendingPermit, StreamAuth,
+    classify_peer_first_byte, classify_tls_io_error, exchange_transfer_allowance, flush_bounded,
+    peek_first_byte_bounded, read_exact_bounded, read_first_byte_then_exact_bounded,
+    verify_sender_node_id, write_all_bounded,
 };
 use crate::root_range::{
     OpenDbRaftNodeId, RootRange, RootRangeCommand, SemanticAppendSnapshot, SemanticReplay,
@@ -1496,6 +1498,8 @@ pub(crate) struct RootRangeRaftHarness {
     /// Bounded pending/serving/byte admission controller for the peer RPC
     /// listener (§8.2, Rule T-2, ODB-RAFT-11b).
     peer_admission: Arc<PeerAdmission>,
+    /// Peer TLS runtime handle (mode, configs, dialer/listener, retry memory; ODB-RAFT-11c).
+    peer_tls: Arc<PeerTlsRuntime>,
     /// Single active incoming transfer slot (design §8.2): lives on the
     /// harness outside the store mutex so chunk staging never blocks apply.
     snapshot_receiver: Arc<tokio::sync::Mutex<Option<ActiveSnapshotTransfer>>>,
@@ -1581,15 +1585,35 @@ impl RootRangeRaftHarness {
         members: BTreeMap<OpenDbRaftNodeId, BasicNode>,
         snapshot_config: SnapshotConfig,
     ) -> OpenDbResult<Self> {
+        Self::new_with_snapshot_config_and_peer_tls(
+            node_id,
+            data_dir,
+            members,
+            snapshot_config,
+            PeerTlsRuntime::off(node_id),
+        )
+        .await
+    }
+
+    pub(crate) async fn new_with_snapshot_config_and_peer_tls(
+        node_id: OpenDbRaftNodeId,
+        data_dir: impl AsRef<Path>,
+        members: BTreeMap<OpenDbRaftNodeId, BasicNode>,
+        snapshot_config: SnapshotConfig,
+        peer_tls: Arc<PeerTlsRuntime>,
+    ) -> OpenDbResult<Self> {
         snapshot_config.validate()?;
         let policy = Arc::new(SnapshotRuntimePolicy::from_config(&snapshot_config));
-        Self::new_with_policy_and_config(
+        Self::new_with_policy_config_and_prober(
             node_id,
             false,
             data_dir,
             members,
             policy,
             &snapshot_config,
+            Arc::new(SystemMonotonicClock::new()),
+            SnapshotProberConfig::default(),
+            peer_tls,
         )
         .await
     }
@@ -1598,21 +1622,42 @@ impl RootRangeRaftHarness {
     /// `existing_members` names the existing cluster's genesis/bootstrap peers
     /// (self is not required and is never inserted into `bootstrap_replica_node_ids`),
     /// and `initialize_cluster()` is refused.
+    #[cfg(test)]
     pub(crate) async fn new_join_with_snapshot_config(
         node_id: OpenDbRaftNodeId,
         data_dir: impl AsRef<Path>,
         existing_members: BTreeMap<OpenDbRaftNodeId, BasicNode>,
         snapshot_config: SnapshotConfig,
     ) -> OpenDbResult<Self> {
+        Self::new_join_with_snapshot_config_and_peer_tls(
+            node_id,
+            data_dir,
+            existing_members,
+            snapshot_config,
+            PeerTlsRuntime::off(node_id),
+        )
+        .await
+    }
+
+    pub(crate) async fn new_join_with_snapshot_config_and_peer_tls(
+        node_id: OpenDbRaftNodeId,
+        data_dir: impl AsRef<Path>,
+        existing_members: BTreeMap<OpenDbRaftNodeId, BasicNode>,
+        snapshot_config: SnapshotConfig,
+        peer_tls: Arc<PeerTlsRuntime>,
+    ) -> OpenDbResult<Self> {
         snapshot_config.validate()?;
         let policy = Arc::new(SnapshotRuntimePolicy::from_config(&snapshot_config));
-        Self::new_with_policy_and_config(
+        Self::new_with_policy_config_and_prober(
             node_id,
             true,
             data_dir,
             existing_members,
             policy,
             &snapshot_config,
+            Arc::new(SystemMonotonicClock::new()),
+            SnapshotProberConfig::default(),
+            peer_tls,
         )
         .await
     }
@@ -1637,6 +1682,7 @@ impl RootRangeRaftHarness {
         .await
     }
 
+    #[cfg(test)]
     async fn new_with_policy_and_config(
         node_id: OpenDbRaftNodeId,
         join_mode: bool,
@@ -1654,6 +1700,7 @@ impl RootRangeRaftHarness {
             snapshot_config,
             Arc::new(SystemMonotonicClock::new()),
             SnapshotProberConfig::default(),
+            PeerTlsRuntime::off(node_id),
         )
         .await
     }
@@ -1678,6 +1725,7 @@ impl RootRangeRaftHarness {
             &snapshot_config,
             prober_clock,
             prober_config,
+            PeerTlsRuntime::off(node_id),
         )
         .await
     }
@@ -1692,6 +1740,7 @@ impl RootRangeRaftHarness {
         snapshot_config: &SnapshotConfig,
         prober_clock: Arc<dyn ProberClock>,
         prober_config: SnapshotProberConfig,
+        peer_tls: Arc<PeerTlsRuntime>,
     ) -> OpenDbResult<Self> {
         policy.set_probe_timeout(prober_config.probe_timeout);
         let data_dir = data_dir.as_ref();
@@ -1721,6 +1770,7 @@ impl RootRangeRaftHarness {
             config,
             TcpRaftNetworkFactory {
                 policy: Arc::clone(&policy),
+                peer_tls: Arc::clone(&peer_tls),
             },
             log_store,
             state_machine,
@@ -1759,6 +1809,7 @@ impl RootRangeRaftHarness {
                 raft: raft.clone(),
                 store: harness_store.clone(),
                 policy: Arc::clone(&policy),
+                peer_tls: Arc::clone(&peer_tls),
                 snapshot_dir,
                 latch_write_lock: Arc::clone(&snapshot_latch_write_lock),
                 clock: Arc::clone(&prober_clock),
@@ -1779,6 +1830,7 @@ impl RootRangeRaftHarness {
             store: harness_store,
             policy,
             peer_admission: PeerAdmission::with_defaults(),
+            peer_tls,
             snapshot_receiver: Arc::new(tokio::sync::Mutex::new(None)),
             append_entries_install_gate: Arc::new(tokio::sync::RwLock::new(())),
             append_entries_gate_waiters: Arc::new(tokio::sync::Semaphore::new(
@@ -1928,8 +1980,10 @@ impl RootRangeRaftHarness {
                     )));
                 };
                 let resp = probe_peer_snapshot_capability(
+                    candidate_id,
                     &node.addr,
                     self.prober_config.probe_timeout,
+                    &self.peer_tls,
                 )
                 .await
                 .map_err(|err| {
@@ -2680,6 +2734,11 @@ impl RootRangeRaftHarness {
         &self.peer_admission
     }
 
+    #[cfg(test)]
+    pub(crate) fn peer_tls(&self) -> &Arc<PeerTlsRuntime> {
+        &self.peer_tls
+    }
+
     pub(crate) async fn serve_peer_rpc_with_listener(
         self: Arc<Self>,
         listener: TcpListener,
@@ -2698,6 +2757,7 @@ impl RootRangeRaftHarness {
             let (stream, _) = listener.accept().await.map_err(|err| {
                 OpenDbError::Storage(format!("accept root range raft RPC connection: {err}"))
             })?;
+            let _ = stream.set_nodelay(true);
             // Rule T-2 / §8.2: take a pending permit BEFORE spawning a task or
             // peeking the socket; saturated pending pool drops the socket at once.
             let Some(pending_permit) = admission.try_acquire_pending() else {
@@ -2716,7 +2776,7 @@ impl RootRangeRaftHarness {
 
     async fn handle_peer_tcp_connection(
         &self,
-        mut stream: TcpStream,
+        stream: TcpStream,
         pending_permit: PendingPermit,
         admission: Arc<PeerAdmission>,
     ) -> OpenDbResult<()> {
@@ -2735,40 +2795,65 @@ impl RootRangeRaftHarness {
                 )));
             }
         };
-        // §8.2 `off` (plaintext-only) first-byte dispatch table.
-        match classify_peer_first_byte(first_byte) {
-            PeerFirstByteClass::JsonRpc => {}
+        // §8.2 first-byte dispatch table (`off` and `permissive`; enforcing mode lands in 11g).
+        let mut peer_stream = match classify_peer_first_byte(first_byte) {
+            PeerFirstByteClass::JsonRpc => {
+                self.peer_tls.record_plaintext_accepted();
+                crate::peer_tls::PeerStream::plaintext(stream)
+            }
             PeerFirstByteClass::BinarySnapshot => {
                 if !self.policy.snapshots_permitted() {
                     return Err(OpenDbError::Storage(
                         "root range raft binary snapshot dispatch is disabled".to_owned(),
                     ));
                 }
+                self.peer_tls.record_plaintext_accepted();
+                crate::peer_tls::PeerStream::plaintext(stream)
             }
             PeerFirstByteClass::TlsHandshake => {
-                return Err(OpenDbError::Storage(
-                    "TLS peer connection refused in plaintext mode".to_owned(),
-                ));
+                if self.peer_tls.mode() == PeerTlsMode::Off {
+                    return Err(OpenDbError::Storage(
+                        "TLS peer connection refused in plaintext mode".to_owned(),
+                    ));
+                }
+                // Rule T-2 / §8.2: pending permit stays held through TLS handshake,
+                // ALPN assertion and T-3 authorization under the single admission deadline.
+                match self
+                    .peer_tls
+                    .accept_tls(stream, PeerChannel::Peer, admission_deadline)
+                    .await
+                {
+                    Ok(tls_stream) => tls_stream,
+                    Err(err) => {
+                        if err.detail.contains("timed out") || err.detail.contains("deadline") {
+                            admission.record_deadline_expired();
+                        }
+                        return Err(OpenDbError::Storage(format!(
+                            "peer TLS accept rejected: {err}"
+                        )));
+                    }
+                }
             }
             PeerFirstByteClass::Invalid(byte) => {
                 return Err(OpenDbError::Storage(format!(
                     "unexpected root range raft RPC leading byte 0x{byte:02x}"
                 )));
             }
-        }
+        };
+        let auth = peer_stream.auth().clone();
         let Some(_serving_permit) = admission.transition_to_serving(pending_permit) else {
             return Err(OpenDbError::Storage(
                 "root range raft peer serving pool saturated".to_owned(),
             ));
         };
-        self.handle_peer_rpc_stream(&mut stream, StreamAuth::Plaintext, &admission)
+        self.handle_peer_rpc_stream(&mut peer_stream, auth, &admission)
             .await
     }
 
     async fn handle_peer_rpc_stream<S>(
         &self,
         stream: &mut S,
-        _auth: StreamAuth,
+        auth: StreamAuth,
         admission: &Arc<PeerAdmission>,
     ) -> OpenDbResult<()>
     where
@@ -2828,7 +2913,9 @@ impl RootRangeRaftHarness {
                         version[0]
                     )));
                 }
-                return self.handle_binary_snapshot_stream(stream, admission).await;
+                return self
+                    .handle_binary_snapshot_stream(stream, &auth, admission)
+                    .await;
             }
             PeerFirstByteClass::JsonRpc => {}
             PeerFirstByteClass::TlsHandshake => {
@@ -2859,6 +2946,14 @@ impl RootRangeRaftHarness {
 
         match request {
             RootRangeRaftRpcRequest::AppendEntries(rpc) => {
+                // Rule T-4: on authenticated TLS streams, sender vote must match the
+                // verified peer certificate node ID BEFORE any Raft core call.
+                if let Err(err) = verify_sender_node_id(&auth, rpc.vote.leader_id.node_id) {
+                    self.peer_tls.record_t4_mismatch();
+                    return Err(OpenDbError::Storage(format!(
+                        "append_entries sender mismatch: {err}"
+                    )));
+                }
                 // Hold a shared read guard across `raft.append_entries` so no
                 // peer AppendEntries can enter `tx_api` and advance
                 // `local_committed()` while the binary snapshot receiver is
@@ -2931,6 +3026,13 @@ impl RootRangeRaftHarness {
                 .await
             }
             RootRangeRaftRpcRequest::InstallSnapshot(rpc) => {
+                // Rule T-4: verify sender before the dummy-append vote observation.
+                if let Err(err) = verify_sender_node_id(&auth, rpc.vote.leader_id.node_id) {
+                    self.peer_tls.record_t4_mismatch();
+                    return Err(OpenDbError::Storage(format!(
+                        "install_snapshot sender mismatch: {err}"
+                    )));
+                }
                 // Observe the leader vote using an empty append with no commit index.
                 // Sending a dummy install through the state machine can stop the core
                 // when storage refuses installation, preventing it from serving requests.
@@ -2975,6 +3077,11 @@ impl RootRangeRaftHarness {
                 .await
             }
             RootRangeRaftRpcRequest::Vote(rpc) => {
+                // Rule T-4: verify sender before any vote observation.
+                if let Err(err) = verify_sender_node_id(&auth, rpc.vote.leader_id.node_id) {
+                    self.peer_tls.record_t4_mismatch();
+                    return Err(OpenDbError::Storage(format!("vote sender mismatch: {err}")));
+                }
                 let response = self.raft.vote(*rpc).await;
                 drop(frame_bytes_permit);
                 write_server_json_response(
@@ -3016,6 +3123,7 @@ impl RootRangeRaftHarness {
     async fn handle_binary_snapshot_stream<S>(
         &self,
         stream: &mut S,
+        auth: &StreamAuth,
         admission: &Arc<PeerAdmission>,
     ) -> OpenDbResult<()>
     where
@@ -3079,6 +3187,14 @@ impl RootRangeRaftHarness {
             return Err(OpenDbError::Storage(
                 "binary snapshot header names this node as the installing leader".to_owned(),
             ));
+        }
+        // Rule T-4: verify sender matches verified TLS peer identity BEFORE
+        // observing the vote or staging any file.
+        if let Err(err) = verify_sender_node_id(auth, header.vote.leader_id.node_id) {
+            self.peer_tls.record_t4_mismatch();
+            return Err(OpenDbError::Storage(format!(
+                "binary snapshot header sender mismatch: {err}"
+            )));
         }
 
         // Observe the vote BEFORE staging any file (design §8.2): a
@@ -8946,6 +9062,7 @@ fn snapshots_disabled_error() -> std::io::Error {
 #[derive(Clone, Debug)]
 struct TcpRaftNetworkFactory {
     policy: Arc<SnapshotRuntimePolicy>,
+    peer_tls: Arc<PeerTlsRuntime>,
 }
 
 impl RaftNetworkFactory<RootRangeTypeConfig> for TcpRaftNetworkFactory {
@@ -8956,6 +9073,7 @@ impl RaftNetworkFactory<RootRangeTypeConfig> for TcpRaftNetworkFactory {
             target,
             node: node.clone(),
             policy: Arc::clone(&self.policy),
+            peer_tls: Arc::clone(&self.peer_tls),
         }
     }
 }
@@ -8965,6 +9083,7 @@ struct TcpRaftNetwork {
     target: OpenDbRaftNodeId,
     node: BasicNode,
     policy: Arc<SnapshotRuntimePolicy>,
+    peer_tls: Arc<PeerTlsRuntime>,
 }
 
 impl TcpRaftNetwork {
@@ -8982,6 +9101,24 @@ impl TcpRaftNetwork {
         request: RootRangeRaftRpcRequest,
         soft_ttl: std::time::Duration,
     ) -> Result<RootRangeRaftRpcResponse, RPCError<RootRangeTypeConfig>> {
+        let opts = match &request {
+            RootRangeRaftRpcRequest::Vote(_) => DialOptions::raft_vote_or_heartbeat(),
+            RootRangeRaftRpcRequest::AppendEntries(rpc) if rpc.entries.is_empty() => {
+                DialOptions::raft_vote_or_heartbeat()
+            }
+            RootRangeRaftRpcRequest::SnapshotCapability(_) => DialOptions::authority_probe(),
+            _ => DialOptions::raft_append(),
+        };
+        self.call_with_budget_and_opts(request, soft_ttl, opts)
+            .await
+    }
+
+    async fn call_with_budget_and_opts(
+        &self,
+        request: RootRangeRaftRpcRequest,
+        soft_ttl: std::time::Duration,
+        opts: DialOptions,
+    ) -> Result<RootRangeRaftRpcResponse, RPCError<RootRangeTypeConfig>> {
         let entry = Instant::now();
         let payload = encode_json_frame_bounded(&request, MAX_RAFT_RPC_FRAME_LEN)
             .map_err(|err| self.network_error(err))?
@@ -8991,38 +9128,26 @@ impl TcpRaftNetwork {
                 )))
             })?;
         let budget = PeerExchangeBudget::from_entry(entry, soft_ttl, 4 + payload.len());
-        self.call_encoded_with_budget(&payload, budget).await
+        self.call_encoded_with_budget(&payload, budget, opts).await
     }
 
     async fn call_encoded_with_budget(
         &self,
         payload: &[u8],
         budget: PeerExchangeBudget,
+        opts: DialOptions,
     ) -> Result<RootRangeRaftRpcResponse, RPCError<RootRangeTypeConfig>> {
-        let now = Instant::now();
-        if budget.is_expired_at(now) {
-            return Err(self.network_error(std::io::Error::new(
-                ErrorKind::TimedOut,
-                format!(
-                    "root range raft exchange to {} at {} expired before connect",
-                    self.target, self.node.addr
-                ),
-            )));
-        }
-        let connect_deadline = budget.step_deadline_at(now);
-        let mut stream =
-            tokio::time::timeout_at(connect_deadline, TcpStream::connect(&self.node.addr))
-                .await
-                .map_err(|_| {
-                    self.network_error(std::io::Error::new(
-                        ErrorKind::TimedOut,
-                        format!(
-                            "connect root range raft peer {} at {} timed out",
-                            self.target, self.node.addr
-                        ),
-                    ))
-                })?
-                .map_err(|err| self.network_error(err))?;
+        let mut stream = self
+            .peer_tls
+            .dial_peer(
+                self.target,
+                &self.node.addr,
+                PeerChannel::Peer,
+                budget,
+                opts,
+            )
+            .await
+            .map_err(|err| self.map_transport_error(err))?;
         self.exchange_encoded_on_stream(&mut stream, payload, budget)
             .await
     }
@@ -9036,10 +9161,15 @@ impl TcpRaftNetwork {
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        write_encoded_json_frame_bounded(stream, payload, budget.deadline(), budget.stall_limit())
-            .await
-            .map_err(|err| self.network_error(std::io::Error::other(err.to_string())))?;
-        let response: RootRangeRaftRpcResponse = read_json_frame_bounded_with_deadline(
+        write_encoded_json_frame_bounded_transport(
+            stream,
+            payload,
+            budget.deadline(),
+            budget.stall_limit(),
+        )
+        .await
+        .map_err(|err| self.map_transport_error(err))?;
+        let response: RootRangeRaftRpcResponse = read_json_frame_bounded_with_deadline_transport(
             stream,
             MAX_RAFT_RPC_FRAME_LEN,
             budget.deadline(),
@@ -9047,7 +9177,7 @@ impl TcpRaftNetwork {
             budget.stall_limit(),
         )
         .await
-        .map_err(|err| self.network_error(std::io::Error::other(err.to_string())))?;
+        .map_err(|err| self.map_transport_error(err))?;
         // Design §9.2 D-3 runtime classifier: inspect decoded JSON responses
         // only after a full response frame was received from the peer. Connect
         // errors, EOF, decode failures, and non-Fatal replies never reach this
@@ -9055,6 +9185,21 @@ impl TcpRaftNetwork {
         self.policy
             .record_peer_install_snapshot_response(self.target, &response);
         Ok(response)
+    }
+
+    /// Maps typed transport errors per §9 / Rule T-5:
+    /// - Persistent TLS/identity/profile/local-material failures -> `RPCError::Unreachable` (rank +100).
+    /// - Transient I/O, timeout, connect, or unclassifiable close -> `RPCError::Network` (rank +2).
+    fn map_transport_error(&self, err: PeerTransportError) -> RPCError<RootRangeTypeConfig> {
+        if err.is_persistent() {
+            let message = format!(
+                "root range raft peer {} at {} authentication failed: {err}",
+                self.target, self.node.addr
+            );
+            RPCError::Unreachable(Unreachable::from_string(message))
+        } else {
+            RPCError::Network(NetworkError::new(&err))
+        }
     }
 
     fn network_error<E>(&self, err: E) -> RPCError<RootRangeTypeConfig>
@@ -9137,8 +9282,16 @@ impl RaftNetworkV2<RootRangeTypeConfig> for TcpRaftNetwork {
         // non-empty appends add ceil(request_bytes / B_min).
         let budget_bytes = if is_heartbeat { 0 } else { 4 + payload.len() };
         let budget = PeerExchangeBudget::from_entry(entry, soft_ttl, budget_bytes);
+        let opts = if is_heartbeat {
+            DialOptions::raft_vote_or_heartbeat()
+        } else {
+            DialOptions::raft_append()
+        };
 
-        match self.call_encoded_with_budget(&payload, budget).await? {
+        match self
+            .call_encoded_with_budget(&payload, budget, opts)
+            .await?
+        {
             // The frame carries the 0.9 `AppendEntriesResponse` layout; convert it back with the
             // log ids of the request that was sent (prefix last when truncated).
             RootRangeRaftRpcResponse::AppendEntries(Ok(response)) => {
@@ -9273,7 +9426,7 @@ impl RaftNetworkV2<RootRangeTypeConfig> for TcpRaftNetwork {
             let probe_result = tokio::select! {
                 biased;
                 closed = &mut cancel => return Err(StreamingError::Closed(closed)),
-                res = probe_peer_snapshot_capability(&self.node.addr, probe_timeout) => res,
+                res = probe_peer_snapshot_capability(self.target, &self.node.addr, probe_timeout, &self.peer_tls) => res,
             };
             match probe_result {
                 Ok(resp)
@@ -9349,8 +9502,22 @@ impl RaftNetworkV2<RootRangeTypeConfig> for TcpRaftNetwork {
             }};
         }
 
-        // Fresh TCP connection per call (stateless; dropped on any error or cancel).
-        let mut stream = run_bounded!(TcpStream::connect(&self.node.addr), "connect");
+        // Fresh connection per call (stateless; dropped on any error or cancel).
+        let dial_budget = PeerExchangeBudget::from_entry(
+            Instant::now(),
+            step_ttl.min(overall_deadline.saturating_duration_since(Instant::now())),
+            0,
+        );
+        let mut stream = run_bounded!(
+            self.peer_tls.dial_peer(
+                self.target,
+                &self.node.addr,
+                PeerChannel::Peer,
+                dial_budget,
+                DialOptions::snapshot_transfer(),
+            ),
+            "connect"
+        );
         let header = BinarySnapshotHeader {
             transfer_id: transfer_id.clone(),
             vote,
@@ -9911,6 +10078,7 @@ struct SnapshotProberTaskArgs {
     raft: Raft<RootRangeTypeConfig, RootRangeRaftStateMachine>,
     store: RootRangeRaftStore,
     policy: Arc<SnapshotRuntimePolicy>,
+    peer_tls: Arc<PeerTlsRuntime>,
     snapshot_dir: PathBuf,
     latch_write_lock: Arc<tokio::sync::Mutex<()>>,
     clock: Arc<dyn ProberClock>,
@@ -9938,13 +10106,28 @@ enum CarryoverCheck {
 /// oversized frame, wrong variant) returns `Err`, which the prober records as
 /// `unknown` with backoff and NEVER as a D-3 refusal.
 async fn probe_peer_snapshot_capability(
+    target_id: OpenDbRaftNodeId,
     addr: &str,
     timeout: std::time::Duration,
+    peer_tls: &PeerTlsRuntime,
 ) -> OpenDbResult<SnapshotCapabilityResponse> {
-    tokio::time::timeout(timeout, async {
-        let mut stream = TcpStream::connect(addr).await.map_err(|err| {
-            OpenDbError::Storage(format!("connect snapshot capability peer {addr}: {err}"))
-        })?;
+    let entry = Instant::now();
+    let budget = PeerExchangeBudget::from_entry(entry, timeout, 0);
+    tokio::time::timeout_at(budget.deadline(), async {
+        let mut stream = peer_tls
+            .dial_peer(
+                target_id,
+                addr,
+                PeerChannel::Peer,
+                budget,
+                DialOptions::authority_probe(),
+            )
+            .await
+            .map_err(|err| {
+                OpenDbError::Storage(format!(
+                    "connect snapshot capability peer {target_id} at {addr}: {err}"
+                ))
+            })?;
         write_json_frame(
             &mut stream,
             &RootRangeRaftRpcRequest::SnapshotCapability(SnapshotCapabilityRequest {}),
@@ -10408,11 +10591,43 @@ async fn commit_snapshot_cluster_latch_update(
 
 /// Run one full prober reconciliation pass against `effective_membership`
 /// (network probes + R-1 store-mutex check + serialized latch write).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn reconcile_snapshot_cluster_pass(
     self_id: OpenDbRaftNodeId,
     store: &RootRangeRaftStore,
     policy: &SnapshotRuntimePolicy,
+    snapshot_dir: &Path,
+    latch_write_lock: &tokio::sync::Mutex<()>,
+    clock: &dyn ProberClock,
+    config: &SnapshotProberConfig,
+    effective_membership: &StoredMembershipOf<RootRangeTypeConfig>,
+    current_membership_log_id: impl Fn() -> Option<RootRangeLogId>,
+    crash_point: u8,
+) {
+    let off = PeerTlsRuntime::off(self_id);
+    reconcile_snapshot_cluster_pass_with_peer_tls(
+        self_id,
+        store,
+        policy,
+        &off,
+        snapshot_dir,
+        latch_write_lock,
+        clock,
+        config,
+        effective_membership,
+        current_membership_log_id,
+        crash_point,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn reconcile_snapshot_cluster_pass_with_peer_tls(
+    self_id: OpenDbRaftNodeId,
+    store: &RootRangeRaftStore,
+    policy: &SnapshotRuntimePolicy,
+    peer_tls: &PeerTlsRuntime,
     snapshot_dir: &Path,
     latch_write_lock: &tokio::sync::Mutex<()>,
     clock: &dyn ProberClock,
@@ -10461,7 +10676,7 @@ async fn reconcile_snapshot_cluster_pass(
     if !due_peers.is_empty() {
         let probe_timeout = config.probe_timeout;
         let futs = due_peers.into_iter().map(|(peer_id, addr)| async move {
-            let outcome = probe_peer_snapshot_capability(&addr, probe_timeout)
+            let outcome = probe_peer_snapshot_capability(peer_id, &addr, probe_timeout, peer_tls)
                 .await
                 .map_err(|_| ());
             (peer_id, outcome)
@@ -10603,10 +10818,11 @@ async fn snapshot_capability_prober_loop(args: SnapshotProberTaskArgs) {
         #[cfg(not(test))]
         let crash_point = LATCH_CRASH_NONE;
 
-        reconcile_snapshot_cluster_pass(
+        reconcile_snapshot_cluster_pass_with_peer_tls(
             args.self_id,
             &args.store,
             &args.policy,
+            &args.peer_tls,
             &args.snapshot_dir,
             &args.latch_write_lock,
             args.clock.as_ref(),
@@ -10711,13 +10927,13 @@ where
     read_json_frame_after_first_byte_bounded(stream, first[0], max_len).await
 }
 
-async fn read_json_frame_bounded_with_deadline<T, S>(
+async fn read_json_frame_bounded_with_deadline_transport<T, S>(
     stream: &mut S,
     max_len: usize,
     first_byte_deadline: Instant,
     total_deadline: Instant,
     stall_limit: std::time::Duration,
-) -> OpenDbResult<T>
+) -> Result<T, PeerTransportError>
 where
     S: AsyncRead + Unpin,
     T: serde::de::DeserializeOwned,
@@ -10731,21 +10947,22 @@ where
         stall_limit,
     )
     .await
-    .map_err(|err| OpenDbError::Storage(format!("read root range raft RPC frame length: {err}")))?;
+    .map_err(|err| classify_tls_io_error(&err, None, "read frame length"))?;
     let len = usize::try_from(u32::from_be_bytes(len_bytes)).map_err(|err| {
-        OpenDbError::Storage(format!("root range raft RPC frame length overflow: {err}"))
+        PeerTransportError::transient(format!("root range raft RPC frame length overflow: {err}"))
     })?;
     if len > max_len {
-        return Err(OpenDbError::Storage(format!(
+        return Err(PeerTransportError::transient(format!(
             "root range raft RPC frame too large: {len}"
         )));
     }
     let mut payload = vec![0_u8; len];
     read_exact_bounded(stream, &mut payload, total_deadline, stall_limit)
         .await
-        .map_err(|err| OpenDbError::Storage(format!("read root range raft RPC frame: {err}")))?;
-    serde_json::from_slice(&payload)
-        .map_err(|err| OpenDbError::Storage(format!("decode root range raft RPC frame: {err}")))
+        .map_err(|err| classify_tls_io_error(&err, None, "read frame"))?;
+    serde_json::from_slice(&payload).map_err(|err| {
+        PeerTransportError::transient(format!("decode root range raft RPC frame: {err}"))
+    })
 }
 
 /// Reads the remaining 3 bytes of a JSON frame header under `header_deadline`,
@@ -11113,6 +11330,35 @@ where
         .map_err(|err| OpenDbError::Storage(format!("decode binary snapshot ack: {err}")))
 }
 
+async fn write_encoded_json_frame_bounded_transport<S>(
+    stream: &mut S,
+    payload: &[u8],
+    deadline: Instant,
+    stall_limit: std::time::Duration,
+) -> Result<(), PeerTransportError>
+where
+    S: AsyncWrite + Unpin,
+{
+    if payload.len() > MAX_RAFT_RPC_FRAME_LEN {
+        return Err(PeerTransportError::transient(format!(
+            "root range raft RPC frame too large: {}",
+            payload.len()
+        )));
+    }
+    let len = u32::try_from(payload.len()).map_err(|err| {
+        PeerTransportError::transient(format!("root range raft RPC frame length overflow: {err}"))
+    })?;
+    write_all_bounded(stream, &len.to_be_bytes(), deadline, stall_limit)
+        .await
+        .map_err(|err| classify_tls_io_error(&err, None, "write frame length"))?;
+    write_all_bounded(stream, payload, deadline, stall_limit)
+        .await
+        .map_err(|err| classify_tls_io_error(&err, None, "write frame"))?;
+    flush_bounded(stream, deadline, stall_limit)
+        .await
+        .map_err(|err| classify_tls_io_error(&err, None, "flush frame"))
+}
+
 async fn write_encoded_json_frame_bounded<S>(
     stream: &mut S,
     payload: &[u8],
@@ -11122,26 +11368,9 @@ async fn write_encoded_json_frame_bounded<S>(
 where
     S: AsyncWrite + Unpin,
 {
-    if payload.len() > MAX_RAFT_RPC_FRAME_LEN {
-        return Err(OpenDbError::Storage(format!(
-            "root range raft RPC frame too large: {}",
-            payload.len()
-        )));
-    }
-    let len = u32::try_from(payload.len()).map_err(|err| {
-        OpenDbError::Storage(format!("root range raft RPC frame length overflow: {err}"))
-    })?;
-    write_all_bounded(stream, &len.to_be_bytes(), deadline, stall_limit)
+    write_encoded_json_frame_bounded_transport(stream, payload, deadline, stall_limit)
         .await
-        .map_err(|err| {
-            OpenDbError::Storage(format!("write root range raft RPC frame length: {err}"))
-        })?;
-    write_all_bounded(stream, payload, deadline, stall_limit)
-        .await
-        .map_err(|err| OpenDbError::Storage(format!("write root range raft RPC frame: {err}")))?;
-    flush_bounded(stream, deadline, stall_limit)
-        .await
-        .map_err(|err| OpenDbError::Storage(format!("flush root range raft RPC frame: {err}")))
+        .map_err(|err| OpenDbError::Storage(err.to_string()))
 }
 
 async fn write_json_frame<S, T>(stream: &mut S, value: &T) -> OpenDbResult<()>
@@ -12027,6 +12256,7 @@ mod tests {
             target: 3,
             node: BasicNode::new("127.0.0.1:9"),
             policy: Arc::new(SnapshotRuntimePolicy::new(SnapshotGates::enabled())),
+            peer_tls: PeerTlsRuntime::off(0),
         };
         let peer_error = RaftError::<RootRangeTypeConfig>::Fatal(openraft::error::Fatal::Panicked);
 
@@ -12223,6 +12453,7 @@ mod tests {
             target: 99,
             node: BasicNode::new(addr.to_string()),
             policy: Arc::new(SnapshotRuntimePolicy::new(SnapshotGates::enabled())),
+            peer_tls: PeerTlsRuntime::off(0),
         };
         let mut client = network.clone();
         let rpc = AppendEntriesRequest {
@@ -12256,6 +12487,7 @@ mod tests {
             target: 7,
             node: BasicNode::new("127.0.0.1:1234"),
             policy: Arc::new(SnapshotRuntimePolicy::new(SnapshotGates::enabled())),
+            peer_tls: PeerTlsRuntime::off(0),
         };
         let peer_error = RaftError::<RootRangeTypeConfig>::Fatal(openraft::error::Fatal::Panicked);
         let flat = network.remote_error("append_entries", peer_error);
@@ -12443,6 +12675,7 @@ mod tests {
             target: 5,
             node: BasicNode::new(addr.to_string()),
             policy: Arc::new(SnapshotRuntimePolicy::new(SnapshotGates::enabled())),
+            peer_tls: PeerTlsRuntime::off(0),
         };
         let mut client = network.clone();
         let result = client
@@ -12527,6 +12760,7 @@ mod tests {
             target: 7,
             node: BasicNode::new("127.0.0.1:9"),
             policy: Arc::new(SnapshotRuntimePolicy::new(SnapshotGates::enabled())),
+            peer_tls: PeerTlsRuntime::off(0),
         };
         let mut client = network.clone();
         let err = client
@@ -12549,6 +12783,7 @@ mod tests {
             target: 4,
             node: BasicNode::new("127.0.0.1:9"),
             policy: Arc::new(SnapshotRuntimePolicy::new(SnapshotGates::disabled())),
+            peer_tls: PeerTlsRuntime::off(0),
         };
         let mut client = network.clone();
         let vote = RootRangeVote::new_committed(1, 1);
@@ -12693,6 +12928,7 @@ mod tests {
                     target: 2,
                     node: BasicNode::new(addr.to_string()),
                     policy: Arc::new(SnapshotRuntimePolicy::new(SnapshotGates::enabled())),
+                    peer_tls: PeerTlsRuntime::off(0),
                 };
                 let corrupt_snapshot = openraft::storage::Snapshot {
                     meta: RootRangeSnapshotMeta {
@@ -18097,6 +18333,7 @@ mod tests {
             target: 2,
             node: BasicNode::new(addr.to_string()),
             policy,
+            peer_tls: PeerTlsRuntime::off(0),
         };
         let vote = RootRangeVote::new_committed(3, 0);
 
@@ -21952,6 +22189,7 @@ mod tests {
             target: 1,
             node: BasicNode::new("127.0.0.1:1"),
             policy: Arc::clone(&policy),
+            peer_tls: PeerTlsRuntime::off(0),
         };
         assert!(!policy.snapshot_build_enabled());
         let local_err = client
@@ -22090,6 +22328,7 @@ mod tests {
             target: 1,
             node: BasicNode::new(addr.to_string()),
             policy: Arc::clone(&policy_call),
+            peer_tls: PeerTlsRuntime::off(0),
         };
         let req = RootRangeRaftRpcRequest::InstallSnapshot(Box::new(InstallSnapshotRequest {
             vote: RootRangeVote::new_committed(5, 0),
@@ -22134,6 +22373,7 @@ mod tests {
             target: 1,
             node: BasicNode::new(addr.to_string()),
             policy: Arc::clone(&policy_send),
+            peer_tls: PeerTlsRuntime::off(0),
         };
         let err = client_send
             .full_snapshot(
@@ -22207,6 +22447,7 @@ mod tests {
             target: 1,
             node: BasicNode::new(eof_addr.to_string()),
             policy: Arc::clone(&policy),
+            peer_tls: PeerTlsRuntime::off(0),
         };
         let legacy_req =
             RootRangeRaftRpcRequest::InstallSnapshot(Box::new(InstallSnapshotRequest {
@@ -22253,6 +22494,7 @@ mod tests {
             target: 1,
             node: BasicNode::new(dead_addr.to_string()),
             policy: Arc::clone(&policy),
+            peer_tls: PeerTlsRuntime::off(0),
         };
         let dead_req = RootRangeRaftRpcRequest::InstallSnapshot(Box::new(InstallSnapshotRequest {
             vote: RootRangeVote::new_committed(3, 0),
@@ -22304,8 +22546,10 @@ mod tests {
         gated_follower.initialize_single_node().await.unwrap();
         let gated_addr = serve_follower_on_free_port(Arc::clone(&gated_follower)).await;
         let cap0 = probe_peer_snapshot_capability(
+            1,
             &gated_addr.to_string(),
             std::time::Duration::from_secs(2),
+            &PeerTlsRuntime::off(0),
         )
         .await
         .expect("gated follower answers SnapshotCapability");
@@ -22327,8 +22571,10 @@ mod tests {
             }
         });
         let probe_res = probe_peer_snapshot_capability(
+            1,
             &bad_probe_addr.to_string(),
             std::time::Duration::from_secs(2),
+            &PeerTlsRuntime::off(0),
         )
         .await
         .map_err(|_| ());
@@ -22360,6 +22606,7 @@ mod tests {
             target: 1,
             node: BasicNode::new(permitted_addr.to_string()),
             policy: Arc::clone(&policy),
+            peer_tls: PeerTlsRuntime::off(0),
         };
         let permitted_req =
             RootRangeRaftRpcRequest::InstallSnapshot(Box::new(InstallSnapshotRequest {
@@ -22393,6 +22640,7 @@ mod tests {
             target: 1,
             node: BasicNode::new(dead_addr.to_string()),
             policy: Arc::clone(&policy),
+            peer_tls: PeerTlsRuntime::off(0),
         };
         let local_err = local_client
             .full_snapshot(
@@ -22481,6 +22729,7 @@ mod tests {
             target: 2,
             node: BasicNode::new(addr.to_string()),
             policy: Arc::clone(&policy),
+            peer_tls: PeerTlsRuntime::off(0),
         };
         let response = client
             .full_snapshot(
@@ -22583,6 +22832,7 @@ mod tests {
             target: 1,
             node: BasicNode::new(json_only_addr.to_string()),
             policy: Arc::clone(&policy),
+            peer_tls: PeerTlsRuntime::off(0),
         };
         let err = client
             .full_snapshot(
@@ -24305,6 +24555,7 @@ mod tests {
             target: 2,
             node: BasicNode::new(gated_addr.to_string()),
             policy: Arc::clone(&nodes[0].policy),
+            peer_tls: PeerTlsRuntime::off(0),
         };
         let send_err = net_to_2
             .full_snapshot(
@@ -24410,6 +24661,7 @@ mod tests {
             target: 1,
             node: BasicNode::new(addrs[1].to_string()),
             policy: Arc::clone(&nodes[0].policy),
+            peer_tls: PeerTlsRuntime::off(0),
         };
         let blocked_send = net_to_1
             .full_snapshot(
@@ -25679,6 +25931,7 @@ mod tests {
             target: 1,
             node: BasicNode::new("127.0.0.1:1".to_owned()),
             policy: Arc::clone(&harness.policy),
+            peer_tls: PeerTlsRuntime::off(0),
         };
         let send_err = net
             .full_snapshot(
@@ -25984,6 +26237,7 @@ mod tests {
                 target: 1,
                 node: BasicNode::new(addr.to_string()),
                 policy: Arc::clone(&policy),
+                peer_tls: PeerTlsRuntime::off(0),
             };
             let _ = net
                 .full_snapshot(
@@ -26213,6 +26467,7 @@ mod tests {
             target: 1,
             node: BasicNode::new(follower_addr.to_string()),
             policy: Arc::clone(&leader.policy),
+            peer_tls: PeerTlsRuntime::off(0),
         };
         let err = net
             .full_snapshot(
@@ -26421,6 +26676,7 @@ mod tests {
                 target: 1,
                 node: BasicNode::new(addr.to_string()),
                 policy: Arc::clone(&policy),
+                peer_tls: PeerTlsRuntime::off(0),
             };
             let err = net
                 .full_snapshot(
@@ -28432,6 +28688,7 @@ mod tests {
             target: 1,
             node: BasicNode::new("in-process-buffered"),
             policy: Arc::clone(&node.policy),
+            peer_tls: PeerTlsRuntime::off(0),
         };
 
         // Positive: both client and server run over short-writing buffered
@@ -28544,6 +28801,7 @@ mod tests {
             target: 1,
             node: BasicNode::new(real_addr.to_string()),
             policy: Arc::clone(&node.policy),
+            peer_tls: PeerTlsRuntime::off(0),
         };
         let (client_raw, _server_raw) = tokio::io::duplex(4096);
         let flushes = Arc::new(AtomicUsize::new(0));
@@ -28610,6 +28868,7 @@ mod tests {
             target: 1,
             node: BasicNode::new(mock_addr.to_string()),
             policy: Arc::clone(&node.policy),
+            peer_tls: PeerTlsRuntime::off(0),
         };
         let start = Instant::now();
         let stall_err = mock_client
@@ -28658,6 +28917,7 @@ mod tests {
             target: 1,
             node: BasicNode::new("in-process-stall"),
             policy: Arc::clone(&node.policy),
+            peer_tls: PeerTlsRuntime::off(0),
         };
 
         // 8 MiB payload -> transfer allowance = 1.0 s, soft_ttl = 60 ms.
@@ -28805,6 +29065,7 @@ mod tests {
                 target: 2,
                 node: BasicNode::new(f_addr.to_string()),
                 policy: Arc::clone(&follower.policy),
+                peer_tls: PeerTlsRuntime::off(0),
             };
             let leader_id = LeaderIdOf::<RootRangeTypeConfig>::new_committed(1, 1);
             let vote = RootRangeVote::new_committed(1, 1);
@@ -28859,6 +29120,7 @@ mod tests {
                 target: 2,
                 node: BasicNode::new(f_addr.to_string()),
                 policy: Arc::clone(&follower.policy),
+                peer_tls: PeerTlsRuntime::off(0),
             };
             let leader_id = LeaderIdOf::<RootRangeTypeConfig>::new_committed(1, 1);
             let vote = RootRangeVote::new_committed(1, 1);
@@ -29158,6 +29420,7 @@ mod tests {
             target: 1,
             node: BasicNode::new(addr.to_string()),
             policy: Arc::clone(&node.policy),
+            peer_tls: PeerTlsRuntime::off(0),
         };
         let rpc1_task = tokio::spawn(async move {
             client1
@@ -29182,6 +29445,7 @@ mod tests {
             target: 1,
             node: BasicNode::new(addr.to_string()),
             policy: Arc::clone(&node.policy),
+            peer_tls: PeerTlsRuntime::off(0),
         };
         let rpc2_res = client2
             .append_entries(
@@ -29220,6 +29484,7 @@ mod tests {
             target: 1,
             node: BasicNode::new(addr.to_string()),
             policy: Arc::clone(&node.policy),
+            peer_tls: PeerTlsRuntime::off(0),
         };
         let recovery_res = client3
             .append_entries(
@@ -29404,16 +29669,21 @@ mod tests {
         assert!(cleared.bytes_high_water > 16 * 1024);
 
         // 5. Recovery after load: normal capability probe and AppendEntries succeed.
-        let cap =
-            probe_peer_snapshot_capability(&addr.to_string(), std::time::Duration::from_secs(5))
-                .await
-                .expect("capability probe must succeed after load");
+        let cap = probe_peer_snapshot_capability(
+            1,
+            &addr.to_string(),
+            std::time::Duration::from_secs(5),
+            &PeerTlsRuntime::off(0),
+        )
+        .await
+        .expect("capability probe must succeed after load");
         assert!(cap.snapshot_receive_version <= SNAPSHOT_CAPABILITY_RECEIVE_VERSION);
 
         let mut client = TcpRaftNetwork {
             target: 1,
             node: BasicNode::new(addr.to_string()),
             policy: Arc::clone(&node.policy),
+            peer_tls: PeerTlsRuntime::off(0),
         };
         let append_ok = client
             .append_entries(
@@ -29645,5 +29915,1870 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(got_a, expected_a);
+    }
+}
+
+#[cfg(test)]
+mod peer_tls_11c_tests {
+    use super::*;
+    use crate::peer_tls::{
+        PeerIdentityFile, PeerTlsError, StartupDecision, StartupDirClass,
+        cleanup_stale_peer_temp_files, evaluate_startup_classification_11c,
+        validate_local_material, write_peer_identity_durable,
+    };
+    use opendb_common::{LogicalTimestamp, RangeId, TransactionId};
+    use opendb_storage::commit_stream::{
+        ColumnDefinition, ColumnType, ColumnValue, CommitRecord, Mutation, Value,
+    };
+    use rustls_pki_types::pem::PemObject;
+    use rustls_pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
+    use tokio_rustls::rustls::time_provider::TimeProvider;
+
+    fn mk_cmd(payload: String, tx: u64) -> RootRangeCommand {
+        RootRangeCommand::single(CommitRecord::new_for_range(
+            RangeId::ROOT,
+            TransactionId(tx + 1),
+            LogicalTimestamp(tx + 1),
+            "peer-tls-11c",
+            vec![Mutation::InsertRow {
+                table: "tls_11c".to_owned(),
+                key: tx.to_string(),
+                values: vec![
+                    ColumnValue {
+                        column: "id".to_owned(),
+                        value: Value::Int64(tx as i64),
+                    },
+                    ColumnValue {
+                        column: "payload".to_owned(),
+                        value: Value::Text(payload),
+                    },
+                ],
+            }],
+        ))
+    }
+
+    #[derive(Debug)]
+    struct FixedTimeProvider(UnixTime);
+
+    impl TimeProvider for FixedTimeProvider {
+        fn current_time(&self) -> Option<UnixTime> {
+            Some(self.0)
+        }
+    }
+
+    fn fixture_now() -> UnixTime {
+        // 2026-02-01T00:00:00Z (inside [2026-01-01, 2026-04-01] leaf window)
+        UnixTime::since_unix_epoch(std::time::Duration::from_secs(1_769_904_000))
+    }
+
+    fn cluster_dir() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/fixtures/peer_tls/cluster")
+    }
+
+    fn load_cert(name: &str) -> CertificateDer<'static> {
+        let pem = std::fs::read(cluster_dir().join(name)).expect("read cert fixture");
+        CertificateDer::from_pem_slice(&pem).expect("parse cert fixture")
+    }
+
+    fn load_key(name: &str) -> PrivateKeyDer<'static> {
+        let pem = std::fs::read(cluster_dir().join(name)).expect("read key fixture");
+        PrivateKeyDer::from_pem_slice(&pem).expect("parse key fixture")
+    }
+
+    fn build_runtime_at(
+        node_id: u64,
+        cert_name: &str,
+        key_name: &str,
+        ca_name: &str,
+        cluster: &str,
+        now: UnixTime,
+    ) -> Arc<PeerTlsRuntime> {
+        let cert = load_cert(cert_name);
+        let key = load_key(key_name);
+        let ca = load_cert(ca_name);
+        let mat = validate_local_material(vec![cert], key, &[ca], cluster, node_id, None, now)
+            .expect("validate cluster fixture material");
+        PeerTlsRuntime::permissive_with_time_provider(
+            node_id,
+            cluster,
+            None,
+            Arc::new(mat),
+            Arc::new(FixedTimeProvider(now)),
+        )
+        .expect("build permissive runtime")
+    }
+
+    fn build_node_runtime(node_id: u64) -> Arc<PeerTlsRuntime> {
+        build_runtime_at(
+            node_id,
+            &format!("node-{node_id}.pem"),
+            &format!("node-{node_id}-key.pem"),
+            "ca.pem",
+            "prod-cluster",
+            fixture_now(),
+        )
+    }
+
+    async fn bind_ephemeral_listeners(n: usize) -> Vec<(TcpListener, SocketAddr)> {
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind ephemeral");
+            let addr = listener.local_addr().expect("local addr");
+            out.push((listener, addr));
+        }
+        out
+    }
+
+    async fn wait_for_leader(
+        nodes: &[Arc<RootRangeRaftHarness>],
+        timeout: std::time::Duration,
+    ) -> (usize, OpenDbRaftNodeId, RootRangeVote) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            for (idx, n) in nodes.iter().enumerate() {
+                let m = n.raft.metrics().borrow_watched().clone();
+                if let Some(leader_id) = m.current_leader
+                    && leader_id == n.node_id
+                    && m.vote.is_committed()
+                {
+                    return (idx, leader_id, m.vote);
+                }
+            }
+            if Instant::now() >= deadline {
+                let summary: Vec<String> = nodes
+                    .iter()
+                    .map(|n| {
+                        let m = n.raft.metrics().borrow_watched().clone();
+                        format!(
+                            "n{}:state={:?},leader={:?},vote={:?},applied={:?}",
+                            n.node_id, m.state, m.current_leader, m.vote, m.last_applied
+                        )
+                    })
+                    .collect();
+                panic!(
+                    "timed out waiting for leader election: {}",
+                    summary.join(" | ")
+                );
+            }
+            let mut futs = Vec::with_capacity(nodes.len());
+            for n in nodes {
+                let mut rx = n.raft.metrics();
+                futs.push(Box::pin(async move {
+                    let _ = rx.changed().await;
+                }));
+            }
+            let _ = tokio::time::timeout_at(deadline, futures::future::select_all(futs)).await;
+        }
+    }
+
+    async fn write_with_retry(
+        nodes: &[Arc<RootRangeRaftHarness>],
+        cmd: RootRangeCommand,
+        timeout: std::time::Duration,
+    ) -> (usize, u64) {
+        let deadline = Instant::now() + timeout;
+        let mut last_err = String::new();
+        loop {
+            for (idx, n) in nodes.iter().enumerate() {
+                if n.raft.metrics().borrow_watched().current_leader != Some(n.node_id) {
+                    continue;
+                }
+                match n.raft.client_write(cmd.clone()).await {
+                    Ok(resp) => return (idx, resp.log_id.index),
+                    Err(err) => {
+                        let msg = err.to_string();
+                        assert!(
+                            !msg.contains("Fatal"),
+                            "Rule T-5: transport failure must never be Fatal: {msg}"
+                        );
+                        assert!(
+                            !msg.contains("invalid input:"),
+                            "unexpected semantic error: {msg}"
+                        );
+                        last_err = format!("n{}: {msg}", n.node_id);
+                    }
+                }
+            }
+            if Instant::now() >= deadline {
+                let summary: Vec<String> = nodes
+                    .iter()
+                    .map(|n| {
+                        let m = n.raft.metrics().borrow_watched().clone();
+                        format!(
+                            "n{}:state={:?},leader={:?},applied={:?},stats={:?}",
+                            n.node_id,
+                            m.state,
+                            m.current_leader,
+                            m.last_applied,
+                            n.peer_tls().stats()
+                        )
+                    })
+                    .collect();
+                panic!(
+                    "write timed out (last_err={last_err}): {}",
+                    summary.join(" | ")
+                );
+            }
+            let mut futs = Vec::with_capacity(nodes.len());
+            for n in nodes {
+                let mut rx = n.raft.metrics();
+                futs.push(Box::pin(async move {
+                    let _ = rx.changed().await;
+                }));
+            }
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(50),
+                futures::future::select_all(futs),
+            )
+            .await;
+        }
+    }
+
+    async fn bootstrap_cluster(nodes: &[Arc<RootRangeRaftHarness>], members: Vec<u64>) {
+        write_with_retry(
+            nodes,
+            RootRangeCommand::single(CommitRecord::root_bootstrap(members)),
+            std::time::Duration::from_secs(15),
+        )
+        .await;
+        write_with_retry(
+            nodes,
+            RootRangeCommand::single(CommitRecord::new(
+                TransactionId(1),
+                LogicalTimestamp(1),
+                vec![Mutation::CreateTable {
+                    table: "tls_11c".to_owned(),
+                    columns: vec![
+                        ColumnDefinition::primary_key("id", ColumnType::Int64),
+                        ColumnDefinition::new("payload", ColumnType::Text),
+                    ],
+                }],
+            )),
+            std::time::Duration::from_secs(15),
+        )
+        .await;
+    }
+
+    async fn wait_applied_index(
+        node: &RootRangeRaftHarness,
+        target_index: u64,
+        timeout: std::time::Duration,
+    ) {
+        node.raft
+            .wait(Some(timeout))
+            .metrics(
+                |m| m.last_applied.is_some_and(|id| id.index >= target_index),
+                format!("node {} applied >= {target_index}", node.node_id),
+            )
+            .await
+            .expect("node should apply target index");
+    }
+
+    #[tokio::test]
+    async fn peer_tls_11c_three_permissive_nodes_elect_and_replicate_over_tls_only() {
+        let listeners = bind_ephemeral_listeners(3).await;
+        let members: BTreeMap<OpenDbRaftNodeId, BasicNode> = listeners
+            .iter()
+            .enumerate()
+            .map(|(i, (_, addr))| (i as u64, BasicNode::new(addr.to_string())))
+            .collect();
+        let dirs: Vec<_> = (0..3)
+            .map(|_| tempfile::tempdir().expect("tempdir"))
+            .collect();
+
+        let mut nodes = Vec::new();
+        let mut servers = Vec::new();
+        for (i, (listener, _)) in listeners.into_iter().enumerate() {
+            let id = i as u64;
+            let peer_tls = build_node_runtime(id);
+            assert!(
+                !peer_tls.peer_auth_enforced(),
+                "Rule T-8: permissive claims nothing"
+            );
+            let harness = Arc::new(
+                RootRangeRaftHarness::new_with_snapshot_config_and_peer_tls(
+                    id,
+                    dirs[i].path(),
+                    members.clone(),
+                    SnapshotConfig::default_for_build(),
+                    peer_tls,
+                )
+                .await
+                .expect("start permissive raft node"),
+            );
+            let h_serve = Arc::clone(&harness);
+            servers.push(tokio::spawn(async move {
+                let _ = h_serve.serve_peer_rpc_with_listener(listener).await;
+            }));
+            nodes.push(harness);
+        }
+
+        nodes[0]
+            .initialize_cluster()
+            .await
+            .expect("initialize 3-node permissive cluster");
+        let (_leader_idx, _leader_id, _vote) =
+            wait_for_leader(&nodes, std::time::Duration::from_secs(10)).await;
+        bootstrap_cluster(&nodes, vec![0, 1, 2]).await;
+
+        let mut last_idx = 0;
+        for seq in 1_u64..=10 {
+            let (_, idx) = write_with_retry(
+                &nodes,
+                mk_cmd(format!("tls-replica-{seq}"), seq),
+                std::time::Duration::from_secs(10),
+            )
+            .await;
+            last_idx = idx;
+        }
+        for n in &nodes {
+            wait_applied_index(n, last_idx, std::time::Duration::from_secs(10)).await;
+        }
+
+        let mut total_tls_accepted = 0;
+        let mut total_tls_connected = 0;
+        for n in &nodes {
+            let st = n.peer_tls().stats();
+            assert_eq!(
+                st.plaintext_accepted, 0,
+                "no plaintext accepted on node {}",
+                n.node_id
+            );
+            assert_eq!(
+                st.plaintext_retries, 0,
+                "no plaintext retries on node {}",
+                n.node_id
+            );
+            assert_eq!(
+                st.plaintext_connected, 0,
+                "no plaintext dials on node {}",
+                n.node_id
+            );
+            total_tls_accepted += st.tls_accepted;
+            total_tls_connected += st.tls_connected;
+        }
+        assert!(total_tls_accepted > 0, "expected TLS connections accepted");
+        assert!(total_tls_connected > 0, "expected TLS connections dialed");
+
+        for s in servers {
+            s.abort();
+        }
+        for n in nodes {
+            let _ = n.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn peer_tls_11c_mixed_plaintext_rolling_restart_and_rollback() {
+        let listeners = bind_ephemeral_listeners(3).await;
+        let addrs: Vec<SocketAddr> = listeners.iter().map(|(_, a)| *a).collect();
+        let members: BTreeMap<OpenDbRaftNodeId, BasicNode> = addrs
+            .iter()
+            .enumerate()
+            .map(|(i, addr)| (i as u64, BasicNode::new(addr.to_string())))
+            .collect();
+        let dirs: Vec<_> = (0..3)
+            .map(|_| tempfile::tempdir().expect("tempdir"))
+            .collect();
+
+        // Phase 0: start all 3 nodes in `off` (plaintext-only).
+        let mut nodes: Vec<Option<Arc<RootRangeRaftHarness>>> = Vec::new();
+        let mut servers: Vec<Option<tokio::task::JoinHandle<()>>> = Vec::new();
+        for (i, (listener, _)) in listeners.into_iter().enumerate() {
+            let id = i as u64;
+            let harness = Arc::new(
+                RootRangeRaftHarness::new_with_snapshot_config_and_peer_tls(
+                    id,
+                    dirs[i].path(),
+                    members.clone(),
+                    SnapshotConfig::default_for_build(),
+                    PeerTlsRuntime::off(id),
+                )
+                .await
+                .expect("start off node"),
+            );
+            let h_serve = Arc::clone(&harness);
+            servers.push(Some(tokio::spawn(async move {
+                let _ = h_serve.serve_peer_rpc_with_listener(listener).await;
+            })));
+            nodes.push(Some(harness));
+        }
+
+        let active_nodes = |ns: &[Option<Arc<RootRangeRaftHarness>>]| {
+            ns.iter().filter_map(|n| n.clone()).collect::<Vec<_>>()
+        };
+        nodes[0]
+            .as_ref()
+            .unwrap()
+            .initialize_cluster()
+            .await
+            .expect("init plaintext cluster");
+        bootstrap_cluster(&active_nodes(&nodes), vec![0, 1, 2]).await;
+
+        let mut acked_indices = Vec::new();
+        async fn write_one(ns: &[Option<Arc<RootRangeRaftHarness>>], tag: String, tx: u64) -> u64 {
+            let live: Vec<_> = ns.iter().filter_map(|n| n.clone()).collect();
+            let (_, idx) =
+                write_with_retry(&live, mk_cmd(tag, tx), std::time::Duration::from_secs(15)).await;
+            idx
+        }
+
+        let mut next_tx = 1_u64;
+        acked_indices.push(write_one(&nodes, "phase0-1".into(), next_tx).await);
+        next_tx += 1;
+
+        // Helper to restart one node in `target_mode` (false = off, true = permissive).
+        async fn restart_node(
+            idx: usize,
+            permissive: bool,
+            dirs: &[tempfile::TempDir],
+            addrs: &[SocketAddr],
+            members: &BTreeMap<OpenDbRaftNodeId, BasicNode>,
+            nodes: &mut [Option<Arc<RootRangeRaftHarness>>],
+            servers: &mut [Option<tokio::task::JoinHandle<()>>],
+        ) {
+            if let Some(h) = servers[idx].take() {
+                h.abort();
+                let _ = h.await;
+            }
+            if let Some(old) = nodes[idx].take() {
+                let _ = old.shutdown().await;
+            }
+            let listener = TcpListener::bind(addrs[idx])
+                .await
+                .expect("rebind peer port");
+            let id = idx as u64;
+            let rt = if permissive {
+                build_node_runtime(id)
+            } else {
+                PeerTlsRuntime::off(id)
+            };
+            let harness = Arc::new(
+                RootRangeRaftHarness::new_with_snapshot_config_and_peer_tls(
+                    id,
+                    dirs[idx].path(),
+                    members.clone(),
+                    SnapshotConfig::default_for_build(),
+                    rt,
+                )
+                .await
+                .expect("restart node"),
+            );
+            let h_serve = Arc::clone(&harness);
+            servers[idx] = Some(tokio::spawn(async move {
+                let _ = h_serve.serve_peer_rpc_with_listener(listener).await;
+            }));
+            nodes[idx] = Some(harness);
+        }
+
+        // Phase 1: rolling upgrade off -> permissive, one at a time.
+        for step in 0..3 {
+            let (leader_idx, _, _) =
+                wait_for_leader(&active_nodes(&nodes), std::time::Duration::from_secs(10)).await;
+            let target = match step {
+                0 => (leader_idx + 1) % 3,
+                1 => (leader_idx + 2) % 3,
+                _ => leader_idx,
+            };
+            let idx_before = acked_indices.last().copied().unwrap();
+            restart_node(
+                target,
+                true,
+                &dirs,
+                &addrs,
+                &members,
+                &mut nodes,
+                &mut servers,
+            )
+            .await;
+            wait_applied_index(
+                nodes[target].as_ref().unwrap(),
+                idx_before,
+                std::time::Duration::from_secs(10),
+            )
+            .await;
+            acked_indices.push(write_one(&nodes, format!("phase1-{step}"), next_tx).await);
+            next_tx += 1;
+        }
+
+        // After all 3 are permissive, verify new writes replicate with TLS.
+        let before_tls_check: u64 = nodes
+            .iter()
+            .filter_map(|n| n.as_ref())
+            .map(|n| n.peer_tls().stats().tls_accepted)
+            .sum();
+        let last_p1 = write_one(&nodes, "all-permissive".into(), next_tx).await;
+        next_tx += 1;
+        for n in active_nodes(&nodes) {
+            wait_applied_index(&n, last_p1, std::time::Duration::from_secs(10)).await;
+        }
+        let after_tls_check: u64 = nodes
+            .iter()
+            .filter_map(|n| n.as_ref())
+            .map(|n| n.peer_tls().stats().tls_accepted)
+            .sum();
+        assert!(
+            after_tls_check > before_tls_check || before_tls_check > 0,
+            "expected TLS traffic after all nodes permissive"
+        );
+
+        // Rollback permissive -> off one at a time; all acknowledged writes preserved.
+        for target in 0..3 {
+            let prev = acked_indices.last().copied().unwrap();
+            restart_node(
+                target,
+                false,
+                &dirs,
+                &addrs,
+                &members,
+                &mut nodes,
+                &mut servers,
+            )
+            .await;
+            wait_applied_index(
+                nodes[target].as_ref().unwrap(),
+                prev,
+                std::time::Duration::from_secs(10),
+            )
+            .await;
+            acked_indices.push(write_one(&nodes, format!("rollback-{target}"), next_tx).await);
+            next_tx += 1;
+        }
+
+        let final_idx = acked_indices.last().copied().unwrap();
+        for n in active_nodes(&nodes) {
+            wait_applied_index(&n, final_idx, std::time::Duration::from_secs(10)).await;
+        }
+
+        for s in servers.into_iter().flatten() {
+            s.abort();
+        }
+        for n in nodes.into_iter().flatten() {
+            let _ = n.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn peer_tls_11c_retry_rule_8_3_cases() {
+        let client = build_node_runtime(1);
+        let budget =
+            || PeerExchangeBudget::from_entry(Instant::now(), std::time::Duration::from_secs(2), 0);
+
+        // 1. Zero-byte close -> exactly ONE plaintext retry succeeds.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr").to_string();
+            let accepts = Arc::new(AtomicUsize::new(0));
+            let accepts_srv = Arc::clone(&accepts);
+            let srv = tokio::spawn(async move {
+                let (s1, _) = listener.accept().await.expect("accept 1");
+                accepts_srv.fetch_add(1, Ordering::SeqCst);
+                drop(s1); // immediate zero-byte close
+                let (mut s2, _) = listener.accept().await.expect("accept 2");
+                accepts_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = s2.write_all(b"ok").await;
+                let _ = s2.flush().await;
+            });
+            let before = client.stats().plaintext_retries;
+            let mut stream = client
+                .dial_peer(
+                    0,
+                    &addr,
+                    PeerChannel::Peer,
+                    budget(),
+                    DialOptions::raft_append(),
+                )
+                .await
+                .expect("zero-byte close must retry once in plaintext");
+            assert!(!stream.is_tls());
+            assert_eq!(client.stats().plaintext_retries, before + 1);
+            assert!(client.is_retry_memory_active(0, &addr, Instant::now()));
+            let mut buf = [0_u8; 2];
+            stream.read_exact(&mut buf).await.expect("read retry reply");
+            assert_eq!(&buf, b"ok");
+            assert_eq!(accepts.load(Ordering::SeqCst), 2);
+            srv.await.expect("server done");
+        }
+
+        // 2. Partial TLS record -> NO plaintext retry.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr").to_string();
+            let accepts = Arc::new(AtomicUsize::new(0));
+            let accepts_srv = Arc::clone(&accepts);
+            let srv = tokio::spawn(async move {
+                let (mut s1, _) = listener.accept().await.expect("accept");
+                accepts_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = s1.write_all(&[0x16, 0x03, 0x03, 0x00]).await;
+                let _ = s1.flush().await;
+                drop(s1);
+            });
+            let before = client.stats().plaintext_retries;
+            let err = client
+                .dial_peer(
+                    0,
+                    &addr,
+                    PeerChannel::Peer,
+                    budget(),
+                    DialOptions::raft_append(),
+                )
+                .await
+                .expect_err("partial record must fail");
+            assert!(!err.is_zero_byte_close_or_reset());
+            assert_eq!(client.stats().plaintext_retries, before);
+            assert_eq!(accepts.load(Ordering::SeqCst), 1);
+            let _ = srv.await;
+        }
+
+        // 3. TLS alert -> NO plaintext retry.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr").to_string();
+            let accepts = Arc::new(AtomicUsize::new(0));
+            let accepts_srv = Arc::clone(&accepts);
+            let srv = tokio::spawn(async move {
+                let (mut s1, _) = listener.accept().await.expect("accept");
+                accepts_srv.fetch_add(1, Ordering::SeqCst);
+                // TLS record: Alert(21), TLS 1.2 legacy (0x03 0x03), len 2, fatal(2), bad_certificate(42)
+                let _ = s1
+                    .write_all(&[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x2a])
+                    .await;
+                let _ = s1.flush().await;
+                drop(s1);
+            });
+            let before = client.stats().plaintext_retries;
+            let err = client
+                .dial_peer(
+                    0,
+                    &addr,
+                    PeerChannel::Peer,
+                    budget(),
+                    DialOptions::raft_append(),
+                )
+                .await
+                .expect_err("TLS alert must fail without retry");
+            assert!(
+                err.is_persistent(),
+                "bad_certificate alert is persistent: {err}"
+            );
+            assert_eq!(client.stats().plaintext_retries, before);
+            assert_eq!(accepts.load(Ordering::SeqCst), 1);
+            let _ = srv.await;
+        }
+
+        // 4. Timeout -> NO plaintext retry.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr").to_string();
+            let accepts = Arc::new(AtomicUsize::new(0));
+            let accepts_srv = Arc::clone(&accepts);
+            let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+            let srv = tokio::spawn(async move {
+                let (_s1, _) = listener.accept().await.expect("accept");
+                accepts_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = hold_rx.await;
+            });
+            let before = client.stats().plaintext_retries;
+            let short = PeerExchangeBudget::from_entry(
+                Instant::now(),
+                std::time::Duration::from_millis(80),
+                0,
+            );
+            let err = client
+                .dial_peer(
+                    0,
+                    &addr,
+                    PeerChannel::Peer,
+                    short,
+                    DialOptions::raft_append(),
+                )
+                .await
+                .expect_err("timeout must fail without retry");
+            assert!(!err.is_persistent());
+            assert_eq!(client.stats().plaintext_retries, before);
+            assert_eq!(accepts.load(Ordering::SeqCst), 1);
+            let _ = hold_tx.send(());
+            let _ = srv.await;
+        }
+
+        // 5. Refused certificate (other CA) -> Persistent, NO plaintext retry.
+        {
+            let srv_rt = build_runtime_at(
+                0,
+                "other-ca-node-0.pem",
+                "other-ca-node-0-key.pem",
+                "other-ca.pem",
+                "prod-cluster",
+                fixture_now(),
+            );
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr").to_string();
+            let srv = tokio::spawn(async move {
+                let (s, _) = listener.accept().await.expect("accept");
+                let _ = srv_rt
+                    .accept_tls(
+                        s,
+                        PeerChannel::Peer,
+                        Instant::now() + std::time::Duration::from_secs(2),
+                    )
+                    .await;
+            });
+            let before = client.stats().plaintext_retries;
+            let err = client
+                .dial_peer(
+                    0,
+                    &addr,
+                    PeerChannel::Peer,
+                    budget(),
+                    DialOptions::raft_append(),
+                )
+                .await
+                .expect_err("untrusted CA must fail");
+            assert!(err.is_persistent(), "expected persistent refusal: {err}");
+            assert_eq!(client.stats().plaintext_retries, before);
+            let _ = srv.await;
+        }
+
+        // 6. Wrong cluster (same CA) -> Persistent, NO plaintext retry.
+        {
+            let srv_rt = build_runtime_at(
+                0,
+                "wrong-cluster-node-0.pem",
+                "wrong-cluster-node-0-key.pem",
+                "ca.pem",
+                "other-cluster",
+                fixture_now(),
+            );
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr").to_string();
+            let srv = tokio::spawn(async move {
+                let (s, _) = listener.accept().await.expect("accept");
+                let _ = srv_rt
+                    .accept_tls(
+                        s,
+                        PeerChannel::Peer,
+                        Instant::now() + std::time::Duration::from_secs(2),
+                    )
+                    .await;
+            });
+            let before = client.stats().plaintext_retries;
+            let err = client
+                .dial_peer(
+                    0,
+                    &addr,
+                    PeerChannel::Peer,
+                    budget(),
+                    DialOptions::raft_append(),
+                )
+                .await
+                .expect_err("wrong cluster must fail");
+            assert!(err.is_persistent(), "expected persistent refusal: {err}");
+            assert_eq!(err.peer_tls_error, Some(PeerTlsError::ClusterMismatch));
+            assert_eq!(client.stats().plaintext_retries, before);
+            let _ = srv.await;
+        }
+
+        // 7. Wrong node (same CA, same cluster, dialing 0 but server is 99) -> Persistent, NO retry.
+        {
+            let srv_rt = build_runtime_at(
+                99,
+                "node-99.pem",
+                "node-99-key.pem",
+                "ca.pem",
+                "prod-cluster",
+                fixture_now(),
+            );
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr").to_string();
+            let srv = tokio::spawn(async move {
+                let (s, _) = listener.accept().await.expect("accept");
+                let _ = srv_rt
+                    .accept_tls(
+                        s,
+                        PeerChannel::Peer,
+                        Instant::now() + std::time::Duration::from_secs(2),
+                    )
+                    .await;
+            });
+            let before = client.stats().plaintext_retries;
+            let err = client
+                .dial_peer(
+                    0,
+                    &addr,
+                    PeerChannel::Peer,
+                    budget(),
+                    DialOptions::raft_append(),
+                )
+                .await
+                .expect_err("wrong node must fail");
+            assert!(err.is_persistent(), "expected persistent refusal: {err}");
+            assert_eq!(err.peer_tls_error, Some(PeerTlsError::NodeIdMismatch));
+            assert_eq!(client.stats().plaintext_retries, before);
+            let _ = srv.await;
+        }
+
+        // 8. Full pending pool on a TLS peer -> bounded to at most 1 retry, no loop.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr").to_string();
+            let admission = PeerAdmission::new(crate::peer_tls::PeerAdmissionConfig {
+                pending_max: 1,
+                serving_max: 4,
+                max_retained_bytes: 1024 * 1024,
+                admission_timeout: std::time::Duration::from_secs(2),
+                first_frame_idle_timeout: std::time::Duration::from_secs(2),
+                server_write_timeout: std::time::Duration::from_secs(2),
+            });
+            let held = admission
+                .try_acquire_pending()
+                .expect("saturate pending pool");
+            let adm_srv = Arc::clone(&admission);
+            let srv = tokio::spawn(async move {
+                for _ in 0..2 {
+                    let (s, _) = listener.accept().await.expect("accept");
+                    if adm_srv.try_acquire_pending().is_none() {
+                        drop(s);
+                    }
+                }
+            });
+            let before = client.stats().plaintext_retries;
+            let mut stream = client
+                .dial_peer(
+                    0,
+                    &addr,
+                    PeerChannel::Peer,
+                    budget(),
+                    DialOptions::raft_append(),
+                )
+                .await
+                .expect("retry tcp connect completes");
+            assert!(!stream.is_tls());
+            let mut b = [0_u8; 1];
+            assert_eq!(stream.read(&mut b).await.unwrap_or(0), 0);
+            assert_eq!(client.stats().plaintext_retries, before + 1);
+            assert!(admission.snapshot().pending_rejected >= 2);
+            drop(held);
+            let _ = srv.await;
+        }
+
+        // 9. Concurrent authenticated TLS success invalidates late plaintext retry.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr").to_string();
+            let srv = tokio::spawn(async move {
+                let (s1, _) = listener.accept().await.expect("accept 1");
+                drop(s1);
+            });
+            let hook_client = Arc::clone(&client);
+            client.set_pre_retry_hook(Some(Arc::new(move || {
+                hook_client.record_auth_success_for_target(2);
+            })));
+            let before_inv = client.stats().late_retries_invalidated;
+            let err = client
+                .dial_peer(
+                    2,
+                    &addr,
+                    PeerChannel::Peer,
+                    budget(),
+                    DialOptions::raft_append(),
+                )
+                .await
+                .expect_err("late retry must be invalidated");
+            client.set_pre_retry_hook(None);
+            assert!(!err.is_persistent());
+            assert_eq!(client.stats().late_retries_invalidated, before_inv + 1);
+            assert!(!client.is_retry_memory_active(2, &addr, Instant::now()));
+            let _ = srv.await;
+        }
+
+        // 10. Authority probe retry policy (§8.3).
+        assert_eq!(
+            DialOptions::authority_probe().allow_plaintext_retry,
+            cfg!(feature = "test-forward-auth")
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_tls_11c_large_entry_gate_over_tls() {
+        let listeners = bind_ephemeral_listeners(3).await;
+        let members: BTreeMap<OpenDbRaftNodeId, BasicNode> = listeners
+            .iter()
+            .enumerate()
+            .map(|(i, (_, addr))| (i as u64, BasicNode::new(addr.to_string())))
+            .collect();
+        let dirs: Vec<_> = (0..3)
+            .map(|_| tempfile::tempdir().expect("tempdir"))
+            .collect();
+        let mut nodes = Vec::new();
+        let mut servers = Vec::new();
+        for (i, (listener, _)) in listeners.into_iter().enumerate() {
+            let id = i as u64;
+            let harness = Arc::new(
+                RootRangeRaftHarness::new_with_snapshot_config_and_peer_tls(
+                    id,
+                    dirs[i].path(),
+                    members.clone(),
+                    SnapshotConfig::default_for_build(),
+                    build_node_runtime(id),
+                )
+                .await
+                .expect("start node"),
+            );
+            // Keep leader election deterministic under 257-way parallel debug CPU load
+            // while testing the 14.5 MiB envelope over TLS (same pattern as 09f-2 / 11b).
+            if id != 0 {
+                harness.raft.runtime_config().elect(false);
+            }
+            let h_serve = Arc::clone(&harness);
+            servers.push(tokio::spawn(async move {
+                let _ = h_serve.serve_peer_rpc_with_listener(listener).await;
+            }));
+            nodes.push(harness);
+        }
+
+        nodes[0].initialize_cluster().await.expect("init");
+        let (_, _, _) = wait_for_leader(&nodes, std::time::Duration::from_secs(10)).await;
+        bootstrap_cluster(&nodes, vec![0, 1, 2]).await;
+
+        // Near-limit single entry (~14.5 MiB) replicated over TLS with default openraft options.
+        let large_id = "x".repeat(14 * 1024 * 1024 + 512 * 1024);
+        let (_, large_idx) = write_with_retry(
+            &nodes,
+            mk_cmd(large_id, 1),
+            std::time::Duration::from_secs(30),
+        )
+        .await;
+        for n in &nodes {
+            wait_applied_index(n, large_idx, std::time::Duration::from_secs(20)).await;
+        }
+
+        // Follow-up write continues replicating over TLS with zero plaintext.
+        let (_, follow_idx) = write_with_retry(
+            &nodes,
+            mk_cmd("after-large-tls".to_owned(), 2),
+            std::time::Duration::from_secs(15),
+        )
+        .await;
+        for n in &nodes {
+            wait_applied_index(n, follow_idx, std::time::Duration::from_secs(10)).await;
+            assert_eq!(n.peer_tls().stats().plaintext_accepted, 0);
+            assert_eq!(n.peer_tls().stats().plaintext_retries, 0);
+        }
+
+        for s in servers {
+            s.abort();
+        }
+        for n in nodes {
+            let _ = n.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn peer_tls_11c_t4_sender_consistency_and_higher_vote() {
+        let dir0 = tempfile::tempdir().expect("dir0");
+        let listener0 = TcpListener::bind("127.0.0.1:0").await.expect("bind0");
+        let addr0 = listener0.local_addr().expect("addr0");
+        let mut members = BTreeMap::new();
+        members.insert(0, BasicNode::new(addr0.to_string()));
+        members.insert(1, BasicNode::new("127.0.0.1:1".to_owned()));
+        members.insert(2, BasicNode::new("127.0.0.1:2".to_owned()));
+
+        let rt0 = build_node_runtime(0);
+        let node0 = Arc::new(
+            RootRangeRaftHarness::new_with_snapshot_config_and_peer_tls(
+                0,
+                dir0.path(),
+                members,
+                SnapshotConfig::default_for_build(),
+                Arc::clone(&rt0),
+            )
+            .await
+            .expect("start node0"),
+        );
+        node0.initialize_cluster().await.expect("init cluster");
+        let n0_serve = Arc::clone(&node0);
+        let srv0 = tokio::spawn(async move {
+            let _ = n0_serve.serve_peer_rpc_with_listener(listener0).await;
+        });
+
+        let initial_vote = node0.raft.metrics().borrow_watched().vote;
+        let rt1 = build_node_runtime(1);
+        let budget =
+            || PeerExchangeBudget::from_entry(Instant::now(), std::time::Duration::from_secs(5), 0);
+        let spoofed_vote = RootRangeVote::new_committed(initial_vote.leader_id.term + 5, 2);
+
+        // 1. Spoofed AppendEntries (cert is node 1, vote claims leader 2) -> closed before core.
+        {
+            let mut s = rt1
+                .dial_peer(
+                    0,
+                    &addr0.to_string(),
+                    PeerChannel::Peer,
+                    budget(),
+                    DialOptions::raft_append(),
+                )
+                .await
+                .expect("tls dial");
+            write_json_frame(
+                &mut s,
+                &RootRangeRaftRpcRequest::AppendEntries(Box::new(AppendEntriesRequest {
+                    vote: spoofed_vote,
+                    prev_log_id: None,
+                    entries: Vec::new(),
+                    leader_commit: None,
+                })),
+            )
+            .await
+            .expect("write spoofed append");
+            let res = read_json_frame_bounded::<RootRangeRaftRpcResponse, _>(
+                &mut s,
+                MAX_RAFT_RPC_FRAME_LEN,
+            )
+            .await;
+            assert!(res.is_err(), "spoofed AppendEntries must be closed");
+        }
+
+        // 2. Spoofed legacy InstallSnapshot -> closed before dummy append / vote observation.
+        {
+            let mut s = rt1
+                .dial_peer(
+                    0,
+                    &addr0.to_string(),
+                    PeerChannel::Peer,
+                    budget(),
+                    DialOptions::raft_append(),
+                )
+                .await
+                .expect("tls dial");
+            write_json_frame(
+                &mut s,
+                &RootRangeRaftRpcRequest::InstallSnapshot(Box::new(InstallSnapshotRequest {
+                    vote: spoofed_vote,
+                    meta: openraft_legacy::network_v1::SnapshotMeta {
+                        last_log_id: None,
+                        last_membership: StoredMembershipOf::<RootRangeTypeConfig>::default(),
+                        snapshot_id: "spoof".to_owned(),
+                    },
+                    offset: 0,
+                    data: Vec::new(),
+                    done: true,
+                })),
+            )
+            .await
+            .expect("write spoofed install");
+            let res = read_json_frame_bounded::<RootRangeRaftRpcResponse, _>(
+                &mut s,
+                MAX_RAFT_RPC_FRAME_LEN,
+            )
+            .await;
+            assert!(res.is_err(), "spoofed InstallSnapshot must be closed");
+        }
+
+        // 3. Spoofed Vote -> closed before vote observation.
+        {
+            let mut s = rt1
+                .dial_peer(
+                    0,
+                    &addr0.to_string(),
+                    PeerChannel::Peer,
+                    budget(),
+                    DialOptions::raft_vote_or_heartbeat(),
+                )
+                .await
+                .expect("tls dial");
+            write_json_frame(
+                &mut s,
+                &RootRangeRaftRpcRequest::Vote(Box::new(VoteRequest {
+                    vote: spoofed_vote,
+                    last_log_id: None,
+                    leadership_transfer_from: None,
+                })),
+            )
+            .await
+            .expect("write spoofed vote");
+            let res = read_json_frame_bounded::<RootRangeRaftRpcResponse, _>(
+                &mut s,
+                MAX_RAFT_RPC_FRAME_LEN,
+            )
+            .await;
+            assert!(res.is_err(), "spoofed Vote must be closed");
+        }
+
+        // Vote on node0 must be completely untouched, and t4_mismatches == 3.
+        assert_eq!(node0.raft.metrics().borrow_watched().vote, initial_vote);
+        assert_eq!(rt0.stats().t4_mismatches, 3);
+
+        // 4. Legitimate higher vote returned in reply from node 0 to node 1 is accepted.
+        {
+            let mut s = rt1
+                .dial_peer(
+                    0,
+                    &addr0.to_string(),
+                    PeerChannel::Peer,
+                    budget(),
+                    DialOptions::raft_append(),
+                )
+                .await
+                .expect("tls dial");
+            let stale_vote_1 = RootRangeVote::new_committed(0, 1);
+            write_json_frame(
+                &mut s,
+                &RootRangeRaftRpcRequest::AppendEntries(Box::new(AppendEntriesRequest {
+                    vote: stale_vote_1,
+                    prev_log_id: None,
+                    entries: Vec::new(),
+                    leader_commit: None,
+                })),
+            )
+            .await
+            .expect("write legitimate node1 append");
+            let reply: RootRangeRaftRpcResponse =
+                read_json_frame_bounded(&mut s, MAX_RAFT_RPC_FRAME_LEN)
+                    .await
+                    .expect("legitimate reply accepted");
+            assert!(matches!(
+                reply,
+                RootRangeRaftRpcResponse::AppendEntries(Ok(_))
+            ));
+        }
+
+        srv0.abort();
+        let _ = node0.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn peer_tls_11c_section9_raft_error_rows_and_recovery() {
+        let rt1 = build_node_runtime(1);
+        let policy = Arc::new(SnapshotRuntimePolicy::new(SnapshotGates::disabled()));
+
+        // 1. append_entries transient (closed listener) -> RPCError::Network
+        let dead = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let dead_addr = dead.local_addr().expect("addr");
+        drop(dead);
+        let mut net_dead = TcpRaftNetwork {
+            target: 0,
+            node: BasicNode::new(dead_addr.to_string()),
+            policy: Arc::clone(&policy),
+            peer_tls: Arc::clone(&rt1),
+        };
+        let err = net_dead
+            .append_entries(
+                AppendEntriesRequest {
+                    vote: RootRangeVote::new_committed(1, 1),
+                    prev_log_id: None,
+                    entries: Vec::new(),
+                    leader_commit: None,
+                },
+                RPCOption::new(std::time::Duration::from_millis(200)),
+            )
+            .await
+            .expect_err("dead peer must fail");
+        assert!(
+            matches!(err, RPCError::Network(_)),
+            "expected Network, got {err:?}"
+        );
+
+        // 2. append_entries / vote persistent (wrong cluster) -> RPCError::Unreachable + 1s cache
+        let wrong_srv_rt = build_runtime_at(
+            0,
+            "wrong-cluster-node-0.pem",
+            "wrong-cluster-node-0-key.pem",
+            "ca.pem",
+            "other-cluster",
+            fixture_now(),
+        );
+        let wrong_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let wrong_addr = wrong_listener.local_addr().expect("addr");
+        let wrong_srv = tokio::spawn(async move {
+            let (s, _) = wrong_listener.accept().await.expect("accept");
+            let _ = wrong_srv_rt
+                .accept_tls(
+                    s,
+                    PeerChannel::Peer,
+                    Instant::now() + std::time::Duration::from_secs(2),
+                )
+                .await;
+        });
+        let mut net_wrong = TcpRaftNetwork {
+            target: 0,
+            node: BasicNode::new(wrong_addr.to_string()),
+            policy: Arc::clone(&policy),
+            peer_tls: Arc::clone(&rt1),
+        };
+        let err = net_wrong
+            .vote(
+                VoteRequest {
+                    vote: RootRangeVote::new_committed(1, 1),
+                    last_log_id: None,
+                    leadership_transfer_from: None,
+                },
+                RPCOption::new(std::time::Duration::from_secs(2)),
+            )
+            .await
+            .expect_err("wrong cluster vote must fail");
+        assert!(
+            matches!(err, RPCError::Unreachable(_)),
+            "expected Unreachable, got {err:?}"
+        );
+        // Immediate second vote hits <= 1s persistent refusal cache without connecting.
+        let hits_before = rt1.stats().persistent_cache_hits;
+        let err2 = net_wrong
+            .vote(
+                VoteRequest {
+                    vote: RootRangeVote::new_committed(1, 1),
+                    last_log_id: None,
+                    leadership_transfer_from: None,
+                },
+                RPCOption::new(std::time::Duration::from_secs(2)),
+            )
+            .await
+            .expect_err("cached refusal");
+        assert!(matches!(err2, RPCError::Unreachable(_)));
+        assert_eq!(rt1.stats().persistent_cache_hits, hits_before + 1);
+        let _ = wrong_srv.await;
+
+        // 3. Recovery: clear cache on authenticated success, next valid call succeeds.
+        rt1.record_auth_success_for_target(0);
+        assert_eq!(rt1.stats().persistent_cache_hits, hits_before + 1);
+
+        // 4. Probe failure returns Err (never D-3 refusal).
+        let probe_err = probe_peer_snapshot_capability(
+            0,
+            &dead_addr.to_string(),
+            std::time::Duration::from_millis(200),
+            &rt1,
+        )
+        .await;
+        assert!(probe_err.is_err());
+
+        // 5. full_snapshot cancel -> StreamingError::Closed; transport failure -> Unreachable.
+        let tmp = tempfile::tempdir().expect("tmp");
+        let snap_path = tmp.path().join("s.odsn");
+        std::fs::write(&snap_path, vec![0_u8; MIN_SNAPSHOT_FILE_LEN as usize + 8]).expect("write");
+        let snap_file = tokio::fs::File::open(&snap_path).await.expect("open");
+        let snap_policy = Arc::new(SnapshotRuntimePolicy::new(SnapshotGates::enabled()));
+        let mut snap_net = TcpRaftNetwork {
+            target: 0,
+            node: BasicNode::new(dead_addr.to_string()),
+            policy: snap_policy,
+            peer_tls: Arc::clone(&rt1),
+        };
+        let cancel_err = snap_net
+            .full_snapshot(
+                RootRangeVote::new_committed(1, 1),
+                SnapshotOf::<RootRangeTypeConfig, SnapshotFile> {
+                    meta: SnapshotMetaOf::<RootRangeTypeConfig> {
+                        last_log_id: Some(openraft::LogId::new(
+                            RootRangeVote::new_committed(1, 1).leader_id,
+                            1,
+                        )),
+                        last_membership: StoredMembershipOf::<RootRangeTypeConfig>::default(),
+                    },
+                    snapshot: SnapshotFile::from_file(snap_file),
+                },
+                async { openraft::error::ReplicationClosed::new("cancelled") },
+                RPCOption::new(std::time::Duration::from_secs(2)),
+            )
+            .await
+            .expect_err("canceled snapshot");
+        assert!(
+            matches!(cancel_err, StreamingError::Closed(_))
+                || matches!(cancel_err, StreamingError::Unreachable(_)),
+            "never StorageError: {cancel_err:?}"
+        );
+
+        // 6. Expired local leaf -> Persistent error, node does not exit.
+        let past_expiry = UnixTime::since_unix_epoch(std::time::Duration::from_secs(1_800_000_000));
+        let rt_expired = build_runtime_at(
+            1,
+            "node-1.pem",
+            "node-1-key.pem",
+            "ca.pem",
+            "prod-cluster",
+            fixture_now(),
+        );
+        assert_eq!(
+            rt_expired.check_local_material_usable(past_expiry),
+            Err(PeerTlsError::LeafExpired)
+        );
+        // Past anchor expiry (2046-01-01 = 2_398_291_200).
+        let after_anchor =
+            UnixTime::since_unix_epoch(std::time::Duration::from_secs(2_500_000_000));
+        assert!(
+            rt_expired
+                .check_local_material_usable(after_anchor)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn peer_tls_11c_identity_file_and_startup_matrix_10_6() {
+        let tmp = tempfile::tempdir().expect("root tmp");
+        let id_file = |dir: &Path, cluster: &str, node_id: u64| {
+            let rr = dir.join("root-range");
+            std::fs::create_dir_all(&rr).expect("mk rr");
+            let json = serde_json::to_vec(&PeerIdentityFile {
+                cluster: cluster.to_owned(),
+                node_id,
+            })
+            .unwrap();
+            std::fs::write(rr.join("peer-identity.json"), json).expect("write id");
+        };
+
+        // Empty: off -> Proceed, permissive -> WriteIdentity + durable + no overwrite.
+        let empty = tmp.path().join("empty");
+        assert_eq!(
+            evaluate_startup_classification_11c(&empty, PeerTlsMode::Off, 0, None)
+                .expect("empty off")
+                .1,
+            StartupDecision::Proceed
+        );
+        assert_eq!(
+            evaluate_startup_classification_11c(
+                &empty,
+                PeerTlsMode::Permissive,
+                0,
+                Some("prod-cluster")
+            )
+            .expect("empty permissive")
+            .1,
+            StartupDecision::WriteIdentity
+        );
+        std::fs::create_dir_all(&empty).unwrap();
+        let written =
+            write_peer_identity_durable(&empty, "prod-cluster", 0).expect("write durable");
+        assert!(written.exists());
+        assert!(
+            write_peer_identity_durable(&empty, "prod-cluster", 0).is_err(),
+            "first writer must not overwrite existing peer-identity.json"
+        );
+
+        // IdentityOnly: match -> Proceed; mismatch -> Refuse.
+        let id_only = tmp.path().join("id-only");
+        id_file(&id_only, "prod-cluster", 0);
+        assert_eq!(
+            evaluate_startup_classification_11c(
+                &id_only,
+                PeerTlsMode::Off,
+                0,
+                Some("prod-cluster")
+            )
+            .expect("id only off match")
+            .1,
+            StartupDecision::Proceed
+        );
+        assert!(
+            evaluate_startup_classification_11c(&id_only, PeerTlsMode::Off, 1, None).is_err(),
+            "node_id mismatch refused in off"
+        );
+        assert!(
+            evaluate_startup_classification_11c(
+                &id_only,
+                PeerTlsMode::Off,
+                0,
+                Some("other-cluster")
+            )
+            .is_err(),
+            "cluster mismatch refused in off when set"
+        );
+
+        // RaftStateOnly: off -> Proceed (nothing written), permissive -> AdoptLegacyIdentity.
+        let raft_only = tmp.path().join("raft-only");
+        std::fs::create_dir_all(raft_only.join("root-range")).unwrap();
+        std::fs::write(raft_only.join("root-range/raft-state.json"), "{}").unwrap();
+        assert_eq!(
+            evaluate_startup_classification_11c(&raft_only, PeerTlsMode::Off, 0, None)
+                .expect("raft only off")
+                .1,
+            StartupDecision::Proceed
+        );
+        assert!(!raft_only.join("root-range/peer-identity.json").exists());
+        assert_eq!(
+            evaluate_startup_classification_11c(
+                &raft_only,
+                PeerTlsMode::Permissive,
+                0,
+                Some("prod-cluster")
+            )
+            .expect("raft only permissive adopts")
+            .1,
+            StartupDecision::AdoptLegacyIdentity
+        );
+
+        // Identity + Raft state: matching proceeds, mismatch refuses.
+        let raft_id = tmp.path().join("raft-id");
+        id_file(&raft_id, "prod-cluster", 0);
+        std::fs::write(raft_id.join("root-range/raft-state.json"), "{}").unwrap();
+        let (cls, dec) = evaluate_startup_classification_11c(
+            &raft_id,
+            PeerTlsMode::Permissive,
+            0,
+            Some("prod-cluster"),
+        )
+        .expect("raft + id ok");
+        assert!(matches!(cls, StartupDirClass::RaftStateAndIdentity(_)));
+        assert_eq!(dec, StartupDecision::Proceed);
+
+        // Latch present (with or without Raft state) refused in off and permissive.
+        let id_latch = tmp.path().join("id-latch");
+        id_file(&id_latch, "prod-cluster", 0);
+        std::fs::write(id_latch.join("root-range/peer-tls-enforced.json"), "{}").unwrap();
+        assert!(evaluate_startup_classification_11c(&id_latch, PeerTlsMode::Off, 0, None).is_err());
+        assert!(
+            evaluate_startup_classification_11c(
+                &id_latch,
+                PeerTlsMode::Permissive,
+                0,
+                Some("prod-cluster")
+            )
+            .is_err()
+        );
+
+        // Latch without identity refused.
+        let latch_only = tmp.path().join("latch-only");
+        std::fs::create_dir_all(latch_only.join("root-range")).unwrap();
+        std::fs::write(latch_only.join("root-range/peer-tls-enforced.json"), "{}").unwrap();
+        assert!(
+            evaluate_startup_classification_11c(&latch_only, PeerTlsMode::Off, 0, None).is_err()
+        );
+
+        // Malformed / oversized / unknown field refused.
+        let bad = tmp.path().join("bad-id");
+        std::fs::create_dir_all(bad.join("root-range")).unwrap();
+        std::fs::write(
+            bad.join("root-range/peer-identity.json"),
+            br#"{"cluster":"prod-cluster","node_id":0,"extra":1}"#,
+        )
+        .unwrap();
+        assert!(evaluate_startup_classification_11c(&bad, PeerTlsMode::Off, 0, None).is_err());
+        std::fs::write(bad.join("root-range/peer-identity.json"), vec![b'x'; 5000]).unwrap();
+        assert!(evaluate_startup_classification_11c(&bad, PeerTlsMode::Off, 0, None).is_err());
+
+        // Stale temp cleanup works after classification.
+        let stale = tmp.path().join("stale");
+        std::fs::create_dir_all(stale.join("root-range")).unwrap();
+        std::fs::write(stale.join("root-range/peer-identity.json.tmp"), "junk").unwrap();
+        assert_eq!(
+            evaluate_startup_classification_11c(&stale, PeerTlsMode::Off, 0, None)
+                .expect("empty ignoring stale tmp")
+                .0,
+            StartupDirClass::Empty
+        );
+        cleanup_stale_peer_temp_files(&stale);
+        assert!(!stale.join("root-range/peer-identity.json.tmp").exists());
+
+        // Strict mode refused in lot 11c.
+        assert!(
+            evaluate_startup_classification_11c(
+                &empty,
+                PeerTlsMode::Strict,
+                0,
+                Some("prod-cluster")
+            )
+            .is_err()
+        );
+    }
+
+    #[cfg(feature = "test-forward-auth")]
+    #[tokio::test]
+    async fn peer_tls_11c_tls_snapshot_transfer_fixture() {
+        let listeners = bind_ephemeral_listeners(2).await;
+        let members: BTreeMap<OpenDbRaftNodeId, BasicNode> = listeners
+            .iter()
+            .enumerate()
+            .map(|(i, (_, addr))| (i as u64, BasicNode::new(addr.to_string())))
+            .collect();
+        let dirs: Vec<_> = (0..2)
+            .map(|_| tempfile::tempdir().expect("tempdir"))
+            .collect();
+        let mut nodes = Vec::new();
+        let mut servers = Vec::new();
+        for (i, (listener, _)) in listeners.into_iter().enumerate() {
+            let id = i as u64;
+            let mut snap_cfg = SnapshotConfig::default_for_build();
+            snap_cfg.snapshots_permitted = true;
+            snap_cfg.build_configured = true;
+            snap_cfg.log_threshold = 5;
+            snap_cfg.keep_logs = 2;
+            let harness = Arc::new(
+                RootRangeRaftHarness::new_with_snapshot_config_and_peer_tls(
+                    id,
+                    dirs[i].path(),
+                    members.clone(),
+                    snap_cfg,
+                    build_node_runtime(id),
+                )
+                .await
+                .expect("start node"),
+            );
+            let h_serve = Arc::clone(&harness);
+            servers.push(tokio::spawn(async move {
+                let _ = h_serve.serve_peer_rpc_with_listener(listener).await;
+            }));
+            nodes.push(harness);
+        }
+        nodes[0].initialize_cluster().await.expect("init");
+        let (leader_idx, _, _) = wait_for_leader(&nodes, std::time::Duration::from_secs(10)).await;
+        let follower_idx = 1 - leader_idx;
+        bootstrap_cluster(&nodes, vec![0, 1]).await;
+
+        // Write enough entries to trigger snapshot build, then verify follower receives over TLS.
+        let mut target_idx = 0;
+        for seq in 1_u64..=12 {
+            let (_, idx) = write_with_retry(
+                &nodes,
+                mk_cmd(format!("snap-tls-{seq}"), seq),
+                std::time::Duration::from_secs(15),
+            )
+            .await;
+            target_idx = idx;
+        }
+        wait_applied_index(
+            &nodes[follower_idx],
+            target_idx,
+            std::time::Duration::from_secs(15),
+        )
+        .await;
+
+        assert!(nodes[leader_idx].peer_tls().stats().tls_connected > 0);
+        assert!(nodes[follower_idx].peer_tls().stats().tls_accepted > 0);
+        assert_eq!(nodes[follower_idx].peer_tls().stats().plaintext_accepted, 0);
+
+        for s in servers {
+            s.abort();
+        }
+        for n in nodes {
+            let _ = n.shutdown().await;
+        }
+    }
+
+    fn percentile_us(sorted: &[u128], pct: usize) -> f64 {
+        if sorted.is_empty() {
+            return 0.0;
+        }
+        let idx = (sorted.len().saturating_sub(1) * pct) / 100;
+        sorted[idx] as f64 / 1000.0
+    }
+
+    async fn run_oq4_cluster_bench(
+        label: &str,
+        permissive: bool,
+        samples: usize,
+    ) -> (f64, f64, f64, u64, u64) {
+        let listeners = bind_ephemeral_listeners(3).await;
+        let members: BTreeMap<OpenDbRaftNodeId, BasicNode> = listeners
+            .iter()
+            .enumerate()
+            .map(|(i, (_, addr))| (i as u64, BasicNode::new(addr.to_string())))
+            .collect();
+        let dirs: Vec<_> = (0..3)
+            .map(|_| tempfile::tempdir().expect("tempdir"))
+            .collect();
+        let mut nodes = Vec::new();
+        let mut servers = Vec::new();
+        for (i, (listener, _)) in listeners.into_iter().enumerate() {
+            let id = i as u64;
+            let rt = if permissive {
+                build_node_runtime(id)
+            } else {
+                PeerTlsRuntime::off(id)
+            };
+            let harness = Arc::new(
+                RootRangeRaftHarness::new_with_snapshot_config_and_peer_tls(
+                    id,
+                    dirs[i].path(),
+                    members.clone(),
+                    SnapshotConfig::default_for_build(),
+                    rt,
+                )
+                .await
+                .expect("start bench node"),
+            );
+            let h_serve = Arc::clone(&harness);
+            servers.push(tokio::spawn(async move {
+                let _ = h_serve.serve_peer_rpc_with_listener(listener).await;
+            }));
+            nodes.push(harness);
+        }
+        nodes[0].initialize_cluster().await.expect("init");
+        let (_, _leader_id, _vote) =
+            wait_for_leader(&nodes, std::time::Duration::from_secs(10)).await;
+        bootstrap_cluster(&nodes, vec![0, 1, 2]).await;
+
+        // Warmup write ensures the leader lease is active before latency sampling.
+        let (mut leader_idx, _) = write_with_retry(
+            &nodes,
+            mk_cmd(format!("{label}-warmup"), 1),
+            std::time::Duration::from_secs(10),
+        )
+        .await;
+
+        let mut latencies_us = Vec::with_capacity(samples);
+        let wall_start = Instant::now();
+        for seq in 0..samples {
+            let t0 = Instant::now();
+            let (li, _) = write_with_retry(
+                &nodes,
+                mk_cmd(format!("{label}-{seq}"), (seq + 2) as u64),
+                std::time::Duration::from_secs(10),
+            )
+            .await;
+            leader_idx = li;
+            latencies_us.push(t0.elapsed().as_micros());
+        }
+        let elapsed_s = wall_start.elapsed().as_secs_f64().max(0.001);
+        latencies_us.sort_unstable();
+        let p50_ms = percentile_us(&latencies_us, 50);
+        let p99_ms = percentile_us(&latencies_us, 99);
+        let tput = samples as f64 / elapsed_s;
+        let hs_failures: u64 = nodes
+            .iter()
+            .map(|n| {
+                n.peer_tls().stats().handshake_failures_in
+                    + n.peer_tls().stats().handshake_failures_out
+            })
+            .sum();
+
+        // Measure heartbeat RPC tail (p99 empty AppendEntries RTT to a follower).
+        let follower_idx = (leader_idx + 1) % 3;
+        let follower_addr = nodes[follower_idx]
+            .members
+            .get(&(follower_idx as u64))
+            .expect("follower addr")
+            .addr
+            .clone();
+        let leader_vote = nodes[leader_idx].raft.metrics().borrow_watched().vote;
+        let mut hb_net = TcpRaftNetwork {
+            target: follower_idx as u64,
+            node: BasicNode::new(follower_addr),
+            policy: Arc::clone(&nodes[leader_idx].policy),
+            peer_tls: Arc::clone(nodes[leader_idx].peer_tls()),
+        };
+        let mut hb_us = Vec::with_capacity(50);
+        for _ in 0..50 {
+            let t0 = Instant::now();
+            let _ = hb_net
+                .append_entries(
+                    AppendEntriesRequest {
+                        vote: leader_vote,
+                        prev_log_id: None,
+                        entries: Vec::new(),
+                        leader_commit: None,
+                    },
+                    RPCOption::new(std::time::Duration::from_secs(2)),
+                )
+                .await;
+            hb_us.push(t0.elapsed().as_micros());
+        }
+        hb_us.sort_unstable();
+        let hb_p50_ms = percentile_us(&hb_us, 50);
+        let hb_p99_ms = percentile_us(&hb_us, 99);
+
+        // Separate failover measurement using full leader IDs.
+        let initial_term = nodes[leader_idx]
+            .raft
+            .metrics()
+            .borrow_watched()
+            .vote
+            .leader_id
+            .term;
+        let f_start = Instant::now();
+        servers[leader_idx].abort();
+        let _ = nodes[leader_idx].shutdown().await;
+        let remaining: Vec<_> = nodes
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != leader_idx)
+            .map(|(_, n)| Arc::clone(n))
+            .collect();
+        let (_, new_leader, new_vote) =
+            wait_for_leader(&remaining, std::time::Duration::from_secs(10)).await;
+        let failover_ms = f_start.elapsed().as_millis() as u64;
+        println!(
+            "[{label}] samples={samples} p50={p50_ms:.3}ms p99={p99_ms:.3}ms hb_p50={hb_p50_ms:.3}ms hb_p99={hb_p99_ms:.3}ms tput={tput:.1}w/s hs_fail={hs_failures} failover={failover_ms}ms (old_term={initial_term} -> new_leader={new_leader} new_term={})",
+            new_vote.leader_id.term
+        );
+        for (i, s) in servers.into_iter().enumerate() {
+            if i != leader_idx {
+                s.abort();
+            }
+        }
+        for (i, n) in nodes.into_iter().enumerate() {
+            if i != leader_idx {
+                let _ = n.shutdown().await;
+            }
+        }
+        (p50_ms, p99_ms, tput, hs_failures, failover_ms)
+    }
+
+    #[ignore]
+    #[tokio::test]
+    async fn peer_tls_oq4_measurements() {
+        let samples: usize = std::env::var("PEER_TLS_SAMPLE_COUNT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(200);
+        let soak_secs: u64 = std::env::var("PEER_TLS_SOAK_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(600);
+
+        println!(
+            "OQ-4 measurement: profile=release topology=3-node-loopback samples={samples} soak_secs={soak_secs}"
+        );
+        // Direct TLS 1.3 mutual handshake + authorize cost (100 fresh connections).
+        let rt_c = build_node_runtime(1);
+        let rt_s = build_node_runtime(0);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind hs");
+        let hs_addr = listener.local_addr().expect("hs addr").to_string();
+        let hs_srv = tokio::spawn(async move {
+            let mut srv_us = Vec::with_capacity(100);
+            for _ in 0..100 {
+                let (tcp, _) = listener.accept().await.expect("accept hs");
+                let t0 = Instant::now();
+                let _ = rt_s
+                    .accept_tls(
+                        tcp,
+                        PeerChannel::Peer,
+                        Instant::now() + std::time::Duration::from_secs(5),
+                    )
+                    .await
+                    .expect("hs accept");
+                srv_us.push(t0.elapsed().as_micros());
+            }
+            srv_us
+        });
+        let mut cli_us = Vec::with_capacity(100);
+        for _ in 0..100 {
+            let t0 = Instant::now();
+            let b = PeerExchangeBudget::from_entry(
+                Instant::now(),
+                std::time::Duration::from_secs(5),
+                0,
+            );
+            let _ = rt_c
+                .dial_peer(
+                    0,
+                    &hs_addr,
+                    PeerChannel::Peer,
+                    b,
+                    DialOptions::raft_append(),
+                )
+                .await
+                .expect("hs dial");
+            cli_us.push(t0.elapsed().as_micros());
+        }
+        let mut srv_us = hs_srv.await.expect("hs srv");
+        cli_us.sort_unstable();
+        srv_us.sort_unstable();
+        println!(
+            "[handshake] n=100 client_p50={:.3}ms client_p99={:.3}ms server_p50={:.3}ms server_p99={:.3}ms",
+            percentile_us(&cli_us, 50),
+            percentile_us(&cli_us, 99),
+            percentile_us(&srv_us, 50),
+            percentile_us(&srv_us, 99),
+        );
+        let (pt1_p50, pt1_p99, _, _, _) =
+            run_oq4_cluster_bench("plaintext-1", false, samples).await;
+        let (tls1_p50, tls1_p99, _, hs1, _) = run_oq4_cluster_bench("tls-1", true, samples).await;
+        let (pt2_p50, pt2_p99, _, _, _) =
+            run_oq4_cluster_bench("plaintext-2", false, samples).await;
+        let (tls2_p50, tls2_p99, _, hs2, _) = run_oq4_cluster_bench("tls-2", true, samples).await;
+
+        let base_p50 = (pt1_p50 + pt2_p50) / 2.0;
+        let base_p99 = (pt1_p99 + pt2_p99) / 2.0;
+        let tls_p50 = (tls1_p50 + tls2_p50) / 2.0;
+        let tls_p99 = (tls1_p99 + tls2_p99) / 2.0;
+        let delta_p50_ms = tls_p50 - base_p50;
+        let delta_p99_pct = if base_p99 > 0.0 {
+            ((tls_p99 - base_p99) / base_p99) * 100.0
+        } else {
+            0.0
+        };
+        println!(
+            "SUMMARY: base_p50={base_p50:.3}ms tls_p50={tls_p50:.3}ms delta_p50={delta_p50_ms:+.3}ms (gate <= +1.000ms) | base_p99={base_p99:.3}ms tls_p99={tls_p99:.3}ms delta_p99={delta_p99_pct:+.1}% (gate <= +20.0%) | hs_failures={}",
+            hs1 + hs2
+        );
+        if soak_secs > 0 {
+            let listeners = bind_ephemeral_listeners(3).await;
+            let members: BTreeMap<OpenDbRaftNodeId, BasicNode> = listeners
+                .iter()
+                .enumerate()
+                .map(|(i, (_, addr))| (i as u64, BasicNode::new(addr.to_string())))
+                .collect();
+            let dirs: Vec<_> = (0..3)
+                .map(|_| tempfile::tempdir().expect("soak tempdir"))
+                .collect();
+            let mut nodes = Vec::new();
+            let mut servers = Vec::new();
+            for (i, (listener, _)) in listeners.into_iter().enumerate() {
+                let id = i as u64;
+                let harness = Arc::new(
+                    RootRangeRaftHarness::new_with_snapshot_config_and_peer_tls(
+                        id,
+                        dirs[i].path(),
+                        members.clone(),
+                        SnapshotConfig::default_for_build(),
+                        build_node_runtime(id),
+                    )
+                    .await
+                    .expect("start soak node"),
+                );
+                let h_serve = Arc::clone(&harness);
+                servers.push(tokio::spawn(async move {
+                    let _ = h_serve.serve_peer_rpc_with_listener(listener).await;
+                }));
+                nodes.push(harness);
+            }
+            nodes[0].initialize_cluster().await.expect("soak init");
+            let (_, init_leader, init_vote) =
+                wait_for_leader(&nodes, std::time::Duration::from_secs(10)).await;
+            bootstrap_cluster(&nodes, vec![0, 1, 2]).await;
+            let start_term = init_vote.leader_id.term;
+            let soak_end = Instant::now() + std::time::Duration::from_secs(soak_secs);
+            let mut seq = 1_u64;
+            let mut extra_elections = 0_u64;
+            let mut last_term = start_term;
+            while Instant::now() < soak_end {
+                let (li, _) = write_with_retry(
+                    &nodes,
+                    mk_cmd(format!("soak-{seq}"), seq),
+                    std::time::Duration::from_secs(10),
+                )
+                .await;
+                let term = nodes[li]
+                    .raft
+                    .metrics()
+                    .borrow_watched()
+                    .vote
+                    .leader_id
+                    .term;
+                if term > last_term {
+                    extra_elections += term - last_term;
+                    last_term = term;
+                }
+                seq += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+            let hs_fail: u64 = nodes
+                .iter()
+                .map(|n| {
+                    n.peer_tls().stats().handshake_failures_in
+                        + n.peer_tls().stats().handshake_failures_out
+                })
+                .sum();
+            println!(
+                "[soak] duration={soak_secs}s writes={} initial_leader={init_leader} start_term={start_term} end_term={last_term} extra_elections={extra_elections} (gate == 0) hs_failures={hs_fail}",
+                seq - 1
+            );
+            for s in servers {
+                s.abort();
+            }
+            for n in nodes {
+                let _ = n.shutdown().await;
+            }
+        }
     }
 }

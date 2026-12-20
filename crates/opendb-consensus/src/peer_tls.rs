@@ -9,18 +9,21 @@
 //! parameter so negative and boundary cases are tested deterministically against
 //! committed fixtures.
 
+use std::collections::HashMap;
 use std::fmt;
-use std::io::ErrorKind;
-use std::sync::Arc;
+use std::io::{ErrorKind, Read};
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio::time::Instant;
-use tokio_rustls::rustls;
 use tokio_rustls::rustls::client::danger::{
     HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
 };
@@ -29,9 +32,10 @@ use tokio_rustls::rustls::server::{NoServerSessionStorage, ProducesTickets, WebP
 use tokio_rustls::rustls::sign::{CertifiedKey, SigningKey, SingleCertAndKey};
 use tokio_rustls::rustls::time_provider::{DefaultTimeProvider, TimeProvider};
 use tokio_rustls::rustls::{
-    ClientConfig, CommonState, DigitallySignedStruct, ProtocolVersion, RootCertStore, ServerConfig,
-    SignatureScheme,
+    AlertDescription, ClientConfig, CommonState, DigitallySignedStruct, ProtocolVersion,
+    RootCertStore, ServerConfig, SignatureScheme,
 };
+use tokio_rustls::{TlsAcceptor, TlsConnector, rustls};
 use x509_parser::extensions::GeneralName;
 use x509_parser::prelude::{FromDer, X509Certificate};
 
@@ -192,6 +196,7 @@ pub struct ValidatedLocalMaterial {
     pub leaf_not_before_unix_secs: i64,
     pub leaf_not_after_unix_secs: i64,
     pub earliest_not_after_unix_secs: i64,
+    pub anchor_validities: Vec<ValidatedAnchor>,
     pub roots: Arc<RootCertStore>,
     pub certified_key: Arc<CertifiedKey>,
 }
@@ -792,6 +797,10 @@ pub fn validate_local_material_with_signing_key(
         allowed_prefix.map(str::to_owned),
     )?;
     let roots = build_root_cert_store(anchors, now)?;
+    let mut anchor_validities = Vec::with_capacity(anchors.len());
+    for anchor in anchors {
+        anchor_validities.push(validate_trust_anchor(anchor, now)?);
+    }
 
     let certified_key = CertifiedKey::new(cert_chain.clone(), signing_key);
     verify_keys_match(&certified_key)?;
@@ -806,6 +815,7 @@ pub fn validate_local_material_with_signing_key(
         leaf_not_before_unix_secs: authorized.leaf_not_before_unix_secs,
         leaf_not_after_unix_secs: authorized.leaf_not_after_unix_secs,
         earliest_not_after_unix_secs: authorized.earliest_not_after_unix_secs,
+        anchor_validities,
         roots,
         certified_key: Arc::new(certified_key),
     })
@@ -1620,6 +1630,1565 @@ impl Drop for BytePermit {
             self.admission.notify_change();
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Peer TLS mode, runtime, dialer, listener, Rule T-4/T-5, §8.3, §9 (ODB-RAFT-11c)
+// ---------------------------------------------------------------------------
+
+/// Configured peer transport mode (`OPENDB_PEER_TLS_MODE`, §7, §10.2).
+///
+/// Lot 11c supports `Off` and `Permissive` at startup; `Strict` is parsed so
+/// startup can reject it with an explicit lot-gate error until lots 11f/11g.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PeerTlsMode {
+    Off,
+    Permissive,
+    Strict,
+}
+
+impl PeerTlsMode {
+    /// Canonical lowercase representation used in configuration, logs and errors.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Permissive => "permissive",
+            Self::Strict => "strict",
+        }
+    }
+
+    /// Parses `off`, `permissive`, or `strict` (case-sensitive canonical grammar).
+    pub fn parse(raw: &str) -> Result<Self, PeerTlsError> {
+        match raw {
+            "off" => Ok(Self::Off),
+            "permissive" => Ok(Self::Permissive),
+            "strict" => Ok(Self::Strict),
+            _ => Err(PeerTlsError::TlsConfigError),
+        }
+    }
+}
+
+impl fmt::Display for PeerTlsMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for PeerTlsMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s).map_err(|_| {
+            format!("invalid peer TLS mode {s:?}: expected one of off, permissive, strict")
+        })
+    }
+}
+
+/// Expiry classification reported by `--peer-tls-check` and status (§12.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CertExpiryState {
+    Ok,
+    Expiring,
+    Expired,
+    NotYetValid,
+}
+
+impl CertExpiryState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Expiring => "expiring",
+            Self::Expired => "expired",
+            Self::NotYetValid => "not-yet-valid",
+        }
+    }
+
+    /// Classifies validity window `[not_before, not_after]` at `now`.
+    /// Marks `expiring` when less than one fifth of the lifetime remains (§12.1).
+    pub fn classify(not_before_secs: i64, not_after_secs: i64, now_secs: i64) -> Self {
+        if now_secs < not_before_secs {
+            return Self::NotYetValid;
+        }
+        if now_secs >= not_after_secs {
+            return Self::Expired;
+        }
+        let lifetime = not_after_secs.saturating_sub(not_before_secs);
+        let remaining = not_after_secs.saturating_sub(now_secs);
+        if lifetime > 0 && remaining.saturating_mul(5) < lifetime {
+            Self::Expiring
+        } else {
+            Self::Ok
+        }
+    }
+}
+
+/// Extracts the DER-encoded `SubjectPublicKeyInfo` bytes of a leaf certificate
+/// so startup can refuse reusing the pgwire key for peer TLS (§6.1).
+pub fn extract_leaf_spki_der(cert: &CertificateDer<'_>) -> Result<Vec<u8>, PeerTlsError> {
+    let parsed = parse_x509_strict(cert.as_ref())?;
+    Ok(parsed.public_key().raw.to_vec())
+}
+
+/// Extracts `(not_before_unix_secs, not_after_unix_secs)` from a certificate DER
+/// for inspection (`--peer-tls-check`).
+pub fn extract_cert_validity_secs(cert: &CertificateDer<'_>) -> Result<(i64, i64), PeerTlsError> {
+    let parsed = parse_x509_strict(cert.as_ref())?;
+    let validity = parsed.validity();
+    Ok((
+        validity.not_before.timestamp(),
+        validity.not_after.timestamp(),
+    ))
+}
+
+/// Maximum lifetime of the §8.3 zero-byte plaintext retry memory entry.
+pub const RETRY_MEMORY_TTL: Duration = Duration::from_secs(30);
+
+/// Maximum lifetime of the §9 per-target persistent refusal cache for vote/heartbeat.
+pub const PERSISTENT_REFUSAL_CACHE_TTL: Duration = Duration::from_secs(1);
+
+/// Rule T-4 sender consistency check (§5, §6.2).
+///
+/// On an authenticated TLS stream, any RPC or binary snapshot header naming its
+/// sender/leader/candidate must match the certificate's verified node ID before
+/// any vote observation or Raft core effect occurs.
+pub fn verify_sender_node_id(
+    auth: &StreamAuth,
+    claimed_sender_id: u64,
+) -> Result<(), PeerTlsError> {
+    match auth {
+        StreamAuth::Plaintext => Ok(()),
+        StreamAuth::Tls(tls) if tls.peer.node_id == claimed_sender_id => Ok(()),
+        StreamAuth::Tls(_) => Err(PeerTlsError::NodeIdMismatch),
+    }
+}
+
+/// Error class driving §9 / Rule T-5 mapping into openraft network errors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeerTransportErrorKind {
+    /// Transient transport failure (resolve, connect, I/O, deadline, unclassifiable close)
+    /// -> `RPCError::Network` (rank +2).
+    Transient,
+    /// Classified persistent authentication/TLS refusal (chain, validity, profile, ALPN,
+    /// identity, unusable local material) -> `RPCError::Unreachable` (rank +100).
+    Persistent,
+}
+
+/// Typed peer transport error preserving persistent TLS refusal classes through
+/// handshake, authorization, read, write, and flush (§9, Rule T-5).
+#[derive(Clone, Debug)]
+pub struct PeerTransportError {
+    pub kind: PeerTransportErrorKind,
+    pub peer_tls_error: Option<PeerTlsError>,
+    pub detail: String,
+    pub zero_byte_close_or_reset: bool,
+}
+
+impl PeerTransportError {
+    pub fn transient(detail: impl Into<String>) -> Self {
+        Self {
+            kind: PeerTransportErrorKind::Transient,
+            peer_tls_error: None,
+            detail: detail.into(),
+            zero_byte_close_or_reset: false,
+        }
+    }
+
+    pub fn zero_byte_close(detail: impl Into<String>) -> Self {
+        Self {
+            kind: PeerTransportErrorKind::Transient,
+            peer_tls_error: None,
+            detail: detail.into(),
+            zero_byte_close_or_reset: true,
+        }
+    }
+
+    pub fn persistent(err: PeerTlsError, detail: impl Into<String>) -> Self {
+        Self {
+            kind: PeerTransportErrorKind::Persistent,
+            peer_tls_error: Some(err),
+            detail: detail.into(),
+            zero_byte_close_or_reset: false,
+        }
+    }
+
+    pub fn persistent_detail(detail: impl Into<String>) -> Self {
+        Self {
+            kind: PeerTransportErrorKind::Persistent,
+            peer_tls_error: None,
+            detail: detail.into(),
+            zero_byte_close_or_reset: false,
+        }
+    }
+
+    pub const fn is_persistent(&self) -> bool {
+        matches!(self.kind, PeerTransportErrorKind::Persistent)
+    }
+
+    pub const fn is_zero_byte_close_or_reset(&self) -> bool {
+        self.zero_byte_close_or_reset
+    }
+}
+
+impl fmt::Display for PeerTransportError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.peer_tls_error {
+            Some(err) => write!(f, "{err}: {}", self.detail),
+            None => f.write_str(&self.detail),
+        }
+    }
+}
+
+impl std::error::Error for PeerTransportError {}
+
+fn is_persistent_tls_alert(alert: AlertDescription) -> bool {
+    matches!(
+        alert,
+        AlertDescription::BadCertificate
+            | AlertDescription::UnsupportedCertificate
+            | AlertDescription::CertificateRevoked
+            | AlertDescription::CertificateExpired
+            | AlertDescription::CertificateUnknown
+            | AlertDescription::UnknownCA
+            | AlertDescription::AccessDenied
+            | AlertDescription::ProtocolVersion
+            | AlertDescription::NoApplicationProtocol
+            | AlertDescription::CertificateRequired
+            | AlertDescription::BadCertificateStatusResponse
+            | AlertDescription::BadCertificateHashValue
+    )
+}
+
+fn find_rustls_error(err: &std::io::Error) -> Option<&rustls::Error> {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = err.get_ref().map(|e| e as _);
+    while let Some(cur) = source {
+        if let Some(tls_err) = cur.downcast_ref::<rustls::Error>() {
+            return Some(tls_err);
+        }
+        source = cur.source();
+    }
+    None
+}
+
+/// Classifies an I/O error from a TLS stream (handshake, read, write, or flush)
+/// while preserving typed rustls refusals (§9, §8.3).
+pub fn classify_tls_io_error(
+    err: &std::io::Error,
+    bytes_received_below_tls: Option<u64>,
+    phase: &str,
+) -> PeerTransportError {
+    if let Some(tls_err) = find_rustls_error(err) {
+        return match tls_err {
+            rustls::Error::InvalidCertificate(_)
+            | rustls::Error::InvalidCertRevocationList(_)
+            | rustls::Error::NoCertificatesPresented
+            | rustls::Error::UnsupportedNameType => PeerTransportError::persistent(
+                PeerTlsError::ChainVerificationFailed,
+                format!("peer {phase}: {tls_err}"),
+            ),
+            rustls::Error::AlertReceived(alert) if is_persistent_tls_alert(*alert) => {
+                PeerTransportError::persistent(
+                    PeerTlsError::ChainVerificationFailed,
+                    format!("peer {phase} alert: {alert:?}"),
+                )
+            }
+            rustls::Error::AlertReceived(alert) => {
+                // Any TLS alert excludes plaintext retry (§8.3).
+                PeerTransportError::transient(format!("peer {phase} alert: {alert:?}"))
+            }
+            rustls::Error::InvalidMessage(_)
+            | rustls::Error::InappropriateMessage { .. }
+            | rustls::Error::InappropriateHandshakeMessage { .. }
+            | rustls::Error::DecryptError => {
+                // Protocol/record errors exclude plaintext retry (§8.3).
+                PeerTransportError::transient(format!("peer {phase} protocol error: {tls_err}"))
+            }
+            other => PeerTransportError::transient(format!("peer {phase} tls error: {other}")),
+        };
+    }
+    let zero_bytes = bytes_received_below_tls == Some(0);
+    match err.kind() {
+        ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset | ErrorKind::BrokenPipe
+            if zero_bytes =>
+        {
+            PeerTransportError::zero_byte_close(format!("peer {phase}: {err}"))
+        }
+        _ => PeerTransportError::transient(format!("peer {phase}: {err}")),
+    }
+}
+
+/// Checks whether a transport error read/write/flush from an already-established
+/// stream carries a typed persistent TLS refusal (§9).
+pub fn is_persistent_io_error(err: &std::io::Error) -> bool {
+    classify_tls_io_error(err, None, "io").is_persistent()
+}
+
+/// TCP stream wrapper counting raw bytes received *below* the TLS layer (§8.3).
+///
+/// A plaintext retry in `permissive` mode is allowed only when the failed TLS
+/// attempt received exactly zero bytes from the peer before close/reset.
+#[derive(Debug)]
+pub struct CountingTcpStream {
+    inner: TcpStream,
+    bytes_received: Arc<AtomicU64>,
+}
+
+impl CountingTcpStream {
+    fn new(inner: TcpStream) -> (Self, Arc<AtomicU64>) {
+        let bytes_received = Arc::new(AtomicU64::new(0));
+        (
+            Self {
+                inner,
+                bytes_received: Arc::clone(&bytes_received),
+            },
+            bytes_received,
+        )
+    }
+}
+
+impl AsyncRead for CountingTcpStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let poll = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &poll {
+            let delta = buf.filled().len().saturating_sub(before);
+            if delta > 0 {
+                self.bytes_received
+                    .fetch_add(delta as u64, Ordering::Release);
+            }
+        }
+        poll
+    }
+}
+
+impl AsyncWrite for CountingTcpStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Unified peer stream carrying an immutable `StreamAuth` record (Rule T-10).
+#[derive(Debug)]
+pub struct PeerStream {
+    inner: PeerStreamInner,
+    auth: StreamAuth,
+}
+
+#[derive(Debug)]
+enum PeerStreamInner {
+    Plaintext(TcpStream),
+    ClientTls(Box<tokio_rustls::client::TlsStream<CountingTcpStream>>),
+    ServerTls(Box<tokio_rustls::server::TlsStream<TcpStream>>),
+}
+
+impl PeerStream {
+    pub fn plaintext(stream: TcpStream) -> Self {
+        Self {
+            inner: PeerStreamInner::Plaintext(stream),
+            auth: StreamAuth::Plaintext,
+        }
+    }
+
+    pub fn client_tls(
+        stream: tokio_rustls::client::TlsStream<CountingTcpStream>,
+        auth: TlsStreamAuth,
+    ) -> Self {
+        Self {
+            inner: PeerStreamInner::ClientTls(Box::new(stream)),
+            auth: StreamAuth::Tls(auth),
+        }
+    }
+
+    pub fn server_tls(
+        stream: tokio_rustls::server::TlsStream<TcpStream>,
+        auth: TlsStreamAuth,
+    ) -> Self {
+        Self {
+            inner: PeerStreamInner::ServerTls(Box::new(stream)),
+            auth: StreamAuth::Tls(auth),
+        }
+    }
+
+    /// Returns the immutable authorization record bound at accept/dial (Rule T-10).
+    pub const fn auth(&self) -> &StreamAuth {
+        &self.auth
+    }
+
+    /// True if this stream is mutually authenticated TLS 1.3.
+    pub const fn is_tls(&self) -> bool {
+        matches!(self.auth, StreamAuth::Tls(_))
+    }
+}
+
+impl AsyncRead for PeerStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match &mut self.inner {
+            PeerStreamInner::Plaintext(s) => Pin::new(s).poll_read(cx, buf),
+            PeerStreamInner::ClientTls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+            PeerStreamInner::ServerTls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for PeerStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match &mut self.inner {
+            PeerStreamInner::Plaintext(s) => Pin::new(s).poll_write(cx, buf),
+            PeerStreamInner::ClientTls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+            PeerStreamInner::ServerTls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match &mut self.inner {
+            PeerStreamInner::Plaintext(s) => Pin::new(s).poll_flush(cx),
+            PeerStreamInner::ClientTls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+            PeerStreamInner::ServerTls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match &mut self.inner {
+            PeerStreamInner::Plaintext(s) => Pin::new(s).poll_shutdown(cx),
+            PeerStreamInner::ClientTls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+            PeerStreamInner::ServerTls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+        }
+    }
+}
+
+/// Options controlling one `PeerTlsRuntime::dial_peer()` call (§8.3, §9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DialOptions {
+    /// Permit §8.3 zero-byte plaintext retry when in `permissive` mode.
+    pub allow_plaintext_retry: bool,
+    /// Marks authority-granting probes (`SnapshotCapability`, `PeerHello`):
+    /// in shipping builds, plaintext retry is unconditionally forbidden (§8.3).
+    pub is_authority_probe: bool,
+    /// Consult/populate the <= 1 s persistent refusal cache (`vote`/heartbeat, §9).
+    pub use_persistent_refusal_cache: bool,
+}
+
+impl DialOptions {
+    pub const fn raft_append() -> Self {
+        Self {
+            allow_plaintext_retry: true,
+            is_authority_probe: false,
+            use_persistent_refusal_cache: false,
+        }
+    }
+
+    pub const fn raft_vote_or_heartbeat() -> Self {
+        Self {
+            allow_plaintext_retry: true,
+            is_authority_probe: false,
+            use_persistent_refusal_cache: true,
+        }
+    }
+
+    pub const fn snapshot_transfer() -> Self {
+        Self {
+            allow_plaintext_retry: true,
+            is_authority_probe: false,
+            use_persistent_refusal_cache: false,
+        }
+    }
+
+    pub const fn authority_probe() -> Self {
+        Self {
+            // §8.3: never used for authority-granting probes in a shipping build;
+            // fixture builds keep plaintext probes (T-10).
+            allow_plaintext_retry: cfg!(feature = "test-forward-auth"),
+            is_authority_probe: true,
+            use_persistent_refusal_cache: false,
+        }
+    }
+}
+
+/// Snapshot of peer TLS counters for observability and acceptance assertions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PeerTlsStatsSnapshot {
+    pub tls_accepted: u64,
+    pub plaintext_accepted: u64,
+    pub plaintext_rejected: u64,
+    pub tls_connected: u64,
+    pub plaintext_connected: u64,
+    pub plaintext_retries: u64,
+    pub handshake_failures_in: u64,
+    pub handshake_failures_out: u64,
+    pub auth_failures_in: u64,
+    pub auth_failures_out: u64,
+    pub t4_mismatches: u64,
+    pub persistent_cache_hits: u64,
+    pub late_retries_invalidated: u64,
+}
+
+#[derive(Debug, Default)]
+struct PeerTlsCounters {
+    tls_accepted: AtomicU64,
+    plaintext_accepted: AtomicU64,
+    plaintext_rejected: AtomicU64,
+    tls_connected: AtomicU64,
+    plaintext_connected: AtomicU64,
+    plaintext_retries: AtomicU64,
+    handshake_failures_in: AtomicU64,
+    handshake_failures_out: AtomicU64,
+    auth_failures_in: AtomicU64,
+    auth_failures_out: AtomicU64,
+    t4_mismatches: AtomicU64,
+    persistent_cache_hits: AtomicU64,
+    late_retries_invalidated: AtomicU64,
+}
+
+#[derive(Clone, Debug)]
+struct RetryMemoryEntry {
+    recorded_at: Instant,
+    auth_epoch: u64,
+}
+
+#[derive(Clone, Debug)]
+struct PersistentRefusalEntry {
+    recorded_at: Instant,
+    peer_tls_error: Option<PeerTlsError>,
+    detail: String,
+}
+
+#[derive(Debug, Default)]
+struct RetryAndRefusalState {
+    plaintext_retry_memory: HashMap<(u64, String, u64), RetryMemoryEntry>,
+    auth_success_epoch: HashMap<u64, u64>,
+    persistent_refusals: HashMap<(u64, String, u64), PersistentRefusalEntry>,
+}
+
+/// Process-local handle owning peer TLS mode, validated configs, dialer/listener
+/// helpers, §8.3 retry memory, and §9 persistent refusal cache (lots 11c+).
+pub struct PeerTlsRuntime {
+    mode: PeerTlsMode,
+    cluster: Option<String>,
+    node_id: u64,
+    allowed_prefix: Option<String>,
+    material: Option<Arc<ValidatedLocalMaterial>>,
+    material_generation: u64,
+    client_config: Option<Arc<ClientConfig>>,
+    server_config: Option<Arc<ServerConfig>>,
+    time_provider: Arc<dyn TimeProvider>,
+    stats: Arc<PeerTlsCounters>,
+    state: Arc<Mutex<RetryAndRefusalState>>,
+    #[cfg(test)]
+    pre_retry_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+impl fmt::Debug for PeerTlsRuntime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PeerTlsRuntime")
+            .field("mode", &self.mode)
+            .field("cluster", &self.cluster)
+            .field("node_id", &self.node_id)
+            .field("material_generation", &self.material_generation)
+            .finish()
+    }
+}
+
+impl PeerTlsRuntime {
+    /// Creates an `off` (plaintext-only) peer transport runtime (Rule T-9).
+    pub fn off(node_id: u64) -> Arc<Self> {
+        Arc::new(Self {
+            mode: PeerTlsMode::Off,
+            cluster: None,
+            node_id,
+            allowed_prefix: None,
+            material: None,
+            material_generation: 0,
+            client_config: None,
+            server_config: None,
+            time_provider: Arc::new(DefaultTimeProvider),
+            stats: Arc::new(PeerTlsCounters::default()),
+            state: Arc::new(Mutex::new(RetryAndRefusalState::default())),
+            #[cfg(test)]
+            pre_retry_hook: Mutex::new(None),
+        })
+    }
+
+    /// Creates a `permissive` runtime with the system wall-clock `TimeProvider`.
+    pub fn permissive(
+        node_id: u64,
+        cluster: impl Into<String>,
+        allowed_prefix: Option<String>,
+        material: Arc<ValidatedLocalMaterial>,
+    ) -> Result<Arc<Self>, PeerTlsError> {
+        Self::permissive_with_time_provider(
+            node_id,
+            cluster,
+            allowed_prefix,
+            material,
+            Arc::new(DefaultTimeProvider),
+        )
+    }
+
+    /// Creates a `permissive` runtime with an explicit `TimeProvider` (tests).
+    pub fn permissive_with_time_provider(
+        node_id: u64,
+        cluster: impl Into<String>,
+        allowed_prefix: Option<String>,
+        material: Arc<ValidatedLocalMaterial>,
+        time_provider: Arc<dyn TimeProvider>,
+    ) -> Result<Arc<Self>, PeerTlsError> {
+        let cluster = cluster.into();
+        if !is_valid_dns1123_subdomain(&cluster) {
+            return Err(PeerTlsError::InvalidClusterName);
+        }
+        if let Some(prefix) = allowed_prefix.as_deref()
+            && !is_valid_dns1123_label(prefix)
+        {
+            return Err(PeerTlsError::InvalidNodeNamePrefix);
+        }
+        if material.identity.cluster != cluster {
+            return Err(PeerTlsError::ClusterMismatch);
+        }
+        if material.identity.node_id != node_id {
+            return Err(PeerTlsError::NodeIdMismatch);
+        }
+        let client_config = build_client_config_with_time_provider(
+            &material,
+            PeerChannel::Peer,
+            Arc::clone(&time_provider),
+        )?;
+        let server_config = build_server_config_with_time_provider(
+            &material,
+            PeerChannel::Peer,
+            Arc::clone(&time_provider),
+        )?;
+        Ok(Arc::new(Self {
+            mode: PeerTlsMode::Permissive,
+            cluster: Some(cluster),
+            node_id,
+            allowed_prefix,
+            material: Some(material),
+            material_generation: 1,
+            client_config: Some(client_config),
+            server_config: Some(server_config),
+            time_provider,
+            stats: Arc::new(PeerTlsCounters::default()),
+            state: Arc::new(Mutex::new(RetryAndRefusalState::default())),
+            #[cfg(test)]
+            pre_retry_hook: Mutex::new(None),
+        }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_pre_retry_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.pre_retry_hook.lock().expect("pre_retry_hook mutex") = hook;
+    }
+
+    pub const fn mode(&self) -> PeerTlsMode {
+        self.mode
+    }
+
+    pub const fn node_id(&self) -> u64 {
+        self.node_id
+    }
+
+    pub fn cluster(&self) -> Option<&str> {
+        self.cluster.as_deref()
+    }
+
+    pub const fn material_generation(&self) -> u64 {
+        self.material_generation
+    }
+
+    /// Always `false` in lot 11c (`off` and `permissive` claim no enforcement, Rule T-8).
+    pub const fn peer_auth_enforced(&self) -> bool {
+        false
+    }
+
+    pub fn stats(&self) -> PeerTlsStatsSnapshot {
+        PeerTlsStatsSnapshot {
+            tls_accepted: self.stats.tls_accepted.load(Ordering::Acquire),
+            plaintext_accepted: self.stats.plaintext_accepted.load(Ordering::Acquire),
+            plaintext_rejected: self.stats.plaintext_rejected.load(Ordering::Acquire),
+            tls_connected: self.stats.tls_connected.load(Ordering::Acquire),
+            plaintext_connected: self.stats.plaintext_connected.load(Ordering::Acquire),
+            plaintext_retries: self.stats.plaintext_retries.load(Ordering::Acquire),
+            handshake_failures_in: self.stats.handshake_failures_in.load(Ordering::Acquire),
+            handshake_failures_out: self.stats.handshake_failures_out.load(Ordering::Acquire),
+            auth_failures_in: self.stats.auth_failures_in.load(Ordering::Acquire),
+            auth_failures_out: self.stats.auth_failures_out.load(Ordering::Acquire),
+            t4_mismatches: self.stats.t4_mismatches.load(Ordering::Acquire),
+            persistent_cache_hits: self.stats.persistent_cache_hits.load(Ordering::Acquire),
+            late_retries_invalidated: self.stats.late_retries_invalidated.load(Ordering::Acquire),
+        }
+    }
+
+    pub fn record_plaintext_accepted(&self) {
+        self.stats.plaintext_accepted.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn record_plaintext_rejected(&self) {
+        self.stats.plaintext_rejected.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn record_t4_mismatch(&self) {
+        self.stats.t4_mismatches.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Checks whether the local leaf and at least one trust anchor remain usable at `now` (§9).
+    pub fn check_local_material_usable(&self, now: UnixTime) -> Result<(), PeerTlsError> {
+        let Some(material) = self.material.as_deref() else {
+            return Err(PeerTlsError::EmptyCertificateChain);
+        };
+        let now_secs = unix_time_to_i64(now)?;
+        if now_secs < material.leaf_not_before_unix_secs {
+            return Err(PeerTlsError::LeafNotYetValid);
+        }
+        if now_secs >= material.leaf_not_after_unix_secs {
+            return Err(PeerTlsError::LeafExpired);
+        }
+        if material.anchor_validities.is_empty() {
+            return Err(PeerTlsError::EmptyTrustBundle);
+        }
+        let any_anchor_valid = material
+            .anchor_validities
+            .iter()
+            .any(|a| now_secs >= a.not_before_unix_secs && now_secs < a.not_after_unix_secs);
+        if !any_anchor_valid {
+            return Err(PeerTlsError::AnchorExpired);
+        }
+        Ok(())
+    }
+
+    /// Returns `true` if §8.3 retry memory is currently active for `(target_id, addr)`
+    /// at the current local material generation.
+    pub fn is_retry_memory_active(&self, target_id: u64, addr: &str, now: Instant) -> bool {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (target_id, addr.to_owned(), self.material_generation);
+        let current_epoch = guard
+            .auth_success_epoch
+            .get(&target_id)
+            .copied()
+            .unwrap_or(0);
+        guard.plaintext_retry_memory.get(&key).is_some_and(|entry| {
+            entry.auth_epoch == current_epoch
+                && now.saturating_duration_since(entry.recorded_at) <= RETRY_MEMORY_TTL
+        })
+    }
+
+    /// Manually records an authenticated TLS success with `target_id` (clears retry
+    /// memory, bumps epoch to invalidate concurrent late retries, clears persistent refusal cache).
+    pub fn record_auth_success_for_target(&self, target_id: u64) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let epoch = guard.auth_success_epoch.entry(target_id).or_insert(0);
+        *epoch = epoch.saturating_add(1);
+        guard
+            .plaintext_retry_memory
+            .retain(|(id, _, _), _| *id != target_id);
+        guard
+            .persistent_refusals
+            .retain(|(id, _, _), _| *id != target_id);
+    }
+
+    fn current_auth_epoch(&self, target_id: u64) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .auth_success_epoch
+            .get(&target_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn record_retry_memory(&self, target_id: u64, addr: &str, auth_epoch_before: u64) -> bool {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let current_epoch = guard
+            .auth_success_epoch
+            .get(&target_id)
+            .copied()
+            .unwrap_or(0);
+        if current_epoch != auth_epoch_before {
+            return false;
+        }
+        guard.plaintext_retry_memory.insert(
+            (target_id, addr.to_owned(), self.material_generation),
+            RetryMemoryEntry {
+                recorded_at: Instant::now(),
+                auth_epoch: current_epoch,
+            },
+        );
+        true
+    }
+
+    fn lookup_persistent_refusal(
+        &self,
+        target_id: u64,
+        addr: &str,
+        now: Instant,
+    ) -> Option<PeerTransportError> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (target_id, addr.to_owned(), self.material_generation);
+        let entry = guard.persistent_refusals.get(&key)?.clone();
+        if now.saturating_duration_since(entry.recorded_at) <= PERSISTENT_REFUSAL_CACHE_TTL {
+            return Some(PeerTransportError {
+                kind: PeerTransportErrorKind::Persistent,
+                peer_tls_error: entry.peer_tls_error,
+                detail: entry.detail,
+                zero_byte_close_or_reset: false,
+            });
+        }
+        guard.persistent_refusals.remove(&key);
+        None
+    }
+
+    fn record_persistent_refusal(&self, target_id: u64, addr: &str, err: &PeerTransportError) {
+        if !err.is_persistent() {
+            return;
+        }
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (target_id, addr.to_owned(), self.material_generation);
+        // §9: invalidated by change of target address (remove stale entries for this target).
+        guard
+            .persistent_refusals
+            .retain(|(id, cached_addr, cached_gen), _| {
+                *id != target_id || (cached_addr == addr && *cached_gen == self.material_generation)
+            });
+        guard.persistent_refusals.insert(
+            key,
+            PersistentRefusalEntry {
+                recorded_at: Instant::now(),
+                peer_tls_error: err.peer_tls_error,
+                detail: err.detail.clone(),
+            },
+        );
+    }
+
+    /// Accepts an incoming TLS 1.3 peer connection under `deadline`, asserting
+    /// protocol version, ALPN, mutual cert profile and T-3 cluster identity (§8.2, T-1..T-3).
+    pub async fn accept_tls(
+        &self,
+        stream: TcpStream,
+        channel: PeerChannel,
+        deadline: Instant,
+    ) -> Result<PeerStream, PeerTransportError> {
+        let Some(server_config) = self.server_config.as_ref() else {
+            return Err(PeerTransportError::persistent(
+                PeerTlsError::TlsConfigError,
+                "TLS accept attempted without configured server material",
+            ));
+        };
+        let Some(cluster) = self.cluster.as_deref() else {
+            return Err(PeerTransportError::persistent(
+                PeerTlsError::InvalidClusterName,
+                "TLS accept attempted without configured cluster name",
+            ));
+        };
+        let now = self.time_provider.current_time().ok_or_else(|| {
+            PeerTransportError::persistent(PeerTlsError::InvalidTime, "clock unavailable")
+        })?;
+        if let Err(err) = self.check_local_material_usable(now) {
+            self.stats.auth_failures_in.fetch_add(1, Ordering::AcqRel);
+            return Err(PeerTransportError::persistent(
+                err,
+                "local TLS material not usable",
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Err(PeerTransportError::transient(
+                "peer TLS accept deadline expired",
+            ));
+        }
+        let _ = stream.set_nodelay(true);
+        let acceptor = TlsAcceptor::from(Arc::clone(server_config));
+        let tls_stream = match tokio::time::timeout_at(deadline, acceptor.accept(stream)).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(err)) => {
+                self.stats
+                    .handshake_failures_in
+                    .fetch_add(1, Ordering::AcqRel);
+                return Err(classify_tls_io_error(&err, None, "tls accept"));
+            }
+            Err(_) => {
+                self.stats
+                    .handshake_failures_in
+                    .fetch_add(1, Ordering::AcqRel);
+                return Err(PeerTransportError::transient("peer TLS accept timed out"));
+            }
+        };
+        let (_, conn) = tls_stream.get_ref();
+        let expectation =
+            match PeerAuthExpectation::same_cluster(cluster, self.allowed_prefix.clone()) {
+                Ok(exp) => exp,
+                Err(err) => {
+                    self.stats.auth_failures_in.fetch_add(1, Ordering::AcqRel);
+                    return Err(PeerTransportError::persistent(
+                        err,
+                        "invalid server expectation",
+                    ));
+                }
+            };
+        let local_leaf_not_after = self
+            .material
+            .as_deref()
+            .map(|m| m.leaf_not_after_unix_secs)
+            .unwrap_or(0);
+        let auth = match authorize_tls_connection(
+            conn,
+            channel,
+            &expectation,
+            self.material_generation,
+            local_leaf_not_after,
+            now,
+        ) {
+            Ok(auth) => auth,
+            Err(err) => {
+                self.stats.auth_failures_in.fetch_add(1, Ordering::AcqRel);
+                return Err(PeerTransportError::persistent(
+                    err,
+                    "server peer authorization failed",
+                ));
+            }
+        };
+        self.stats.tls_accepted.fetch_add(1, Ordering::AcqRel);
+        Ok(PeerStream::server_tls(tls_stream, auth))
+    }
+
+    /// Dials a peer according to mode, budget and §8.3 zero-byte retry policy.
+    pub async fn dial_peer(
+        &self,
+        target_id: u64,
+        addr: &str,
+        channel: PeerChannel,
+        budget: PeerExchangeBudget,
+        opts: DialOptions,
+    ) -> Result<PeerStream, PeerTransportError> {
+        if self.mode == PeerTlsMode::Off {
+            let now = Instant::now();
+            if budget.is_expired_at(now) {
+                return Err(PeerTransportError::transient(format!(
+                    "peer exchange to {target_id} at {addr} expired before connect"
+                )));
+            }
+            let stream =
+                tokio::time::timeout_at(budget.step_deadline_at(now), TcpStream::connect(addr))
+                    .await
+                    .map_err(|_| {
+                        PeerTransportError::transient(format!(
+                            "connect peer {target_id} at {addr} timed out"
+                        ))
+                    })?
+                    .map_err(|err| {
+                        PeerTransportError::transient(format!(
+                            "connect peer {target_id} at {addr}: {err}"
+                        ))
+                    })?;
+            let _ = stream.set_nodelay(true);
+            self.stats
+                .plaintext_connected
+                .fetch_add(1, Ordering::AcqRel);
+            return Ok(PeerStream::plaintext(stream));
+        }
+
+        // Permissive mode: optional 1 s persistent refusal cache for vote/heartbeat (§9).
+        if opts.use_persistent_refusal_cache
+            && let Some(cached) = self.lookup_persistent_refusal(target_id, addr, Instant::now())
+        {
+            self.stats
+                .persistent_cache_hits
+                .fetch_add(1, Ordering::AcqRel);
+            return Err(cached);
+        }
+
+        let Some(client_config) = self.client_config.as_ref() else {
+            return Err(PeerTransportError::persistent(
+                PeerTlsError::TlsConfigError,
+                "TLS dial attempted without configured client material",
+            ));
+        };
+        let Some(cluster) = self.cluster.as_deref() else {
+            return Err(PeerTransportError::persistent(
+                PeerTlsError::InvalidClusterName,
+                "TLS dial attempted without configured cluster name",
+            ));
+        };
+        let now_unix = self.time_provider.current_time().ok_or_else(|| {
+            PeerTransportError::persistent(PeerTlsError::InvalidTime, "clock unavailable")
+        })?;
+        if let Err(err) = self.check_local_material_usable(now_unix) {
+            self.stats.auth_failures_out.fetch_add(1, Ordering::AcqRel);
+            let transport_err =
+                PeerTransportError::persistent(err, "local TLS material not usable");
+            self.record_persistent_refusal(target_id, addr, &transport_err);
+            return Err(transport_err);
+        }
+
+        let auth_epoch_before = self.current_auth_epoch(target_id);
+        let now = Instant::now();
+        if budget.is_expired_at(now) {
+            return Err(PeerTransportError::transient(format!(
+                "peer exchange to {target_id} at {addr} expired before connect"
+            )));
+        }
+        let tcp_stream =
+            tokio::time::timeout_at(budget.step_deadline_at(now), TcpStream::connect(addr))
+                .await
+                .map_err(|_| {
+                    PeerTransportError::transient(format!(
+                        "connect peer {target_id} at {addr} timed out"
+                    ))
+                })?
+                .map_err(|err| {
+                    PeerTransportError::transient(format!(
+                        "connect peer {target_id} at {addr}: {err}"
+                    ))
+                })?;
+        let _ = tcp_stream.set_nodelay(true);
+
+        let (counting, bytes_received) = CountingTcpStream::new(tcp_stream);
+        let connector = TlsConnector::from(Arc::clone(client_config));
+        let hs_deadline = budget.step_deadline_at(Instant::now());
+        let tls_result = tokio::time::timeout_at(
+            hs_deadline,
+            connector.connect(dummy_server_name(), counting),
+        )
+        .await;
+
+        let tls_err = match tls_result {
+            Ok(Ok(tls_stream)) => {
+                let (_, conn) = tls_stream.get_ref();
+                let expectation = match PeerAuthExpectation::exact_node(
+                    cluster,
+                    target_id,
+                    self.allowed_prefix.clone(),
+                ) {
+                    Ok(exp) => exp,
+                    Err(err) => {
+                        self.stats.auth_failures_out.fetch_add(1, Ordering::AcqRel);
+                        let e = PeerTransportError::persistent(err, "invalid client expectation");
+                        self.record_persistent_refusal(target_id, addr, &e);
+                        return Err(e);
+                    }
+                };
+                let local_leaf_not_after = self
+                    .material
+                    .as_deref()
+                    .map(|m| m.leaf_not_after_unix_secs)
+                    .unwrap_or(0);
+                match authorize_tls_connection(
+                    conn,
+                    channel,
+                    &expectation,
+                    self.material_generation,
+                    local_leaf_not_after,
+                    now_unix,
+                ) {
+                    Ok(auth) => {
+                        self.record_auth_success_for_target(target_id);
+                        self.stats.tls_connected.fetch_add(1, Ordering::AcqRel);
+                        return Ok(PeerStream::client_tls(tls_stream, auth));
+                    }
+                    Err(err) => {
+                        self.stats.auth_failures_out.fetch_add(1, Ordering::AcqRel);
+                        let e = PeerTransportError::persistent(
+                            err,
+                            format!("peer {target_id} at {addr} authorization failed"),
+                        );
+                        // §8.3 / T-3: NO plaintext retry on identity/cluster/profile refusal.
+                        self.record_persistent_refusal(target_id, addr, &e);
+                        return Err(e);
+                    }
+                }
+            }
+            Ok(Err(err)) => {
+                let rx = bytes_received.load(Ordering::Acquire);
+                let classified = classify_tls_io_error(&err, Some(rx), "tls handshake");
+                if classified.is_persistent() {
+                    self.stats.auth_failures_out.fetch_add(1, Ordering::AcqRel);
+                    self.record_persistent_refusal(target_id, addr, &classified);
+                    return Err(classified);
+                }
+                self.stats
+                    .handshake_failures_out
+                    .fetch_add(1, Ordering::AcqRel);
+                classified
+            }
+            Err(_) => {
+                self.stats
+                    .handshake_failures_out
+                    .fetch_add(1, Ordering::AcqRel);
+                return Err(PeerTransportError::transient(format!(
+                    "peer {target_id} at {addr} tls handshake timed out"
+                )));
+            }
+        };
+
+        // §8.3 plaintext retry check: only on zero-byte close/reset, never on
+        // authority-granting probes in shipping builds, inside original deadline.
+        let retry_allowed = opts.allow_plaintext_retry
+            && !(opts.is_authority_probe && !cfg!(feature = "test-forward-auth"))
+            && tls_err.is_zero_byte_close_or_reset()
+            && !budget.is_expired_at(Instant::now());
+        if !retry_allowed {
+            return Err(tls_err);
+        }
+
+        #[cfg(test)]
+        if let Some(hook) = self
+            .pre_retry_hook
+            .lock()
+            .expect("pre_retry_hook mutex")
+            .clone()
+        {
+            hook();
+        }
+
+        // Check concurrent authenticated TLS success before dialing plaintext.
+        if self.current_auth_epoch(target_id) != auth_epoch_before {
+            self.stats
+                .late_retries_invalidated
+                .fetch_add(1, Ordering::AcqRel);
+            return Err(PeerTransportError::transient(
+                "concurrent authenticated TLS success invalidated plaintext retry",
+            ));
+        }
+
+        let retry_now = Instant::now();
+        if budget.is_expired_at(retry_now) {
+            return Err(tls_err);
+        }
+        let plain_stream =
+            tokio::time::timeout_at(budget.step_deadline_at(retry_now), TcpStream::connect(addr))
+                .await
+                .map_err(|_| {
+                    PeerTransportError::transient(format!(
+                        "plaintext retry connect to peer {target_id} at {addr} timed out"
+                    ))
+                })?
+                .map_err(|err| {
+                    PeerTransportError::transient(format!(
+                        "plaintext retry connect to peer {target_id} at {addr}: {err}"
+                    ))
+                })?;
+        let _ = plain_stream.set_nodelay(true);
+
+        if !self.record_retry_memory(target_id, addr, auth_epoch_before) {
+            drop(plain_stream);
+            self.stats
+                .late_retries_invalidated
+                .fetch_add(1, Ordering::AcqRel);
+            return Err(PeerTransportError::transient(
+                "concurrent authenticated TLS success invalidated plaintext retry",
+            ));
+        }
+        self.stats.plaintext_retries.fetch_add(1, Ordering::AcqRel);
+        self.stats
+            .plaintext_connected
+            .fetch_add(1, Ordering::AcqRel);
+        Ok(PeerStream::plaintext(plain_stream))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Identity file durability & §10.6 startup classification (ODB-RAFT-11c)
+// ---------------------------------------------------------------------------
+
+/// Directory under `<data_dir>` containing Raft state, identity and latch files.
+pub const ROOT_RANGE_SUBDIR: &str = "root-range";
+
+/// Durable peer identity record file name under `<data_dir>/root-range/`.
+pub const PEER_IDENTITY_FILENAME: &str = "peer-identity.json";
+
+/// Enforcement latch file name under `<data_dir>/root-range/` (lots 11f/11g).
+pub const PEER_ENFORCED_FILENAME: &str = "peer-tls-enforced.json";
+
+/// Upper bound on `peer-identity.json` / latch file size decoded during classification.
+pub const MAX_PEER_IDENTITY_FILE_LEN: usize = 4 * 1024;
+
+/// Contents of `<data_dir>/root-range/peer-identity.json` (§10.6).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerIdentityFile {
+    pub cluster: String,
+    pub node_id: u64,
+}
+
+/// Classification of `<data_dir>` per §10.6 D-21.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StartupDirClass {
+    Empty,
+    IdentityOnly(PeerIdentityFile),
+    IdentityAndLatchNoRaftState,
+    RaftStateOnly,
+    RaftStateAndIdentity(PeerIdentityFile),
+    RaftStateIdentityAndLatch,
+}
+
+/// Action required after classifying `<data_dir>` under `mode`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StartupDecision {
+    /// Proceed without writing `peer-identity.json`.
+    Proceed,
+    /// First-writer durable installation of `peer-identity.json` before any Raft write.
+    WriteIdentity,
+    /// Legacy adoption: write `peer-identity.json` from settings for an existing legacy voter.
+    AdoptLegacyIdentity,
+}
+
+#[cfg(unix)]
+fn open_regular_no_hang(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    // On Linux/Android O_NONBLOCK is 0o4000; on BSD/macOS 0o0004.
+    const O_NONBLOCK: i32 = if cfg!(target_os = "linux") || cfg!(target_os = "android") {
+        0o4000
+    } else {
+        0o0004
+    };
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NONBLOCK)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn open_regular_no_hang(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(path)
+}
+
+fn read_strict_regular_bounded(
+    path: &Path,
+    max_len: usize,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|err| format!("inspect {label} {}: {err}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "{label} {} is not a regular file (symlink/directory/special file refused); remove or restore a valid regular file",
+            path.display()
+        ));
+    }
+    let file = open_regular_no_hang(path)
+        .map_err(|err| format!("open {label} {}: {err}", path.display()))?;
+    let opened_meta = file
+        .metadata()
+        .map_err(|err| format!("stat {label} {}: {err}", path.display()))?;
+    if !opened_meta.is_file() {
+        return Err(format!(
+            "{label} {} is not a regular file; remove or restore a valid regular file",
+            path.display()
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(max_len as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("read {label} {}: {err}", path.display()))?;
+    if bytes.len() > max_len {
+        return Err(format!(
+            "{label} {} exceeds {max_len} bytes; remove or restore a valid {label}",
+            path.display()
+        ));
+    }
+    Ok(bytes)
+}
+
+fn read_and_validate_identity_file(path: &Path) -> Result<PeerIdentityFile, String> {
+    let bytes =
+        read_strict_regular_bounded(path, MAX_PEER_IDENTITY_FILE_LEN, PEER_IDENTITY_FILENAME)?;
+    let parsed: PeerIdentityFile = serde_json::from_slice(&bytes).map_err(|err| {
+        format!(
+            "{PEER_IDENTITY_FILENAME} at {} failed strict decoding: {err}; verify or restore from backup before restarting",
+            path.display()
+        )
+    })?;
+    if !is_valid_dns1123_subdomain(&parsed.cluster) {
+        return Err(format!(
+            "{PEER_IDENTITY_FILENAME} at {} has invalid cluster name {:?}; verify or restore from backup before restarting",
+            path.display(),
+            parsed.cluster
+        ));
+    }
+    Ok(parsed)
+}
+
+fn is_peer_temp_file_name(name: &str) -> bool {
+    name == "peer-identity.json.tmp"
+        || name.starts_with("peer-identity.json.tmp.")
+        || name == "peer-tls-enforced.json.tmp"
+        || name.starts_with("peer-tls-enforced.json.tmp.")
+}
+
+/// Removes stale temp files for `peer-identity.json` and `peer-tls-enforced.json`
+/// ONLY after startup classification has succeeded (§10.6).
+pub fn cleanup_stale_peer_temp_files(data_dir: &Path) {
+    let root_range = data_dir.join(ROOT_RANGE_SUBDIR);
+    let Ok(entries) = std::fs::read_dir(&root_range) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if is_peer_temp_file_name(&name_str) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Classifies `<data_dir>` without mutating anything (§10.6).
+pub fn inspect_startup_dir(data_dir: &Path) -> Result<StartupDirClass, String> {
+    let root_range = data_dir.join(ROOT_RANGE_SUBDIR);
+    match std::fs::symlink_metadata(&root_range) {
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(StartupDirClass::Empty),
+        Err(err) => {
+            return Err(format!(
+                "inspect root-range directory {}: {err}",
+                root_range.display()
+            ));
+        }
+        Ok(meta) if !meta.is_dir() => {
+            return Err(format!(
+                "root-range path {} is not a directory",
+                root_range.display()
+            ));
+        }
+        Ok(_) => {}
+    }
+
+    let id_path = root_range.join(PEER_IDENTITY_FILENAME);
+    let latch_path = root_range.join(PEER_ENFORCED_FILENAME);
+
+    let has_identity = std::fs::symlink_metadata(&id_path).is_ok();
+    let has_latch = std::fs::symlink_metadata(&latch_path).is_ok();
+
+    let mut has_raft_state = false;
+    let entries = std::fs::read_dir(&root_range)
+        .map_err(|err| format!("read root-range directory {}: {err}", root_range.display()))?;
+    for entry in entries {
+        let entry =
+            entry.map_err(|err| format!("read entry in {}: {err}", root_range.display()))?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str == PEER_IDENTITY_FILENAME
+            || name_str == PEER_ENFORCED_FILENAME
+            || is_peer_temp_file_name(&name_str)
+        {
+            continue;
+        }
+        has_raft_state = true;
+    }
+
+    // Refuse latch without identity immediately (all modes, §10.6).
+    if has_latch && !has_identity {
+        return Err(format!(
+            "refusing start: {} exists at {} without {}; this indicates an incomplete restore or tampered directory — stop the cluster and restore a consistent pair or follow the D-15 stopped-cluster recovery procedure",
+            PEER_ENFORCED_FILENAME,
+            latch_path.display(),
+            PEER_IDENTITY_FILENAME
+        ));
+    }
+
+    // Validate latch file integrity if present (so malformed/non-regular/oversized is named cleanly).
+    if has_latch {
+        let _ = read_strict_regular_bounded(
+            &latch_path,
+            MAX_PEER_IDENTITY_FILE_LEN,
+            PEER_ENFORCED_FILENAME,
+        )?;
+    }
+
+    let identity = if has_identity {
+        Some(read_and_validate_identity_file(&id_path)?)
+    } else {
+        None
+    };
+
+    Ok(match (has_raft_state, identity, has_latch) {
+        (false, None, false) => StartupDirClass::Empty,
+        (false, Some(id), false) => StartupDirClass::IdentityOnly(id),
+        (false, Some(_), true) => StartupDirClass::IdentityAndLatchNoRaftState,
+        (true, None, false) => StartupDirClass::RaftStateOnly,
+        (true, Some(id), false) => StartupDirClass::RaftStateAndIdentity(id),
+        (true, Some(_), true) => StartupDirClass::RaftStateIdentityAndLatch,
+        (_, None, true) => unreachable!("checked above"),
+    })
+}
+
+/// Evaluates the §10.6 startup classification matrix for `off` and `permissive` modes
+/// (lot 11c; `strict` startup remains refused until lots 11f/11g).
+///
+/// Performs NO filesystem mutation.
+pub fn evaluate_startup_classification_11c(
+    data_dir: &Path,
+    mode: PeerTlsMode,
+    expected_node_id: u64,
+    expected_cluster: Option<&str>,
+) -> Result<(StartupDirClass, StartupDecision), String> {
+    if mode == PeerTlsMode::Strict {
+        return Err(
+            "OPENDB_PEER_TLS_MODE=strict is not yet enabled in lot 11c (available in lots 11f/11g); use off or permissive"
+                .to_owned(),
+        );
+    }
+    let dir_class = inspect_startup_dir(data_dir)?;
+    let root_range = data_dir.join(ROOT_RANGE_SUBDIR);
+    let id_path = root_range.join(PEER_IDENTITY_FILENAME);
+    let latch_path = root_range.join(PEER_ENFORCED_FILENAME);
+
+    let check_identity = |id: &PeerIdentityFile| -> Result<(), String> {
+        if id.node_id != expected_node_id {
+            return Err(format!(
+                "refusing start: {} at {} records node_id={}, expected node_id={}; do not reuse another node's data directory",
+                PEER_IDENTITY_FILENAME,
+                id_path.display(),
+                id.node_id,
+                expected_node_id
+            ));
+        }
+        if let Some(cluster) = expected_cluster
+            && id.cluster != cluster
+        {
+            return Err(format!(
+                "refusing start: {} at {} records cluster={:?}, expected cluster={cluster:?}; verify OPENDB_CLUSTER_NAME or data directory",
+                PEER_IDENTITY_FILENAME,
+                id_path.display(),
+                id.cluster
+            ));
+        }
+        Ok(())
+    };
+
+    let decision = match (&dir_class, mode) {
+        (StartupDirClass::IdentityAndLatchNoRaftState, _)
+        | (StartupDirClass::RaftStateIdentityAndLatch, _) => {
+            return Err(format!(
+                "refusing start: enforcement latch {} exists at {} while OPENDB_PEER_TLS_MODE={}; reopening a latched node in plaintext/permissive is forbidden — keep strict mode or follow the owner-approved D-15 stopped-cluster procedure",
+                PEER_ENFORCED_FILENAME,
+                latch_path.display(),
+                mode.as_str()
+            ));
+        }
+        (StartupDirClass::Empty, PeerTlsMode::Off) => StartupDecision::Proceed,
+        (StartupDirClass::Empty, PeerTlsMode::Permissive) => StartupDecision::WriteIdentity,
+        (StartupDirClass::IdentityOnly(id), PeerTlsMode::Off)
+        | (StartupDirClass::IdentityOnly(id), PeerTlsMode::Permissive) => {
+            check_identity(id)?;
+            StartupDecision::Proceed
+        }
+        (StartupDirClass::RaftStateOnly, PeerTlsMode::Off) => StartupDecision::Proceed,
+        (StartupDirClass::RaftStateOnly, PeerTlsMode::Permissive) => {
+            StartupDecision::AdoptLegacyIdentity
+        }
+        (StartupDirClass::RaftStateAndIdentity(id), PeerTlsMode::Off)
+        | (StartupDirClass::RaftStateAndIdentity(id), PeerTlsMode::Permissive) => {
+            check_identity(id)?;
+            StartupDecision::Proceed
+        }
+        (_, PeerTlsMode::Strict) => unreachable!("checked above"),
+    };
+
+    Ok((dir_class, decision))
+}
+
+fn sync_dir_best_effort(dir: &Path) -> Result<(), String> {
+    let f = std::fs::File::open(dir)
+        .map_err(|err| format!("open directory {} for fsync: {err}", dir.display()))?;
+    f.sync_all()
+        .map_err(|err| format!("fsync directory {}: {err}", dir.display()))
+}
+
+/// First-writer durable installation of `<data_dir>/root-range/peer-identity.json` (§10.6).
+///
+/// Writes to a temp file, calls `sync_all`, renames atomically (refusing to overwrite an
+/// existing identity file), and fsyncs the `root-range` directory (and `data_dir` if
+/// `root-range` was just created).
+pub fn write_peer_identity_durable(
+    data_dir: &Path,
+    cluster: &str,
+    node_id: u64,
+) -> Result<PathBuf, String> {
+    if !is_valid_dns1123_subdomain(cluster) {
+        return Err(PeerTlsError::InvalidClusterName.to_string());
+    }
+    let root_range = data_dir.join(ROOT_RANGE_SUBDIR);
+    let created_root_range = !root_range.exists();
+    if created_root_range {
+        std::fs::create_dir_all(&root_range)
+            .map_err(|err| format!("create {}: {err}", root_range.display()))?;
+    }
+    let id_path = root_range.join(PEER_IDENTITY_FILENAME);
+    if std::fs::symlink_metadata(&id_path).is_ok() {
+        return Err(format!(
+            "refusing to overwrite existing {} at {}",
+            PEER_IDENTITY_FILENAME,
+            id_path.display()
+        ));
+    }
+
+    let payload = serde_json::to_vec_pretty(&PeerIdentityFile {
+        cluster: cluster.to_owned(),
+        node_id,
+    })
+    .map_err(|err| format!("serialize {PEER_IDENTITY_FILENAME}: {err}"))?;
+    let tmp_path = root_range.join("peer-identity.json.tmp");
+    let _ = std::fs::remove_file(&tmp_path);
+
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|err| format!("create temp {}: {err}", tmp_path.display()))?;
+    if let Err(err) = std::io::Write::write_all(&mut file, &payload).and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("write/sync temp {}: {err}", tmp_path.display()));
+    }
+    drop(file);
+
+    // Refuse overwrite atomically on Unix via hard_link + unlink, fallback rename elsewhere.
+    #[cfg(unix)]
+    {
+        if let Err(err) = std::fs::hard_link(&tmp_path, &id_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!(
+                "install {} at {}: {err}",
+                PEER_IDENTITY_FILENAME,
+                id_path.display()
+            ));
+        }
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    #[cfg(not(unix))]
+    {
+        if let Err(err) = std::fs::rename(&tmp_path, &id_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("rename temp into {}: {err}", id_path.display()));
+        }
+    }
+
+    sync_dir_best_effort(&root_range)?;
+    if created_root_range {
+        sync_dir_best_effort(data_dir)?;
+    }
+    Ok(id_path)
 }
 
 #[cfg(test)]

@@ -1,3 +1,4 @@
+use crate::peer_tls::PeerTlsRuntime;
 pub use crate::raft::{
     DEFAULT_SNAPSHOT_BYTE_THRESHOLD, DEFAULT_SNAPSHOT_CHUNK_BYTES, DEFAULT_SNAPSHOT_KEEP_LOGS,
     DEFAULT_SNAPSHOT_LOG_THRESHOLD, DEFAULT_SNAPSHOT_MAX_BYTES, DEFAULT_SNAPSHOT_MIN_FREE_BYTES,
@@ -410,6 +411,25 @@ impl RootRange {
         commit_delay: WalCommitDelay,
         snapshot_config: SnapshotConfig,
     ) -> OpenDbResult<(Arc<Self>, RootRangePeerServer)> {
+        Self::new_raft_backed_with_peer_tls(
+            data_dir,
+            node_id,
+            peers,
+            commit_delay,
+            snapshot_config,
+            PeerTlsRuntime::off(node_id),
+        )
+        .await
+    }
+
+    pub async fn new_raft_backed_with_peer_tls(
+        data_dir: impl AsRef<Path>,
+        node_id: OpenDbRaftNodeId,
+        peers: Vec<RootRangePeer>,
+        commit_delay: WalCommitDelay,
+        snapshot_config: SnapshotConfig,
+        peer_tls: Arc<PeerTlsRuntime>,
+    ) -> OpenDbResult<(Arc<Self>, RootRangePeerServer)> {
         Self::open_raft_backed(
             data_dir,
             node_id,
@@ -417,6 +437,7 @@ impl RootRange {
             commit_delay,
             snapshot_config,
             false,
+            peer_tls,
         )
         .await
     }
@@ -448,6 +469,25 @@ impl RootRange {
         commit_delay: WalCommitDelay,
         snapshot_config: SnapshotConfig,
     ) -> OpenDbResult<(Arc<Self>, RootRangePeerServer)> {
+        Self::new_raft_backed_join_with_peer_tls(
+            data_dir,
+            node_id,
+            existing_peers,
+            commit_delay,
+            snapshot_config,
+            PeerTlsRuntime::off(node_id),
+        )
+        .await
+    }
+
+    pub async fn new_raft_backed_join_with_peer_tls(
+        data_dir: impl AsRef<Path>,
+        node_id: OpenDbRaftNodeId,
+        existing_peers: Vec<RootRangePeer>,
+        commit_delay: WalCommitDelay,
+        snapshot_config: SnapshotConfig,
+        peer_tls: Arc<PeerTlsRuntime>,
+    ) -> OpenDbResult<(Arc<Self>, RootRangePeerServer)> {
         Self::open_raft_backed(
             data_dir,
             node_id,
@@ -455,6 +495,7 @@ impl RootRange {
             commit_delay,
             snapshot_config,
             true,
+            peer_tls,
         )
         .await
     }
@@ -466,6 +507,7 @@ impl RootRange {
         commit_delay: WalCommitDelay,
         snapshot_config: SnapshotConfig,
         join_mode: bool,
+        peer_tls: Arc<PeerTlsRuntime>,
     ) -> OpenDbResult<(Arc<Self>, RootRangePeerServer)> {
         if commit_delay != WalCommitDelay::default() {
             return Err(OpenDbError::InvalidInput(
@@ -491,19 +533,21 @@ impl RootRange {
         // genesis set verbatim (never substitute or insert self, design §8.4).
         let bootstrap_replica_node_ids = members.keys().copied().collect::<Vec<_>>();
         let raft = Arc::new(if join_mode {
-            RootRangeRaftHarness::new_join_with_snapshot_config(
+            RootRangeRaftHarness::new_join_with_snapshot_config_and_peer_tls(
                 node_id,
                 data_dir.as_ref(),
                 members,
                 snapshot_config,
+                peer_tls,
             )
             .await?
         } else {
-            RootRangeRaftHarness::new_with_snapshot_config(
+            RootRangeRaftHarness::new_with_snapshot_config_and_peer_tls(
                 node_id,
                 data_dir.as_ref(),
                 members,
                 snapshot_config,
+                peer_tls,
             )
             .await?
         });
