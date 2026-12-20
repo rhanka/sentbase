@@ -500,6 +500,7 @@ describe("09g opendb-node join mode and multi-node cluster validation", () => {
               "--initial-peers",
               genesisPeers,
               "--bootstrap-node-id=0",
+              "--peer-tls-mode=off",
               "--pgwire-verifier-file",
               pgRun.verifierFile
             ],
@@ -587,6 +588,7 @@ describe("09g opendb-node join mode and multi-node cluster validation", () => {
             `127.0.0.1:${joiner.internalPort}`,
             "--initial-peers",
             genesisPeers,
+            "--peer-tls-mode=off",
             "--pgwire-verifier-file",
             pgRun.verifierFile
           ],

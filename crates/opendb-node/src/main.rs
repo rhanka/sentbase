@@ -2,7 +2,10 @@ mod admin;
 mod config;
 mod database;
 mod health;
+mod peer_tls_config;
+mod pem_file;
 mod pgwire;
+mod secret_file;
 
 use anyhow::Context;
 use clap::Parser;
@@ -13,6 +16,7 @@ use crate::config::NodeConfig;
 use crate::database::{DatabaseRecoveryStatus, Session, SharedDatabase};
 use crate::health::HealthState;
 use opendb_common::OpenDbError;
+use opendb_consensus::peer_tls::PeerTlsRuntime;
 use opendb_consensus::root_range::{RootRange, RootRangePeerServer, SnapshotConfig};
 use opendb_storage::wal_writer::WalCommitDelay;
 
@@ -33,6 +37,15 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let config = NodeConfig::parse();
+    // §7 / §12.3: `--peer-tls-check` validates settings and material, prints
+    // identity, fingerprints and validity dates, and exits before touching
+    // the data directory or binding any socket.
+    if config.peer_tls_check {
+        let report = peer_tls_config::run_peer_tls_check(&config)
+            .context("validate peer TLS configuration (--peer-tls-check)")?;
+        print!("{report}");
+        return Ok(());
+    }
     let allow_unauthenticated_remote_admin = config.validate_admin_addr()?;
     // The pair and the policy are loaded once, here: a configuration this node
     // cannot present stops it before either startup mode binds a listener.
@@ -62,13 +75,29 @@ async fn main() -> anyhow::Result<()> {
     config
         .validate_openraft_runtime()
         .context("validate root range openraft runtime config")?;
+    // ODB-RAFT-11c (§7, §10.6, OQ-3): resolve mode, validate peer TLS material
+    // (including key separation from pgwire) and classify data_dir BEFORE
+    // creating/mutating it or binding any socket.
+    let prepared_peer_tls = peer_tls_config::prepare_peer_tls_startup(&config)
+        .context("validate peer TLS configuration and startup classification")?;
     tokio::fs::create_dir_all(&config.data_dir)
         .await
         .with_context(|| format!("create data dir {}", config.data_dir.display()))?;
+    peer_tls_config::finalize_peer_tls_identity(
+        &config.data_dir,
+        config.node_id,
+        &prepared_peer_tls,
+    )
+    .context("finalize peer identity file")?;
 
     let health_state = HealthState::new(!config.uses_openraft());
-    let (root_range, peer_server) =
-        open_root_range(&config, commit_delay, snapshot_config.clone()).await?;
+    let (root_range, peer_server) = open_root_range(
+        &config,
+        commit_delay,
+        snapshot_config.clone(),
+        prepared_peer_tls.runtime,
+    )
+    .await?;
     let peer_server = peer_server.map(Arc::new);
     let opened_database =
         open_database(Arc::clone(&root_range), peer_server.clone(), &config).await?;
@@ -310,28 +339,31 @@ async fn open_root_range(
     config: &NodeConfig,
     commit_delay: WalCommitDelay,
     snapshot_config: SnapshotConfig,
+    peer_tls: Arc<PeerTlsRuntime>,
 ) -> anyhow::Result<(Arc<RootRange>, Option<RootRangePeerServer>)> {
     config
         .validate_openraft_runtime()
         .context("validate root range openraft runtime config")?;
     if config.uses_openraft() {
         let (root_range, peer_server) = if config.join {
-            RootRange::new_raft_backed_join_with_commit_delay(
+            RootRange::new_raft_backed_join_with_peer_tls(
                 &config.data_dir,
                 config.node_id,
                 config.root_range_peers(),
                 commit_delay,
                 snapshot_config,
+                peer_tls,
             )
             .await
             .context("open raft-backed root range in join mode")?
         } else {
-            RootRange::new_raft_backed_with_commit_delay(
+            RootRange::new_raft_backed_with_peer_tls(
                 &config.data_dir,
                 config.node_id,
                 config.root_range_peers(),
                 commit_delay,
                 snapshot_config,
+                peer_tls,
             )
             .await
             .context("open raft-backed root range")?
@@ -538,9 +570,14 @@ mod wal_commit_delay_tests {
         snap_cfg.snapshots_permitted = true;
         snap_cfg.build_configured = true;
 
-        let (root_range, peer_server) = open_root_range(&cfg, WalCommitDelay::default(), snap_cfg)
-            .await
-            .expect("open root range in join mode");
+        let (root_range, peer_server) = open_root_range(
+            &cfg,
+            WalCommitDelay::default(),
+            snap_cfg,
+            PeerTlsRuntime::off(cfg.node_id),
+        )
+        .await
+        .expect("open root range in join mode");
         let peer_server = peer_server.expect("join mode creates peer server");
 
         // `initialize_cluster()` must be refused in join mode.
