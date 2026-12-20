@@ -67,6 +67,11 @@ pub struct WalWriter {
     /// still write commit.wal).
     handle: std::sync::Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     shutdown: WriterShutdown,
+    /// True from the moment `shutdown()` takes the join handle until the
+    /// join completes. The handle slot itself is empty during the join
+    /// (the handle was taken out to be awaited), so observers of a
+    /// possibly-stalled shutdown must read this flag, not the slot.
+    join_pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 struct WalAppendRequest {
@@ -115,6 +120,7 @@ impl WalWriter {
             wal,
             handle: std::sync::Arc::new(std::sync::Mutex::new(Some(handle))),
             shutdown,
+            join_pending: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -151,21 +157,23 @@ impl WalWriter {
             Err(poisoned) => poisoned.into_inner().take(),
         };
         if let Some(handle) = handle {
+            self.join_pending
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             let _ = handle.await;
+            self.join_pending
+                .store(false, std::sync::atomic::Ordering::SeqCst);
         }
     }
 
     /// Test-only (ODB-RAFT-22 shutdown diagnostics): whether the writer
-    /// task join handle is still held, i.e. the writer task has not been
-    /// joined yet. `pub` because the consensus crate's tests observe it
-    /// across the crate boundary (dependency crates compile without
-    /// `cfg(test)`).
+    /// task join is in flight — `shutdown()` has taken the join handle and
+    /// is awaiting the writer task's exit. `pub` because the consensus
+    /// crate's tests observe it across the crate boundary (dependency
+    /// crates compile without `cfg(test)`). Read this instead of the
+    /// handle slot: the slot is empty for the whole duration of the join.
     #[doc(hidden)]
-    pub fn handle_pending(&self) -> bool {
-        match self.handle.lock() {
-            Ok(guard) => guard.is_some(),
-            Err(poisoned) => poisoned.into_inner().is_some(),
-        }
+    pub fn join_pending(&self) -> bool {
+        self.join_pending.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Append one record. Returns the new WAL byte length after the
@@ -785,6 +793,7 @@ mod tests {
             wal: wal.clone(),
             handle: std::sync::Arc::new(std::sync::Mutex::new(None)),
             shutdown: WriterShutdown::default(),
+            join_pending: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         let replies = (2..=MAX_BATCH_REQUESTS as u64 + 2)
             .map(|i| {

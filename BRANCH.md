@@ -49,23 +49,26 @@ path into openraft (Rule S-8) plus a deterministic regression test.
 - conductor/owner: `clarification` / `acknowledge` / `refuse`
 - **Exceptions declared**:
   - `BR22-EX1` — `crates/opendb-storage/src/wal_writer.rs`: adds one `#[doc(hidden)] pub fn
-    handle_pending(&self) -> bool` accessor (no behavior change) so the consensus crate's
-    tests can report whether the WAL writer join handle is still held in the ODB-RAFT-22
+    join_pending(&self) -> bool` accessor (no behavior change; review r1 replaced the r0
+    `handle_pending`, which read the handle slot that `shutdown()` empties before the join
+    await and so reported false during a pending join) so the consensus crate's
+    tests can report whether the WAL writer join is in flight in the ODB-RAFT-22
     timeout diagnostic dump. Reason: dependency crates compile without `cfg(test)`, so a
     test-only observer must be a plain public item; the dump must name the pending WAL
-    writer join per the task instruction. Impact: one read-only accessor, no production
-    behavior change, no new dependency. Rollback: delete the accessor and the one call
+    writer join per the task instruction. Impact: one read-only accessor plus one
+    `AtomicBool` set around the join await, no production behavior change, no new
+    dependency. Rollback: delete the accessor, the flag, and the one call
     site in the raft.rs test diagnostic.
 
 ## Plan / Todo (lot-based)
-- [ ] **Lot 0 — Baseline & constraints**
+- [x] **Lot 0 — Baseline & constraints**
   - [x] Confirm worktree `tmp/raft22` on `fix/raft-shutdown-test-liveness` (from origin/main).
   - [x] Declare this `BRANCH.md` scope before editing.
 - [x] **Lot 1 — Root cause, evidence first**
   - [x] Read the full shutdown path end to end: `RootRangeRaftHarness::shutdown`
-    (raft.rs:3588), `RootRangePeerServer::shutdown` (root_range.rs:2080), the SM worker
+    (raft.rs:3740), `RootRangePeerServer::shutdown` (root_range.rs:2080), the SM worker
     join (`sm_exited` / `SignaledStateMachine::drop`), the background-build handle join
-    loop, `WalWriter::shutdown` (wal_writer.rs:144), openraft 0.10.2 `Raft::shutdown`
+    loop, `WalWriter::shutdown` (wal_writer.rs:150), openraft 0.10.2 `Raft::shutdown`
     and `core/sm/worker.rs`.
   - [x] For each await on the path, state what wakes it and whether that wake can be
     lost or never sent.
@@ -89,7 +92,7 @@ path into openraft (Rule S-8) plus a deterministic regression test.
   - [x] Loop the test at least 50 times; record pass/fail counts.
     **50 iterations: 49 pass, 1 fail — the single failure (iteration 22) was at
     fixture startup (`wait_for_leader` 10 s timeout in
-    `start_single_node_snapshot_harness`, raft.rs:12350, "single node elects
+    `start_single_node_snapshot_harness`, raft.rs:12463, "single node elects
     itself"), before the shutdown path is reached: a pre-existing load
     sensitivity of the shared fixture, not the shutdown quiescence wait. The
     machine load average was 17-20 during this loop (other tenants).**
@@ -111,3 +114,33 @@ path into openraft (Rule S-8) plus a deterministic regression test.
     `/home/antoinefa/src/sentbase/tmp/packets/RAFT22-REPORT.md`;
     `make clean-target` run at the end.
   - [ ] Owner sign-off; remove `BRANCH.md` in the last commit before merge.
+- [x] **Lot 5 — Review r1 fixes (cross-family review, Gemini Helium, verdict CHANGES)**
+  - [x] Verify every review point against the code before changing anything
+    (all confirmed; classification (a) stands — see `.h2a/RAFT22-REPORT.md`
+    "Review r1 fixes").
+  - [x] P1: `shutdown_diagnostic_dump` no longer blocks on the store mutex
+    (`try_lock` + `unknown(store_locked)`); regression test
+    `shutdown_diagnostic_dump_returns_while_store_mutex_is_held` proves the
+    dump returns while the store mutex is held.
+  - [x] P2: join-pending `AtomicBool` flags replace the handle-slot reads
+    that reported false during pending joins (`WalWriter::join_pending`,
+    `forwarder_join_pending`, `prober_join_pending`,
+    `background_builds_join_pending`); BR22-EX1 updated.
+  - [x] P2: `apply_gate` guard held across the whole `apply()` body again
+    (origin/main semantics) + drop guard resetting `apply_parked` on
+    cancellation.
+  - [x] P2: 30 s blocking-observation timeout panics with the diagnostic
+    dump; `wait_apply_parked` and the observation loop are genuinely
+    event-driven (register-then-recheck on new notifies); measured
+    post-release shutdown latency printed on success.
+  - [x] Report hygiene: line numbers/call names refreshed, commit list
+    includes `b458bc2`, Lot 0 parent box ticked.
+  - [x] Lot gate: `make lint` (exit 0) + `make test` (exit 0 on rerun; first
+    attempt flaked 2 untouched raft tests at load 21-43 —
+    `append_entries_install_gate_bounds_waiters_and_post_acquisition_hold`,
+    `install_election_pause_starts_at_gate_acquisition_and_restores_on_error`;
+    both passed in isolation and on rerun, noted per the load-flake
+    instruction) + `make test-test-forward` (exit 0) + `make check` (exit 0)
+    + `make scope-check` (exit 0, 3 paths) + `make check-no-python` (exit 0)
+    + `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD` (exit 0,
+    5 commits), one at a time under the fleet/build locks.
