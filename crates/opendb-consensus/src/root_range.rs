@@ -331,6 +331,26 @@ impl SemanticAppendSnapshot {
     }
 }
 
+/// Result of [`RootRange::classify_startup_11f`] combined with the
+/// durable writes it applied: whether the node may bind, and the latch
+/// record that now governs enforcement when one exists (ODB-RAFT-11f).
+#[derive(Clone, Debug)]
+pub struct StartupBinding11f {
+    /// The §10.6 directory class observed before any mutation.
+    pub dir_class: crate::peer_tls::StartupDirClass,
+    /// The decision that was applied.
+    pub decision: crate::peer_tls::StartupDecision11f,
+    /// `true` when the node bound (or may bind) as an enforcing node with
+    /// a durable latch; `false` when it stays unbound (phase 2) or the
+    /// mode claims no enforcement.
+    pub bound_enforcing: bool,
+    /// `true` when the fresh/immediate path required a durable latch
+    /// before bind and one is now durable on disk.
+    pub durable_latch: bool,
+    /// The latch record on disk after the applied writes, when present.
+    pub latch: Option<crate::peer_tls::PeerEnforcedLatchFile>,
+}
+
 impl RootRange {
     pub fn new(data_dir: impl AsRef<Path>) -> Arc<Self> {
         Self::new_with_authority(data_dir, RootRangeAuthority::Standalone)
@@ -570,7 +590,204 @@ impl RootRange {
         Ok((root_range, RootRangePeerServer { raft }))
     }
 
-    /// Add a non-voting learner to the root-range Raft group (design §8.4,
+    // -----------------------------------------------------------------------
+    // ODB-RAFT-11f internal harness: §10.6 classification + durable latch
+    // applied before bind. `strict` startup itself stays refused at the node
+    // level until lot 11g; this harness is the internal driver the 11f
+    // acceptance tests exercise.
+    // -----------------------------------------------------------------------
+
+    /// Classifies `<data_dir>` per §10.6 (all rows and columns, including
+    /// `strict`) and applies the decision durably, in order: identity first
+    /// (first writer, before anything else is written), then the latch
+    /// (temp, `sync_all`, rename, directory sync). A visible latch whose
+    /// directory sync did not complete has its durability re-established
+    /// (directory fsync only) before the node binds or publishes (§10.3
+    /// "Durability").
+    ///
+    /// Fresh and `immediate` paths never bind without a durable latch: when
+    /// `bind_requires_durable_latch` is set and the latch write failed or was
+    /// interrupted before the directory sync, this returns an error and the
+    /// caller must not bind (§10.3: "Stays unbound; retries or fails
+    /// startup; never runs permissive").
+    ///
+    /// `crash_point` injects a simulated crash into the latch write (lot 11f
+    /// crash-boundary acceptance); `None` runs the write to completion.
+    /// Performs no mutation on refusal: classification errors return before
+    /// any write.
+    #[allow(clippy::too_many_arguments)]
+    pub fn classify_startup_11f(
+        data_dir: &Path,
+        mode: crate::peer_tls::PeerTlsMode,
+        enforce: crate::peer_tls::PeerTlsEnforceMode,
+        expected_node_id: u64,
+        expected_cluster: Option<&str>,
+        now_unix_ms: i64,
+        crash_point: crate::peer_tls::LatchWriteCrashPoint,
+    ) -> Result<StartupBinding11f, String> {
+        use crate::peer_tls::{
+            PeerTlsMode, StartupDecision11f, cleanup_stale_peer_temp_files,
+            evaluate_startup_classification, read_and_validate_latch_file,
+            reestablish_latch_durability, write_peer_enforced_latch_durable,
+            write_peer_identity_durable,
+        };
+
+        // §10.6: classify before any mutation; refusal mutates nothing.
+        let classification = evaluate_startup_classification(
+            data_dir,
+            mode,
+            enforce,
+            expected_node_id,
+            expected_cluster,
+            now_unix_ms,
+        )?;
+        let cluster = expected_cluster
+            .or_else(|| {
+                classification
+                    .latch_to_write
+                    .as_ref()
+                    .map(|l| l.cluster.as_str())
+            })
+            .map(str::to_owned);
+
+        // Stale temp files of the identity or latch are removed only after
+        // classification succeeded (§10.6).
+        cleanup_stale_peer_temp_files(data_dir);
+
+        let mut latch_on_disk: Option<crate::peer_tls::PeerEnforcedLatchFile> = None;
+        let mut durable_latch = false;
+
+        match &classification.decision {
+            StartupDecision11f::Proceed => {}
+            StartupDecision11f::WriteIdentity | StartupDecision11f::AdoptLegacyIdentity => {
+                let cluster = cluster.as_deref().ok_or_else(|| {
+                    "OPENDB_CLUSTER_NAME is required to write peer-identity.json".to_owned()
+                })?;
+                write_peer_identity_durable(data_dir, cluster, expected_node_id)?;
+            }
+            StartupDecision11f::WriteIdentityThenLatch
+            | StartupDecision11f::AdoptLegacyIdentityThenLatch => {
+                let cluster = cluster.as_deref().ok_or_else(|| {
+                    "OPENDB_CLUSTER_NAME is required to write peer-identity.json".to_owned()
+                })?;
+                // Identity first: installed durably by its first writer
+                // before anything else is written (§10.6).
+                if !data_dir
+                    .join(crate::peer_tls::ROOT_RANGE_SUBDIR)
+                    .join(crate::peer_tls::PEER_IDENTITY_FILENAME)
+                    .exists()
+                {
+                    write_peer_identity_durable(data_dir, cluster, expected_node_id)?;
+                }
+                let latch = classification.latch_to_write.clone().ok_or_else(|| {
+                    "internal error: latch decision without a latch record".to_owned()
+                })?;
+                match write_peer_enforced_latch_durable(data_dir, &latch, crash_point) {
+                    Ok(_) => {
+                        latch_on_disk = Some(read_and_validate_latch_file(
+                            data_dir,
+                            &latch.cluster,
+                            expected_node_id,
+                        )?);
+                        durable_latch = true;
+                    }
+                    Err(outcome) => {
+                        // A crash after the rename can leave either image; a
+                        // visible valid latch is honored and its durability
+                        // re-established before bind (§10.3 "Durability").
+                        if outcome.entry_present {
+                            let cluster = latch.cluster.clone();
+                            latch_on_disk = Some(reestablish_latch_durability(
+                                data_dir,
+                                &cluster,
+                                expected_node_id,
+                            )?);
+                            durable_latch = true;
+                        } else if classification.bind_requires_durable_latch {
+                            // Fresh/immediate never bind without a durable
+                            // latch: fail startup, never run permissive.
+                            return Err(format!(
+                                "latch write did not become durable (crashed at {:?}: {}); fresh and immediate startup stays unbound — fix the disk and retry, the node never runs permissive",
+                                outcome.crashed_at,
+                                outcome.error.unwrap_or_default()
+                            ));
+                        }
+                    }
+                }
+            }
+            StartupDecision11f::WriteLatch | StartupDecision11f::WriteLatchImmediate => {
+                let latch = classification.latch_to_write.clone().ok_or_else(|| {
+                    "internal error: latch decision without a latch record".to_owned()
+                })?;
+                match write_peer_enforced_latch_durable(data_dir, &latch, crash_point) {
+                    Ok(_) => {
+                        latch_on_disk = Some(read_and_validate_latch_file(
+                            data_dir,
+                            &latch.cluster,
+                            expected_node_id,
+                        )?);
+                        durable_latch = true;
+                    }
+                    Err(outcome) => {
+                        if outcome.entry_present {
+                            let cluster = latch.cluster.clone();
+                            latch_on_disk = Some(reestablish_latch_durability(
+                                data_dir,
+                                &cluster,
+                                expected_node_id,
+                            )?);
+                            durable_latch = true;
+                        } else if classification.bind_requires_durable_latch {
+                            return Err(format!(
+                                "latch write did not become durable (crashed at {:?}: {}); fresh and immediate startup stays unbound — fix the disk and retry, the node never runs permissive",
+                                outcome.crashed_at,
+                                outcome.error.unwrap_or_default()
+                            ));
+                        }
+                    }
+                }
+            }
+            StartupDecision11f::ProceedPhase2Unlatched => {
+                // Phase 2: no latch yet; the node proceeds unbound and
+                // unlatched until the live cutover of lot 11g confirms.
+            }
+            StartupDecision11f::ProceedEnforcing(latch) => {
+                // A visible valid latch is honored; its durability is
+                // re-established (directory sync) before the node binds or
+                // publishes (§10.3 "Durability").
+                let cluster = latch.cluster.clone();
+                latch_on_disk = Some(reestablish_latch_durability(
+                    data_dir,
+                    &cluster,
+                    expected_node_id,
+                )?);
+                durable_latch = true;
+            }
+        }
+
+        // Fresh and immediate never bind without a durable latch.
+        if classification.bind_requires_durable_latch && !durable_latch {
+            return Err(
+                "refusing to bind: strict fresh/immediate startup requires a durable enforcement latch and none is durable on disk"
+                    .to_owned(),
+            );
+        }
+
+        let bound_enforcing = matches!(
+            classification.decision,
+            StartupDecision11f::ProceedEnforcing(_)
+        ) || (mode == PeerTlsMode::Strict && durable_latch);
+
+        Ok(StartupBinding11f {
+            dir_class: classification.dir_class,
+            decision: classification.decision,
+            bound_enforcing,
+            durable_latch,
+            latch: latch_on_disk,
+        })
+    }
+
+    /// Adds a non-voting learner to the root-range Raft group (design §8.4,
     /// lot 09g). Exposed behind the same consensus boundary as
     /// `initialize_cluster()`.
     pub async fn add_learner(
