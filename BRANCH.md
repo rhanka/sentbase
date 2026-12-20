@@ -42,14 +42,14 @@ Implement lot 11e of ODB-RAFT-11 (`docs/specs/2026-12-19-raft-peer-mtls-design.m
 - `note`: Independent renames of the three PEM paths into a non-symlink directory are documented as unsupported per spec §12.1 (atomic single-pointer symlink required).
 
 ## Plan / Todo (lot-based)
-- [ ] **Lot 0 — Baseline & constraints**
+- [x] **Lot 0 — Baseline & constraints**
   - [x] Confirm worktree `tmp/raft11e` on branch `feat/raft-peer-tls-reload` from `origin/main`.
-  - [ ] Declare scope boundaries in `BRANCH.md` and run `make scope-check`.
-- [ ] **Lot 1 — Reload, time tick, cutoff, per-stream expiry, PeerHello & status types (`peer_tls.rs`)**
-  - [ ] Atomic material snapshot (`RwLock<PeerTlsState>`), `RawLocalMaterial`, `process_generation`, `reload_material`, `record_reload_failure`, `allocate_reload_attempt_seq`, `tick_time`, `trust_cutoff_bound_secs`.
-  - [ ] `authorize_stream_admission` (superseded `material_generation` and verifier-clock `earliest_not_after_unix_secs` check, no grace allowance).
-  - [ ] `PeerHelloPayload`, `PeerHello` evidence tracking (outbound/inbound halves, monotonic freshness, `request_seq` late-result discard, invalidation on membership/reload/generation/failure).
-  - [ ] §13 `RaftStatus` and `PeerTlsStatus` structs, `build_status`, tracing events.
+  - [x] Declare scope boundaries in `BRANCH.md` and run `make scope-check`.
+- [x] **Lot 1 — Reload, time tick, cutoff, per-stream expiry, PeerHello & status types (`peer_tls.rs`)**
+  - [x] Atomic material snapshot (`RwLock<PeerTlsState>`), `RawLocalMaterial`, `process_generation`, `reload_material`, `record_reload_failure`, `allocate_reload_attempt_seq`, `tick_time`, `trust_cutoff_bound_secs`.
+  - [x] `authorize_stream_admission` (superseded `material_generation` and verifier-clock `earliest_not_after_unix_secs` check, no grace allowance).
+  - [x] `PeerHelloPayload`, `PeerHello` evidence tracking (outbound/inbound halves, monotonic freshness, `request_seq` late-result discard, invalidation on membership/reload/generation/failure).
+  - [x] §13 `RaftStatus` and `PeerTlsStatus` structs, `build_status`, tracing events.
 - [ ] **Lot 2 — Raft listener/prober/status wiring (`raft.rs`, `root_range.rs`)**
   - [ ] Per-stream admission checks before JSON RPC dispatch, binary snapshot header, each binary snapshot chunk, and pre-`install_full_snapshot` admission (admitted installs finish).
   - [ ] `PeerHello` RPC request/response variant, TLS-only server handler with T-4 check, client `probe_peer_hello` (TLS-only, no plaintext retry), background `PeerHello` prober task (10 s default, wakes on membership/reload/shutdown).

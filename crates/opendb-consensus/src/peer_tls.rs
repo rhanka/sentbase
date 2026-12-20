@@ -10,19 +10,21 @@
 //! committed fixtures.
 
 use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
 use std::fmt;
+use std::hash::{BuildHasher, Hasher};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
 use tokio_rustls::rustls::client::danger::{
     HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
@@ -243,6 +245,8 @@ pub enum PeerTlsError {
     AlpnMismatch,
     InvalidTime,
     TlsConfigError,
+    SupersededGeneration,
+    NoUsableTrustAnchor,
 }
 
 impl fmt::Display for PeerTlsError {
@@ -297,6 +301,10 @@ impl fmt::Display for PeerTlsError {
             Self::AlpnMismatch => "TLS handshake negotiated an unexpected ALPN protocol",
             Self::InvalidTime => "evaluation timestamp is out of supported range",
             Self::TlsConfigError => "failed to construct rustls configuration",
+            Self::SupersededGeneration => {
+                "stream material generation was superseded by a reload or trust change"
+            }
+            Self::NoUsableTrustAnchor => "no trust anchor is currently valid at evaluation time",
         };
         f.write_str(msg)
     }
@@ -2118,13 +2126,536 @@ impl DialOptions {
 
     pub const fn authority_probe() -> Self {
         Self {
-            // §8.3: never used for authority-granting probes in a shipping build;
+            // §8.3 / §10.3: never used for authority-granting probes in a shipping build;
             // fixture builds keep plaintext probes (T-10).
             allow_plaintext_retry: cfg!(feature = "test-forward-auth"),
             is_authority_probe: true,
             use_persistent_refusal_cache: false,
         }
     }
+
+    pub const fn peer_hello() -> Self {
+        Self {
+            // §10.3: PeerHello is sent and answered ONLY on authorized TLS streams.
+            allow_plaintext_retry: false,
+            is_authority_probe: true,
+            use_persistent_refusal_cache: false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lot 11e: reload, time tick, cutoff, PeerHello and §13 status types
+// ---------------------------------------------------------------------------
+
+/// `PeerHello` protocol version (§10.3).
+pub const PEER_HELLO_VERSION: u16 = 1;
+
+/// Default `PeerHello` polling interval (§10.3).
+pub const PEER_HELLO_POLL_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Monotonic freshness window for each half of `PeerHello` evidence (§10.3: 3x poll).
+pub const PEER_HELLO_FRESHNESS_WINDOW: Duration = Duration::from_secs(30);
+
+/// Default peer TLS file reload polling period in seconds (§7).
+pub const DEFAULT_PEER_TLS_RELOAD_SECS: u64 = 30;
+
+/// Maximum permitted `OPENDB_PEER_TLS_RELOAD_SECS` value (§7).
+pub const MAX_PEER_TLS_RELOAD_SECS: u64 = 300;
+
+/// Perf counters for peer TLS operations (§13).
+static PERF_PEER_TLS_HANDSHAKE_CLIENT: opendb_common::perf_timing::PerfCounter =
+    opendb_common::perf_timing::PerfCounter::new("raft.peer_tls.handshake_client");
+static PERF_PEER_TLS_HANDSHAKE_SERVER: opendb_common::perf_timing::PerfCounter =
+    opendb_common::perf_timing::PerfCounter::new("raft.peer_tls.handshake_server");
+static PERF_PEER_TLS_AUTHORIZE: opendb_common::perf_timing::PerfCounter =
+    opendb_common::perf_timing::PerfCounter::new("raft.peer_tls.authorize");
+static PERF_PEER_TLS_RELOAD: opendb_common::perf_timing::PerfCounter =
+    opendb_common::perf_timing::PerfCounter::new("raft.peer_tls.reload");
+
+static NEXT_PROCESS_GENERATION_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn generate_process_generation() -> u64 {
+    let seq = NEXT_PROCESS_GENERATION_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u64(seq);
+    hasher.write_u64(nanos);
+    hasher.write_u32(std::process::id());
+    let val = hasher.finish();
+    if val == 0 { 1 } else { val }
+}
+
+/// Computes lowercase hex SHA-256 of `bytes` using the pinned `ring` provider inside `rustls`.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let suite = rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256
+        .tls13()
+        .expect("TLS13_AES_128_GCM_SHA256 is a TLS 1.3 suite");
+    let digest = suite.common.hash_provider.hash(bytes);
+    let mut out = String::with_capacity(digest.as_ref().len() * 2);
+    for byte in digest.as_ref() {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+/// Computes length-prefixed SHA-256 fingerprint over a list of DER certificates.
+pub fn bundle_sha256_hex(certs: &[CertificateDer<'_>]) -> String {
+    let mut buf = Vec::new();
+    for cert in certs {
+        let len = u64::try_from(cert.as_ref().len()).unwrap_or(u64::MAX);
+        buf.extend_from_slice(&len.to_be_bytes());
+        buf.extend_from_slice(cert.as_ref());
+    }
+    sha256_hex(&buf)
+}
+
+fn secs_to_unix_ms(secs: i64) -> i64 {
+    secs.saturating_mul(1000)
+}
+
+fn unix_time_to_unix_ms(now: UnixTime) -> i64 {
+    i64::try_from(now.as_secs())
+        .map(secs_to_unix_ms)
+        .unwrap_or(i64::MAX)
+}
+
+/// Validates trust anchor X.509 structure (`cA == true`, `keyCertSign`, valid ordering,
+/// accepted by `rustls-webpki`) without rejecting `not-yet-valid` or `expired` timestamps.
+/// Used by runtime reload/time-tick tracking so future anchors can wait with `inUse: false`
+/// until `notBefore` and expired anchors drop out on `tick_time` (§6.3, §12.1).
+pub fn validate_trust_anchor_structure(
+    der: &CertificateDer<'_>,
+) -> Result<ValidatedAnchor, PeerTlsError> {
+    let cert = parse_x509_strict(der.as_ref())?;
+    let bc = cert
+        .basic_constraints()
+        .map_err(|_| PeerTlsError::MalformedExtension)?
+        .ok_or(PeerTlsError::InvalidTrustAnchor)?;
+    if !bc.value.ca {
+        return Err(PeerTlsError::InvalidTrustAnchor);
+    }
+    let ku = cert
+        .key_usage()
+        .map_err(|_| PeerTlsError::MalformedExtension)?
+        .ok_or(PeerTlsError::InvalidTrustAnchor)?;
+    if !ku.value.key_cert_sign() {
+        return Err(PeerTlsError::InvalidTrustAnchor);
+    }
+    let not_before = cert.validity().not_before.timestamp();
+    let not_after = cert.validity().not_after.timestamp();
+    if not_after < not_before {
+        return Err(PeerTlsError::InvalidValidityPeriod);
+    }
+    webpki::anchor_from_trusted_cert(der).map_err(|_| PeerTlsError::InvalidTrustAnchor)?;
+    Ok(ValidatedAnchor {
+        not_before_unix_secs: not_before,
+        not_after_unix_secs: not_after,
+    })
+}
+
+/// Retained trust anchor DER and parsed metadata for dynamic time-tick evaluation (§12.1).
+#[derive(Clone, Debug)]
+pub struct RawAnchorInfo {
+    pub der: CertificateDer<'static>,
+    pub fingerprint_sha256: String,
+    pub not_before_unix_secs: i64,
+    pub not_after_unix_secs: i64,
+}
+
+/// Retained intermediate certificate metadata for expiry reporting (§12.1).
+#[derive(Clone, Debug)]
+pub struct RawIntermediateInfo {
+    pub fingerprint_sha256: String,
+    pub not_before_unix_secs: i64,
+    pub not_after_unix_secs: i64,
+}
+
+/// Retained local TLS material supporting atomic reload, content comparison, and
+/// independent time-tick re-evaluation (§12.1).
+#[derive(Clone, Debug)]
+pub struct RawLocalMaterial {
+    pub identity: PeerIdentity,
+    pub certified_key: Arc<CertifiedKey>,
+    pub leaf_fingerprint_sha256: String,
+    pub leaf_not_before_unix_secs: i64,
+    pub leaf_not_after_unix_secs: i64,
+    pub intermediates: Vec<RawIntermediateInfo>,
+    pub anchors: Vec<RawAnchorInfo>,
+    pub bundle_fingerprint_sha256: String,
+    /// Content hash over leaf/chain DERs, SPKI, and anchor DERs (detects same-key renewal).
+    pub content_fingerprint_sha256: String,
+}
+
+struct EvaluatedMaterial {
+    leaf_state: CertExpiryState,
+    intermediate_states: Vec<CertExpiryState>,
+    anchor_states: Vec<(CertExpiryState, bool)>,
+    roots: Arc<RootCertStore>,
+    usable: bool,
+    active_anchor_fingerprints: Vec<String>,
+}
+
+impl RawLocalMaterial {
+    /// Validates PEM-decoded local material for initial load or reload at `now`.
+    ///
+    /// Every anchor must be structurally valid (`cA=true`, `keyCertSign`, valid ordering,
+    /// accepted by `webpki`), and at least one anchor must be valid at `now`. Structurally
+    /// valid future (`not-yet-valid`) anchors are retained with `inUse: false` so the
+    /// independent time tick can activate them at `notBefore` (§12.1).
+    pub fn validate_for_load(
+        cert_chain: Vec<CertificateDer<'static>>,
+        private_key: PrivateKeyDer<'static>,
+        anchors: Vec<CertificateDer<'static>>,
+        expected_cluster: &str,
+        expected_node_id: u64,
+        allowed_prefix: Option<&str>,
+        now: UnixTime,
+    ) -> Result<Self, PeerTlsError> {
+        let provider = rustls::crypto::ring::default_provider();
+        let signing_key = provider
+            .key_provider
+            .load_private_key(private_key)
+            .map_err(|_| PeerTlsError::InvalidPrivateKey)?;
+        Self::validate_with_signing_key(
+            cert_chain,
+            signing_key,
+            anchors,
+            expected_cluster,
+            expected_node_id,
+            allowed_prefix,
+            now,
+        )
+    }
+
+    /// Same as [`Self::validate_for_load`] using a pre-loaded signing key.
+    pub fn validate_with_signing_key(
+        cert_chain: Vec<CertificateDer<'static>>,
+        signing_key: Arc<dyn SigningKey>,
+        anchors: Vec<CertificateDer<'static>>,
+        expected_cluster: &str,
+        expected_node_id: u64,
+        allowed_prefix: Option<&str>,
+        now: UnixTime,
+    ) -> Result<Self, PeerTlsError> {
+        if cert_chain.is_empty() {
+            return Err(PeerTlsError::EmptyCertificateChain);
+        }
+        if anchors.is_empty() {
+            return Err(PeerTlsError::EmptyTrustBundle);
+        }
+        if anchors.len() > MAX_TRUST_ANCHORS {
+            return Err(PeerTlsError::TooManyTrustAnchors);
+        }
+        let expectation = PeerAuthExpectation::exact_node(
+            expected_cluster,
+            expected_node_id,
+            allowed_prefix.map(str::to_owned),
+        )?;
+        let now_secs = unix_time_to_i64(now)?;
+        let mut raw_anchors = Vec::with_capacity(anchors.len());
+        let mut active_anchors = Vec::new();
+        let mut saw_not_yet_valid = false;
+        let mut saw_expired = false;
+        for anchor_der in anchors {
+            let parsed = validate_trust_anchor_structure(&anchor_der)?;
+            let is_active =
+                now_secs >= parsed.not_before_unix_secs && now_secs < parsed.not_after_unix_secs;
+            if is_active {
+                active_anchors.push(anchor_der.clone());
+            } else if now_secs < parsed.not_before_unix_secs {
+                saw_not_yet_valid = true;
+            } else {
+                saw_expired = true;
+            }
+            raw_anchors.push(RawAnchorInfo {
+                fingerprint_sha256: sha256_hex(anchor_der.as_ref()),
+                der: anchor_der,
+                not_before_unix_secs: parsed.not_before_unix_secs,
+                not_after_unix_secs: parsed.not_after_unix_secs,
+            });
+        }
+        if active_anchors.is_empty() {
+            if saw_expired {
+                return Err(PeerTlsError::AnchorExpired);
+            }
+            if saw_not_yet_valid {
+                return Err(PeerTlsError::AnchorNotYetValid);
+            }
+            return Err(PeerTlsError::NoUsableTrustAnchor);
+        }
+
+        let certified_key = CertifiedKey::new(cert_chain.clone(), signing_key);
+        verify_keys_match(&certified_key)?;
+        verify_chain_for_role(&cert_chain, &active_anchors, PeerCertRole::Server, now)?;
+        verify_chain_for_role(&cert_chain, &active_anchors, PeerCertRole::Client, now)?;
+        let authorized = authorize_peer(&cert_chain, &expectation, now)?;
+
+        let leaf_fingerprint_sha256 = sha256_hex(cert_chain[0].as_ref());
+        let mut intermediates = Vec::with_capacity(cert_chain.len().saturating_sub(1));
+        for cert in cert_chain.iter().skip(1) {
+            let (nb, na) = extract_cert_validity_secs(cert)?;
+            intermediates.push(RawIntermediateInfo {
+                fingerprint_sha256: sha256_hex(cert.as_ref()),
+                not_before_unix_secs: nb,
+                not_after_unix_secs: na,
+            });
+        }
+        let anchor_ders: Vec<CertificateDer<'_>> =
+            raw_anchors.iter().map(|a| a.der.clone()).collect();
+        let bundle_fingerprint_sha256 = bundle_sha256_hex(&anchor_ders);
+
+        let mut content_buf = Vec::new();
+        let chain_len = u64::try_from(cert_chain.len()).unwrap_or(u64::MAX);
+        content_buf.extend_from_slice(&chain_len.to_be_bytes());
+        for cert in &cert_chain {
+            let len = u64::try_from(cert.as_ref().len()).unwrap_or(u64::MAX);
+            content_buf.extend_from_slice(&len.to_be_bytes());
+            content_buf.extend_from_slice(cert.as_ref());
+        }
+        let spki = extract_leaf_spki_der(&cert_chain[0])?;
+        let spki_len = u64::try_from(spki.len()).unwrap_or(u64::MAX);
+        content_buf.extend_from_slice(&spki_len.to_be_bytes());
+        content_buf.extend_from_slice(&spki);
+        let anc_len = u64::try_from(raw_anchors.len()).unwrap_or(u64::MAX);
+        content_buf.extend_from_slice(&anc_len.to_be_bytes());
+        for anchor in &raw_anchors {
+            let len = u64::try_from(anchor.der.as_ref().len()).unwrap_or(u64::MAX);
+            content_buf.extend_from_slice(&len.to_be_bytes());
+            content_buf.extend_from_slice(anchor.der.as_ref());
+        }
+        let content_fingerprint_sha256 = sha256_hex(&content_buf);
+
+        Ok(Self {
+            identity: authorized.identity,
+            certified_key: Arc::new(certified_key),
+            leaf_fingerprint_sha256,
+            leaf_not_before_unix_secs: authorized.leaf_not_before_unix_secs,
+            leaf_not_after_unix_secs: authorized.leaf_not_after_unix_secs,
+            intermediates,
+            anchors: raw_anchors,
+            bundle_fingerprint_sha256,
+            content_fingerprint_sha256,
+        })
+    }
+
+    fn evaluate_at(&self, now: UnixTime) -> Result<EvaluatedMaterial, PeerTlsError> {
+        let now_secs = unix_time_to_i64(now)?;
+        let leaf_state = CertExpiryState::classify(
+            self.leaf_not_before_unix_secs,
+            self.leaf_not_after_unix_secs,
+            now_secs,
+        );
+        let intermediate_states: Vec<CertExpiryState> = self
+            .intermediates
+            .iter()
+            .map(|i| {
+                CertExpiryState::classify(i.not_before_unix_secs, i.not_after_unix_secs, now_secs)
+            })
+            .collect();
+        let mut roots = RootCertStore::empty();
+        let mut anchor_states = Vec::with_capacity(self.anchors.len());
+        let mut active_anchor_fingerprints = Vec::new();
+        for anchor in &self.anchors {
+            let state = CertExpiryState::classify(
+                anchor.not_before_unix_secs,
+                anchor.not_after_unix_secs,
+                now_secs,
+            );
+            let in_use = matches!(state, CertExpiryState::Ok | CertExpiryState::Expiring);
+            if in_use {
+                let ta = webpki::anchor_from_trusted_cert(&anchor.der)
+                    .map_err(|_| PeerTlsError::InvalidTrustAnchor)?
+                    .to_owned();
+                roots.roots.push(ta);
+                active_anchor_fingerprints.push(anchor.fingerprint_sha256.clone());
+            }
+            anchor_states.push((state, in_use));
+        }
+        let usable = matches!(leaf_state, CertExpiryState::Ok | CertExpiryState::Expiring)
+            && !active_anchor_fingerprints.is_empty();
+        Ok(EvaluatedMaterial {
+            leaf_state,
+            intermediate_states,
+            anchor_states,
+            roots: Arc::new(roots),
+            usable,
+            active_anchor_fingerprints,
+        })
+    }
+}
+
+/// Wire payload carried by `PeerHello` requests and responses (§10.3).
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PeerHelloPayload {
+    pub hello_version: u16,
+    pub cluster: String,
+    pub node_id: u64,
+    pub advertised_addr: String,
+    pub mode: String,
+    pub enforced: bool,
+    pub fleet_state: String,
+    pub process_generation: u64,
+    pub material_generation: u64,
+    pub binary_version: String,
+}
+
+/// Result of calling [`PeerTlsRuntime::tick_time`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimeTickOutcome {
+    pub usable: bool,
+    pub active_anchors_changed: bool,
+    pub state_changed: bool,
+    pub material_generation: u64,
+}
+
+/// `raft` status block emitted by `/status` (§13).
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RaftStatus {
+    pub leader_id: Option<u64>,
+    pub cluster_committed_index: Option<u64>,
+    pub local_committed_index: Option<u64>,
+    pub last_applied_index: Option<u64>,
+    pub membership_log_id: Option<String>,
+    pub voters: Vec<u64>,
+    pub learners: Vec<u64>,
+}
+
+/// `peerTls.regression` status object (§13).
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerTlsRegressionStatus {
+    pub id: String,
+    pub by: u64,
+    pub since_unix_ms: i64,
+}
+
+/// `peerTls.certificate` status object (§13).
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerTlsCertificateStatus {
+    pub identity: String,
+    pub fingerprint_sha256: String,
+    pub not_before_unix_ms: i64,
+    pub not_after_unix_ms: i64,
+    pub state: String,
+}
+
+/// `peerTls.intermediates[]` status object (§13).
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerTlsIntermediateStatus {
+    pub fingerprint_sha256: String,
+    pub not_after_unix_ms: i64,
+    pub state: String,
+}
+
+/// `peerTls.trustAnchors[]` status object (§13).
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerTlsTrustAnchorStatus {
+    pub fingerprint_sha256: String,
+    pub not_after_unix_ms: i64,
+    pub state: String,
+    pub in_use: bool,
+}
+
+/// `peerTls.reload` status object (§13).
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerTlsReloadStatus {
+    pub last_success_unix_ms: Option<i64>,
+    pub last_attempt_unix_ms: Option<i64>,
+    pub last_error: Option<String>,
+    pub failures: u64,
+}
+
+/// `peerTls.admission` status object (§13).
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerTlsAdmissionStatus {
+    pub pending_in_use: usize,
+    pub pending_max: usize,
+    pub serving_in_use: usize,
+    pub serving_max: usize,
+    pub rejected: u64,
+}
+
+/// `peerTls.inbound` status object (§13).
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerTlsInboundStatus {
+    pub tls_accepted: u64,
+    pub plaintext_accepted: u64,
+    pub plaintext_rejected: u64,
+    pub plaintext_quiesced: u64,
+    pub handshake_failures: u64,
+    pub auth_failures: u64,
+    pub deadline_expired: u64,
+}
+
+/// `peerTls.outbound` status object (§13).
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerTlsOutboundStatus {
+    pub tls_connected: u64,
+    pub plaintext_retries: u64,
+    pub handshake_failures: u64,
+    pub auth_failures: u64,
+}
+
+/// `peerTls.peers[]` status object (§13).
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerTlsPeerStatus {
+    pub node_id: u64,
+    pub role: String,
+    pub outbound: String,
+    pub inbound: String,
+    pub outbound_age_ms: Option<u64>,
+    pub inbound_age_ms: Option<u64>,
+    pub peer_mode: Option<String>,
+    pub peer_enforced: Option<bool>,
+    pub peer_process_generation: Option<u64>,
+    pub binary_version: Option<String>,
+    pub cert_not_after_unix_ms: Option<i64>,
+    pub last_error: Option<String>,
+}
+
+/// `peerTls` status block emitted by `/status` (§13).
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerTlsStatus {
+    pub mode: String,
+    pub enforced: bool,
+    pub enforcement_epoch: Option<String>,
+    pub enforced_at_unix_ms: Option<i64>,
+    pub enforcement_blocked_reason: Option<String>,
+    pub enforcement_blocked_by: Vec<u64>,
+    pub latch_error: Option<String>,
+    pub fleet_state: String,
+    pub fleet_pending_members: Vec<u64>,
+    pub fleet_write_error: Option<String>,
+    pub regression: Option<PeerTlsRegressionStatus>,
+    pub cluster: Option<String>,
+    pub node_id: u64,
+    pub fips: bool,
+    pub material_generation: u64,
+    pub process_generation: u64,
+    pub trust_cutoff_bound_secs: Option<u64>,
+    pub certificate: Option<PeerTlsCertificateStatus>,
+    pub intermediates: Vec<PeerTlsIntermediateStatus>,
+    pub trust_anchors: Vec<PeerTlsTrustAnchorStatus>,
+    pub reload: PeerTlsReloadStatus,
+    pub admission: PeerTlsAdmissionStatus,
+    pub inbound: PeerTlsInboundStatus,
+    pub outbound: PeerTlsOutboundStatus,
+    pub peers: Vec<PeerTlsPeerStatus>,
 }
 
 /// Snapshot of peer TLS counters for observability and acceptance assertions.
@@ -2133,6 +2664,7 @@ pub struct PeerTlsStatsSnapshot {
     pub tls_accepted: u64,
     pub plaintext_accepted: u64,
     pub plaintext_rejected: u64,
+    pub plaintext_quiesced: u64,
     pub tls_connected: u64,
     pub plaintext_connected: u64,
     pub plaintext_retries: u64,
@@ -2150,6 +2682,7 @@ struct PeerTlsCounters {
     tls_accepted: AtomicU64,
     plaintext_accepted: AtomicU64,
     plaintext_rejected: AtomicU64,
+    plaintext_quiesced: AtomicU64,
     tls_connected: AtomicU64,
     plaintext_connected: AtomicU64,
     plaintext_retries: AtomicU64,
@@ -2186,20 +2719,147 @@ struct RetryAndRefusalState {
     persistent_refusals: HashMap<(u64, String, u64), PersistentRefusalEntry>,
 }
 
-/// Process-local handle owning peer TLS mode, validated configs, dialer/listener
-/// helpers, §8.3 retry memory, and §9 persistent refusal cache (lots 11c+).
+#[derive(Clone, Debug, Default)]
+struct PeerHelloHalfObservation {
+    observed_at: Option<Instant>,
+    state: &'static str,
+    peer_mode: Option<String>,
+    peer_enforced: Option<bool>,
+    peer_process_generation: Option<u64>,
+    peer_material_generation: Option<u64>,
+    binary_version: Option<String>,
+    cert_not_after_unix_secs: Option<i64>,
+    last_error: Option<&'static str>,
+}
+
+impl PeerHelloHalfObservation {
+    fn unknown() -> Self {
+        Self {
+            state: "unknown",
+            ..Self::default()
+        }
+    }
+
+    fn clear_to_unknown(&mut self) {
+        *self = Self::unknown();
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PeerHelloRecord {
+    last_request_seq: u64,
+    last_applied_seq: u64,
+    outbound: PeerHelloHalfObservation,
+    inbound: PeerHelloHalfObservation,
+}
+
+impl Default for PeerHelloRecord {
+    fn default() -> Self {
+        Self {
+            last_request_seq: 0,
+            last_applied_seq: 0,
+            outbound: PeerHelloHalfObservation::unknown(),
+            inbound: PeerHelloHalfObservation::unknown(),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct PeerHelloState {
+    next_request_seq: u64,
+    last_membership_log_id: Option<String>,
+    last_local_material_generation: u64,
+    peers: HashMap<u64, PeerHelloRecord>,
+}
+
+impl PeerHelloState {
+    fn sync_context(&mut self, membership_log_id: Option<&str>, local_material_generation: u64) {
+        let membership_changed = self.last_membership_log_id.as_deref() != membership_log_id;
+        let gen_changed = self.last_local_material_generation != local_material_generation;
+        if membership_changed || gen_changed {
+            self.last_membership_log_id = membership_log_id.map(str::to_owned);
+            self.last_local_material_generation = local_material_generation;
+            for rec in self.peers.values_mut() {
+                rec.outbound.clear_to_unknown();
+                rec.inbound.clear_to_unknown();
+            }
+        }
+    }
+
+    fn invalidate_all(&mut self, local_material_generation: u64) {
+        self.last_local_material_generation = local_material_generation;
+        for rec in self.peers.values_mut() {
+            rec.outbound.clear_to_unknown();
+            rec.inbound.clear_to_unknown();
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ActiveMaterialSnapshot {
+    material_generation: u64,
+    legacy_material: Option<Arc<ValidatedLocalMaterial>>,
+    raw_material: Option<Arc<RawLocalMaterial>>,
+    leaf_not_before_unix_secs: i64,
+    leaf_not_after_unix_secs: i64,
+    leaf_state: CertExpiryState,
+    intermediate_states: Vec<CertExpiryState>,
+    anchor_states: Vec<(CertExpiryState, bool)>,
+    active_anchor_fingerprints: Vec<String>,
+    client_config: Option<Arc<ClientConfig>>,
+    server_config: Option<Arc<ServerConfig>>,
+}
+
+#[derive(Clone, Debug)]
+struct ReloadState {
+    last_success_unix_ms: Option<i64>,
+    last_attempt_unix_ms: Option<i64>,
+    last_error: Option<&'static str>,
+    failures: u64,
+    next_attempt_seq: u64,
+    last_applied_attempt_seq: u64,
+    reload_interval_secs: u64,
+    cutoff_admission_secs: u64,
+    cutoff_serving_secs: u64,
+}
+
+impl Default for ReloadState {
+    fn default() -> Self {
+        Self {
+            last_success_unix_ms: None,
+            last_attempt_unix_ms: None,
+            last_error: None,
+            failures: 0,
+            next_attempt_seq: 0,
+            last_applied_attempt_seq: 0,
+            reload_interval_secs: DEFAULT_PEER_TLS_RELOAD_SECS,
+            cutoff_admission_secs: DEFAULT_PEER_ADMISSION_TIMEOUT.as_secs(),
+            cutoff_serving_secs: DEFAULT_PEER_FIRST_FRAME_IDLE_TIMEOUT.as_secs(),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct PeerTlsDynamicState {
+    active: ActiveMaterialSnapshot,
+    reload: ReloadState,
+}
+
+/// Process-local handle owning peer TLS mode, validated configs, dynamic reload
+/// state, independent time tick, `PeerHello` evidence, dialer/listener helpers,
+/// §8.3 retry memory, and §9 persistent refusal cache (lots 11c/11e+).
 pub struct PeerTlsRuntime {
     mode: PeerTlsMode,
     cluster: Option<String>,
     node_id: u64,
     allowed_prefix: Option<String>,
-    material: Option<Arc<ValidatedLocalMaterial>>,
-    material_generation: u64,
-    client_config: Option<Arc<ClientConfig>>,
-    server_config: Option<Arc<ServerConfig>>,
+    process_generation: u64,
+    dynamic: RwLock<PeerTlsDynamicState>,
     time_provider: Arc<dyn TimeProvider>,
     stats: Arc<PeerTlsCounters>,
     state: Arc<Mutex<RetryAndRefusalState>>,
+    peer_hello: Arc<Mutex<PeerHelloState>>,
+    reload_notify: Arc<Notify>,
     #[cfg(test)]
     pre_retry_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
@@ -2210,9 +2870,14 @@ impl fmt::Debug for PeerTlsRuntime {
             .field("mode", &self.mode)
             .field("cluster", &self.cluster)
             .field("node_id", &self.node_id)
-            .field("material_generation", &self.material_generation)
+            .field("process_generation", &self.process_generation)
+            .field("material_generation", &self.material_generation())
             .finish()
     }
+}
+
+fn duration_ceil_secs(d: Duration) -> u64 {
+    d.as_secs() + u64::from(d.subsec_nanos() > 0)
 }
 
 impl PeerTlsRuntime {
@@ -2223,13 +2888,31 @@ impl PeerTlsRuntime {
             cluster: None,
             node_id,
             allowed_prefix: None,
-            material: None,
-            material_generation: 0,
-            client_config: None,
-            server_config: None,
+            process_generation: generate_process_generation(),
+            dynamic: RwLock::new(PeerTlsDynamicState {
+                active: ActiveMaterialSnapshot {
+                    material_generation: 0,
+                    legacy_material: None,
+                    raw_material: None,
+                    leaf_not_before_unix_secs: 0,
+                    leaf_not_after_unix_secs: 0,
+                    leaf_state: CertExpiryState::Expired,
+                    intermediate_states: Vec::new(),
+                    anchor_states: Vec::new(),
+                    active_anchor_fingerprints: Vec::new(),
+                    client_config: None,
+                    server_config: None,
+                },
+                reload: ReloadState {
+                    reload_interval_secs: 0,
+                    ..ReloadState::default()
+                },
+            }),
             time_provider: Arc::new(DefaultTimeProvider),
             stats: Arc::new(PeerTlsCounters::default()),
             state: Arc::new(Mutex::new(RetryAndRefusalState::default())),
+            peer_hello: Arc::new(Mutex::new(PeerHelloState::default())),
+            reload_notify: Arc::new(Notify::new()),
             #[cfg(test)]
             pre_retry_hook: Mutex::new(None),
         })
@@ -2284,18 +2967,185 @@ impl PeerTlsRuntime {
             PeerChannel::Peer,
             Arc::clone(&time_provider),
         )?;
+        let now_secs = time_provider
+            .current_time()
+            .and_then(|t| i64::try_from(t.as_secs()).ok())
+            .unwrap_or(material.leaf_not_before_unix_secs);
+        let leaf_state = CertExpiryState::classify(
+            material.leaf_not_before_unix_secs,
+            material.leaf_not_after_unix_secs,
+            now_secs,
+        );
+        let anchor_states = material
+            .anchor_validities
+            .iter()
+            .map(|a| {
+                let st = CertExpiryState::classify(
+                    a.not_before_unix_secs,
+                    a.not_after_unix_secs,
+                    now_secs,
+                );
+                let in_use = matches!(st, CertExpiryState::Ok | CertExpiryState::Expiring);
+                (st, in_use)
+            })
+            .collect();
+        let now_ms = time_provider.current_time().map(unix_time_to_unix_ms);
         Ok(Arc::new(Self {
             mode: PeerTlsMode::Permissive,
             cluster: Some(cluster),
             node_id,
             allowed_prefix,
-            material: Some(material),
-            material_generation: 1,
-            client_config: Some(client_config),
-            server_config: Some(server_config),
+            process_generation: generate_process_generation(),
+            dynamic: RwLock::new(PeerTlsDynamicState {
+                active: ActiveMaterialSnapshot {
+                    material_generation: 1,
+                    leaf_not_before_unix_secs: material.leaf_not_before_unix_secs,
+                    leaf_not_after_unix_secs: material.leaf_not_after_unix_secs,
+                    leaf_state,
+                    intermediate_states: Vec::new(),
+                    anchor_states,
+                    active_anchor_fingerprints: Vec::new(),
+                    legacy_material: Some(material),
+                    raw_material: None,
+                    client_config: Some(client_config),
+                    server_config: Some(server_config),
+                },
+                reload: ReloadState {
+                    last_success_unix_ms: now_ms,
+                    last_attempt_unix_ms: now_ms,
+                    ..ReloadState::default()
+                },
+            }),
             time_provider,
             stats: Arc::new(PeerTlsCounters::default()),
             state: Arc::new(Mutex::new(RetryAndRefusalState::default())),
+            peer_hello: Arc::new(Mutex::new(PeerHelloState::default())),
+            reload_notify: Arc::new(Notify::new()),
+            #[cfg(test)]
+            pre_retry_hook: Mutex::new(None),
+        }))
+    }
+
+    /// Creates a `permissive` runtime backed by [`RawLocalMaterial`] for full dynamic
+    /// reload, independent time-tick anchor rotation, and SHA-256 status reporting (§12.1, §13).
+    pub fn permissive_with_raw_material(
+        node_id: u64,
+        cluster: impl Into<String>,
+        allowed_prefix: Option<String>,
+        raw_material: RawLocalMaterial,
+        now: UnixTime,
+    ) -> Result<Arc<Self>, PeerTlsError> {
+        Self::permissive_with_raw_material_and_time_provider(
+            node_id,
+            cluster,
+            allowed_prefix,
+            raw_material,
+            Arc::new(DefaultTimeProvider),
+            now,
+        )
+    }
+
+    /// Same as [`Self::permissive_with_raw_material`] with an explicit `TimeProvider` (tests).
+    pub fn permissive_with_raw_material_and_time_provider(
+        node_id: u64,
+        cluster: impl Into<String>,
+        allowed_prefix: Option<String>,
+        raw_material: RawLocalMaterial,
+        time_provider: Arc<dyn TimeProvider>,
+        now: UnixTime,
+    ) -> Result<Arc<Self>, PeerTlsError> {
+        let cluster = cluster.into();
+        if !is_valid_dns1123_subdomain(&cluster) {
+            return Err(PeerTlsError::InvalidClusterName);
+        }
+        if let Some(prefix) = allowed_prefix.as_deref()
+            && !is_valid_dns1123_label(prefix)
+        {
+            return Err(PeerTlsError::InvalidNodeNamePrefix);
+        }
+        if raw_material.identity.cluster != cluster {
+            return Err(PeerTlsError::ClusterMismatch);
+        }
+        if raw_material.identity.node_id != node_id {
+            return Err(PeerTlsError::NodeIdMismatch);
+        }
+        let evaluated = raw_material.evaluate_at(now)?;
+        let (client_config, server_config) = if evaluated.usable {
+            let temp = ValidatedLocalMaterial {
+                identity: raw_material.identity.clone(),
+                leaf_not_before_unix_secs: raw_material.leaf_not_before_unix_secs,
+                leaf_not_after_unix_secs: raw_material.leaf_not_after_unix_secs,
+                earliest_not_after_unix_secs: raw_material.leaf_not_after_unix_secs,
+                anchor_validities: raw_material
+                    .anchors
+                    .iter()
+                    .map(|a| ValidatedAnchor {
+                        not_before_unix_secs: a.not_before_unix_secs,
+                        not_after_unix_secs: a.not_after_unix_secs,
+                    })
+                    .collect(),
+                roots: evaluated.roots,
+                certified_key: Arc::clone(&raw_material.certified_key),
+            };
+            (
+                Some(build_client_config_with_time_provider(
+                    &temp,
+                    PeerChannel::Peer,
+                    Arc::clone(&time_provider),
+                )?),
+                Some(build_server_config_with_time_provider(
+                    &temp,
+                    PeerChannel::Peer,
+                    Arc::clone(&time_provider),
+                )?),
+            )
+        } else {
+            (None, None)
+        };
+        let now_ms = unix_time_to_unix_ms(now);
+        let raw_arc = Arc::new(raw_material);
+        let process_generation = generate_process_generation();
+        tracing::info!(
+            event = "peer_tls.material.loaded",
+            node_id,
+            cluster,
+            material_generation = 1_u64,
+            process_generation,
+            leaf_fingerprint_sha256 = %raw_arc.leaf_fingerprint_sha256,
+            bundle_fingerprint_sha256 = %raw_arc.bundle_fingerprint_sha256,
+            "peer TLS material loaded"
+        );
+        Ok(Arc::new(Self {
+            mode: PeerTlsMode::Permissive,
+            cluster: Some(cluster),
+            node_id,
+            allowed_prefix,
+            process_generation,
+            dynamic: RwLock::new(PeerTlsDynamicState {
+                active: ActiveMaterialSnapshot {
+                    material_generation: 1,
+                    leaf_not_before_unix_secs: raw_arc.leaf_not_before_unix_secs,
+                    leaf_not_after_unix_secs: raw_arc.leaf_not_after_unix_secs,
+                    leaf_state: evaluated.leaf_state,
+                    intermediate_states: evaluated.intermediate_states,
+                    anchor_states: evaluated.anchor_states,
+                    active_anchor_fingerprints: evaluated.active_anchor_fingerprints,
+                    legacy_material: None,
+                    raw_material: Some(raw_arc),
+                    client_config,
+                    server_config,
+                },
+                reload: ReloadState {
+                    last_success_unix_ms: Some(now_ms),
+                    last_attempt_unix_ms: Some(now_ms),
+                    ..ReloadState::default()
+                },
+            }),
+            time_provider,
+            stats: Arc::new(PeerTlsCounters::default()),
+            state: Arc::new(Mutex::new(RetryAndRefusalState::default())),
+            peer_hello: Arc::new(Mutex::new(PeerHelloState::default())),
+            reload_notify: Arc::new(Notify::new()),
             #[cfg(test)]
             pre_retry_hook: Mutex::new(None),
         }))
@@ -2306,6 +3156,495 @@ impl PeerTlsRuntime {
         *self.pre_retry_hook.lock().expect("pre_retry_hook mutex") = hook;
     }
 
+    /// Configures reload polling period and trust-cutoff deadline parameters (§12.1).
+    pub fn configure_reload_and_cutoff(
+        &self,
+        reload_interval_secs: u64,
+        admission_timeout: Duration,
+        max_serving_limit: Duration,
+    ) {
+        let mut guard = self.dynamic.write().unwrap_or_else(|e| e.into_inner());
+        guard.reload.reload_interval_secs = reload_interval_secs;
+        guard.reload.cutoff_admission_secs = duration_ceil_secs(admission_timeout);
+        guard.reload.cutoff_serving_secs = duration_ceil_secs(max_serving_limit);
+    }
+
+    /// Updates trust-cutoff deadline parameters without overwriting `reload_interval_secs` (§12.1).
+    pub fn configure_cutoff_timeouts(
+        &self,
+        admission_timeout: Duration,
+        max_serving_limit: Duration,
+    ) {
+        let mut guard = self.dynamic.write().unwrap_or_else(|e| e.into_inner());
+        guard.reload.cutoff_admission_secs = duration_ceil_secs(admission_timeout);
+        guard.reload.cutoff_serving_secs = duration_ceil_secs(max_serving_limit);
+    }
+
+    /// Returns a `Notify` signalled whenever material generation changes or reload completes.
+    pub fn reload_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.reload_notify)
+    }
+
+    /// Allocates a strictly increasing reload attempt sequence number so late completions
+    /// cannot overwrite a newer reload (§12.1).
+    pub fn allocate_reload_attempt_seq(&self) -> u64 {
+        let mut guard = self.dynamic.write().unwrap_or_else(|e| e.into_inner());
+        guard.reload.next_attempt_seq = guard.reload.next_attempt_seq.saturating_add(1);
+        guard.reload.next_attempt_seq
+    }
+
+    /// Atomically publishes a newly validated [`RawLocalMaterial`] if `attempt_seq` is not
+    /// stale and the content differs from the active generation (§12.1, Rule T-6).
+    ///
+    /// Returns `Ok(true)` when a new generation was published, `Ok(false)` when contents
+    /// were unchanged or `attempt_seq` was superseded by a newer attempt.
+    pub fn reload_material(
+        &self,
+        raw_material: RawLocalMaterial,
+        attempt_seq: u64,
+        now: UnixTime,
+    ) -> Result<bool, PeerTlsError> {
+        let _span = opendb_common::perf_timing::Span::start(&PERF_PEER_TLS_RELOAD);
+        let Some(cluster) = self.cluster.as_deref() else {
+            return Err(PeerTlsError::InvalidClusterName);
+        };
+        if raw_material.identity.cluster != cluster {
+            return Err(PeerTlsError::ClusterMismatch);
+        }
+        if raw_material.identity.node_id != self.node_id {
+            return Err(PeerTlsError::NodeIdMismatch);
+        }
+        let evaluated = raw_material.evaluate_at(now)?;
+        if !evaluated.usable {
+            return Err(PeerTlsError::NoUsableTrustAnchor);
+        }
+        let temp = ValidatedLocalMaterial {
+            identity: raw_material.identity.clone(),
+            leaf_not_before_unix_secs: raw_material.leaf_not_before_unix_secs,
+            leaf_not_after_unix_secs: raw_material.leaf_not_after_unix_secs,
+            earliest_not_after_unix_secs: raw_material.leaf_not_after_unix_secs,
+            anchor_validities: raw_material
+                .anchors
+                .iter()
+                .map(|a| ValidatedAnchor {
+                    not_before_unix_secs: a.not_before_unix_secs,
+                    not_after_unix_secs: a.not_after_unix_secs,
+                })
+                .collect(),
+            roots: evaluated.roots,
+            certified_key: Arc::clone(&raw_material.certified_key),
+        };
+        let client_config = build_client_config_with_time_provider(
+            &temp,
+            PeerChannel::Peer,
+            Arc::clone(&self.time_provider),
+        )?;
+        let server_config = build_server_config_with_time_provider(
+            &temp,
+            PeerChannel::Peer,
+            Arc::clone(&self.time_provider),
+        )?;
+        let now_ms = unix_time_to_unix_ms(now);
+        let generation_bumped: Option<(u64, String, String)>;
+        {
+            let mut guard = self.dynamic.write().unwrap_or_else(|e| e.into_inner());
+            if attempt_seq < guard.reload.last_applied_attempt_seq {
+                // Late completion older than the newest applied attempt: discard (§12.1).
+                return Ok(false);
+            }
+            guard.reload.last_applied_attempt_seq = attempt_seq;
+            guard.reload.last_attempt_unix_ms = Some(now_ms);
+            guard.reload.last_success_unix_ms = Some(now_ms);
+            guard.reload.last_error = None;
+
+            let same_content = guard.active.raw_material.as_deref().is_some_and(|prev| {
+                prev.content_fingerprint_sha256 == raw_material.content_fingerprint_sha256
+            }) && guard.active.client_config.is_some()
+                && guard.active.server_config.is_some();
+            if same_content {
+                return Ok(false);
+            }
+
+            let next_gen = guard.active.material_generation.saturating_add(1);
+            let new_leaf_fp = raw_material.leaf_fingerprint_sha256.clone();
+            let new_bundle_fp = raw_material.bundle_fingerprint_sha256.clone();
+            guard.active = ActiveMaterialSnapshot {
+                material_generation: next_gen,
+                leaf_not_before_unix_secs: raw_material.leaf_not_before_unix_secs,
+                leaf_not_after_unix_secs: raw_material.leaf_not_after_unix_secs,
+                leaf_state: evaluated.leaf_state,
+                intermediate_states: evaluated.intermediate_states,
+                anchor_states: evaluated.anchor_states,
+                active_anchor_fingerprints: evaluated.active_anchor_fingerprints,
+                legacy_material: None,
+                raw_material: Some(Arc::new(raw_material)),
+                client_config: Some(client_config),
+                server_config: Some(server_config),
+            };
+            generation_bumped = Some((next_gen, new_leaf_fp, new_bundle_fp));
+        }
+        if let Some((next_gen, new_leaf_fp, new_bundle_fp)) = generation_bumped {
+            // Invalidate retry/refusal/PeerHello evidence on generation bump (§10.3, §12.1).
+            {
+                let mut rs = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                rs.plaintext_retry_memory.clear();
+                rs.persistent_refusals.clear();
+            }
+            {
+                let mut ph = self.peer_hello.lock().unwrap_or_else(|e| e.into_inner());
+                ph.invalidate_all(next_gen);
+            }
+            self.reload_notify.notify_waiters();
+            tracing::info!(
+                event = "peer_tls.material.loaded",
+                node_id = self.node_id,
+                cluster = cluster,
+                material_generation = next_gen,
+                leaf_fingerprint_sha256 = %new_leaf_fp,
+                bundle_fingerprint_sha256 = %new_bundle_fp,
+                "peer TLS material reloaded"
+            );
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Records a failed reload attempt while preserving the active generation (Rule T-6, §12.1).
+    pub fn record_reload_failure(
+        &self,
+        error_class: &'static str,
+        attempt_seq: u64,
+        now: UnixTime,
+    ) {
+        let now_ms = unix_time_to_unix_ms(now);
+        let failures = {
+            let mut guard = self.dynamic.write().unwrap_or_else(|e| e.into_inner());
+            if attempt_seq < guard.reload.last_applied_attempt_seq {
+                return;
+            }
+            guard.reload.last_applied_attempt_seq = attempt_seq;
+            guard.reload.last_attempt_unix_ms = Some(now_ms);
+            guard.reload.last_error = Some(error_class);
+            guard.reload.failures = guard.reload.failures.saturating_add(1);
+            guard.reload.failures
+        };
+        tracing::warn!(
+            event = "peer_tls.reload.failed",
+            node_id = self.node_id,
+            error_class,
+            failures,
+            "peer TLS reload failed; keeping previous generation"
+        );
+    }
+
+    /// Re-evaluates leaf, intermediate, and anchor validity at `now`, independent of files (§12.1).
+    ///
+    /// Expired anchors leave the trust set; future anchors that became valid enter it; an
+    /// expired local leaf or empty active anchor set withdraws client/server configs (the last
+    /// valid configuration is never retained).
+    pub fn tick_time(&self, now: UnixTime) -> TimeTickOutcome {
+        let now_secs = match unix_time_to_i64(now) {
+            Ok(secs) => secs,
+            Err(_) => {
+                return TimeTickOutcome {
+                    usable: false,
+                    active_anchors_changed: false,
+                    state_changed: false,
+                    material_generation: self.material_generation(),
+                };
+            }
+        };
+
+        let (prev_snapshot, mode) = {
+            let guard = self.dynamic.read().unwrap_or_else(|e| e.into_inner());
+            (guard.active.clone(), self.mode)
+        };
+        if mode == PeerTlsMode::Off {
+            return TimeTickOutcome {
+                usable: false,
+                active_anchors_changed: false,
+                state_changed: false,
+                material_generation: 0,
+            };
+        }
+
+        // Full raw-material path (supports adding/removing individual anchors dynamically).
+        if let Some(raw) = prev_snapshot.raw_material.clone() {
+            let Ok(evaluated) = raw.evaluate_at(now) else {
+                return TimeTickOutcome {
+                    usable: false,
+                    active_anchors_changed: false,
+                    state_changed: false,
+                    material_generation: prev_snapshot.material_generation,
+                };
+            };
+            let active_anchors_changed =
+                evaluated.active_anchor_fingerprints != prev_snapshot.active_anchor_fingerprints;
+            let state_changed = evaluated.leaf_state != prev_snapshot.leaf_state
+                || evaluated.intermediate_states != prev_snapshot.intermediate_states
+                || evaluated.anchor_states != prev_snapshot.anchor_states
+                || active_anchors_changed;
+            let usability_changed = evaluated.usable != prev_snapshot.client_config.is_some();
+
+            if !state_changed && !usability_changed {
+                return TimeTickOutcome {
+                    usable: evaluated.usable,
+                    active_anchors_changed: false,
+                    state_changed: false,
+                    material_generation: prev_snapshot.material_generation,
+                };
+            }
+
+            let (new_client, new_server) = if evaluated.usable {
+                let temp = ValidatedLocalMaterial {
+                    identity: raw.identity.clone(),
+                    leaf_not_before_unix_secs: raw.leaf_not_before_unix_secs,
+                    leaf_not_after_unix_secs: raw.leaf_not_after_unix_secs,
+                    earliest_not_after_unix_secs: raw.leaf_not_after_unix_secs,
+                    anchor_validities: raw
+                        .anchors
+                        .iter()
+                        .map(|a| ValidatedAnchor {
+                            not_before_unix_secs: a.not_before_unix_secs,
+                            not_after_unix_secs: a.not_after_unix_secs,
+                        })
+                        .collect(),
+                    roots: evaluated.roots,
+                    certified_key: Arc::clone(&raw.certified_key),
+                };
+                match (
+                    build_client_config_with_time_provider(
+                        &temp,
+                        PeerChannel::Peer,
+                        Arc::clone(&self.time_provider),
+                    ),
+                    build_server_config_with_time_provider(
+                        &temp,
+                        PeerChannel::Peer,
+                        Arc::clone(&self.time_provider),
+                    ),
+                ) {
+                    (Ok(c), Ok(s)) => (Some(c), Some(s)),
+                    _ => (None, None),
+                }
+            } else {
+                (None, None)
+            };
+
+            let mut bumped_gen = None;
+            let final_gen = {
+                let mut guard = self.dynamic.write().unwrap_or_else(|e| e.into_inner());
+                // Only apply if a concurrent reload did not already replace the material.
+                if guard.active.material_generation != prev_snapshot.material_generation {
+                    return TimeTickOutcome {
+                        usable: guard.active.client_config.is_some(),
+                        active_anchors_changed: false,
+                        state_changed: false,
+                        material_generation: guard.active.material_generation,
+                    };
+                }
+                let next_gen = if active_anchors_changed {
+                    let g = guard.active.material_generation.saturating_add(1);
+                    bumped_gen = Some(g);
+                    g
+                } else {
+                    guard.active.material_generation
+                };
+                guard.active.material_generation = next_gen;
+                guard.active.leaf_state = evaluated.leaf_state;
+                guard.active.intermediate_states = evaluated.intermediate_states;
+                guard.active.anchor_states = evaluated.anchor_states;
+                guard.active.active_anchor_fingerprints = evaluated.active_anchor_fingerprints;
+                if active_anchors_changed || usability_changed {
+                    guard.active.client_config = new_client;
+                    guard.active.server_config = new_server;
+                }
+                next_gen
+            };
+
+            if let Some(g) = bumped_gen {
+                let mut rs = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                rs.plaintext_retry_memory.clear();
+                rs.persistent_refusals.clear();
+                drop(rs);
+                let mut ph = self.peer_hello.lock().unwrap_or_else(|e| e.into_inner());
+                ph.invalidate_all(g);
+                drop(ph);
+                self.reload_notify.notify_waiters();
+            }
+            if evaluated.leaf_state != prev_snapshot.leaf_state {
+                tracing::info!(
+                    event = "peer_tls.certificate.state",
+                    node_id = self.node_id,
+                    role = "leaf",
+                    previous_state = prev_snapshot.leaf_state.as_str(),
+                    state = evaluated.leaf_state.as_str(),
+                    material_generation = final_gen,
+                    "peer TLS leaf certificate state changed"
+                );
+            }
+            if state_changed {
+                tracing::info!(
+                    event = "peer_tls.certificate.state",
+                    node_id = self.node_id,
+                    usable = evaluated.usable,
+                    active_anchors_changed,
+                    material_generation = final_gen,
+                    "peer TLS material state updated on time tick"
+                );
+            }
+            return TimeTickOutcome {
+                usable: evaluated.usable,
+                active_anchors_changed,
+                state_changed,
+                material_generation: final_gen,
+            };
+        }
+
+        // Legacy 11c path (without raw anchor DERs): still withdraws configs on expiry.
+        if let Some(legacy) = prev_snapshot.legacy_material.clone() {
+            let leaf_state = CertExpiryState::classify(
+                legacy.leaf_not_before_unix_secs,
+                legacy.leaf_not_after_unix_secs,
+                now_secs,
+            );
+            let anchor_states: Vec<(CertExpiryState, bool)> = legacy
+                .anchor_validities
+                .iter()
+                .map(|a| {
+                    let st = CertExpiryState::classify(
+                        a.not_before_unix_secs,
+                        a.not_after_unix_secs,
+                        now_secs,
+                    );
+                    (
+                        st,
+                        matches!(st, CertExpiryState::Ok | CertExpiryState::Expiring),
+                    )
+                })
+                .collect();
+            let usable = matches!(leaf_state, CertExpiryState::Ok | CertExpiryState::Expiring)
+                && anchor_states.iter().any(|(_, in_use)| *in_use);
+            let state_changed = leaf_state != prev_snapshot.leaf_state
+                || anchor_states != prev_snapshot.anchor_states;
+            let mut guard = self.dynamic.write().unwrap_or_else(|e| e.into_inner());
+            if guard.active.material_generation != prev_snapshot.material_generation {
+                return TimeTickOutcome {
+                    usable: guard.active.client_config.is_some(),
+                    active_anchors_changed: false,
+                    state_changed: false,
+                    material_generation: guard.active.material_generation,
+                };
+            }
+            guard.active.leaf_state = leaf_state;
+            guard.active.anchor_states = anchor_states;
+            if !usable {
+                guard.active.client_config = None;
+                guard.active.server_config = None;
+            } else if guard.active.client_config.is_none() {
+                guard.active.client_config = build_client_config_with_time_provider(
+                    &legacy,
+                    PeerChannel::Peer,
+                    Arc::clone(&self.time_provider),
+                )
+                .ok();
+                guard.active.server_config = build_server_config_with_time_provider(
+                    &legacy,
+                    PeerChannel::Peer,
+                    Arc::clone(&self.time_provider),
+                )
+                .ok();
+            }
+            return TimeTickOutcome {
+                usable,
+                active_anchors_changed: false,
+                state_changed,
+                material_generation: guard.active.material_generation,
+            };
+        }
+
+        TimeTickOutcome {
+            usable: false,
+            active_anchors_changed: false,
+            state_changed: false,
+            material_generation: prev_snapshot.material_generation,
+        }
+    }
+
+    fn active_snapshot(&self) -> ActiveMaterialSnapshot {
+        self.dynamic
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .active
+            .clone()
+    }
+
+    /// Checks whether a stream is still permitted to admit **new work** (a frame, a
+    /// snapshot chunk, a forwarded unit) under §12.1:
+    /// - A stream on a superseded `material_generation` is refused.
+    /// - Once the verifier's clock passes `earliest_not_after_unix_secs` (compared directly,
+    ///   no grace allowance), new work is refused.
+    pub fn authorize_stream_admission(&self, auth: &StreamAuth) -> Result<(), PeerTlsError> {
+        let StreamAuth::Tls(tls) = auth else {
+            return Ok(());
+        };
+        let current_gen = self.material_generation();
+        if tls.material_generation != current_gen {
+            self.stats.auth_failures_in.fetch_add(1, Ordering::AcqRel);
+            tracing::warn!(
+                event = "peer_tls.auth.rejected",
+                node_id = self.node_id,
+                reason = "superseded-generation",
+                stream_generation = tls.material_generation,
+                current_generation = current_gen,
+                "refusing new work on superseded TLS material generation"
+            );
+            return Err(PeerTlsError::SupersededGeneration);
+        }
+        let now = self
+            .time_provider
+            .current_time()
+            .ok_or(PeerTlsError::InvalidTime)?;
+        let now_secs = unix_time_to_i64(now)?;
+        if now_secs >= tls.earliest_not_after_unix_secs {
+            self.stats.auth_failures_in.fetch_add(1, Ordering::AcqRel);
+            tracing::warn!(
+                event = "peer_tls.auth.rejected",
+                node_id = self.node_id,
+                reason = "stream-cert-expired",
+                earliest_not_after_unix_secs = tls.earliest_not_after_unix_secs,
+                now_secs,
+                "refusing new work on expired TLS stream"
+            );
+            return Err(PeerTlsError::LeafExpired);
+        }
+        Ok(())
+    }
+
+    /// Returns the §12.1 `trustCutoffBoundSecs`, or `None` (unknown) when mode is `off`,
+    /// polling is disabled (`OPENDB_PEER_TLS_RELOAD_SECS=0`), or the last reload failed.
+    pub fn trust_cutoff_bound_secs(&self) -> Option<u64> {
+        if self.mode == PeerTlsMode::Off {
+            return None;
+        }
+        let guard = self.dynamic.read().unwrap_or_else(|e| e.into_inner());
+        if guard.reload.reload_interval_secs == 0 || guard.reload.last_error.is_some() {
+            return None;
+        }
+        Some(
+            guard
+                .reload
+                .reload_interval_secs
+                .saturating_add(guard.reload.cutoff_admission_secs)
+                .saturating_add(guard.reload.cutoff_serving_secs),
+        )
+    }
+
+    /// Returns the current wall-clock time from this runtime's configured `TimeProvider`.
+    pub fn current_time(&self) -> Option<UnixTime> {
+        self.time_provider.current_time()
+    }
+
     pub const fn mode(&self) -> PeerTlsMode {
         self.mode
     }
@@ -2314,17 +3653,373 @@ impl PeerTlsRuntime {
         self.node_id
     }
 
+    pub const fn process_generation(&self) -> u64 {
+        self.process_generation
+    }
+
     pub fn cluster(&self) -> Option<&str> {
         self.cluster.as_deref()
     }
 
-    pub const fn material_generation(&self) -> u64 {
-        self.material_generation
+    pub fn material_generation(&self) -> u64 {
+        self.dynamic
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .active
+            .material_generation
     }
 
-    /// Always `false` in lot 11c (`off` and `permissive` claim no enforcement, Rule T-8).
+    /// Always `false` in lots 11c/11e (`off` and `permissive` claim no enforcement, Rule T-8).
     pub const fn peer_auth_enforced(&self) -> bool {
         false
+    }
+
+    /// Builds this node's `PeerHelloPayload` (§10.3).
+    pub fn local_peer_hello(
+        &self,
+        advertised_addr: &str,
+        binary_version: &str,
+    ) -> PeerHelloPayload {
+        PeerHelloPayload {
+            hello_version: PEER_HELLO_VERSION,
+            cluster: self.cluster.clone().unwrap_or_default(),
+            node_id: self.node_id,
+            advertised_addr: advertised_addr.to_owned(),
+            mode: self.mode.as_str().to_owned(),
+            enforced: self.peer_auth_enforced(),
+            fleet_state: "unconfirmed".to_owned(),
+            process_generation: self.process_generation,
+            material_generation: self.material_generation(),
+            binary_version: binary_version.to_owned(),
+        }
+    }
+
+    /// Reserves a monotonic sequence number before sending an outbound `PeerHello` to `target_id`.
+    pub fn begin_peer_hello_request(&self, target_id: u64) -> u64 {
+        let mut ph = self.peer_hello.lock().unwrap_or_else(|e| e.into_inner());
+        ph.next_request_seq = ph.next_request_seq.saturating_add(1);
+        let seq = ph.next_request_seq;
+        let rec = ph.peers.entry(target_id).or_default();
+        rec.last_request_seq = seq;
+        seq
+    }
+
+    /// Records a verified outbound `PeerHello` response from `target_id` (§10.3).
+    /// Returns `false` if the result was stale (older than the newest applied result or
+    /// taken under a superseded local material generation) and was discarded.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_peer_hello_outbound_success(
+        &self,
+        target_id: u64,
+        request_seq: u64,
+        membership_log_id: Option<&str>,
+        payload: &PeerHelloPayload,
+        cert_not_after_unix_secs: i64,
+        local_material_generation: u64,
+        now: Instant,
+    ) -> bool {
+        let current_gen = self.material_generation();
+        if local_material_generation != current_gen {
+            return false;
+        }
+        let mut ph = self.peer_hello.lock().unwrap_or_else(|e| e.into_inner());
+        ph.sync_context(membership_log_id, current_gen);
+        let rec = ph.peers.entry(target_id).or_default();
+        if request_seq < rec.last_applied_seq {
+            return false;
+        }
+        rec.last_applied_seq = request_seq;
+
+        // If the remote process/material generation changed relative to the inbound half,
+        // discard the stale inbound half (§10.3).
+        if rec
+            .inbound
+            .peer_process_generation
+            .is_some_and(|pg| pg != payload.process_generation)
+            || rec
+                .inbound
+                .peer_material_generation
+                .is_some_and(|mg| mg != payload.material_generation)
+        {
+            rec.inbound.clear_to_unknown();
+        }
+        rec.outbound = PeerHelloHalfObservation {
+            observed_at: Some(now),
+            state: "tls-ok",
+            peer_mode: Some(payload.mode.clone()),
+            peer_enforced: Some(payload.enforced),
+            peer_process_generation: Some(payload.process_generation),
+            peer_material_generation: Some(payload.material_generation),
+            binary_version: Some(payload.binary_version.clone()),
+            cert_not_after_unix_secs: Some(cert_not_after_unix_secs),
+            last_error: None,
+        };
+        true
+    }
+
+    /// Records a failed outbound `PeerHello` attempt to `target_id` (§10.3).
+    /// A newer failure discards any prior evidence for `target_id`; an older late failure
+    /// is ignored.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_peer_hello_outbound_failure(
+        &self,
+        target_id: u64,
+        request_seq: u64,
+        membership_log_id: Option<&str>,
+        state: &'static str,
+        error_class: &'static str,
+        local_material_generation: u64,
+        now: Instant,
+    ) -> bool {
+        let current_gen = self.material_generation();
+        if local_material_generation != current_gen {
+            return false;
+        }
+        let mut ph = self.peer_hello.lock().unwrap_or_else(|e| e.into_inner());
+        ph.sync_context(membership_log_id, current_gen);
+        let rec = ph.peers.entry(target_id).or_default();
+        if request_seq < rec.last_applied_seq {
+            return false;
+        }
+        rec.last_applied_seq = request_seq;
+        rec.outbound = PeerHelloHalfObservation {
+            observed_at: Some(now),
+            state,
+            peer_mode: None,
+            peer_enforced: None,
+            peer_process_generation: None,
+            peer_material_generation: None,
+            binary_version: None,
+            cert_not_after_unix_secs: None,
+            last_error: Some(error_class),
+        };
+        rec.inbound.clear_to_unknown();
+        true
+    }
+
+    /// Records a verified inbound `PeerHello` request from `peer_id` (§10.3).
+    pub fn record_peer_hello_inbound(
+        &self,
+        peer_id: u64,
+        membership_log_id: Option<&str>,
+        payload: &PeerHelloPayload,
+        cert_not_after_unix_secs: i64,
+        local_material_generation: u64,
+        now: Instant,
+    ) -> bool {
+        let current_gen = self.material_generation();
+        if local_material_generation != current_gen {
+            return false;
+        }
+        let mut ph = self.peer_hello.lock().unwrap_or_else(|e| e.into_inner());
+        ph.sync_context(membership_log_id, current_gen);
+        let rec = ph.peers.entry(peer_id).or_default();
+        if rec
+            .outbound
+            .peer_process_generation
+            .is_some_and(|pg| pg != payload.process_generation)
+            || rec
+                .outbound
+                .peer_material_generation
+                .is_some_and(|mg| mg != payload.material_generation)
+        {
+            rec.outbound.clear_to_unknown();
+        }
+        rec.inbound = PeerHelloHalfObservation {
+            observed_at: Some(now),
+            state: "tls-ok",
+            peer_mode: Some(payload.mode.clone()),
+            peer_enforced: Some(payload.enforced),
+            peer_process_generation: Some(payload.process_generation),
+            peer_material_generation: Some(payload.material_generation),
+            binary_version: Some(payload.binary_version.clone()),
+            cert_not_after_unix_secs: Some(cert_not_after_unix_secs),
+            last_error: None,
+        };
+        true
+    }
+
+    /// Builds the §13 `peerTls` status block for `/status`.
+    pub fn build_status(
+        &self,
+        admission: PeerAdmissionSnapshot,
+        members: &[(u64, &'static str)],
+        membership_log_id: Option<&str>,
+        now_instant: Instant,
+    ) -> PeerTlsStatus {
+        let (active, reload) = {
+            let guard = self.dynamic.read().unwrap_or_else(|e| e.into_inner());
+            (guard.active.clone(), guard.reload.clone())
+        };
+        let stats = self.stats();
+        let trust_cutoff_bound_secs = self.trust_cutoff_bound_secs();
+
+        let (certificate, intermediates, trust_anchors) = if let Some(raw) = active.raw_material {
+            let cert_status = PeerTlsCertificateStatus {
+                identity: raw.identity.to_string(),
+                fingerprint_sha256: raw.leaf_fingerprint_sha256.clone(),
+                not_before_unix_ms: secs_to_unix_ms(raw.leaf_not_before_unix_secs),
+                not_after_unix_ms: secs_to_unix_ms(raw.leaf_not_after_unix_secs),
+                state: active.leaf_state.as_str().to_owned(),
+            };
+            let inter_status = raw
+                .intermediates
+                .iter()
+                .zip(active.intermediate_states.iter())
+                .map(|(info, st)| PeerTlsIntermediateStatus {
+                    fingerprint_sha256: info.fingerprint_sha256.clone(),
+                    not_after_unix_ms: secs_to_unix_ms(info.not_after_unix_secs),
+                    state: st.as_str().to_owned(),
+                })
+                .collect();
+            let anchor_status = raw
+                .anchors
+                .iter()
+                .zip(active.anchor_states.iter())
+                .map(|(info, (st, in_use))| PeerTlsTrustAnchorStatus {
+                    fingerprint_sha256: info.fingerprint_sha256.clone(),
+                    not_after_unix_ms: secs_to_unix_ms(info.not_after_unix_secs),
+                    state: st.as_str().to_owned(),
+                    in_use: *in_use,
+                })
+                .collect();
+            (Some(cert_status), inter_status, anchor_status)
+        } else if let Some(legacy) = active.legacy_material {
+            let cert_status = PeerTlsCertificateStatus {
+                identity: legacy.identity.to_string(),
+                fingerprint_sha256: String::new(),
+                not_before_unix_ms: secs_to_unix_ms(legacy.leaf_not_before_unix_secs),
+                not_after_unix_ms: secs_to_unix_ms(legacy.leaf_not_after_unix_secs),
+                state: active.leaf_state.as_str().to_owned(),
+            };
+            let anchor_status = legacy
+                .anchor_validities
+                .iter()
+                .zip(active.anchor_states.iter())
+                .map(|(info, (st, in_use))| PeerTlsTrustAnchorStatus {
+                    fingerprint_sha256: String::new(),
+                    not_after_unix_ms: secs_to_unix_ms(info.not_after_unix_secs),
+                    state: st.as_str().to_owned(),
+                    in_use: *in_use,
+                })
+                .collect();
+            (Some(cert_status), Vec::new(), anchor_status)
+        } else {
+            (None, Vec::new(), Vec::new())
+        };
+
+        let peers = {
+            let mut ph = self.peer_hello.lock().unwrap_or_else(|e| e.into_inner());
+            ph.sync_context(membership_log_id, active.material_generation);
+            members
+                .iter()
+                .filter(|(id, _)| *id != self.node_id)
+                .map(|(peer_id, role)| {
+                    let rec = ph.peers.get(peer_id);
+                    let outbound_half = rec.map(|r| &r.outbound);
+                    let inbound_half = rec.map(|r| &r.inbound);
+                    let outbound_age = outbound_half
+                        .and_then(|h| h.observed_at)
+                        .map(|t| now_instant.saturating_duration_since(t));
+                    let inbound_age = inbound_half
+                        .and_then(|h| h.observed_at)
+                        .map(|t| now_instant.saturating_duration_since(t));
+                    let outbound_fresh =
+                        outbound_age.is_some_and(|age| age <= PEER_HELLO_FRESHNESS_WINDOW);
+                    let inbound_fresh =
+                        inbound_age.is_some_and(|age| age <= PEER_HELLO_FRESHNESS_WINDOW);
+                    let outbound_state = if outbound_fresh {
+                        outbound_half.map_or("unknown", |h| h.state)
+                    } else {
+                        "unknown"
+                    };
+                    let inbound_state = if inbound_fresh {
+                        inbound_half.map_or("unknown", |h| h.state)
+                    } else {
+                        "unknown"
+                    };
+                    let primary = if outbound_fresh
+                        && outbound_half.is_some_and(|h| h.state == "tls-ok")
+                    {
+                        outbound_half
+                    } else if inbound_fresh && inbound_half.is_some_and(|h| h.state == "tls-ok") {
+                        inbound_half
+                    } else {
+                        None
+                    };
+                    PeerTlsPeerStatus {
+                        node_id: *peer_id,
+                        role: (*role).to_owned(),
+                        outbound: outbound_state.to_owned(),
+                        inbound: inbound_state.to_owned(),
+                        outbound_age_ms: outbound_age
+                            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+                        inbound_age_ms: inbound_age
+                            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+                        peer_mode: primary.and_then(|h| h.peer_mode.clone()),
+                        peer_enforced: primary.and_then(|h| h.peer_enforced),
+                        peer_process_generation: primary.and_then(|h| h.peer_process_generation),
+                        binary_version: primary.and_then(|h| h.binary_version.clone()),
+                        cert_not_after_unix_ms: primary
+                            .and_then(|h| h.cert_not_after_unix_secs)
+                            .map(secs_to_unix_ms),
+                        last_error: outbound_half.and_then(|h| h.last_error).map(str::to_owned),
+                    }
+                })
+                .collect()
+        };
+
+        PeerTlsStatus {
+            mode: self.mode.as_str().to_owned(),
+            enforced: self.peer_auth_enforced(),
+            enforcement_epoch: None,
+            enforced_at_unix_ms: None,
+            enforcement_blocked_reason: Some("mode-not-strict".to_owned()),
+            enforcement_blocked_by: Vec::new(),
+            latch_error: None,
+            fleet_state: "unconfirmed".to_owned(),
+            fleet_pending_members: Vec::new(),
+            fleet_write_error: None,
+            regression: None,
+            cluster: self.cluster.clone(),
+            node_id: self.node_id,
+            fips: false,
+            material_generation: active.material_generation,
+            process_generation: self.process_generation,
+            trust_cutoff_bound_secs,
+            certificate,
+            intermediates,
+            trust_anchors,
+            reload: PeerTlsReloadStatus {
+                last_success_unix_ms: reload.last_success_unix_ms,
+                last_attempt_unix_ms: reload.last_attempt_unix_ms,
+                last_error: reload.last_error.map(str::to_owned),
+                failures: reload.failures,
+            },
+            admission: PeerTlsAdmissionStatus {
+                pending_in_use: admission.pending_in_use,
+                pending_max: admission.pending_max,
+                serving_in_use: admission.serving_in_use,
+                serving_max: admission.serving_max,
+                rejected: admission.rejected,
+            },
+            inbound: PeerTlsInboundStatus {
+                tls_accepted: stats.tls_accepted,
+                plaintext_accepted: stats.plaintext_accepted,
+                plaintext_rejected: stats.plaintext_rejected,
+                plaintext_quiesced: stats.plaintext_quiesced,
+                handshake_failures: stats.handshake_failures_in,
+                auth_failures: stats.auth_failures_in,
+                deadline_expired: admission.deadline_expired,
+            },
+            outbound: PeerTlsOutboundStatus {
+                tls_connected: stats.tls_connected,
+                plaintext_retries: stats.plaintext_retries,
+                handshake_failures: stats.handshake_failures_out,
+                auth_failures: stats.auth_failures_out,
+            },
+            peers,
+        }
     }
 
     pub fn stats(&self) -> PeerTlsStatsSnapshot {
@@ -2332,6 +4027,7 @@ impl PeerTlsRuntime {
             tls_accepted: self.stats.tls_accepted.load(Ordering::Acquire),
             plaintext_accepted: self.stats.plaintext_accepted.load(Ordering::Acquire),
             plaintext_rejected: self.stats.plaintext_rejected.load(Ordering::Acquire),
+            plaintext_quiesced: self.stats.plaintext_quiesced.load(Ordering::Acquire),
             tls_connected: self.stats.tls_connected.load(Ordering::Acquire),
             plaintext_connected: self.stats.plaintext_connected.load(Ordering::Acquire),
             plaintext_retries: self.stats.plaintext_retries.load(Ordering::Acquire),
@@ -2347,39 +4043,76 @@ impl PeerTlsRuntime {
 
     pub fn record_plaintext_accepted(&self) {
         self.stats.plaintext_accepted.fetch_add(1, Ordering::AcqRel);
+        tracing::debug!(
+            event = "peer_tls.plaintext.accepted",
+            node_id = self.node_id,
+            "accepted plaintext peer connection"
+        );
     }
 
     pub fn record_plaintext_rejected(&self) {
         self.stats.plaintext_rejected.fetch_add(1, Ordering::AcqRel);
+        tracing::debug!(
+            event = "peer_tls.plaintext.rejected",
+            node_id = self.node_id,
+            "rejected plaintext peer connection"
+        );
     }
 
     pub fn record_t4_mismatch(&self) {
         self.stats.t4_mismatches.fetch_add(1, Ordering::AcqRel);
+        self.stats.auth_failures_in.fetch_add(1, Ordering::AcqRel);
+        tracing::warn!(
+            event = "peer_tls.auth.rejected",
+            node_id = self.node_id,
+            reason = "sender-mismatch",
+            "rejected peer message failing T-4 sender consistency"
+        );
     }
 
     /// Checks whether the local leaf and at least one trust anchor remain usable at `now` (§9).
     pub fn check_local_material_usable(&self, now: UnixTime) -> Result<(), PeerTlsError> {
-        let Some(material) = self.material.as_deref() else {
-            return Err(PeerTlsError::EmptyCertificateChain);
-        };
+        let active = self.active_snapshot();
         let now_secs = unix_time_to_i64(now)?;
-        if now_secs < material.leaf_not_before_unix_secs {
+        if active.raw_material.is_none() && active.legacy_material.is_none() {
+            return Err(PeerTlsError::EmptyCertificateChain);
+        }
+        if now_secs < active.leaf_not_before_unix_secs {
             return Err(PeerTlsError::LeafNotYetValid);
         }
-        if now_secs >= material.leaf_not_after_unix_secs {
+        if now_secs >= active.leaf_not_after_unix_secs {
             return Err(PeerTlsError::LeafExpired);
         }
-        if material.anchor_validities.is_empty() {
-            return Err(PeerTlsError::EmptyTrustBundle);
-        }
-        let any_anchor_valid = material
-            .anchor_validities
-            .iter()
-            .any(|a| now_secs >= a.not_before_unix_secs && now_secs < a.not_after_unix_secs);
-        if !any_anchor_valid {
+        if active.client_config.is_none() || active.server_config.is_none() {
             return Err(PeerTlsError::AnchorExpired);
         }
-        Ok(())
+        if let Some(raw) = active.raw_material.as_deref() {
+            if raw.anchors.is_empty() {
+                return Err(PeerTlsError::EmptyTrustBundle);
+            }
+            let any_anchor_valid = raw
+                .anchors
+                .iter()
+                .any(|a| now_secs >= a.not_before_unix_secs && now_secs < a.not_after_unix_secs);
+            if !any_anchor_valid {
+                return Err(PeerTlsError::AnchorExpired);
+            }
+            return Ok(());
+        }
+        if let Some(material) = active.legacy_material.as_deref() {
+            if material.anchor_validities.is_empty() {
+                return Err(PeerTlsError::EmptyTrustBundle);
+            }
+            let any_anchor_valid = material
+                .anchor_validities
+                .iter()
+                .any(|a| now_secs >= a.not_before_unix_secs && now_secs < a.not_after_unix_secs);
+            if !any_anchor_valid {
+                return Err(PeerTlsError::AnchorExpired);
+            }
+            return Ok(());
+        }
+        Err(PeerTlsError::EmptyCertificateChain)
     }
 
     /// Returns `true` if §8.3 retry memory is currently active for `(target_id, addr)`
@@ -2395,8 +4128,9 @@ impl PeerTlsRuntime {
     /// Returns the number of plaintext retries recorded for `(target_id, addr)` at the
     /// current local material generation within the active §8.3 30 s window.
     pub fn retry_window_count(&self, target_id: u64, addr: &str, now: Instant) -> u64 {
+        let material_generation = self.material_generation();
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let key = (target_id, addr.to_owned(), self.material_generation);
+        let key = (target_id, addr.to_owned(), material_generation);
         let current_epoch = guard
             .auth_success_epoch
             .get(&target_id)
@@ -2447,6 +4181,7 @@ impl PeerTlsRuntime {
         target_id: u64,
         addr: &str,
         auth_epoch_before: u64,
+        material_generation: u64,
     ) -> Option<bool> {
         let now = Instant::now();
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -2461,7 +4196,7 @@ impl PeerTlsRuntime {
         guard.plaintext_retry_memory.retain(|_, entry| {
             now.saturating_duration_since(entry.window_started_at) <= RETRY_MEMORY_TTL
         });
-        let key = (target_id, addr.to_owned(), self.material_generation);
+        let key = (target_id, addr.to_owned(), material_generation);
         if let Some(entry) = guard.plaintext_retry_memory.get_mut(&key)
             && entry.auth_epoch == current_epoch
         {
@@ -2483,10 +4218,11 @@ impl PeerTlsRuntime {
         &self,
         target_id: u64,
         addr: &str,
+        material_generation: u64,
         now: Instant,
     ) -> Option<PeerTransportError> {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let key = (target_id, addr.to_owned(), self.material_generation);
+        let key = (target_id, addr.to_owned(), material_generation);
         let entry = guard.persistent_refusals.get(&key)?.clone();
         if now.saturating_duration_since(entry.recorded_at) <= PERSISTENT_REFUSAL_CACHE_TTL {
             return Some(PeerTransportError {
@@ -2500,17 +4236,23 @@ impl PeerTlsRuntime {
         None
     }
 
-    fn record_persistent_refusal(&self, target_id: u64, addr: &str, err: &PeerTransportError) {
+    fn record_persistent_refusal(
+        &self,
+        target_id: u64,
+        addr: &str,
+        material_generation: u64,
+        err: &PeerTransportError,
+    ) {
         if !err.is_persistent() {
             return;
         }
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let key = (target_id, addr.to_owned(), self.material_generation);
+        let key = (target_id, addr.to_owned(), material_generation);
         // §9: invalidated by change of target address (remove stale entries for this target).
         guard
             .persistent_refusals
             .retain(|(id, cached_addr, cached_gen), _| {
-                *id != target_id || (cached_addr == addr && *cached_gen == self.material_generation)
+                *id != target_id || (cached_addr == addr && *cached_gen == material_generation)
             });
         guard.persistent_refusals.insert(
             key,
@@ -2530,12 +4272,7 @@ impl PeerTlsRuntime {
         channel: PeerChannel,
         deadline: Instant,
     ) -> Result<PeerStream, PeerTransportError> {
-        let Some(server_config) = self.server_config.as_ref() else {
-            return Err(PeerTransportError::persistent(
-                PeerTlsError::TlsConfigError,
-                "TLS accept attempted without configured server material",
-            ));
-        };
+        let active = self.active_snapshot();
         let Some(cluster) = self.cluster.as_deref() else {
             return Err(PeerTransportError::persistent(
                 PeerTlsError::InvalidClusterName,
@@ -2547,11 +4284,24 @@ impl PeerTlsRuntime {
         })?;
         if let Err(err) = self.check_local_material_usable(now) {
             self.stats.auth_failures_in.fetch_add(1, Ordering::AcqRel);
+            tracing::warn!(
+                event = "peer_tls.auth.rejected",
+                node_id = self.node_id,
+                reason = "local-material-unusable",
+                "TLS accept refused because local material is unusable"
+            );
             return Err(PeerTransportError::persistent(
                 err,
                 "local TLS material not usable",
             ));
         }
+        let Some(server_config) = active.server_config.as_ref() else {
+            self.stats.auth_failures_in.fetch_add(1, Ordering::AcqRel);
+            return Err(PeerTransportError::persistent(
+                PeerTlsError::TlsConfigError,
+                "TLS accept attempted without configured server material",
+            ));
+        };
         if Instant::now() >= deadline {
             return Err(PeerTransportError::transient(
                 "peer TLS accept deadline expired",
@@ -2559,19 +4309,35 @@ impl PeerTlsRuntime {
         }
         let _ = stream.set_nodelay(true);
         let acceptor = TlsAcceptor::from(Arc::clone(server_config));
-        let tls_stream = match tokio::time::timeout_at(deadline, acceptor.accept(stream)).await {
-            Ok(Ok(s)) => s,
-            Ok(Err(err)) => {
-                self.stats
-                    .handshake_failures_in
-                    .fetch_add(1, Ordering::AcqRel);
-                return Err(classify_tls_io_error(&err, None, "tls accept"));
-            }
-            Err(_) => {
-                self.stats
-                    .handshake_failures_in
-                    .fetch_add(1, Ordering::AcqRel);
-                return Err(PeerTransportError::transient("peer TLS accept timed out"));
+        let tls_stream = {
+            let _hs_span = opendb_common::perf_timing::Span::start(&PERF_PEER_TLS_HANDSHAKE_SERVER);
+            match tokio::time::timeout_at(deadline, acceptor.accept(stream)).await {
+                Ok(Ok(s)) => s,
+                Ok(Err(err)) => {
+                    self.stats
+                        .handshake_failures_in
+                        .fetch_add(1, Ordering::AcqRel);
+                    tracing::warn!(
+                        event = "peer_tls.handshake.failed",
+                        node_id = self.node_id,
+                        direction = "inbound",
+                        "peer TLS accept handshake failed"
+                    );
+                    return Err(classify_tls_io_error(&err, None, "tls accept"));
+                }
+                Err(_) => {
+                    self.stats
+                        .handshake_failures_in
+                        .fetch_add(1, Ordering::AcqRel);
+                    tracing::warn!(
+                        event = "peer_tls.handshake.failed",
+                        node_id = self.node_id,
+                        direction = "inbound",
+                        reason = "timeout",
+                        "peer TLS accept handshake timed out"
+                    );
+                    return Err(PeerTransportError::transient("peer TLS accept timed out"));
+                }
             }
         };
         let (_, conn) = tls_stream.get_ref();
@@ -2586,26 +4352,30 @@ impl PeerTlsRuntime {
                     ));
                 }
             };
-        let local_leaf_not_after = self
-            .material
-            .as_deref()
-            .map(|m| m.leaf_not_after_unix_secs)
-            .unwrap_or(0);
-        let auth = match authorize_tls_connection(
-            conn,
-            channel,
-            &expectation,
-            self.material_generation,
-            local_leaf_not_after,
-            now,
-        ) {
-            Ok(auth) => auth,
-            Err(err) => {
-                self.stats.auth_failures_in.fetch_add(1, Ordering::AcqRel);
-                return Err(PeerTransportError::persistent(
-                    err,
-                    "server peer authorization failed",
-                ));
+        let auth = {
+            let _auth_span = opendb_common::perf_timing::Span::start(&PERF_PEER_TLS_AUTHORIZE);
+            match authorize_tls_connection(
+                conn,
+                channel,
+                &expectation,
+                active.material_generation,
+                active.leaf_not_after_unix_secs,
+                now,
+            ) {
+                Ok(auth) => auth,
+                Err(err) => {
+                    self.stats.auth_failures_in.fetch_add(1, Ordering::AcqRel);
+                    tracing::warn!(
+                        event = "peer_tls.auth.rejected",
+                        node_id = self.node_id,
+                        direction = "inbound",
+                        "server peer authorization failed"
+                    );
+                    return Err(PeerTransportError::persistent(
+                        err,
+                        "server peer authorization failed",
+                    ));
+                }
             }
         };
         self.stats.tls_accepted.fetch_add(1, Ordering::AcqRel);
@@ -2648,9 +4418,13 @@ impl PeerTlsRuntime {
             return Ok(PeerStream::plaintext(stream));
         }
 
+        let active = self.active_snapshot();
+        let material_generation = active.material_generation;
+
         // Permissive mode: optional 1 s persistent refusal cache for vote/heartbeat (§9).
         if opts.use_persistent_refusal_cache
-            && let Some(cached) = self.lookup_persistent_refusal(target_id, addr, Instant::now())
+            && let Some(cached) =
+                self.lookup_persistent_refusal(target_id, addr, material_generation, Instant::now())
         {
             self.stats
                 .persistent_cache_hits
@@ -2658,12 +4432,6 @@ impl PeerTlsRuntime {
             return Err(cached);
         }
 
-        let Some(client_config) = self.client_config.as_ref() else {
-            return Err(PeerTransportError::persistent(
-                PeerTlsError::TlsConfigError,
-                "TLS dial attempted without configured client material",
-            ));
-        };
         let Some(cluster) = self.cluster.as_deref() else {
             return Err(PeerTransportError::persistent(
                 PeerTlsError::InvalidClusterName,
@@ -2677,9 +4445,16 @@ impl PeerTlsRuntime {
             self.stats.auth_failures_out.fetch_add(1, Ordering::AcqRel);
             let transport_err =
                 PeerTransportError::persistent(err, "local TLS material not usable");
-            self.record_persistent_refusal(target_id, addr, &transport_err);
+            self.record_persistent_refusal(target_id, addr, material_generation, &transport_err);
             return Err(transport_err);
         }
+        let Some(client_config) = active.client_config.as_ref() else {
+            self.stats.auth_failures_out.fetch_add(1, Ordering::AcqRel);
+            return Err(PeerTransportError::persistent(
+                PeerTlsError::TlsConfigError,
+                "TLS dial attempted without configured client material",
+            ));
+        };
 
         let auth_epoch_before = self.current_auth_epoch(target_id);
         let now = Instant::now();
@@ -2706,11 +4481,14 @@ impl PeerTlsRuntime {
         let (counting, bytes_received) = CountingTcpStream::new(tcp_stream);
         let connector = TlsConnector::from(Arc::clone(client_config));
         let hs_deadline = budget.step_deadline_at(Instant::now());
-        let tls_result = tokio::time::timeout_at(
-            hs_deadline,
-            connector.connect(dummy_server_name(), counting),
-        )
-        .await;
+        let tls_result = {
+            let _hs_span = opendb_common::perf_timing::Span::start(&PERF_PEER_TLS_HANDSHAKE_CLIENT);
+            tokio::time::timeout_at(
+                hs_deadline,
+                connector.connect(dummy_server_name(), counting),
+            )
+            .await
+        };
 
         let tls_err = match tls_result {
             Ok(Ok(tls_stream)) => {
@@ -2724,23 +4502,23 @@ impl PeerTlsRuntime {
                     Err(err) => {
                         self.stats.auth_failures_out.fetch_add(1, Ordering::AcqRel);
                         let e = PeerTransportError::persistent(err, "invalid client expectation");
-                        self.record_persistent_refusal(target_id, addr, &e);
+                        self.record_persistent_refusal(target_id, addr, material_generation, &e);
                         return Err(e);
                     }
                 };
-                let local_leaf_not_after = self
-                    .material
-                    .as_deref()
-                    .map(|m| m.leaf_not_after_unix_secs)
-                    .unwrap_or(0);
-                match authorize_tls_connection(
-                    conn,
-                    channel,
-                    &expectation,
-                    self.material_generation,
-                    local_leaf_not_after,
-                    now_unix,
-                ) {
+                let auth_res = {
+                    let _auth_span =
+                        opendb_common::perf_timing::Span::start(&PERF_PEER_TLS_AUTHORIZE);
+                    authorize_tls_connection(
+                        conn,
+                        channel,
+                        &expectation,
+                        material_generation,
+                        active.leaf_not_after_unix_secs,
+                        now_unix,
+                    )
+                };
+                match auth_res {
                     Ok(auth) => {
                         self.record_auth_success_for_target(target_id);
                         self.stats.tls_connected.fetch_add(1, Ordering::AcqRel);
@@ -2748,12 +4526,19 @@ impl PeerTlsRuntime {
                     }
                     Err(err) => {
                         self.stats.auth_failures_out.fetch_add(1, Ordering::AcqRel);
+                        tracing::warn!(
+                            event = "peer_tls.auth.rejected",
+                            node_id = self.node_id,
+                            target_id,
+                            direction = "outbound",
+                            "client peer authorization failed"
+                        );
                         let e = PeerTransportError::persistent(
                             err,
                             format!("peer {target_id} at {addr} authorization failed"),
                         );
                         // §8.3 / T-3: NO plaintext retry on identity/cluster/profile refusal.
-                        self.record_persistent_refusal(target_id, addr, &e);
+                        self.record_persistent_refusal(target_id, addr, material_generation, &e);
                         return Err(e);
                     }
                 }
@@ -2763,18 +4548,38 @@ impl PeerTlsRuntime {
                 let classified = classify_tls_io_error(&err, Some(rx), "tls handshake");
                 if classified.is_persistent() {
                     self.stats.auth_failures_out.fetch_add(1, Ordering::AcqRel);
-                    self.record_persistent_refusal(target_id, addr, &classified);
+                    self.record_persistent_refusal(
+                        target_id,
+                        addr,
+                        material_generation,
+                        &classified,
+                    );
                     return Err(classified);
                 }
                 self.stats
                     .handshake_failures_out
                     .fetch_add(1, Ordering::AcqRel);
+                tracing::warn!(
+                    event = "peer_tls.handshake.failed",
+                    node_id = self.node_id,
+                    target_id,
+                    direction = "outbound",
+                    "peer TLS dial handshake failed"
+                );
                 classified
             }
             Err(_) => {
                 self.stats
                     .handshake_failures_out
                     .fetch_add(1, Ordering::AcqRel);
+                tracing::warn!(
+                    event = "peer_tls.handshake.failed",
+                    node_id = self.node_id,
+                    target_id,
+                    direction = "outbound",
+                    reason = "timeout",
+                    "peer TLS dial handshake timed out"
+                );
                 return Err(PeerTransportError::transient(format!(
                     "peer {target_id} at {addr} tls handshake timed out"
                 )));
@@ -2830,7 +4635,8 @@ impl PeerTlsRuntime {
                 })?;
         let _ = plain_stream.set_nodelay(true);
 
-        let Some(first_in_window) = self.record_retry_memory(target_id, addr, auth_epoch_before)
+        let Some(first_in_window) =
+            self.record_retry_memory(target_id, addr, auth_epoch_before, material_generation)
         else {
             drop(plain_stream);
             self.stats
@@ -2842,9 +4648,10 @@ impl PeerTlsRuntime {
         };
         if first_in_window {
             tracing::warn!(
+                event = "peer_tls.plaintext.retry",
                 target_id,
                 addr,
-                material_generation = self.material_generation,
+                material_generation,
                 window_secs = RETRY_MEMORY_TTL.as_secs(),
                 "peer TLS dial hit zero-byte close; retrying once in plaintext (rate-limited once per window)"
             );
@@ -5997,5 +7804,811 @@ mod tests {
         assert_eq!(final_snap.serving_high_water, 2);
         assert_eq!(final_snap.bytes_high_water, 100);
         assert_eq!(final_snap.rejected, 3);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_x509 {
+    use super::*;
+    use rustls_pki_types::pem::PemObject;
+
+    fn der_len(len: usize) -> Vec<u8> {
+        if len < 0x80 {
+            vec![len as u8]
+        } else if len <= 0xff {
+            vec![0x81, len as u8]
+        } else {
+            vec![0x82, (len >> 8) as u8, len as u8]
+        }
+    }
+
+    fn tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(1 + 4 + body.len());
+        out.push(tag);
+        out.extend_from_slice(&der_len(body.len()));
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn seq(parts: &[&[u8]]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for p in parts {
+            body.extend_from_slice(p);
+        }
+        tlv(0x30, &body)
+    }
+
+    fn set(parts: &[&[u8]]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for p in parts {
+            body.extend_from_slice(p);
+        }
+        tlv(0x31, &body)
+    }
+
+    fn oid(bytes: &[u8]) -> Vec<u8> {
+        tlv(0x06, bytes)
+    }
+
+    fn int_u64(val: u64) -> Vec<u8> {
+        let be = val.to_be_bytes();
+        let first_nz = be.iter().position(|&b| b != 0).unwrap_or(7);
+        let mut body = be[first_nz..].to_vec();
+        if body[0] & 0x80 != 0 {
+            body.insert(0, 0);
+        }
+        tlv(0x02, &body)
+    }
+
+    fn bit_string(unused_bits: u8, bytes: &[u8]) -> Vec<u8> {
+        let mut body = Vec::with_capacity(1 + bytes.len());
+        body.push(unused_bits);
+        body.extend_from_slice(bytes);
+        tlv(0x03, &body)
+    }
+
+    fn octet_string(bytes: &[u8]) -> Vec<u8> {
+        tlv(0x04, bytes)
+    }
+
+    fn utf8_string(s: &str) -> Vec<u8> {
+        tlv(0x0c, s.as_bytes())
+    }
+
+    fn utc_time(unix_secs: i64) -> Vec<u8> {
+        let days = unix_secs.div_euclid(86_400);
+        let sod = unix_secs.rem_euclid(86_400);
+        let hour = sod / 3600;
+        let min = (sod % 3600) / 60;
+        let sec = sod % 60;
+        // Howard Hinnant civil-from-days algorithm.
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z.rem_euclid(146_097);
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let y = yoe + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = if m <= 2 { y + 1 } else { y };
+        assert!(
+            (2000..=2049).contains(&year),
+            "year {year} out of UTCTime test range"
+        );
+        let s = format!("{:02}{m:02}{d:02}{hour:02}{min:02}{sec:02}Z", year % 100);
+        tlv(0x17, s.as_bytes())
+    }
+
+    fn cn_name(cn: &str) -> Vec<u8> {
+        let oid_cn = oid(&[0x55, 0x04, 0x03]);
+        let val = utf8_string(cn);
+        let atv = seq(&[&oid_cn, &val]);
+        let rdn = set(&[&atv]);
+        seq(&[&rdn])
+    }
+
+    fn sig_alg_ecdsa_sha256() -> Vec<u8> {
+        let o = oid(&[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]);
+        seq(&[&o])
+    }
+
+    fn ext(ext_oid: &[u8], critical: bool, value: &[u8]) -> Vec<u8> {
+        let o = oid(ext_oid);
+        let val = octet_string(value);
+        if critical {
+            let crit = tlv(0x01, &[0xff]);
+            seq(&[&o, &crit, &val])
+        } else {
+            seq(&[&o, &val])
+        }
+    }
+
+    fn ext_basic_constraints(is_ca: bool) -> Vec<u8> {
+        let val = if is_ca {
+            let t = tlv(0x01, &[0xff]);
+            seq(&[&t])
+        } else {
+            seq(&[])
+        };
+        ext(&[0x55, 0x1d, 0x13], true, &val)
+    }
+
+    fn ext_key_usage_ca() -> Vec<u8> {
+        let ku = bit_string(1, &[0x06]); // keyCertSign | cRLSign
+        ext(&[0x55, 0x1d, 0x0f], true, &ku)
+    }
+
+    fn ext_key_usage_leaf() -> Vec<u8> {
+        let ku = bit_string(7, &[0x80]); // digitalSignature
+        ext(&[0x55, 0x1d, 0x0f], true, &ku)
+    }
+
+    fn ext_eku_both() -> Vec<u8> {
+        let sa = oid(&[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01]);
+        let ca = oid(&[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02]);
+        let val = seq(&[&sa, &ca]);
+        ext(&[0x55, 0x1d, 0x25], false, &val)
+    }
+
+    fn ext_san_uri(uri: &str) -> Vec<u8> {
+        let uri_gn = tlv(0x86, uri.as_bytes());
+        let val = seq(&[&uri_gn]);
+        ext(&[0x55, 0x1d, 0x11], false, &val)
+    }
+
+    #[derive(Clone)]
+    pub(crate) struct TestKeyPair {
+        pub(crate) spki_der: Vec<u8>,
+        pub(crate) signing_key: Arc<dyn SigningKey>,
+    }
+
+    pub(crate) fn load_fixture_keypair(cert_name: &str, key_name: &str) -> TestKeyPair {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/fixtures/peer_tls/cluster");
+        let certs: Vec<CertificateDer<'static>> =
+            CertificateDer::pem_file_iter(dir.join(cert_name))
+                .expect("cert iter")
+                .map(|r| r.expect("cert der"))
+                .collect();
+        let spki_der = extract_leaf_spki_der(&certs[0]).expect("extract spki");
+        let key_der = PrivateKeyDer::from_pem_file(dir.join(key_name)).expect("load key pem");
+        let provider = rustls::crypto::ring::default_provider();
+        let signing_key = provider
+            .key_provider
+            .load_private_key(key_der)
+            .expect("load signing key");
+        TestKeyPair {
+            spki_der,
+            signing_key,
+        }
+    }
+
+    fn sign_cert(tbs: &[u8], issuer_key: &TestKeyPair) -> CertificateDer<'static> {
+        let signer = issuer_key
+            .signing_key
+            .choose_scheme(&[SignatureScheme::ECDSA_NISTP256_SHA256])
+            .expect("ecdsa p256 signer");
+        let sig = signer.sign(tbs).expect("sign tbs");
+        let alg = sig_alg_ecdsa_sha256();
+        let sig_bs = bit_string(0, &sig);
+        CertificateDer::from(seq(&[tbs, &alg, &sig_bs]))
+    }
+
+    pub(crate) fn make_ca_cert(
+        cn: &str,
+        serial: u64,
+        not_before: i64,
+        not_after: i64,
+        key: &TestKeyPair,
+    ) -> CertificateDer<'static> {
+        let version = tlv(0xa0, &int_u64(2));
+        let serial_der = int_u64(serial);
+        let alg = sig_alg_ecdsa_sha256();
+        let name = cn_name(cn);
+        let nb = utc_time(not_before);
+        let na = utc_time(not_after);
+        let validity = seq(&[&nb, &na]);
+        let bc = ext_basic_constraints(true);
+        let ku = ext_key_usage_ca();
+        let exts_seq = seq(&[&bc, &ku]);
+        let exts = tlv(0xa3, &exts_seq);
+        let tbs = seq(&[
+            &version,
+            &serial_der,
+            &alg,
+            &name,
+            &validity,
+            &name,
+            &key.spki_der,
+            &exts,
+        ]);
+        sign_cert(&tbs, key)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn make_intermediate_cert(
+        cn: &str,
+        serial: u64,
+        not_before: i64,
+        not_after: i64,
+        subject_key: &TestKeyPair,
+        issuer_cn: &str,
+        issuer_key: &TestKeyPair,
+    ) -> CertificateDer<'static> {
+        let version = tlv(0xa0, &int_u64(2));
+        let serial_der = int_u64(serial);
+        let alg = sig_alg_ecdsa_sha256();
+        let issuer = cn_name(issuer_cn);
+        let subject = cn_name(cn);
+        let nb = utc_time(not_before);
+        let na = utc_time(not_after);
+        let validity = seq(&[&nb, &na]);
+        let bc = ext_basic_constraints(true);
+        let ku = ext_key_usage_ca();
+        let exts_seq = seq(&[&bc, &ku]);
+        let exts = tlv(0xa3, &exts_seq);
+        let tbs = seq(&[
+            &version,
+            &serial_der,
+            &alg,
+            &issuer,
+            &validity,
+            &subject,
+            &subject_key.spki_der,
+            &exts,
+        ]);
+        sign_cert(&tbs, issuer_key)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn make_leaf_cert(
+        cn: &str,
+        san_uri: &str,
+        serial: u64,
+        not_before: i64,
+        not_after: i64,
+        subject_key: &TestKeyPair,
+        issuer_cn: &str,
+        issuer_key: &TestKeyPair,
+    ) -> CertificateDer<'static> {
+        let version = tlv(0xa0, &int_u64(2));
+        let serial_der = int_u64(serial);
+        let alg = sig_alg_ecdsa_sha256();
+        let issuer = cn_name(issuer_cn);
+        let subject = cn_name(cn);
+        let nb = utc_time(not_before);
+        let na = utc_time(not_after);
+        let validity = seq(&[&nb, &na]);
+        let bc = ext_basic_constraints(false);
+        let ku = ext_key_usage_leaf();
+        let eku = ext_eku_both();
+        let san = ext_san_uri(san_uri);
+        let exts_seq = seq(&[&bc, &ku, &eku, &san]);
+        let exts = tlv(0xa3, &exts_seq);
+        let tbs = seq(&[
+            &version,
+            &serial_der,
+            &alg,
+            &issuer,
+            &validity,
+            &subject,
+            &subject_key.spki_der,
+            &exts,
+        ]);
+        sign_cert(&tbs, issuer_key)
+    }
+
+    #[derive(Debug)]
+    pub(crate) struct AdjustableTimeProvider {
+        secs: AtomicU64,
+    }
+
+    impl AdjustableTimeProvider {
+        pub(crate) fn new(unix_secs: i64) -> Arc<Self> {
+            Arc::new(Self {
+                secs: AtomicU64::new(u64::try_from(unix_secs).expect("positive unix secs")),
+            })
+        }
+
+        pub(crate) fn set_secs(&self, unix_secs: i64) {
+            self.secs.store(
+                u64::try_from(unix_secs).expect("positive unix secs"),
+                Ordering::Release,
+            );
+        }
+
+        pub(crate) fn now_unix_time(&self) -> UnixTime {
+            UnixTime::since_unix_epoch(Duration::from_secs(self.secs.load(Ordering::Acquire)))
+        }
+    }
+
+    impl TimeProvider for AdjustableTimeProvider {
+        fn current_time(&self) -> Option<UnixTime> {
+            Some(self.now_unix_time())
+        }
+    }
+}
+
+#[cfg(test)]
+mod peer_tls_11e_tests {
+    use super::test_x509::{
+        AdjustableTimeProvider, load_fixture_keypair, make_ca_cert, make_leaf_cert,
+    };
+    use super::*;
+
+    const T0: i64 = 1_769_904_000; // 2026-02-01T00:00:00Z
+    const DAY: i64 = 86_400;
+
+    fn ca_a() -> (test_x509::TestKeyPair, CertificateDer<'static>) {
+        let kp = load_fixture_keypair("node-99.pem", "node-99-key.pem");
+        let cert = make_ca_cert("ca-a", 1, T0 - DAY, T0 + 180 * DAY, &kp);
+        (kp, cert)
+    }
+
+    fn ca_b_future(not_before: i64) -> (test_x509::TestKeyPair, CertificateDer<'static>) {
+        let kp = load_fixture_keypair("other-ca-node-0.pem", "other-ca-node-0-key.pem");
+        let cert = make_ca_cert("ca-b", 2, not_before, not_before + 180 * DAY, &kp);
+        (kp, cert)
+    }
+
+    #[test]
+    fn same_key_renewal_bumps_generation_and_unchanged_reload_does_not() {
+        let clock = AdjustableTimeProvider::new(T0);
+        let (ca_kp, ca_cert) = ca_a();
+        let node0_kp = load_fixture_keypair("node-0.pem", "node-0-key.pem");
+        let leaf_v1 = make_leaf_cert(
+            "node-0",
+            "opendb://prod/node/0",
+            1,
+            T0 - DAY,
+            T0 + 30 * DAY,
+            &node0_kp,
+            "ca-a",
+            &ca_kp,
+        );
+        let leaf_v2 = make_leaf_cert(
+            "node-0",
+            "opendb://prod/node/0",
+            2,
+            T0 - DAY,
+            T0 + 60 * DAY,
+            &node0_kp,
+            "ca-a",
+            &ca_kp,
+        );
+
+        let mat1 = RawLocalMaterial::validate_with_signing_key(
+            vec![leaf_v1],
+            Arc::clone(&node0_kp.signing_key),
+            vec![ca_cert.clone()],
+            "prod",
+            0,
+            None,
+            clock.now_unix_time(),
+        )
+        .expect("mat1 valid");
+        let fp1 = mat1.leaf_fingerprint_sha256.clone();
+        let rt = PeerTlsRuntime::permissive_with_raw_material_and_time_provider(
+            0,
+            "prod",
+            None,
+            mat1.clone(),
+            Arc::clone(&clock) as Arc<dyn TimeProvider>,
+            clock.now_unix_time(),
+        )
+        .expect("runtime");
+        assert_eq!(rt.material_generation(), 1);
+
+        // Reload identical content: generation does NOT bump.
+        let seq1 = rt.allocate_reload_attempt_seq();
+        assert_eq!(
+            rt.reload_material(mat1, seq1, clock.now_unix_time()),
+            Ok(false)
+        );
+        assert_eq!(rt.material_generation(), 1);
+
+        // Same-key renewal (new serial / validity / DER): generation bumps!
+        let mat2 = RawLocalMaterial::validate_with_signing_key(
+            vec![leaf_v2],
+            Arc::clone(&node0_kp.signing_key),
+            vec![ca_cert],
+            "prod",
+            0,
+            None,
+            clock.now_unix_time(),
+        )
+        .expect("mat2 valid");
+        let fp2 = mat2.leaf_fingerprint_sha256.clone();
+        assert_ne!(fp1, fp2);
+        let seq2 = rt.allocate_reload_attempt_seq();
+        assert_eq!(
+            rt.reload_material(mat2, seq2, clock.now_unix_time()),
+            Ok(true)
+        );
+        assert_eq!(rt.material_generation(), 2);
+
+        // Stale attempt_seq is discarded cleanly.
+        let leaf_v3 = make_leaf_cert(
+            "node-0",
+            "opendb://prod/node/0",
+            3,
+            T0 - DAY,
+            T0 + 70 * DAY,
+            &node0_kp,
+            "ca-a",
+            &ca_kp,
+        );
+        let mat3 = RawLocalMaterial::validate_with_signing_key(
+            vec![leaf_v3],
+            Arc::clone(&node0_kp.signing_key),
+            vec![ca_a().1],
+            "prod",
+            0,
+            None,
+            clock.now_unix_time(),
+        )
+        .expect("mat3 valid");
+        assert_eq!(
+            rt.reload_material(mat3, seq1, clock.now_unix_time()),
+            Ok(false)
+        );
+        assert_eq!(rt.material_generation(), 2);
+    }
+
+    #[test]
+    fn time_tick_crosses_expiry_activates_future_anchor_and_recovers_while_isolated() {
+        let clock = AdjustableTimeProvider::new(T0);
+        let (ca_a_kp, ca_a_cert) = ca_a();
+        let future_nb = T0 + 10 * DAY;
+        let (_ca_b_kp, ca_b_cert) = ca_b_future(future_nb);
+        let node0_kp = load_fixture_keypair("node-0.pem", "node-0-key.pem");
+        let short_leaf = make_leaf_cert(
+            "node-0",
+            "opendb://prod/node/0",
+            10,
+            T0 - DAY,
+            T0 + 20 * DAY,
+            &node0_kp,
+            "ca-a",
+            &ca_a_kp,
+        );
+
+        let mat = RawLocalMaterial::validate_with_signing_key(
+            vec![short_leaf],
+            Arc::clone(&node0_kp.signing_key),
+            vec![ca_a_cert.clone(), ca_b_cert],
+            "prod",
+            0,
+            None,
+            clock.now_unix_time(),
+        )
+        .expect("bundle with valid CA A and future CA B accepted");
+        let rt = PeerTlsRuntime::permissive_with_raw_material_and_time_provider(
+            0,
+            "prod",
+            None,
+            mat,
+            Arc::clone(&clock) as Arc<dyn TimeProvider>,
+            clock.now_unix_time(),
+        )
+        .expect("runtime");
+
+        let st0 = rt.build_status(PeerAdmissionSnapshot::default(), &[], None, Instant::now());
+        assert_eq!(st0.certificate.as_ref().unwrap().state, "ok");
+        assert_eq!(st0.trust_anchors.len(), 2);
+        assert!(st0.trust_anchors[0].in_use);
+        assert_eq!(st0.trust_anchors[0].state, "ok");
+        assert!(!st0.trust_anchors[1].in_use);
+        assert_eq!(st0.trust_anchors[1].state, "not-yet-valid");
+
+        // Advance past CA B's notBefore: future anchor activates with no file reload!
+        clock.set_secs(future_nb + 60);
+        let out1 = rt.tick_time(clock.now_unix_time());
+        assert!(out1.usable);
+        assert!(out1.active_anchors_changed);
+        let st1 = rt.build_status(PeerAdmissionSnapshot::default(), &[], None, Instant::now());
+        assert!(st1.trust_anchors[1].in_use);
+        assert_eq!(st1.trust_anchors[1].state, "ok");
+
+        // Advance into the final fifth of the leaf's lifetime: state becomes `expiring`.
+        clock.set_secs(T0 + 17 * DAY);
+        let out2 = rt.tick_time(clock.now_unix_time());
+        assert!(out2.usable);
+        let st2 = rt.build_status(PeerAdmissionSnapshot::default(), &[], None, Instant::now());
+        assert_eq!(st2.certificate.as_ref().unwrap().state, "expiring");
+
+        // Advance past leaf expiry: config is withdrawn (node keeps running, never exits).
+        clock.set_secs(T0 + 21 * DAY);
+        let out3 = rt.tick_time(clock.now_unix_time());
+        assert!(!out3.usable);
+        assert_eq!(
+            rt.check_local_material_usable(clock.now_unix_time()),
+            Err(PeerTlsError::LeafExpired)
+        );
+        let st3 = rt.build_status(PeerAdmissionSnapshot::default(), &[], None, Instant::now());
+        assert_eq!(st3.certificate.as_ref().unwrap().state, "expired");
+
+        // Failed reload while expired keeps trustCutoffBoundSecs null and does not panic.
+        let fail_seq = rt.allocate_reload_attempt_seq();
+        rt.record_reload_failure("key-mismatch", fail_seq, clock.now_unix_time());
+        assert_eq!(rt.trust_cutoff_bound_secs(), None);
+
+        // Recovery while isolated: load a fresh valid leaf and verify node becomes usable again!
+        let fresh_leaf = make_leaf_cert(
+            "node-0",
+            "opendb://prod/node/0",
+            11,
+            T0 + 20 * DAY,
+            T0 + 80 * DAY,
+            &node0_kp,
+            "ca-a",
+            &ca_a_kp,
+        );
+        let fresh_mat = RawLocalMaterial::validate_with_signing_key(
+            vec![fresh_leaf],
+            Arc::clone(&node0_kp.signing_key),
+            vec![ca_a_cert],
+            "prod",
+            0,
+            None,
+            clock.now_unix_time(),
+        )
+        .expect("fresh material");
+        let rec_seq = rt.allocate_reload_attempt_seq();
+        assert_eq!(
+            rt.reload_material(fresh_mat, rec_seq, clock.now_unix_time()),
+            Ok(true)
+        );
+        assert!(
+            rt.check_local_material_usable(clock.now_unix_time())
+                .is_ok()
+        );
+        assert!(rt.trust_cutoff_bound_secs().is_some());
+    }
+
+    #[test]
+    fn cutoff_bound_is_null_when_polling_disabled_or_reload_failed() {
+        let clock = AdjustableTimeProvider::new(T0);
+        let (ca_kp, ca_cert) = ca_a();
+        let kp = load_fixture_keypair("node-0.pem", "node-0-key.pem");
+        let leaf = make_leaf_cert(
+            "node-0",
+            "opendb://prod/node/0",
+            1,
+            T0 - DAY,
+            T0 + 30 * DAY,
+            &kp,
+            "ca-a",
+            &ca_kp,
+        );
+        let mat = RawLocalMaterial::validate_with_signing_key(
+            vec![leaf],
+            Arc::clone(&kp.signing_key),
+            vec![ca_cert],
+            "prod",
+            0,
+            None,
+            clock.now_unix_time(),
+        )
+        .unwrap();
+        let rt = PeerTlsRuntime::permissive_with_raw_material_and_time_provider(
+            0,
+            "prod",
+            None,
+            mat,
+            Arc::clone(&clock) as Arc<dyn TimeProvider>,
+            clock.now_unix_time(),
+        )
+        .unwrap();
+
+        rt.configure_reload_and_cutoff(30, Duration::from_secs(5), Duration::from_secs(12));
+        assert_eq!(rt.trust_cutoff_bound_secs(), Some(47));
+
+        // Polling disabled -> unknown (null).
+        rt.configure_reload_and_cutoff(0, Duration::from_secs(5), Duration::from_secs(12));
+        assert_eq!(rt.trust_cutoff_bound_secs(), None);
+
+        // Re-enable polling -> known; reload failure -> unknown (null).
+        rt.configure_reload_and_cutoff(15, Duration::from_secs(5), Duration::from_secs(12));
+        assert_eq!(rt.trust_cutoff_bound_secs(), Some(32));
+        let seq = rt.allocate_reload_attempt_seq();
+        rt.record_reload_failure("file-read-error", seq, clock.now_unix_time());
+        assert_eq!(rt.trust_cutoff_bound_secs(), None);
+    }
+
+    #[test]
+    fn authorize_stream_admission_rejects_superseded_gen_and_expired_stream_with_no_grace() {
+        let clock = AdjustableTimeProvider::new(T0);
+        let (ca_kp, ca_cert) = ca_a();
+        let kp = load_fixture_keypair("node-0.pem", "node-0-key.pem");
+        let leaf = make_leaf_cert(
+            "node-0",
+            "opendb://prod/node/0",
+            1,
+            T0 - DAY,
+            T0 + 30 * DAY,
+            &kp,
+            "ca-a",
+            &ca_kp,
+        );
+        let mat = RawLocalMaterial::validate_with_signing_key(
+            vec![leaf],
+            Arc::clone(&kp.signing_key),
+            vec![ca_cert],
+            "prod",
+            0,
+            None,
+            clock.now_unix_time(),
+        )
+        .unwrap();
+        let rt = PeerTlsRuntime::permissive_with_raw_material_and_time_provider(
+            0,
+            "prod",
+            None,
+            mat,
+            Arc::clone(&clock) as Arc<dyn TimeProvider>,
+            clock.now_unix_time(),
+        )
+        .unwrap();
+
+        let stream_auth = StreamAuth::Tls(TlsStreamAuth {
+            peer: PeerIdentity {
+                cluster: "prod".to_owned(),
+                node_id: 1,
+            },
+            channel: PeerChannel::Peer,
+            material_generation: 1,
+            earliest_not_after_unix_secs: T0 + 100,
+        });
+        assert!(rt.authorize_stream_admission(&stream_auth).is_ok());
+
+        // Exact cutoff T0 + 100: refused with NO grace allowance (§12.1).
+        clock.set_secs(T0 + 100);
+        assert_eq!(
+            rt.authorize_stream_admission(&stream_auth),
+            Err(PeerTlsError::LeafExpired)
+        );
+
+        // Superseded generation refused even when clock is before expiry.
+        clock.set_secs(T0);
+        let superseded = StreamAuth::Tls(TlsStreamAuth {
+            peer: PeerIdentity {
+                cluster: "prod".to_owned(),
+                node_id: 1,
+            },
+            channel: PeerChannel::Peer,
+            material_generation: 0,
+            earliest_not_after_unix_secs: T0 + 10_000,
+        });
+        assert_eq!(
+            rt.authorize_stream_admission(&superseded),
+            Err(PeerTlsError::SupersededGeneration)
+        );
+    }
+
+    #[test]
+    fn peer_hello_evidence_tracks_both_halves_generations_and_discards_late_results() {
+        let rt = PeerTlsRuntime::off(0);
+        let rt_perm = {
+            let clock = AdjustableTimeProvider::new(T0);
+            let (ca_kp, ca_cert) = ca_a();
+            let kp = load_fixture_keypair("node-0.pem", "node-0-key.pem");
+            let leaf = make_leaf_cert(
+                "node-0",
+                "opendb://prod/node/0",
+                1,
+                T0 - DAY,
+                T0 + 30 * DAY,
+                &kp,
+                "ca-a",
+                &ca_kp,
+            );
+            let mat = RawLocalMaterial::validate_with_signing_key(
+                vec![leaf],
+                Arc::clone(&kp.signing_key),
+                vec![ca_cert],
+                "prod",
+                0,
+                None,
+                clock.now_unix_time(),
+            )
+            .unwrap();
+            PeerTlsRuntime::permissive_with_raw_material_and_time_provider(
+                0,
+                "prod",
+                None,
+                mat,
+                Arc::clone(&clock) as Arc<dyn TimeProvider>,
+                clock.now_unix_time(),
+            )
+            .unwrap()
+        };
+        assert_ne!(rt.process_generation(), rt_perm.process_generation());
+
+        let hello_gen1 = PeerHelloPayload {
+            hello_version: PEER_HELLO_VERSION,
+            cluster: "prod".to_owned(),
+            node_id: 1,
+            advertised_addr: "127.0.0.1:7001".to_owned(),
+            mode: "permissive".to_owned(),
+            enforced: false,
+            fleet_state: "unconfirmed".to_owned(),
+            process_generation: 111,
+            material_generation: 1,
+            binary_version: "0.1.0".to_owned(),
+        };
+        let hello_gen2 = PeerHelloPayload {
+            process_generation: 222,
+            material_generation: 2,
+            ..hello_gen1.clone()
+        };
+
+        let now = Instant::now();
+        let seq_old = rt_perm.begin_peer_hello_request(1);
+        let seq_new = rt_perm.begin_peer_hello_request(1);
+        assert!(rt_perm.record_peer_hello_inbound(
+            1,
+            Some("1:0:1"),
+            &hello_gen1,
+            T0 + 1000,
+            1,
+            now
+        ));
+        assert!(rt_perm.record_peer_hello_outbound_success(
+            1,
+            seq_new,
+            Some("1:0:1"),
+            &hello_gen2,
+            T0 + 2000,
+            1,
+            now
+        ));
+        // Late result from seq_old MUST be ignored.
+        assert!(!rt_perm.record_peer_hello_outbound_success(
+            1,
+            seq_old,
+            Some("1:0:1"),
+            &hello_gen1,
+            T0 + 1000,
+            1,
+            now
+        ));
+        // Late failure from seq_old MUST also be ignored.
+        assert!(!rt_perm.record_peer_hello_outbound_failure(
+            1,
+            seq_old,
+            Some("1:0:1"),
+            "unreachable",
+            "unreachable",
+            1,
+            now
+        ));
+
+        let status = rt_perm.build_status(
+            PeerAdmissionSnapshot::default(),
+            &[(0, "voter"), (1, "voter")],
+            Some("1:0:1"),
+            now,
+        );
+        assert_eq!(status.peers.len(), 1);
+        let p1 = &status.peers[0];
+        assert_eq!(p1.node_id, 1);
+        assert_eq!(p1.outbound, "tls-ok");
+        // Inbound had old process_generation=111 so it was invalidated when outbound saw 222!
+        assert_eq!(p1.inbound, "unknown");
+        assert_eq!(p1.peer_process_generation, Some(222));
+        assert_eq!(p1.peer_mode.as_deref(), Some("permissive"));
+        assert_eq!(p1.peer_enforced, Some(false));
+        assert_eq!(p1.cert_not_after_unix_ms, Some((T0 + 2000) * 1000));
+
+        // Membership log ID change invalidates both halves.
+        let status_after_mc = rt_perm.build_status(
+            PeerAdmissionSnapshot::default(),
+            &[(0, "voter"), (1, "voter")],
+            Some("1:0:2"),
+            now,
+        );
+        assert_eq!(status_after_mc.peers[0].outbound, "unknown");
+        assert_eq!(status_after_mc.peers[0].inbound, "unknown");
     }
 }
