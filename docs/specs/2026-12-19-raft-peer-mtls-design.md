@@ -1277,14 +1277,19 @@ the steady-state soak, using full leader IDs.
 - **Files.** `config.rs`, `main.rs` (the gate edits), the joint test, the
   runbooks.
 - **Acceptance.** On the candidate: positive and negative executable
-  matrices of the real release binary; one joint in-process test with both
+  matrices of the real release binary; the forwarding note §4 SQL/pgwire
+  matrix over the production TLS path (review P1-5, recorded from lot 11i);
+  one joint in-process test with both
   features armed through migration, leader change, learner promotion,
   reload and a fleet regression, asserting actual compaction, successful
   forwarding and ambiguous-outcome handling; the three named `make`
   targets; the measurement target; the isolated lab with snapshots on:
   the leader is shown to have purged past a retained-state follower's
   prefix, the transfer runs over TLS, the install succeeds and the
-  follower applies through a sampled commit, volume and ID preserved.
+  follower applies through a sampled commit, volume and ID preserved;
+  empirical Kubernetes lab evidence for the OQ-11 clock rate premise
+  (`r = 0.999`) and Linux `CLOCK_BOOTTIME - CLOCK_MONOTONIC` suspend
+  detection (`UNVERIFIED-8`) before enabling forwarding.
   Artifact identity recorded; everything re-run after the final change.
   If OQ-13 allows snapshots alone, that candidate carries positive
   snapshot and negative forwarding matrices, and the joint test moves to
@@ -1368,8 +1373,11 @@ Not verified; assigned to a lot:
 - **UNVERIFIED-6 (11a, 11j).** The pinned image that supplies `openssl`.
 - **UNVERIFIED-7 (11a).** The `x509-parser` version, tree, licenses and
   field coverage.
-- **UNVERIFIED-8 (11i).** Monotonic clock rate and suspend behavior on the
-  supported platforms.
+- **UNVERIFIED-8 (11k).** Empirical Kubernetes lab evidence on Linux
+  x86_64 and arm64 confirming the OQ-11 monotonic clock rate premise
+  (`r = 0.999`) and `CLOCK_BOOTTIME - CLOCK_MONOTONIC` suspend detection
+  behavior before enabling forwarding (the detector, rate constant,
+  non-Linux fail-closed gate, and unit/injection tests land in 11i).
 - **UNVERIFIED-9 (11b).** That `B_min` and the size-aware budget keep
   near-limit entries replicating with default openraft timers.
 
@@ -1428,9 +1436,18 @@ Author's recommendations:
 - **OQ-9 Legacy plaintext targets.** Automatic zero-byte detection
   (recommended, accepted by review under the isolation policy), or also an
   explicit operator list? Blocks 11c.
-- **OQ-11 Forwarding clock.** Which platforms and which rate premise are
-  supported? Engineering then supplies the evidence. Blocks 11i, and 11k
-  if forwarding is enabled there.
+- **OQ-11 Forwarding clock (DECIDED 2026-12-21, owner).** Supported
+  platforms: Linux x86_64 and arm64 (Kubernetes runtime) only; on any
+  other platform, production forwarding is refused (fail closed). Rate
+  premise: conservative lower bound `r = 0.999` (1000 ppm, 10x typical
+  crystal drift) on the leader-to-follower monotonic clock-rate ratio;
+  the follower scales both remaining budgets once by `r` after `HelloAck`,
+  rounding down, and rejects a zero result (§11.2). Suspend detection on
+  Linux compares `CLOCK_BOOTTIME` and `CLOCK_MONOTONIC` via
+  `libc::clock_gettime`, advancing `SystemMonotonicClock::suspend_epoch`
+  whenever `(BOOTTIME - MONOTONIC)` increases beyond a small tolerance.
+  Unit and injection tests land in 11i; empirical Kubernetes lab
+  evidence is owned by lot 11k before enablement (`UNVERIFIED-8`).
 - **OQ-12 Adoption authority and membership administration.** Two parts.
   (12a) Who may vouch for a legacy directory and for a restored one, and by
   what procedure: blocks legacy adoption in 11c and the restore procedures

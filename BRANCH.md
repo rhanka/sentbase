@@ -114,5 +114,5 @@ Implement lot 11i of `docs/specs/2026-12-19-raft-peer-mtls-design.md` (ODB-RAFT-
   - [x] Define single `ClockRateBound::FORWARD_RATE_BOUND` (`r = 0.999`) citing OQ-11, use it in `forward_unit_tls`, and add scaling, rounding, and zero-rejection tests.
   - [x] Add `cfg(target_os = "linux")` platform gate refusing non-Linux production forwarding (fail closed) with a clear startup reason.
   - [x] Replace every `PENDING OQ-11` comment across consensus and node crates with accurate wording.
-  - [ ] Update `docs/specs/2026-12-19-raft-peer-mtls-design.md` (§14 11k P1-5, §16 `UNVERIFIED-8`, §18 OQ-11 decision) and `docs/notes/raft-not-leader-forwarding-v2-2026-12-11.md` §8.
+  - [x] Update `docs/specs/2026-12-19-raft-peer-mtls-design.md` (§14 11k P1-5, §16 `UNVERIFIED-8`, §18 OQ-11 decision) and `docs/notes/raft-not-leader-forwarding-v2-2026-12-11.md` §8.
   - [ ] Run required gates inside locks, append `OQ-11 implementation` to `.h2a/RAFT11I-REPORT.md`, and run `make clean-target`.
