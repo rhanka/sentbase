@@ -982,24 +982,30 @@ async function attemptPermissiveMigration(statuses: PodStatus[]): Promise<void> 
 
 async function runLab(): Promise<void> {
   console.log("lab: verifying KUBECONFIG safety guards");
+  // The guard refusal throws before any result file is written: a refused
+  // run leaves no trace in the lab directory.
   const { kubeconfig, context } = await verifyKubeSafety();
   labKubeconfig = kubeconfig;
   console.log(`lab: KUBECONFIG=${kubeconfig} context=${context}`);
 
-  await importShippingImage();
-  await issueCertificates();
-  await verifyGateClosed();
-  await verifyGateOpen();
-  const statuses = await verifyStatusModeOff();
-  await attemptPermissiveMigration(statuses);
+  try {
+    await importShippingImage();
+    await issueCertificates();
+    await verifyGateClosed();
+    await verifyGateOpen();
+    const statuses = await verifyStatusModeOff();
+    await attemptPermissiveMigration(statuses);
 
-  const failed = results.filter((r) => r.status === "failed");
-  console.log(
-    failed.length === 0
-      ? "lab: scenario complete; every verification passed (migration outcome recorded above)"
-      : `lab: scenario complete with ${failed.length} failed verification(s); see ${RESULT_FILE}`
-  );
-  if (failed.length > 0) process.exitCode = 1;
+    const failed = results.filter((r) => r.status === "failed");
+    console.log(
+      failed.length === 0
+        ? "lab: scenario complete; every verification passed (migration outcome recorded above)"
+        : `lab: scenario complete with ${failed.length} failed verification(s); see ${RESULT_FILE}`
+    );
+    if (failed.length > 0) process.exitCode = 1;
+  } finally {
+    writeResults();
+  }
 }
 
 // ----- Entry point ----------------------------------------------------------
@@ -1019,11 +1025,7 @@ async function main(): Promise<void> {
   switch (command) {
     case "up": {
       await clusterUp();
-      try {
-        await runLab();
-      } finally {
-        writeResults();
-      }
+      await runLab();
       break;
     }
     case "down": {
@@ -1032,11 +1034,7 @@ async function main(): Promise<void> {
     }
     case "run": {
       // Run against an existing lab cluster (guards still enforced).
-      try {
-        await runLab();
-      } finally {
-        writeResults();
-      }
+      await runLab();
       break;
     }
     case "status": {
