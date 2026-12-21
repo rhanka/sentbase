@@ -1562,6 +1562,8 @@ pub(crate) struct RootRangeRaftHarness {
     append_entries_gate_overflow_drops: Arc<AtomicU64>,
     #[cfg(test)]
     append_entries_gate_timeout_drops: Arc<AtomicU64>,
+    #[cfg(test)]
+    inbound_core_submissions: Arc<AtomicU64>,
     published: watch::Receiver<PublishedPrefix>,
     /// Section 6.3 B6 completion forwarder: owned by the harness, signalled
     /// and joined by `shutdown()` so no task outlives the harness.
@@ -1955,6 +1957,8 @@ impl RootRangeRaftHarness {
             append_entries_gate_overflow_drops: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
             append_entries_gate_timeout_drops: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            inbound_core_submissions: Arc::new(AtomicU64::new(0)),
             published,
             snapshot_forwarder_handle: std::sync::Mutex::new(Some(snapshot_forwarder_handle)),
             snapshot_forwarder_shutdown,
@@ -3408,9 +3412,15 @@ impl RootRangeRaftHarness {
                                 "plaintext AppendEntries quiesced during core wait".to_owned(),
                             ));
                         }
-                        res = self.raft.append_entries(*rpc) => res.map(AppendEntriesResponse::from),
+                        res = async {
+                            #[cfg(test)]
+                            self.inbound_core_submissions.fetch_add(1, Ordering::SeqCst);
+                            self.raft.append_entries(*rpc).await
+                        } => res.map(AppendEntriesResponse::from),
                     }
                 } else {
+                    #[cfg(test)]
+                    self.inbound_core_submissions.fetch_add(1, Ordering::SeqCst);
                     self.raft
                         .append_entries(*rpc)
                         .await
@@ -3484,9 +3494,15 @@ impl RootRangeRaftHarness {
                                 "plaintext InstallSnapshot dummy append quiesced during core wait".to_owned(),
                             ));
                         }
-                        res = self.raft.append_entries(dummy) => res,
+                        res = async {
+                            #[cfg(test)]
+                            self.inbound_core_submissions.fetch_add(1, Ordering::SeqCst);
+                            self.raft.append_entries(dummy).await
+                        } => res,
                     }
                 } else {
+                    #[cfg(test)]
+                    self.inbound_core_submissions.fetch_add(1, Ordering::SeqCst);
                     self.raft.append_entries(dummy).await
                 };
                 drop(frame_bytes_permit);
@@ -3569,9 +3585,15 @@ impl RootRangeRaftHarness {
                                 "plaintext Vote quiesced during core wait".to_owned(),
                             ));
                         }
-                        res = self.raft.vote(*rpc) => res,
+                        res = async {
+                            #[cfg(test)]
+                            self.inbound_core_submissions.fetch_add(1, Ordering::SeqCst);
+                            self.raft.vote(*rpc).await
+                        } => res,
                     }
                 } else {
+                    #[cfg(test)]
+                    self.inbound_core_submissions.fetch_add(1, Ordering::SeqCst);
                     self.raft.vote(*rpc).await
                 };
                 drop(frame_bytes_permit);
@@ -34839,8 +34861,10 @@ mod peer_tls_11g_tests {
         write_cmd_with_retry(nodes, mk_cmd(tx, tag), timeout).await;
     }
 
-    #[tokio::test]
-    async fn barrier_inbound_paused_after_check_all_paths_and_blocked_write() {
+    async fn run_paused_after_check_case(
+        req: RootRangeRaftRpcRequest,
+        expected_msg: &str,
+    ) {
         let dir = tempfile::tempdir().expect("tempdir");
         let clock = AdjustableTimeProvider::new(T0);
         let rt = make_strict_rt(0, dir.path(), PeerTlsEnforceMode::Confirmed, &clock);
@@ -34860,8 +34884,6 @@ mod peer_tls_11g_tests {
         let initial_vote = node.raft.metrics().borrow_watched().vote;
         let adm = PeerAdmission::with_defaults();
 
-        // Pause deterministically right after the last plaintext check on every path:
-        // AppendEntries, InstallSnapshot (dummy append), and Vote.
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
         let entered_h = Arc::clone(&entered);
@@ -34876,13 +34898,80 @@ mod peer_tls_11g_tests {
         })))
         .await;
 
-        let reqs = vec![
+        let ep = PlaintextEpoch::new();
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        let bytes = serde_json::to_vec(&req).expect("encode");
+        client
+            .write_all(&(bytes.len() as u32).to_be_bytes())
+            .await
+            .unwrap();
+        client.write_all(&bytes).await.unwrap();
+        client.flush().await.unwrap();
+
+        let node_t = Arc::clone(&node);
+        let adm_t = Arc::clone(&adm);
+        let ep_t = Arc::clone(&ep);
+        let entered_wait = entered.notified();
+        tokio::pin!(entered_wait);
+        entered_wait.as_mut().enable();
+        let task = tokio::spawn(async move {
+            node_t
+                .handle_peer_rpc_stream_with_epoch(
+                    &mut server,
+                    StreamAuth::Plaintext,
+                    &adm_t,
+                    Some(&ep_t),
+                )
+                .await
+        });
+        entered_wait.await;
+        ep.cancel();
+        release.notify_waiters();
+        let res = task.await.expect("join");
+        match res {
+            Err(PeerListenerError::Rejected(msg)) => assert_eq!(
+                msg, expected_msg,
+                "post-check guard must reject before entering core select!"
+            ),
+            other => panic!("expected Rejected({expected_msg:?}), got {other:?}"),
+        }
+        let mut reply = [0u8; 1];
+        assert_eq!(
+            client.read(&mut reply).await.unwrap(),
+            0,
+            "no reply allowed"
+        );
+        assert_eq!(
+            node.inbound_core_submissions.load(Ordering::SeqCst),
+            0,
+            "request must never be submitted to core after post-check cancellation"
+        );
+        assert_eq!(
+            node.raft.metrics().borrow_watched().vote,
+            initial_vote,
+            "no vote observation may occur after cutover cancellation"
+        );
+
+        let _ = node.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn barrier_inbound_append_entries_paused_after_check() {
+        run_paused_after_check_case(
             RootRangeRaftRpcRequest::AppendEntries(Box::new(AppendEntriesRequest {
                 vote: openraft::Vote::new_committed(99, 1),
                 prev_log_id: None,
                 entries: Vec::new(),
                 leader_commit: None,
             })),
+            "plaintext AppendEntries quiesced before core submission",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn barrier_inbound_install_snapshot_paused_after_check() {
+        run_paused_after_check_case(
             RootRangeRaftRpcRequest::InstallSnapshot(Box::new(InstallSnapshotRequest {
                 vote: openraft::Vote::new_committed(100, 1),
                 meta: openraft_legacy::network_v1::SnapshotMeta {
@@ -34894,62 +34983,45 @@ mod peer_tls_11g_tests {
                 data: Vec::new(),
                 done: true,
             })),
+            "plaintext InstallSnapshot dummy append quiesced before core submission",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn barrier_inbound_vote_paused_after_check() {
+        run_paused_after_check_case(
             RootRangeRaftRpcRequest::Vote(Box::new(VoteRequest::new(
                 openraft::Vote::new(101, 1),
                 None,
             ))),
-        ];
+            "plaintext Vote quiesced before core submission",
+        )
+        .await;
+    }
 
-        for req in reqs {
-            let ep = PlaintextEpoch::new();
-            let (mut client, mut server) = tokio::io::duplex(4096);
-            let bytes = serde_json::to_vec(&req).expect("encode");
-            client
-                .write_all(&(bytes.len() as u32).to_be_bytes())
-                .await
-                .unwrap();
-            client.write_all(&bytes).await.unwrap();
-            client.flush().await.unwrap();
-
-            let node_t = Arc::clone(&node);
-            let adm_t = Arc::clone(&adm);
-            let ep_t = Arc::clone(&ep);
-            let entered_wait = entered.notified();
-            tokio::pin!(entered_wait);
-            entered_wait.as_mut().enable();
-            let task = tokio::spawn(async move {
-                node_t
-                    .handle_peer_rpc_stream_with_epoch(
-                        &mut server,
-                        StreamAuth::Plaintext,
-                        &adm_t,
-                        Some(&ep_t),
-                    )
-                    .await
-            });
-            entered_wait.await;
-            ep.cancel();
-            release.notify_waiters();
-            let res = task.await.expect("join");
-            assert!(
-                res.is_err(),
-                "cancelled plaintext RPC must fail without submitting"
-            );
-            let mut reply = [0u8; 1];
-            assert_eq!(
-                client.read(&mut reply).await.unwrap(),
+    #[tokio::test]
+    async fn barrier_inbound_capability_and_stalled_gate() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let clock = AdjustableTimeProvider::new(T0);
+        let rt = make_strict_rt(0, dir.path(), PeerTlsEnforceMode::Confirmed, &clock);
+        let members = BTreeMap::from([(0, BasicNode::new("127.0.0.1:0"))]);
+        let node = Arc::new(
+            RootRangeRaftHarness::new_with_snapshot_config_and_peer_tls(
                 0,
-                "no reply allowed"
-            );
-        }
-        assert_eq!(
-            node.raft.metrics().borrow_watched().vote,
-            initial_vote,
-            "no vote observation may occur after cutover cancellation"
+                dir.path(),
+                members,
+                SnapshotConfig::default_for_build(),
+                Arc::clone(&rt),
+            )
+            .await
+            .expect("node"),
         );
+        node.initialize_cluster().await.expect("init");
+        let initial_vote = node.raft.metrics().borrow_watched().vote;
+        let adm = PeerAdmission::with_defaults();
 
         // SnapshotCapability: no capability credit once cancelled.
-        rt.set_inbound_plaintext_post_check_hook(None).await;
         let ep_cap = PlaintextEpoch::new();
         ep_cap.cancel();
         let (mut client_cap, mut server_cap) = tokio::io::duplex(4096);
@@ -34971,9 +35043,16 @@ mod peer_tls_11g_tests {
                 Some(&ep_cap),
             )
             .await;
-        assert!(res_cap.is_err());
+        match res_cap {
+            Err(PeerListenerError::Rejected(msg)) => {
+                assert_eq!(msg, "plaintext SnapshotCapability quiesced by cutover");
+            }
+            other => panic!("expected SnapshotCapability Rejected, got {other:?}"),
+        }
+        let mut reply = [0u8; 1];
+        assert_eq!(client_cap.read(&mut reply).await.unwrap(), 0);
 
-        // Full core queue / stalled gate wait: cutover cancellation aborts immediately.
+        // Full core queue / stalled gate wait: cutover cancellation aborts without submission.
         let gate_hold = node.append_entries_install_gate.write().await;
         let ep_gate = PlaintextEpoch::new();
         let (mut c_gate, mut s_gate) = tokio::io::duplex(4096);
@@ -35002,7 +35081,15 @@ mod peer_tls_11g_tests {
             )
             .await;
         drop(gate_hold);
-        assert!(res_gate.is_err());
+        match res_gate {
+            Err(PeerListenerError::Rejected(msg)) => {
+                assert_eq!(msg, "plaintext AppendEntries quiesced by cutover");
+            }
+            other => panic!("expected gate-wait Rejected, got {other:?}"),
+        }
+        assert_eq!(c_gate.read(&mut reply).await.unwrap(), 0);
+        assert_eq!(node.inbound_core_submissions.load(Ordering::SeqCst), 0);
+        assert_eq!(node.raft.metrics().borrow_watched().vote, initial_vote);
 
         let _ = node.shutdown().await;
     }
