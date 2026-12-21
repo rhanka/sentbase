@@ -60,7 +60,12 @@ describe("peer TLS lab KUBECONFIG safety guards", () => {
   });
 
   test("refuses when KUBECONFIG points outside the worktree", async () => {
-    const outsideDir = makeTempDir("opendb-lab-outside-");
+    // This fixture genuinely needs an outside-worktree path (the guard
+    // under test refuses exactly those); like the symlink-escape fixture
+    // below it uses the OS temp dir by necessity — it is test fixture
+    // data, not lab scratch or log output (P2-6 concerns the latter).
+    const outsideDir = mkdtempSync(join(tmpdir(), "opendb-lab-outside-"));
+    tempDirs.push(outsideDir);
     const outsideKubeconfig = join(outsideDir, "kubeconfig");
     writeFileSync(outsideKubeconfig, "apiVersion: v1\n");
 
