@@ -117,5 +117,5 @@ Implement lot 11j of `docs/specs/2026-12-19-raft-peer-mtls-design.md` (§14 "11j
   - [x] P2-5: NetworkPolicy assertion inspects every ingress rule and every `from[]` entry.
   - [x] P2-6: test scratch directories under the worktree's gitignored `tmp/`, never the OS temp dir.
   - [x] P2-7: BRANCH.md stale claims about `test-peer-tls-stager` / `test:peer-tls-stager` targets removed (the stager tests run through `make vitest`).
-  - [ ] P1-8: permissive-to-off "unreachable" with rising `handshakeFailures` — root-cause write-up in the report.
-  - [ ] P1-1: lab scenarios (a)–(e) run on the disposable cluster, or precisely documented blockers with owning lots.
+  - [x] P1-8: permissive-to-off "unreachable" with rising `handshakeFailures` — root-cause write-up in the report.
+  - [x] P1-1: lab scenarios (a)–(e) implemented in `tools/peer-tls-lab/lab.ts`: (a) full nonleader-first §10.5 roll from the all-off fleet to `fleetState: confirmed` under write load, with the legacy-leader catch-up branch verified; (b) leader replacement; (c) full CA overlap rotation with no pod restart (fingerprint-verified); (d) foreign-cluster certificate refused; (e) retained-state lagging follower scaffolding (positive snapshot install deferred to 11k per the spec split).
