@@ -592,7 +592,27 @@ fn evaluate_peer_transport_secure(pods: &[PeerTransportPodView]) -> PeerConditio
         .chain(view.learners.iter())
         .copied()
         .collect();
-    if !leader_ids.is_empty() && !leader_ids.iter().all(|id| membership_ids.contains(id)) {
+    // Review P1-5: the leader evidence must be a SINGLE agreed leader id
+    // inside the membership. No pod reporting a leader leaves the majority
+    // question unanswered (Unknown, not True); two different leader ids is
+    // a contradictory view (Unknown), never a silent pass.
+    if leader_ids.is_empty() {
+        return unknown(
+            REASON_PEER_NO_MAJORITY,
+            "no pod reports a leader ID; the majority view including the leader cannot be established."
+                .to_string(),
+        );
+    }
+    if leader_ids.len() > 1 {
+        return unknown(
+            REASON_PEER_CONTRADICTORY_MEMBERSHIP,
+            format!(
+                "pods report conflicting leader IDs {:?}; the view is contradictory.",
+                leader_ids.iter().collect::<Vec<_>>()
+            ),
+        );
+    }
+    if !leader_ids.iter().all(|id| membership_ids.contains(id)) {
         return unknown(
             REASON_PEER_NO_MAJORITY,
             format!(
@@ -655,18 +675,58 @@ fn evaluate_peer_transport_secure(pods: &[PeerTransportPodView]) -> PeerConditio
             (Some(expected_cluster), Some(reported)) if expected_cluster != reported => {
                 cluster_mismatch.push(format!("{name}(cluster {reported:?})"));
             }
+            (Some(_), Some(_)) => {}
             (None, None) => {
                 cluster_mismatch.push(format!("{name}(no cluster name)"));
             }
-            _ => {}
+            // Review P1-5: a pod that reports no cluster name while its
+            // siblings do is a mismatch, not a silent pass — the fleet is
+            // not proven to share one cluster name.
+            (Some(expected_cluster), None) => {
+                cluster_mismatch.push(format!(
+                    "{name}(no cluster name, expected {expected_cluster:?})"
+                ));
+            }
+            (None, Some(_)) => {}
         }
-        // Usable material: a leaf in an ok/expiring state and at least one
-        // in-use anchor that is not expired, with no failed last reload.
+        // Usable material: a leaf in an ok/expiring state whose identity
+        // matches the reported cluster and node ID (§6.2), no expired or
+        // not-yet-valid intermediate in the served chain, at least one
+        // in-use anchor that is not expired, and no failed LAST reload
+        // attempt. Review P1-5: the monotonic `reload.failures` counter
+        // never decreases (peer_tls.rs saturating_add), so latching on it
+        // would keep the condition False forever after one transient
+        // failure even after valid reloads succeed; only `last_error`
+        // (cleared on success) describes the current reload state.
         let leaf_usable = peer_tls
             .certificate
             .as_ref()
             .and_then(|certificate| certificate.state.as_deref())
             .is_some_and(|state| state == "ok" || state == "expiring");
+        let identity_matches = match (
+            peer_tls
+                .certificate
+                .as_ref()
+                .and_then(|c| c.identity.as_deref()),
+            peer_tls.cluster.as_deref(),
+            peer_tls.node_id,
+        ) {
+            (Some(identity), Some(cluster), Some(node_id)) => {
+                identity == format!("opendb://{cluster}/node/{node_id}")
+            }
+            // No identity decoded (older node): the state check above is
+            // the usable-material evidence; absence is not a mismatch.
+            (None, _, _) => true,
+            // An identity that cannot be checked against a cluster/node ID
+            // is not proven to belong to this fleet.
+            (Some(_), _, _) => false,
+        };
+        let intermediates_usable = peer_tls.intermediates.iter().all(|intermediate| {
+            intermediate
+                .state
+                .as_deref()
+                .is_some_and(|state| state == "ok" || state == "expiring")
+        });
         let anchor_usable = peer_tls.trust_anchors.iter().any(|anchor| {
             anchor.in_use == Some(true)
                 && anchor
@@ -677,14 +737,14 @@ fn evaluate_peer_transport_secure(pods: &[PeerTransportPodView]) -> PeerConditio
         let reload_failed = peer_tls
             .reload
             .as_ref()
-            .and_then(|reload| reload.failures)
-            .is_some_and(|failures| failures > 0)
-            || peer_tls
-                .reload
-                .as_ref()
-                .and_then(|reload| reload.last_error.as_deref())
-                .is_some_and(|error| !error.is_empty());
-        if !leaf_usable || !anchor_usable || reload_failed {
+            .and_then(|reload| reload.last_error.as_deref())
+            .is_some_and(|error| !error.is_empty());
+        if !leaf_usable
+            || !identity_matches
+            || !intermediates_usable
+            || !anchor_usable
+            || reload_failed
+        {
             material_unusable.push(name.to_string());
         }
         // Fresh evidence in both directions toward every other expected
@@ -1601,6 +1661,7 @@ mod tests {
                             identity: Some(format!("opendb://prod/node/{node_id}")),
                             state: Some("ok".to_string()),
                         }),
+                        intermediates: vec![],
                         trust_anchors: vec![PodPeerTlsAnchor {
                             state: Some("ok".to_string()),
                             in_use: Some(true),
@@ -1870,6 +1931,217 @@ mod tests {
             let (status, reason) = condition_of(&pods);
             assert_eq!(status, "False");
             assert_eq!(reason, "MaterialUnusable");
+        }
+
+        #[test]
+        fn recovered_transient_reload_failure_does_not_latch() {
+            // Review P1-5: `reload.failures` is a monotonic saturating
+            // counter (peer_tls.rs saturating_add): one transient failure
+            // increments it forever, while `last_error` is cleared on the
+            // next success. The condition must follow `last_error` only,
+            // so a recovered node does not stay MaterialUnusable until
+            // restart.
+            let mut pods = vec![
+                secure_pod("opendb-0", 0, 0),
+                secure_pod("opendb-1", 1, 0),
+                secure_pod("opendb-2", 2, 0),
+            ];
+            let Ok(status) = pods[0].status.as_mut() else {
+                panic!("secure pod");
+            };
+            status.peer_tls.as_mut().expect("peerTls block").reload = Some(PodPeerTlsReload {
+                last_error: None,
+                failures: Some(7),
+            });
+            let (status, reason) = condition_of(&pods);
+            assert_eq!(status, "True");
+            assert_eq!(reason, "FleetSecure");
+        }
+
+        #[test]
+        fn no_reported_leader_is_unknown_no_majority_view() {
+            // Review P1-5: with no pod reporting a leader, the majority
+            // view including the leader cannot be established — Unknown,
+            // not a silent True.
+            let mut pods = vec![
+                secure_pod("opendb-0", 0, 0),
+                secure_pod("opendb-1", 1, 0),
+                secure_pod("opendb-2", 2, 0),
+            ];
+            for pod in pods.iter_mut() {
+                let Ok(status) = pod.status.as_mut() else {
+                    panic!("secure pod");
+                };
+                status.raft.as_mut().expect("raft block").leader_id = None;
+            }
+            let (status, reason) = condition_of(&pods);
+            assert_eq!(status, "Unknown");
+            assert_eq!(reason, "NoMajorityView");
+        }
+
+        #[test]
+        fn conflicting_leader_ids_are_unknown_contradictory() {
+            // Review P1-5: two pods disagree about who leads; both ids are
+            // inside the membership, so the old check passed them silently.
+            let mut pods = vec![
+                secure_pod("opendb-0", 0, 0),
+                secure_pod("opendb-1", 1, 0),
+                secure_pod("opendb-2", 2, 0),
+            ];
+            let Ok(status) = pods[1].status.as_mut() else {
+                panic!("secure pod");
+            };
+            status.raft.as_mut().expect("raft block").leader_id = Some(1);
+            let Ok(status) = pods[2].status.as_mut() else {
+                panic!("secure pod");
+            };
+            status.raft.as_mut().expect("raft block").leader_id = Some(1);
+            let (status, reason) = condition_of(&pods);
+            assert_eq!(status, "Unknown");
+            assert_eq!(reason, "ContradictoryMembership");
+        }
+
+        #[test]
+        fn missing_cluster_name_on_one_pod_is_a_mismatch() {
+            // Review P1-5: one pod reports cluster "prod", a sibling
+            // reports None — the old match arm fell into `_ => {}` and
+            // passed silently.
+            let mut pods = vec![
+                secure_pod("opendb-0", 0, 0),
+                secure_pod("opendb-1", 1, 0),
+                secure_pod("opendb-2", 2, 0),
+            ];
+            let Ok(status) = pods[2].status.as_mut() else {
+                panic!("secure pod");
+            };
+            status.peer_tls.as_mut().expect("peerTls block").cluster = None;
+            let (status, reason) = condition_of(&pods);
+            assert_eq!(status, "False");
+            assert_eq!(reason, "ClusterMismatch");
+        }
+
+        #[test]
+        fn foreign_certificate_identity_is_unusable_material() {
+            // Review P1-5: the leaf identity names another cluster —
+            // decoded but never validated before; it must not count as
+            // usable material.
+            let mut pods = vec![
+                secure_pod("opendb-0", 0, 0),
+                secure_pod("opendb-1", 1, 0),
+                secure_pod("opendb-2", 2, 0),
+            ];
+            let Ok(status) = pods[1].status.as_mut() else {
+                panic!("secure pod");
+            };
+            status
+                .peer_tls
+                .as_mut()
+                .expect("peerTls block")
+                .certificate
+                .as_mut()
+                .expect("certificate")
+                .identity = Some("opendb://other-cluster/node/1".to_string());
+            let (status, reason) = condition_of(&pods);
+            assert_eq!(status, "False");
+            assert_eq!(reason, "MaterialUnusable");
+        }
+
+        #[test]
+        fn certificate_identity_naming_another_node_is_unusable() {
+            // Review P1-5: the identity must match the reported node ID,
+            // not only the cluster.
+            let mut pods = vec![
+                secure_pod("opendb-0", 0, 0),
+                secure_pod("opendb-1", 1, 0),
+                secure_pod("opendb-2", 2, 0),
+            ];
+            let Ok(status) = pods[1].status.as_mut() else {
+                panic!("secure pod");
+            };
+            status
+                .peer_tls
+                .as_mut()
+                .expect("peerTls block")
+                .certificate
+                .as_mut()
+                .expect("certificate")
+                .identity = Some("opendb://prod/node/2".to_string());
+            let (status, reason) = condition_of(&pods);
+            assert_eq!(status, "False");
+            assert_eq!(reason, "MaterialUnusable");
+        }
+
+        #[test]
+        fn expired_intermediate_is_unusable_material() {
+            // Review P1-5: the §13 intermediates block is decoded and
+            // validated, not ignored.
+            let mut pods = vec![
+                secure_pod("opendb-0", 0, 0),
+                secure_pod("opendb-1", 1, 0),
+                secure_pod("opendb-2", 2, 0),
+            ];
+            let Ok(status) = pods[0].status.as_mut() else {
+                panic!("secure pod");
+            };
+            status
+                .peer_tls
+                .as_mut()
+                .expect("peerTls block")
+                .intermediates = vec![crate::recovery::PodPeerTlsIntermediate {
+                state: Some("expired".to_string()),
+            }];
+            let (status, reason) = condition_of(&pods);
+            assert_eq!(status, "False");
+            assert_eq!(reason, "MaterialUnusable");
+        }
+
+        #[test]
+        fn not_yet_valid_intermediate_is_unusable_material() {
+            let mut pods = vec![
+                secure_pod("opendb-0", 0, 0),
+                secure_pod("opendb-1", 1, 0),
+                secure_pod("opendb-2", 2, 0),
+            ];
+            let Ok(status) = pods[0].status.as_mut() else {
+                panic!("secure pod");
+            };
+            status
+                .peer_tls
+                .as_mut()
+                .expect("peerTls block")
+                .intermediates = vec![crate::recovery::PodPeerTlsIntermediate {
+                state: Some("not-yet-valid".to_string()),
+            }];
+            let (status, reason) = condition_of(&pods);
+            assert_eq!(status, "False");
+            assert_eq!(reason, "MaterialUnusable");
+        }
+
+        #[test]
+        fn ok_intermediates_keep_the_material_usable() {
+            let mut pods = vec![
+                secure_pod("opendb-0", 0, 0),
+                secure_pod("opendb-1", 1, 0),
+                secure_pod("opendb-2", 2, 0),
+            ];
+            let Ok(status) = pods[0].status.as_mut() else {
+                panic!("secure pod");
+            };
+            status
+                .peer_tls
+                .as_mut()
+                .expect("peerTls block")
+                .intermediates = vec![
+                crate::recovery::PodPeerTlsIntermediate {
+                    state: Some("ok".to_string()),
+                },
+                crate::recovery::PodPeerTlsIntermediate {
+                    state: Some("expiring".to_string()),
+                },
+            ];
+            let (status, reason) = condition_of(&pods);
+            assert_eq!(status, "True");
+            assert_eq!(reason, "FleetSecure");
         }
     }
 }

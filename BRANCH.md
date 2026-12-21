@@ -103,3 +103,19 @@ Implement lot 11j of `docs/specs/2026-12-19-raft-peer-mtls-design.md` (§14 "11j
   - [x] Lab transcript summary in `.h2a/RAFT11J-REPORT.md` with the KUBECONFIG path and context name used.
   - [x] Tear down the lab cluster; `make clean-target`.
   - [ ] Owner sign-off; remove `BRANCH.md` in the last commit before merge.
+- [ ] **Lot 6 — Review r1 fixes (`.h2a/REVIEW-raft11j-helium.md`, CHANGES)**
+  - [x] P1-3: stager builds the `current` pointer itself; supports the flat Secret layout (no symlinks in Secrets) and the pointer layout; copies via a temp dir with source re-check; numeric zero-padded generation names.
+  - [x] P1-4: forward port 7400 everywhere (StatefulSet, NetworkPolicy, README, check-manifests, manifests tests).
+  - [x] P1-6: `stage_once` never deletes the active generation (prune keeps current + newest).
+  - [x] P1-7: `publishSourceGeneration` switches the symlink by atomic rename without removing the old one first.
+  - [x] P1-5: operator condition no longer latches on the monotonic `reload.failures` counter (delta via `last_error` only); closes the leader-view, cluster-name, identity and intermediate blind spots; 9 new unit tests.
+  - [x] P1-2: stager is a native sidecar (initContainer with `restartPolicy: Always`) watching for rotations.
+  - [x] P2-1: `realpathSync` canonicalization plus `--context` on every kubectl invocation.
+  - [x] P2-2: `clusterUp` refuses a `KUBECONFIG` that is not the lab's own file.
+  - [x] P2-3: numeric generation sort (zero-padded names).
+  - [x] P2-4: pointer-move race covered by a deterministic test (PATH readlink wrapper) and a real execution test of the inline stager command.
+  - [x] P2-5: NetworkPolicy assertion inspects every ingress rule and every `from[]` entry.
+  - [x] P2-6: test scratch directories under the worktree's gitignored `tmp/`, never the OS temp dir.
+  - [ ] P2-7: BRANCH.md stale claims about `test-peer-tls-stager` / `test:peer-tls-stager` targets.
+  - [ ] P1-8: permissive-to-off "unreachable" with rising `handshakeFailures` — root-cause write-up in the report.
+  - [ ] P1-1: lab scenarios (a)–(e) run on the disposable cluster, or precisely documented blockers with owning lots.
