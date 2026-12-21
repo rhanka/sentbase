@@ -34574,6 +34574,7 @@ mod peer_tls_11e_tests {
                 bootstrap.to_vec(),
                 Instant::now() + std::time::Duration::from_secs(10),
                 std::time::Duration::from_secs(5),
+                None,
             )
             .await;
         match res_exp {
@@ -34624,6 +34625,7 @@ mod peer_tls_11e_tests {
                 bootstrap.to_vec(),
                 Instant::now() + std::time::Duration::from_secs(10),
                 std::time::Duration::from_secs(5),
+                None,
             )
             .await;
         match res_sup {
@@ -34646,5 +34648,1008 @@ mod peer_tls_11e_tests {
         );
 
         let _ = n1.shutdown().await;
+    }
+}
+
+#[cfg(test)]
+mod peer_tls_11g_tests {
+    use super::*;
+    use crate::peer_tls::test_x509::{
+        AdjustableTimeProvider, load_fixture_keypair, make_ca_cert, make_leaf_cert,
+    };
+    use crate::peer_tls::{
+        DirSyncFailure, LatchWriteCrashPoint, PEER_ENFORCED_FILENAME, PEER_IDENTITY_FILENAME,
+        PeerEnforcedLatchFile, PeerFleetState, PeerTlsEnforceMode, PeerTlsMode, PlaintextEpoch,
+        ROOT_RANGE_SUBDIR, RawLocalMaterial, StartupDecision11f, generate_enforcement_epoch,
+        read_and_validate_latch_file, write_peer_enforced_latch_durable,
+        write_peer_identity_durable,
+    };
+    use opendb_common::{LogicalTimestamp, RangeId, TransactionId};
+    use opendb_storage::commit_stream::{
+        ColumnDefinition, ColumnType, ColumnValue, CommitRecord, Mutation, Value,
+    };
+    use tokio_rustls::rustls::time_provider::TimeProvider;
+
+    const T0: i64 = 1_769_904_000;
+    const DAY: i64 = 86_400;
+
+    fn mk_cmd(tx: u64, tag: &str) -> RootRangeCommand {
+        RootRangeCommand::single(CommitRecord::new_for_range(
+            RangeId::ROOT,
+            TransactionId(tx + 1),
+            LogicalTimestamp(tx + 1),
+            "peer-tls-11g",
+            vec![Mutation::InsertRow {
+                table: "tls_11g".to_owned(),
+                key: tx.to_string(),
+                values: vec![
+                    ColumnValue {
+                        column: "id".to_owned(),
+                        value: Value::Int64(tx as i64),
+                    },
+                    ColumnValue {
+                        column: "tag".to_owned(),
+                        value: Value::Text(tag.to_owned()),
+                    },
+                ],
+            }],
+        ))
+    }
+
+    async fn bootstrap_11g_cluster(nodes: &[Arc<RootRangeRaftHarness>], members: Vec<u64>) {
+        write_cmd_with_retry(
+            nodes,
+            RootRangeCommand::single(CommitRecord::root_bootstrap(members)),
+            std::time::Duration::from_secs(10),
+        )
+        .await;
+        write_cmd_with_retry(
+            nodes,
+            RootRangeCommand::single(CommitRecord::new(
+                TransactionId(1),
+                LogicalTimestamp(1),
+                vec![Mutation::CreateTable {
+                    table: "tls_11g".to_owned(),
+                    columns: vec![
+                        ColumnDefinition::primary_key("id", ColumnType::Int64),
+                        ColumnDefinition::new("tag", ColumnType::Text),
+                    ],
+                }],
+            )),
+            std::time::Duration::from_secs(10),
+        )
+        .await;
+    }
+
+    fn make_raw_for(id: u64, cluster: &str, clock: &AdjustableTimeProvider) -> RawLocalMaterial {
+        let ca_kp = load_fixture_keypair("node-99.pem", "node-99-key.pem");
+        let ca_cert = make_ca_cert("ca-11g-raft", 1, T0 - DAY, T0 + 180 * DAY, &ca_kp);
+        let (cert_f, key_f) = match id % 3 {
+            0 => ("node-0.pem", "node-0-key.pem"),
+            1 => ("node-1.pem", "node-1-key.pem"),
+            _ => ("node-2.pem", "node-2-key.pem"),
+        };
+        let kp = load_fixture_keypair(cert_f, key_f);
+        let leaf = make_leaf_cert(
+            &format!("node-{id}"),
+            &format!("opendb://{cluster}/node/{id}"),
+            id + 10,
+            T0 - DAY,
+            T0 + 30 * DAY,
+            &kp,
+            "ca-11g-raft",
+            &ca_kp,
+        );
+        RawLocalMaterial::validate_with_signing_key(
+            vec![leaf],
+            Arc::clone(&kp.signing_key),
+            vec![ca_cert],
+            cluster,
+            id,
+            None,
+            clock.now_unix_time(),
+        )
+        .expect("valid material")
+    }
+
+    fn make_strict_rt(
+        id: u64,
+        data_dir: &Path,
+        enforce: PeerTlsEnforceMode,
+        clock: &Arc<AdjustableTimeProvider>,
+    ) -> Arc<PeerTlsRuntime> {
+        let raw = make_raw_for(id, "prod", clock);
+        PeerTlsRuntime::strict_with_raw_material_and_time_provider(
+            id,
+            "prod",
+            None,
+            raw,
+            enforce,
+            None,
+            Some(data_dir.to_path_buf()),
+            Arc::clone(clock) as Arc<dyn TimeProvider>,
+            clock.now_unix_time(),
+        )
+        .expect("strict runtime")
+    }
+
+    fn make_permissive_rt(id: u64, clock: &Arc<AdjustableTimeProvider>) -> Arc<PeerTlsRuntime> {
+        let raw = make_raw_for(id, "prod", clock);
+        PeerTlsRuntime::permissive_with_raw_material_and_time_provider(
+            id,
+            "prod",
+            None,
+            raw,
+            Arc::clone(clock) as Arc<dyn TimeProvider>,
+            clock.now_unix_time(),
+        )
+        .expect("permissive runtime")
+    }
+
+    async fn bind_ports(count: usize) -> Vec<(TcpListener, std::net::SocketAddr)> {
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            let l = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let a = l.local_addr().expect("addr");
+            out.push((l, a));
+        }
+        out
+    }
+
+    fn members_from_addrs(addrs: &[std::net::SocketAddr]) -> BTreeMap<OpenDbRaftNodeId, BasicNode> {
+        addrs
+            .iter()
+            .enumerate()
+            .map(|(i, a)| (i as u64, BasicNode::new(a.to_string())))
+            .collect()
+    }
+
+    async fn write_cmd_with_retry(
+        nodes: &[Arc<RootRangeRaftHarness>],
+        cmd: RootRangeCommand,
+        timeout: std::time::Duration,
+    ) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            for n in nodes {
+                if n.as_leader_id().is_err() {
+                    continue;
+                }
+                match n.raft.client_write(cmd.clone()).await {
+                    Ok(_) => return,
+                    Err(RaftError::APIError(ClientWriteError::ForwardToLeader(_))) => {}
+                    Err(err) => panic!("write failed unexpectedly: {err}"),
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out writing command across {} nodes",
+                nodes.len()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn write_with_retry(
+        nodes: &[Arc<RootRangeRaftHarness>],
+        tx: u64,
+        tag: &str,
+        timeout: std::time::Duration,
+    ) {
+        write_cmd_with_retry(nodes, mk_cmd(tx, tag), timeout).await;
+    }
+
+    #[tokio::test]
+    async fn barrier_inbound_paused_after_check_all_paths_and_blocked_write() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let clock = AdjustableTimeProvider::new(T0);
+        let rt = make_strict_rt(0, dir.path(), PeerTlsEnforceMode::Confirmed, &clock);
+        let members = BTreeMap::from([(0, BasicNode::new("127.0.0.1:0"))]);
+        let node = Arc::new(
+            RootRangeRaftHarness::new_with_snapshot_config_and_peer_tls(
+                0,
+                dir.path(),
+                members,
+                SnapshotConfig::default_for_build(),
+                Arc::clone(&rt),
+            )
+            .await
+            .expect("node"),
+        );
+        node.initialize_cluster().await.expect("init");
+        let initial_vote = node.raft.metrics().borrow_watched().vote;
+        let adm = PeerAdmission::with_defaults();
+
+        // Pause deterministically right after the last plaintext check on every path:
+        // AppendEntries, InstallSnapshot (dummy append), and Vote.
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let entered_h = Arc::clone(&entered);
+        let release_h = Arc::clone(&release);
+        rt.set_inbound_plaintext_post_check_hook(Some(Arc::new(move || {
+            let entered_h = Arc::clone(&entered_h);
+            let release_h = Arc::clone(&release_h);
+            Box::pin(async move {
+                entered_h.notify_waiters();
+                release_h.notified().await;
+            })
+        })))
+        .await;
+
+        let reqs = vec![
+            RootRangeRaftRpcRequest::AppendEntries(Box::new(AppendEntriesRequest {
+                vote: openraft::Vote::new_committed(99, 1),
+                prev_log_id: None,
+                entries: Vec::new(),
+                leader_commit: None,
+            })),
+            RootRangeRaftRpcRequest::InstallSnapshot(Box::new(InstallSnapshotRequest {
+                vote: openraft::Vote::new_committed(100, 1),
+                meta: openraft_legacy::network_v1::SnapshotMeta {
+                    last_log_id: None,
+                    last_membership: StoredMembership::default(),
+                    snapshot_id: "s1".to_owned(),
+                },
+                offset: 0,
+                data: Vec::new(),
+                done: true,
+            })),
+            RootRangeRaftRpcRequest::Vote(Box::new(VoteRequest::new(
+                openraft::Vote::new(101, 1),
+                None,
+            ))),
+        ];
+
+        for req in reqs {
+            let ep = PlaintextEpoch::new();
+            let (mut client, mut server) = tokio::io::duplex(4096);
+            let bytes = serde_json::to_vec(&req).expect("encode");
+            client
+                .write_all(&(bytes.len() as u32).to_be_bytes())
+                .await
+                .unwrap();
+            client.write_all(&bytes).await.unwrap();
+            client.flush().await.unwrap();
+
+            let node_t = Arc::clone(&node);
+            let adm_t = Arc::clone(&adm);
+            let ep_t = Arc::clone(&ep);
+            let entered_wait = entered.notified();
+            tokio::pin!(entered_wait);
+            entered_wait.as_mut().enable();
+            let task = tokio::spawn(async move {
+                node_t
+                    .handle_peer_rpc_stream_with_epoch(
+                        &mut server,
+                        StreamAuth::Plaintext,
+                        &adm_t,
+                        Some(&ep_t),
+                    )
+                    .await
+            });
+            entered_wait.await;
+            ep.cancel();
+            release.notify_waiters();
+            let res = task.await.expect("join");
+            assert!(
+                res.is_err(),
+                "cancelled plaintext RPC must fail without submitting"
+            );
+            let mut reply = [0u8; 1];
+            assert_eq!(
+                client.read(&mut reply).await.unwrap(),
+                0,
+                "no reply allowed"
+            );
+        }
+        assert_eq!(
+            node.raft.metrics().borrow_watched().vote,
+            initial_vote,
+            "no vote observation may occur after cutover cancellation"
+        );
+
+        // SnapshotCapability: no capability credit once cancelled.
+        rt.set_inbound_plaintext_post_check_hook(None).await;
+        let ep_cap = PlaintextEpoch::new();
+        ep_cap.cancel();
+        let (mut client_cap, mut server_cap) = tokio::io::duplex(4096);
+        let cap_bytes = serde_json::to_vec(&RootRangeRaftRpcRequest::SnapshotCapability(
+            SnapshotCapabilityRequest {},
+        ))
+        .unwrap();
+        client_cap
+            .write_all(&(cap_bytes.len() as u32).to_be_bytes())
+            .await
+            .unwrap();
+        client_cap.write_all(&cap_bytes).await.unwrap();
+        client_cap.flush().await.unwrap();
+        let res_cap = node
+            .handle_peer_rpc_stream_with_epoch(
+                &mut server_cap,
+                StreamAuth::Plaintext,
+                &adm,
+                Some(&ep_cap),
+            )
+            .await;
+        assert!(res_cap.is_err());
+
+        // Full core queue / stalled gate wait: cutover cancellation aborts immediately.
+        let gate_hold = node.append_entries_install_gate.write().await;
+        let ep_gate = PlaintextEpoch::new();
+        let (mut c_gate, mut s_gate) = tokio::io::duplex(4096);
+        let ae_bytes = serde_json::to_vec(&RootRangeRaftRpcRequest::AppendEntries(Box::new(
+            AppendEntriesRequest {
+                vote: openraft::Vote::new_committed(102, 1),
+                prev_log_id: None,
+                entries: Vec::new(),
+                leader_commit: None,
+            },
+        )))
+        .unwrap();
+        c_gate
+            .write_all(&(ae_bytes.len() as u32).to_be_bytes())
+            .await
+            .unwrap();
+        c_gate.write_all(&ae_bytes).await.unwrap();
+        c_gate.flush().await.unwrap();
+        ep_gate.cancel();
+        let res_gate = node
+            .handle_peer_rpc_stream_with_epoch(
+                &mut s_gate,
+                StreamAuth::Plaintext,
+                &adm,
+                Some(&ep_gate),
+            )
+            .await;
+        drop(gate_hold);
+        assert!(res_gate.is_err());
+
+        let _ = node.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn barrier_outbound_reply_read_and_paused_suppresses_d3_and_reply() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let clock = AdjustableTimeProvider::new(T0);
+        let rt = make_strict_rt(0, dir.path(), PeerTlsEnforceMode::Confirmed, &clock);
+        let policy = Arc::new(SnapshotRuntimePolicy::new(SnapshotGates::disabled()));
+        let network = TcpRaftNetwork {
+            target: 1,
+            node: BasicNode::new("127.0.0.1:0"),
+            policy: Arc::clone(&policy),
+            peer_tls: Arc::clone(&rt),
+        };
+
+        // Start a fake plaintext server that immediately replies with D-3 refusal Fatal.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _: RootRangeRaftRpcRequest =
+                read_json_frame_bounded(&mut sock, MAX_RAFT_RPC_FRAME_LEN)
+                    .await
+                    .unwrap();
+            let err = openraft::StorageError::write_snapshot(
+                None,
+                <RootRangeTypeConfig as openraft::type_config::TypeConfigExt>::err_from_string(
+                    "root range raft snapshots are disabled in milestone 1",
+                ),
+            );
+            let reply =
+                RootRangeRaftRpcResponse::InstallSnapshot(Err(RaftError::Fatal(Fatal::from(err))));
+            let payload = serde_json::to_vec(&reply).unwrap();
+            sock.write_all(&(payload.len() as u32).to_be_bytes())
+                .await
+                .unwrap();
+            sock.write_all(&payload).await.unwrap();
+            sock.flush().await.unwrap();
+        });
+
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let guard = rt.try_enter_outbound_plaintext().expect("guard");
+        let ep = Arc::clone(guard.epoch());
+        let mut pstream = crate::peer_tls::PeerStream::plaintext(tcp).with_plaintext_guard(guard);
+        assert_eq!(rt.active_outbound_plaintext_count(), 1);
+
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let entered_h = Arc::clone(&entered);
+        let release_h = Arc::clone(&release);
+        rt.set_outbound_plaintext_post_read_hook(Some(Arc::new(move || {
+            let entered_h = Arc::clone(&entered_h);
+            let release_h = Arc::clone(&release_h);
+            Box::pin(async move {
+                entered_h.notify_waiters();
+                release_h.notified().await;
+            })
+        })))
+        .await;
+
+        let req_payload = serde_json::to_vec(&RootRangeRaftRpcRequest::InstallSnapshot(Box::new(
+            InstallSnapshotRequest {
+                vote: openraft::Vote::new_committed(1, 0),
+                meta: openraft_legacy::network_v1::SnapshotMeta {
+                    last_log_id: None,
+                    last_membership: StoredMembership::default(),
+                    snapshot_id: "tx-d3".to_owned(),
+                },
+                offset: 0,
+                data: Vec::new(),
+                done: true,
+            },
+        )))
+        .unwrap();
+        let budget = PeerExchangeBudget::from_entry(
+            Instant::now(),
+            std::time::Duration::from_secs(5),
+            req_payload.len() + 4,
+        );
+        let entered_wait = entered.notified();
+        tokio::pin!(entered_wait);
+        entered_wait.as_mut().enable();
+        let call_task = tokio::spawn(async move {
+            let res = network
+                .exchange_encoded_on_peer_stream(&mut pstream, &req_payload, budget)
+                .await;
+            drop(pstream);
+            res
+        });
+
+        // Wait until reply is FULLY read and decoded, paused right before D-3 classification.
+        entered_wait.await;
+        ep.cancel();
+        release.notify_waiters();
+        let res = call_task.await.expect("join");
+        let _ = srv.await;
+
+        assert!(
+            matches!(res, Err(RPCError::Network(_))),
+            "cancelled outbound exchange must return RPCError::Network, got {res:?}"
+        );
+        assert_eq!(rt.active_outbound_plaintext_count(), 0);
+        assert!(
+            !policy.lock_cluster().d3_incapable_voters.contains(&1),
+            "D-3 must NOT be updated by a reply cancelled by cutover"
+        );
+    }
+
+    #[tokio::test]
+    async fn barrier_completed_admission_lost_ack_still_installs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let leader_dir = dir.path().join("leader");
+        let follower_dir = dir.path().join("follower");
+        let ports = bind_ports(2).await;
+        let mut iter = ports.into_iter();
+        let (l0, a0) = iter.next().unwrap();
+        let (l1, a1) = iter.next().unwrap();
+        let members = members_from_addrs(&[a0, a1]);
+        let gates = SnapshotGates::install_only();
+        let n0 = Arc::new(
+            RootRangeRaftHarness::new_with_snapshot_gates(0, &leader_dir, members.clone(), gates)
+                .await
+                .unwrap(),
+        );
+        let n1 = Arc::new(
+            RootRangeRaftHarness::new_with_snapshot_gates(1, &follower_dir, members, gates)
+                .await
+                .unwrap(),
+        );
+        let s0 = tokio::spawn(Arc::clone(&n0).serve_peer_rpc_with_listener(l0));
+        let s1 = tokio::spawn(Arc::clone(&n1).serve_peer_rpc_with_listener(l1));
+        n0.initialize_cluster().await.unwrap();
+        let cluster_slice = [Arc::clone(&n0), Arc::clone(&n1)];
+        bootstrap_11g_cluster(&cluster_slice, vec![0, 1]).await;
+        for tx in 1..=3 {
+            write_with_retry(
+                &cluster_slice,
+                tx,
+                "pre-snap",
+                std::time::Duration::from_secs(10),
+            )
+            .await;
+        }
+        let snap = n0.raft.trigger().snapshot().await.map_err(|_| ()).ok();
+        let _ = snap;
+        // Take a real snapshot from node 0's builder to feed validate_and_install_staged_snapshot.
+        let mut builder = n0.store.clone().get_snapshot_builder().await;
+        let built = builder.build_snapshot().await.expect("build snapshot");
+        let snap_log_id = built.meta.last_log_id.expect("last_log_id");
+        let staging_path = follower_dir
+            .join("root-range")
+            .join(format!("snapshot-{}.odsn.tmp", snap_log_id.index));
+        let mut src_file = built.snapshot.file;
+        let mut bytes = Vec::new();
+        use tokio::io::AsyncSeekExt;
+        src_file.seek(std::io::SeekFrom::Start(0)).await.unwrap();
+        src_file.read_to_end(&mut bytes).await.unwrap();
+        let crc = u32::from_le_bytes(
+            bytes[bytes.len() - 4..]
+                .try_into()
+                .expect("4-byte trailer crc"),
+        );
+        std::fs::write(&staging_path, &bytes).unwrap();
+        let completed_file = fs::File::open(&staging_path).await.unwrap();
+
+        let header = BinarySnapshotHeader {
+            transfer_id: "tx-lost-ack".to_owned(),
+            vote: n0.raft.metrics().borrow_watched().vote,
+            meta: built.meta.clone(),
+            total_len: bytes.len() as u64,
+            file_crc32: crc,
+        };
+        let ep = PlaintextEpoch::new();
+        let ep_t = Arc::clone(&ep);
+        let pause_guard = n1.install_pre_core_pause.lock().await;
+        let entered = n1.install_pre_core_entered.notified();
+        tokio::pin!(entered);
+        entered.as_mut().enable();
+
+        let (mut _client, mut server) = tokio::io::duplex(4096);
+        let n1_t = Arc::clone(&n1);
+        let task = tokio::spawn(async move {
+            n1_t.validate_and_install_staged_snapshot(
+                &mut server,
+                &StreamAuth::Plaintext,
+                header,
+                snap_log_id,
+                staging_path,
+                completed_file,
+                vec![0, 1],
+                Instant::now() + std::time::Duration::from_secs(10),
+                std::time::Duration::from_secs(5),
+                Some(&ep_t),
+            )
+            .await
+        });
+        entered.await;
+        // Release the pre-core pause (admission proceeds) and cancel epoch so the ack is lost.
+        drop(pause_guard);
+        ep.cancel();
+        let res = task.await.expect("join");
+        assert!(
+            res.is_err(),
+            "lost ack after admission must not send a plaintext ack"
+        );
+
+        // Even though the socket ack was lost, the admitted install completes on node 1!
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let applied = n1
+                .raft
+                .metrics()
+                .borrow_watched()
+                .last_applied
+                .map(|id| id.index)
+                .unwrap_or(0);
+            if applied >= snap_log_id.index {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "admitted install did not finish after lost ack (applied={applied}, want>={})",
+                snap_log_id.index
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        s0.abort();
+        s1.abort();
+        let _ = n0.shutdown().await;
+        let _ = n1.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn procedure_rolling_migration_stopped_drill_and_rollback_before_latch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let clock = AdjustableTimeProvider::new(T0);
+        let node_dirs: Vec<PathBuf> = (0..3).map(|i| dir.path().join(format!("n{i}"))).collect();
+        for (i, nd) in node_dirs.iter().enumerate() {
+            write_peer_identity_durable(nd, "prod", i as u64).unwrap();
+        }
+        let ports = bind_ports(3).await;
+        let addrs: Vec<std::net::SocketAddr> = ports.iter().map(|(_, a)| *a).collect();
+        let members = members_from_addrs(&addrs);
+
+        // Phase 1: start all 3 permissive, elect, write k1.
+        let mut listeners: Vec<Option<TcpListener>> =
+            ports.into_iter().map(|(l, _)| Some(l)).collect();
+        let mut nodes: Vec<Arc<RootRangeRaftHarness>> = Vec::new();
+        let mut servers = Vec::new();
+        for i in 0..3 {
+            let rt = make_permissive_rt(i as u64, &clock);
+            let n = Arc::new(
+                RootRangeRaftHarness::new_with_snapshot_config_and_peer_tls(
+                    i as u64,
+                    &node_dirs[i],
+                    members.clone(),
+                    SnapshotConfig::default_for_build(),
+                    rt,
+                )
+                .await
+                .unwrap(),
+            );
+            servers.push(tokio::spawn(
+                Arc::clone(&n).serve_peer_rpc_with_listener(listeners[i].take().unwrap()),
+            ));
+            nodes.push(n);
+        }
+        nodes[0].initialize_cluster().await.unwrap();
+        let leader_id = {
+            let deadline = Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                if let Some(id) = nodes
+                    .iter()
+                    .find_map(|n| n.as_leader_id().ok().map(|l| l.node_id))
+                {
+                    break id;
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for leader");
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        bootstrap_11g_cluster(&nodes, vec![0, 1, 2]).await;
+        write_with_retry(&nodes, 1, "k1", std::time::Duration::from_secs(10)).await;
+
+        // Phase 2 (§10.5): restart non-leaders first, then leader, into strict (confirmed).
+        let mut restart_order: Vec<usize> = (0..3).filter(|&i| i != leader_id as usize).collect();
+        restart_order.push(leader_id as usize);
+        for i in restart_order {
+            servers[i].abort();
+            let _ = nodes[i].shutdown().await;
+            let listener = TcpListener::bind(addrs[i]).await.unwrap();
+            let rt = make_strict_rt(
+                i as u64,
+                &node_dirs[i],
+                PeerTlsEnforceMode::Confirmed,
+                &clock,
+            );
+            let n = Arc::new(
+                RootRangeRaftHarness::new_with_snapshot_config_and_peer_tls(
+                    i as u64,
+                    &node_dirs[i],
+                    members.clone(),
+                    SnapshotConfig::default_for_build(),
+                    rt,
+                )
+                .await
+                .unwrap(),
+            );
+            servers[i] = tokio::spawn(Arc::clone(&n).serve_peer_rpc_with_listener(listener));
+            nodes[i] = n;
+        }
+
+        // Wait for live cutover latch + fleet confirmation across all 3 nodes.
+        let deadline = Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            for n in &nodes {
+                n.notify_peer_hello_prober();
+            }
+            let all_confirmed = nodes
+                .iter()
+                .all(|n| n.peer_tls().peer_auth_enforced() && n.peer_fleet_enforced());
+            if all_confirmed {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for all 3 nodes to latch and confirm fleet"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        write_with_retry(&nodes, 2, "k2", std::time::Duration::from_secs(10)).await;
+        for (i, _n) in nodes.iter().enumerate() {
+            let latch = read_and_validate_latch_file(&node_dirs[i], "prod", i as u64).unwrap();
+            assert!(matches!(latch.fleet, PeerFleetState::Confirmed { .. }));
+        }
+
+        // Stopped-cluster drill (§10.5): stop all 3, delete latches, keep identities, restart permissive.
+        for i in 0..3 {
+            servers[i].abort();
+            let _ = nodes[i].shutdown().await;
+            let latch_path = node_dirs[i]
+                .join(ROOT_RANGE_SUBDIR)
+                .join(PEER_ENFORCED_FILENAME);
+            std::fs::remove_file(&latch_path).expect("remove latch");
+            assert!(
+                node_dirs[i]
+                    .join(ROOT_RANGE_SUBDIR)
+                    .join(PEER_IDENTITY_FILENAME)
+                    .exists()
+            );
+        }
+        for i in 0..3 {
+            let listener = TcpListener::bind(addrs[i]).await.unwrap();
+            let rt = make_permissive_rt(i as u64, &clock);
+            let n = Arc::new(
+                RootRangeRaftHarness::new_with_snapshot_config_and_peer_tls(
+                    i as u64,
+                    &node_dirs[i],
+                    members.clone(),
+                    SnapshotConfig::default_for_build(),
+                    rt,
+                )
+                .await
+                .unwrap(),
+            );
+            servers[i] = tokio::spawn(Arc::clone(&n).serve_peer_rpc_with_listener(listener));
+            nodes[i] = n;
+        }
+        write_with_retry(&nodes, 3, "k3", std::time::Duration::from_secs(10)).await;
+        for n in &nodes {
+            assert!(!n.peer_tls().peer_auth_enforced());
+        }
+
+        // Rollback before any latch: permissive -> off in order, writes preserved.
+        for i in 0..3 {
+            servers[i].abort();
+            let _ = nodes[i].shutdown().await;
+            let listener = TcpListener::bind(addrs[i]).await.unwrap();
+            let rt = PeerTlsRuntime::off(i as u64);
+            let n = Arc::new(
+                RootRangeRaftHarness::new_with_snapshot_config_and_peer_tls(
+                    i as u64,
+                    &node_dirs[i],
+                    members.clone(),
+                    SnapshotConfig::default_for_build(),
+                    rt,
+                )
+                .await
+                .unwrap(),
+            );
+            servers[i] = tokio::spawn(Arc::clone(&n).serve_peer_rpc_with_listener(listener));
+            nodes[i] = n;
+        }
+        write_with_retry(&nodes, 4, "k4", std::time::Duration::from_secs(10)).await;
+        for i in 0..3 {
+            servers[i].abort();
+            let _ = nodes[i].shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn procedure_immediate_quorum_loss_cuts_off_plaintext_peers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let clock = AdjustableTimeProvider::new(T0);
+        let d0 = dir.path().join("n0");
+        let d1 = dir.path().join("n1");
+        let d2 = dir.path().join("n2");
+        write_peer_identity_durable(&d0, "prod", 0).unwrap();
+        let latch0 = PeerEnforcedLatchFile {
+            enforced: true,
+            cluster: "prod".to_owned(),
+            node_id: 0,
+            enforcement_epoch: generate_enforcement_epoch(),
+            enforced_at_unix_ms: T0 * 1000,
+            fleet: PeerFleetState::Unconfirmed {},
+        };
+        write_peer_enforced_latch_durable(
+            &d0,
+            &latch0,
+            LatchWriteCrashPoint::None,
+            DirSyncFailure::None,
+        )
+        .unwrap();
+
+        let ports = bind_ports(3).await;
+        let addrs: Vec<std::net::SocketAddr> = ports.iter().map(|(_, a)| *a).collect();
+        let mut iter = ports.into_iter();
+        let (l0, _) = iter.next().unwrap();
+        let (l1, _) = iter.next().unwrap();
+        let (l2, _) = iter.next().unwrap();
+        let members = members_from_addrs(&addrs);
+
+        let rt0 = make_strict_rt(0, &d0, PeerTlsEnforceMode::Immediate, &clock);
+        rt0.initialize_from_durable_latch(&latch0).unwrap();
+        assert!(rt0.peer_auth_enforced());
+        let n0 = Arc::new(
+            RootRangeRaftHarness::new_with_snapshot_config_and_peer_tls(
+                0,
+                &d0,
+                members.clone(),
+                SnapshotConfig::default_for_build(),
+                Arc::clone(&rt0),
+            )
+            .await
+            .unwrap(),
+        );
+        let n1 = Arc::new(
+            RootRangeRaftHarness::new_with_snapshot_config_and_peer_tls(
+                1,
+                &d1,
+                members.clone(),
+                SnapshotConfig::default_for_build(),
+                PeerTlsRuntime::off(1),
+            )
+            .await
+            .unwrap(),
+        );
+        let n2 = Arc::new(
+            RootRangeRaftHarness::new_with_snapshot_config_and_peer_tls(
+                2,
+                &d2,
+                members,
+                SnapshotConfig::default_for_build(),
+                PeerTlsRuntime::off(2),
+            )
+            .await
+            .unwrap(),
+        );
+        let s0 = tokio::spawn(Arc::clone(&n0).serve_peer_rpc_with_listener(l0));
+        let s1 = tokio::spawn(Arc::clone(&n1).serve_peer_rpc_with_listener(l1));
+        let s2 = tokio::spawn(Arc::clone(&n2).serve_peer_rpc_with_listener(l2));
+
+        // Direct plaintext connection to node 0 is refused and counted.
+        let mut plain = TcpStream::connect(addrs[0]).await.unwrap();
+        plain.write_all(&[0, 0, 0, 2, b'{', b'}']).await.unwrap();
+        plain.flush().await.unwrap();
+        let mut buf = [0u8; 1];
+        match plain.read(&mut buf).await {
+            Ok(0) => {}
+            Err(err) if err.kind() == ErrorKind::ConnectionReset => {}
+            other => panic!("immediate-enforcing node must close plaintext, got {other:?}"),
+        }
+        assert!(rt0.stats().plaintext_rejected >= 1);
+
+        // Node 0's own outbound dials to plaintext peers fail TLS and never downgrade.
+        assert!(rt0.stats().plaintext_retries == 0);
+
+        s0.abort();
+        s1.abort();
+        s2.abort();
+        let _ = n0.shutdown().await;
+        let _ = n1.shutdown().await;
+        let _ = n2.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn procedure_failed_startup_mutates_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let legacy = dir.path().join("legacy");
+        let rr = legacy.join(ROOT_RANGE_SUBDIR);
+        std::fs::create_dir_all(&rr).unwrap();
+        std::fs::write(rr.join("raft-state.json"), "{}").unwrap();
+        let err = crate::peer_tls::evaluate_startup_classification(
+            &legacy,
+            PeerTlsMode::Strict,
+            PeerTlsEnforceMode::Confirmed,
+            0,
+            Some("prod"),
+            T0 * 1000,
+        )
+        .expect_err("strict on legacy without immediate must refuse");
+        assert!(err.contains("immediate"), "{err}");
+        assert!(!rr.join(PEER_IDENTITY_FILENAME).exists());
+        assert!(!rr.join(PEER_ENFORCED_FILENAME).exists());
+
+        // Also confirm ProceedPhase2Unlatched is returned only when identity exists without latch.
+        write_peer_identity_durable(&legacy, "prod", 0).unwrap();
+        let cls = crate::peer_tls::evaluate_startup_classification(
+            &legacy,
+            PeerTlsMode::Strict,
+            PeerTlsEnforceMode::Confirmed,
+            0,
+            Some("prod"),
+            T0 * 1000,
+        )
+        .expect("phase 2 ok");
+        assert_eq!(cls.decision, StartupDecision11f::ProceedPhase2Unlatched);
+        assert!(!rr.join(PEER_ENFORCED_FILENAME).exists());
+    }
+
+    #[tokio::test]
+    async fn d22_in_process_candidate_admission_requires_working_reverse_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let clock = AdjustableTimeProvider::new(T0);
+        let d0 = dir.path().join("leader");
+        let d3 = dir.path().join("joiner");
+        let latch_for = |id: u64, d: &Path| {
+            write_peer_identity_durable(d, "prod", id).unwrap();
+            let l = PeerEnforcedLatchFile {
+                enforced: true,
+                cluster: "prod".to_owned(),
+                node_id: id,
+                enforcement_epoch: generate_enforcement_epoch(),
+                enforced_at_unix_ms: T0 * 1000,
+                fleet: PeerFleetState::Unconfirmed {},
+            };
+            write_peer_enforced_latch_durable(
+                d,
+                &l,
+                LatchWriteCrashPoint::None,
+                DirSyncFailure::None,
+            )
+            .unwrap();
+            l
+        };
+        let l0_rec = latch_for(0, &d0);
+        let l3_rec = latch_for(3, &d3);
+
+        let ports = bind_ports(2).await;
+        let mut iter = ports.into_iter();
+        let (l0, a0) = iter.next().unwrap();
+        let (l3, a3) = iter.next().unwrap();
+
+        let rt0 = make_strict_rt(0, &d0, PeerTlsEnforceMode::Immediate, &clock);
+        rt0.initialize_from_durable_latch(&l0_rec).unwrap();
+        let rt3 = make_strict_rt(3, &d3, PeerTlsEnforceMode::Immediate, &clock);
+        rt3.initialize_from_durable_latch(&l3_rec).unwrap();
+
+        let n0 = Arc::new(
+            RootRangeRaftHarness::new_with_snapshot_config_and_peer_tls(
+                0,
+                &d0,
+                BTreeMap::from([(0, BasicNode::new(a0.to_string()))]),
+                SnapshotConfig::default_for_build(),
+                Arc::clone(&rt0),
+            )
+            .await
+            .unwrap(),
+        );
+        let n3 = Arc::new(
+            RootRangeRaftHarness::new_join_with_snapshot_config_and_peer_tls(
+                3,
+                &d3,
+                BTreeMap::from([(3, BasicNode::new(a3.to_string()))]),
+                SnapshotConfig::default_for_build(),
+                Arc::clone(&rt3),
+            )
+            .await
+            .unwrap(),
+        );
+        let s0 = tokio::spawn(Arc::clone(&n0).serve_peer_rpc_with_listener(l0));
+        let s3 = tokio::spawn(Arc::clone(&n3).serve_peer_rpc_with_listener(l3));
+        n0.initialize_cluster().await.unwrap();
+        let deadline_leader = Instant::now() + std::time::Duration::from_secs(5);
+        while n0.as_leader_id().is_err() {
+            assert!(
+                Instant::now() < deadline_leader,
+                "timed out waiting for leader n0"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        // 1. Failing reverse path: bogus/unreachable address -> add_learner refused.
+        let bad = n0.add_learner(3, "127.0.0.1:1".to_owned(), false).await;
+        assert!(bad.is_err(), "failing reverse path must block add_learner");
+
+        // 2. First call initiates outbound PeerHello (triggers reverse probe from joiner),
+        //    so once both halves are present, add_learner succeeds!
+        let _ = n0.probe_candidate_hello(3, &a3.to_string()).await.unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while !rt0.has_fresh_candidate_evidence(3, &a3.to_string(), Instant::now()) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for D-22 reverse PeerHello from joiner"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        // Candidate evidence grants NO fleet authority for node 3 (missing member evidence).
+        let m_with_3 = crate::peer_tls::canonical_membership_record(
+            "1:0:99".to_owned(),
+            vec![vec![0]],
+            vec![3],
+            vec![
+                PeerMemberAddress {
+                    node_id: 0,
+                    address: a0.to_string(),
+                },
+                PeerMemberAddress {
+                    node_id: 3,
+                    address: a3.to_string(),
+                },
+            ],
+        );
+        assert_eq!(
+            rt0.missing_fleet_evidence(&m_with_3, Instant::now()),
+            vec![3]
+        );
+        // With both halves fresh and enforced, add_learner succeeds!
+        n0.add_learner(3, a3.to_string(), false)
+            .await
+            .expect("D-22 admission succeeds with both halves");
+
+        s0.abort();
+        s3.abort();
+        let _ = n0.shutdown().await;
+        let _ = n3.shutdown().await;
     }
 }
