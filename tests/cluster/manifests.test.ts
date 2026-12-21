@@ -114,7 +114,7 @@ test("manifest checker accepts a StatefulSet with the full pgwire verifier hando
   tempDirs.push(fixtureRoot);
   const baseDir = join(fixtureRoot, "deploy", "k8s", "base");
   mkdirSync(baseDir, { recursive: true });
-  writeFileSync(join(baseDir, "manifests.yaml"), manifestsWithFullNodeHandoff);
+  writeFileSync(join(baseDir, "manifests.yaml"), manifestsWithFullNodeHandoffAndPeerTls);
 
   const { stdout } = await execFileAsync(tsxBin, [checkManifestsPath], { cwd: fixtureRoot });
 
@@ -205,12 +205,197 @@ test("manifest checker rejects an inline credential environment value", async ()
   });
 });
 
+test("base ships a NetworkPolicy restricting peer and forward ports to the cluster's own pods", () => {
+  // §12.2 Isolation (ODB-RAFT-11j): the base ships a NetworkPolicy. This
+  // pins that the file exists and carries the peer/forward port rule.
+  const yaml = readFileSync(join(repoRoot, "deploy", "k8s", "base", "networkpolicy.yaml"), "utf8");
+
+  expect(yaml).toContain("kind: NetworkPolicy");
+  expect(yaml).toContain("name: opendb-peer-isolation");
+  expect(yaml).toContain("port: 7000");
+  expect(yaml).toContain("port: 7300");
+  expect(yaml).toContain("app.kubernetes.io/name: opendb");
+});
+
+test("base StatefulSet carries the peer-TLS stager with features off", () => {
+  // §12.2 Staging (ODB-RAFT-11j): the stager init container, the startup
+  // probe gating the node on first publication, the read-only node mount,
+  // and the mode defaulting to `off` (OQ-3).
+  const yaml = readFileSync(join(repoRoot, "deploy", "k8s", "base", "statefulset.yaml"), "utf8");
+
+  expect(yaml).toContain("name: peer-tls-stager");
+  expect(yaml).toContain("name: peer-tls-secret");
+  expect(yaml).toContain("secretName: opendb-peer-tls");
+  expect(yaml).toContain("name: peer-tls-staging");
+  expect(yaml).toContain("startupProbe:");
+  expect(yaml).toContain("OPENDB_PEER_TLS_MODE");
+  expect(yaml).toContain('value: "off"');
+  expect(yaml).toContain("OPENDB_PEER_TLS_CERT");
+  expect(yaml).toContain("OPENDB_PEER_TLS_KEY");
+  expect(yaml).toContain("OPENDB_PEER_TLS_CA");
+  expect(yaml).toContain("/run/opendb/peer-tls/current/tls.crt");
+  expect(yaml).toContain("published");
+});
+
 afterEach(() => {
   for (const dir of tempDirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
+// ODB-RAFT-11j: the NetworkPolicy document every fixture must carry, since
+// check-manifests.ts requires it before reaching the specific assertion
+// each negative test targets.
+const networkPolicyManifest = `---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: opendb-peer-isolation
+  namespace: opendb-system
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: opendb
+      app.kubernetes.io/instance: opendb
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: opendb
+              app.kubernetes.io/instance: opendb
+      ports:
+        - protocol: TCP
+          port: 7000
+        - protocol: TCP
+          port: 7300
+    - ports:
+        - protocol: TCP
+          port: 5432
+    - ports:
+        - protocol: TCP
+          port: 8080
+`;
+
+// ODB-RAFT-11j: the peer-TLS stanza every full StatefulSet fixture must
+// carry (stager init container, startup probe, env vars, volumes). Added to
+// manifestsWithFullNodeHandoff so the negative tests derived from it reach
+// their specific assertion instead of failing earlier on a missing resource.
+const peerTlsInitContainer = `        - name: peer-tls-stager
+          image: opendb-node:dev
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -ec
+            - >-
+              SRC=/run/opendb/peer-tls-secret;
+              DST=/run/opendb/peer-tls;
+              gen=$(readlink "$SRC/current") || exit 1;
+              mkdir -p "$DST/$gen";
+              for f in tls.crt tls.key ca.crt; do
+              install -m 0400 "$SRC/$gen/$f" "$DST/$gen/$f";
+              done;
+              ln -sfn "$gen" "$DST/.current.tmp";
+              mv -T "$DST/.current.tmp" "$DST/current";
+              : > "$DST/published"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            readOnlyRootFilesystem: true
+            runAsGroup: 10001
+            runAsNonRoot: true
+            runAsUser: 10001
+          volumeMounts:
+            - name: peer-tls-secret
+              mountPath: /run/opendb/peer-tls-secret
+              readOnly: true
+            - name: peer-tls-staging
+              mountPath: /run/opendb/peer-tls
+`;
+
+const peerTlsNodeEnv = `            - name: OPENDB_PEER_TLS_MODE
+              value: "off"
+            - name: OPENDB_PEER_TLS_CERT
+              value: /run/opendb/peer-tls/current/tls.crt
+            - name: OPENDB_PEER_TLS_KEY
+              value: /run/opendb/peer-tls/current/tls.key
+            - name: OPENDB_PEER_TLS_CA
+              value: /run/opendb/peer-tls/current/ca.crt
+`;
+
+const peerTlsStartupProbe = `          startupProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -ec
+                - test -f /run/opendb/peer-tls/published
+            periodSeconds: 1
+            failureThreshold: 60
+`;
+
+const peerTlsNodeMount = `            - name: peer-tls-staging
+              mountPath: /run/opendb/peer-tls
+              readOnly: true
+`;
+
+const peerTlsVolumes = `        - name: peer-tls-secret
+          secret:
+            secretName: opendb-peer-tls
+            defaultMode: 256
+        - name: peer-tls-staging
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+`;
+
+// Apply the peer-TLS stanza to a fixture that has a full StatefulSet with
+// the pgwire-verifier stager. Returns a new fixture string.
+function withPeerTls(fixture: string): string {
+  return fixture
+    .replace(
+      `            - name: pgwire-verifier
+              mountPath: /run/opendb/pgwire
+      containers:`,
+      `            - name: pgwire-verifier
+              mountPath: /run/opendb/pgwire
+${peerTlsInitContainer}      containers:`
+    )
+    .replace(
+      `            - name: OPENDB_PGWIRE_VERIFIER_FILE
+              value: /run/opendb/pgwire/verifiers.json`,
+      `            - name: OPENDB_PGWIRE_VERIFIER_FILE
+              value: /run/opendb/pgwire/verifiers.json
+${peerTlsNodeEnv}`
+    )
+    .replace(
+      `          readinessProbe:`,
+      `${peerTlsStartupProbe}          readinessProbe:`
+    )
+    .replace(
+      `            - name: pgwire-verifier
+              mountPath: /run/opendb/pgwire
+              readOnly: true
+      volumes:`,
+      `            - name: pgwire-verifier
+              mountPath: /run/opendb/pgwire
+              readOnly: true
+${peerTlsNodeMount}      volumes:`
+    )
+    .replace(
+      `        - name: pgwire-verifier
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+  volumeClaimTemplates:`,
+      `        - name: pgwire-verifier
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+${peerTlsVolumes}  volumeClaimTemplates:`
+    );
+}
 const shallowPassingManifests = `apiVersion: db.opendb.dev/v1alpha1
 kind: OpenDbCluster
 metadata:
@@ -432,6 +617,36 @@ roleRef:
   name: opendb-operator
 ---
 ${operatorDeploymentManifest}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: opendb-peer-isolation
+  namespace: opendb-system
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: opendb
+      app.kubernetes.io/instance: opendb
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: opendb
+              app.kubernetes.io/instance: opendb
+      ports:
+        - protocol: TCP
+          port: 7000
+        - protocol: TCP
+          port: 7300
+    - ports:
+        - protocol: TCP
+          port: 5432
+    - ports:
+        - protocol: TCP
+          port: 8080
 `;
 
 const manifestsWithoutInitialPeerAddresses = manifestsWithoutPeerPublishNotReadyAddresses.replace(
@@ -652,7 +867,11 @@ const manifestsWithFullNodeHandoff = manifestsWithValidOpenraftCluster
             - name: OPENDB_POD_NAME`
   );
 
-const manifestsWithRootStager = manifestsWithFullNodeHandoff.replace(
+// ODB-RAFT-11j: the full handoff plus the peer-TLS stanza, so negative tests
+// derived from it reach their specific assertion.
+const manifestsWithFullNodeHandoffAndPeerTls = withPeerTls(manifestsWithFullNodeHandoff);
+
+const manifestsWithRootStager = manifestsWithFullNodeHandoffAndPeerTls.replace(
   `            runAsUser: 10001
           volumeMounts:
             - name: pgwire-verifier-secret`,
@@ -663,7 +882,7 @@ const manifestsWithRootStager = manifestsWithFullNodeHandoff.replace(
 
 // The node must read the staged copy as its owner, so a container that runs as
 // another UID is refused here rather than failing at startup on a cluster.
-const manifestsWithNodeUidOverride = manifestsWithFullNodeHandoff.replace(
+const manifestsWithNodeUidOverride = manifestsWithFullNodeHandoffAndPeerTls.replace(
   `            runAsNonRoot: true
             runAsUser: 10001
           env:`,
@@ -672,14 +891,14 @@ const manifestsWithNodeUidOverride = manifestsWithFullNodeHandoff.replace(
           env:`
 );
 
-const manifestsWithoutVerifierEnv = manifestsWithFullNodeHandoff.replace(
+const manifestsWithoutVerifierEnv = manifestsWithFullNodeHandoffAndPeerTls.replace(
   `            - name: OPENDB_PGWIRE_VERIFIER_FILE
               value: /run/opendb/pgwire/verifiers.json
 `,
   ""
 );
 
-const manifestsWithoutVerifierVolume = manifestsWithFullNodeHandoff.replace(
+const manifestsWithoutVerifierVolume = manifestsWithFullNodeHandoffAndPeerTls.replace(
   `        - name: pgwire-verifier
           emptyDir:
             medium: Memory
@@ -716,3 +935,4 @@ spec:
             - name: PGPASSWORD
               value: not-a-real-password
 `;
+

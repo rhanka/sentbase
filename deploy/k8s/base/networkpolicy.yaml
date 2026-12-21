@@ -1,0 +1,42 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: opendb-peer-isolation
+  namespace: opendb-system
+  labels:
+    app.kubernetes.io/name: opendb
+    app.kubernetes.io/instance: opendb
+spec:
+  # Spec §12.2 Isolation (ODB-RAFT-11j): the base ships a NetworkPolicy
+  # restricting the peer and forward ports to the cluster's own pods. This
+  # supplies the D-15 precondition only where the network plugin enforces
+  # policies (UNVERIFIED-5); it restricts reachability only, and keeping
+  # observers off the peer network is a separate operator requirement.
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: opendb
+      app.kubernetes.io/instance: opendb
+  policyTypes:
+    - Ingress
+  ingress:
+    # Peer port (7000) and forward port (7300): only from the cluster's own
+    # pods. The peer network carries Raft traffic and, once enabled, forwarded
+    # writes; both must stay inside the cluster.
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: opendb
+              app.kubernetes.io/instance: opendb
+      ports:
+        - protocol: TCP
+          port: 7000
+        - protocol: TCP
+          port: 7300
+    # Pgwire port (5432): from any pod in the namespace (SQL clients).
+    - ports:
+        - protocol: TCP
+          port: 5432
+    # Health port (8080): from any pod in the namespace (probes, operator).
+    - ports:
+        - protocol: TCP
+          port: 8080

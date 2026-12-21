@@ -81,10 +81,10 @@ Implement lot 11j of `docs/specs/2026-12-19-raft-peer-mtls-design.md` (§14 "11j
   - [x] Startup probe on the stager holds the node container until the first generation is published; the node mounts it read-only.
   - [x] Tests under the real UID (`tests/tools/peer-tls-stager.test.ts`): first publication gates node start, failed rotation, retention of two generations.
   - [x] Commit atomically; lot gate: `make lint` + `make test`.
-- [ ] **Lot 3 — Manifests and static checks**
-  - [ ] `deploy/k8s/base`: peer-TLS Secret + stager init container + startup probe + read-only node mount, NetworkPolicy restricting the peer and forward ports to the cluster's own pods (§12.2 Isolation), features-off env.
-  - [ ] Extend `tools/check-manifests.ts` and `tests/cluster/manifests.test.ts`; update `deploy/k8s/README.md` (issuance commands of §12.3, shared-Secret compromise domain note).
-  - [ ] Commit atomically; lot gate: `make check-manifests` + `make vitest`.
+- [x] **Lot 3 — Manifests and static checks**
+  - [x] `deploy/k8s/base`: peer-TLS Secret + stager init container + startup probe + read-only node mount, NetworkPolicy restricting the peer and forward ports to the cluster's own pods (§12.2 Isolation), features-off env (`OPENDB_PEER_TLS_MODE: "off"`).
+  - [x] Extend `tools/check-manifests.ts` and `tests/cluster/manifests.test.ts`; update `deploy/k8s/README.md` (issuance commands of §12.3, shared-Secret compromise domain note).
+  - [x] Commit atomically; lot gate: `make check-manifests` + `make vitest` + `make check-ts`.
 - [ ] **Lot 4 — Lab tool and `make` target**
   - [ ] `tools/peer-tls-lab/` (Node/TS): KUBECONFIG guards (unset, outside worktree, context name mismatch all refused with a clear error), disposable k3d cluster up/down, certificate issuance per node (90 days, one per node), the §10.5 procedure from an all-old fleet with the legacy-leader branch on the first two replacements, fleet confirmation under write load, leader replacement, full CA overlap rotation with no pod restart, a pod with another cluster's certificate refused, a retained-state lagging follower that needs a snapshot.
   - [ ] `Makefile` targets `lab-peer-tls` / `lab-peer-tls-down` (`BR11j-EX2`), npm scripts (`BR11j-EX4`).
