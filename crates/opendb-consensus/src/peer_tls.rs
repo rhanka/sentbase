@@ -2159,6 +2159,15 @@ impl DialOptions {
             use_persistent_refusal_cache: false,
         }
     }
+
+    pub const fn forward() -> Self {
+        Self {
+            // §8.3 / §11.2: the forward client is TLS-only in every build.
+            allow_plaintext_retry: false,
+            is_authority_probe: true,
+            use_persistent_refusal_cache: false,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3140,6 +3149,59 @@ struct ActiveMaterialSnapshot {
     active_anchor_fingerprints: Vec<String>,
     client_config: Option<Arc<ClientConfig>>,
     server_config: Option<Arc<ServerConfig>>,
+    forward_client_config: Option<Arc<ClientConfig>>,
+    forward_server_config: Option<Arc<ServerConfig>>,
+}
+
+impl ActiveMaterialSnapshot {
+    fn client_config_for(&self, channel: PeerChannel) -> Option<&Arc<ClientConfig>> {
+        match channel {
+            PeerChannel::Peer => self.client_config.as_ref(),
+            PeerChannel::Forward => self.forward_client_config.as_ref(),
+        }
+    }
+
+    fn server_config_for(&self, channel: PeerChannel) -> Option<&Arc<ServerConfig>> {
+        match channel {
+            PeerChannel::Peer => self.server_config.as_ref(),
+            PeerChannel::Forward => self.forward_server_config.as_ref(),
+        }
+    }
+}
+
+struct ChannelTlsConfigs {
+    peer_client: Arc<ClientConfig>,
+    peer_server: Arc<ServerConfig>,
+    forward_client: Arc<ClientConfig>,
+    forward_server: Arc<ServerConfig>,
+}
+
+fn build_channel_configs(
+    material: &ValidatedLocalMaterial,
+    time_provider: &Arc<dyn TimeProvider>,
+) -> Result<ChannelTlsConfigs, PeerTlsError> {
+    Ok(ChannelTlsConfigs {
+        peer_client: build_client_config_with_time_provider(
+            material,
+            PeerChannel::Peer,
+            Arc::clone(time_provider),
+        )?,
+        peer_server: build_server_config_with_time_provider(
+            material,
+            PeerChannel::Peer,
+            Arc::clone(time_provider),
+        )?,
+        forward_client: build_client_config_with_time_provider(
+            material,
+            PeerChannel::Forward,
+            Arc::clone(time_provider),
+        )?,
+        forward_server: build_server_config_with_time_provider(
+            material,
+            PeerChannel::Forward,
+            Arc::clone(time_provider),
+        )?,
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -3250,6 +3312,8 @@ impl PeerTlsRuntime {
                     active_anchor_fingerprints: Vec::new(),
                     client_config: None,
                     server_config: None,
+                    forward_client_config: None,
+                    forward_server_config: None,
                 },
                 reload: ReloadState {
                     reload_interval_secs: 0,
@@ -3315,16 +3379,7 @@ impl PeerTlsRuntime {
         if material.identity.node_id != node_id {
             return Err(PeerTlsError::NodeIdMismatch);
         }
-        let client_config = build_client_config_with_time_provider(
-            &material,
-            PeerChannel::Peer,
-            Arc::clone(&time_provider),
-        )?;
-        let server_config = build_server_config_with_time_provider(
-            &material,
-            PeerChannel::Peer,
-            Arc::clone(&time_provider),
-        )?;
+        let configs = build_channel_configs(&material, &time_provider)?;
         let now_secs = time_provider
             .current_time()
             .and_then(|t| i64::try_from(t.as_secs()).ok())
@@ -3368,8 +3423,10 @@ impl PeerTlsRuntime {
                     active_anchor_fingerprints: Vec::new(),
                     legacy_material: Some(material),
                     raw_material: None,
-                    client_config: Some(client_config),
-                    server_config: Some(server_config),
+                    client_config: Some(configs.peer_client),
+                    server_config: Some(configs.peer_server),
+                    forward_client_config: Some(configs.forward_client),
+                    forward_server_config: Some(configs.forward_server),
                 },
                 reload: ReloadState {
                     last_success_unix_ms: now_ms,
@@ -3441,38 +3498,34 @@ impl PeerTlsRuntime {
             return Err(PeerTlsError::NodeIdMismatch);
         }
         let evaluated = raw_material.evaluate_at(now)?;
-        let (client_config, server_config) = if evaluated.usable {
-            let temp = ValidatedLocalMaterial {
-                identity: raw_material.identity.clone(),
-                leaf_not_before_unix_secs: raw_material.leaf_not_before_unix_secs,
-                leaf_not_after_unix_secs: raw_material.leaf_not_after_unix_secs,
-                earliest_not_after_unix_secs: raw_material.leaf_not_after_unix_secs,
-                anchor_validities: raw_material
-                    .anchors
-                    .iter()
-                    .map(|a| ValidatedAnchor {
-                        not_before_unix_secs: a.not_before_unix_secs,
-                        not_after_unix_secs: a.not_after_unix_secs,
-                    })
-                    .collect(),
-                roots: evaluated.roots,
-                certified_key: Arc::clone(&raw_material.certified_key),
+        let (client_config, server_config, forward_client_config, forward_server_config) =
+            if evaluated.usable {
+                let temp = ValidatedLocalMaterial {
+                    identity: raw_material.identity.clone(),
+                    leaf_not_before_unix_secs: raw_material.leaf_not_before_unix_secs,
+                    leaf_not_after_unix_secs: raw_material.leaf_not_after_unix_secs,
+                    earliest_not_after_unix_secs: raw_material.leaf_not_after_unix_secs,
+                    anchor_validities: raw_material
+                        .anchors
+                        .iter()
+                        .map(|a| ValidatedAnchor {
+                            not_before_unix_secs: a.not_before_unix_secs,
+                            not_after_unix_secs: a.not_after_unix_secs,
+                        })
+                        .collect(),
+                    roots: evaluated.roots,
+                    certified_key: Arc::clone(&raw_material.certified_key),
+                };
+                let c = build_channel_configs(&temp, &time_provider)?;
+                (
+                    Some(c.peer_client),
+                    Some(c.peer_server),
+                    Some(c.forward_client),
+                    Some(c.forward_server),
+                )
+            } else {
+                (None, None, None, None)
             };
-            (
-                Some(build_client_config_with_time_provider(
-                    &temp,
-                    PeerChannel::Peer,
-                    Arc::clone(&time_provider),
-                )?),
-                Some(build_server_config_with_time_provider(
-                    &temp,
-                    PeerChannel::Peer,
-                    Arc::clone(&time_provider),
-                )?),
-            )
-        } else {
-            (None, None)
-        };
         let now_ms = unix_time_to_unix_ms(now);
         let raw_arc = Arc::new(raw_material);
         let process_generation = generate_process_generation();
@@ -3508,6 +3561,8 @@ impl PeerTlsRuntime {
                     raw_material: Some(raw_arc),
                     client_config,
                     server_config,
+                    forward_client_config,
+                    forward_server_config,
                 },
                 reload: ReloadState {
                     last_success_unix_ms: Some(now_ms),
@@ -3590,38 +3645,34 @@ impl PeerTlsRuntime {
             return Err(PeerTlsError::NodeIdMismatch);
         }
         let evaluated = raw_material.evaluate_at(now)?;
-        let (client_config, server_config) = if evaluated.usable {
-            let temp = ValidatedLocalMaterial {
-                identity: raw_material.identity.clone(),
-                leaf_not_before_unix_secs: raw_material.leaf_not_before_unix_secs,
-                leaf_not_after_unix_secs: raw_material.leaf_not_after_unix_secs,
-                earliest_not_after_unix_secs: raw_material.leaf_not_after_unix_secs,
-                anchor_validities: raw_material
-                    .anchors
-                    .iter()
-                    .map(|a| ValidatedAnchor {
-                        not_before_unix_secs: a.not_before_unix_secs,
-                        not_after_unix_secs: a.not_after_unix_secs,
-                    })
-                    .collect(),
-                roots: evaluated.roots,
-                certified_key: Arc::clone(&raw_material.certified_key),
+        let (client_config, server_config, forward_client_config, forward_server_config) =
+            if evaluated.usable {
+                let temp = ValidatedLocalMaterial {
+                    identity: raw_material.identity.clone(),
+                    leaf_not_before_unix_secs: raw_material.leaf_not_before_unix_secs,
+                    leaf_not_after_unix_secs: raw_material.leaf_not_after_unix_secs,
+                    earliest_not_after_unix_secs: raw_material.leaf_not_after_unix_secs,
+                    anchor_validities: raw_material
+                        .anchors
+                        .iter()
+                        .map(|a| ValidatedAnchor {
+                            not_before_unix_secs: a.not_before_unix_secs,
+                            not_after_unix_secs: a.not_after_unix_secs,
+                        })
+                        .collect(),
+                    roots: evaluated.roots,
+                    certified_key: Arc::clone(&raw_material.certified_key),
+                };
+                let c = build_channel_configs(&temp, &time_provider)?;
+                (
+                    Some(c.peer_client),
+                    Some(c.peer_server),
+                    Some(c.forward_client),
+                    Some(c.forward_server),
+                )
+            } else {
+                (None, None, None, None)
             };
-            (
-                Some(build_client_config_with_time_provider(
-                    &temp,
-                    PeerChannel::Peer,
-                    Arc::clone(&time_provider),
-                )?),
-                Some(build_server_config_with_time_provider(
-                    &temp,
-                    PeerChannel::Peer,
-                    Arc::clone(&time_provider),
-                )?),
-            )
-        } else {
-            (None, None)
-        };
         let now_ms = unix_time_to_unix_ms(now);
         let raw_arc = Arc::new(raw_material);
         let process_generation = generate_process_generation();
@@ -3659,6 +3710,8 @@ impl PeerTlsRuntime {
                     raw_material: Some(raw_arc),
                     client_config,
                     server_config,
+                    forward_client_config,
+                    forward_server_config,
                 },
                 reload: ReloadState {
                     last_success_unix_ms: Some(now_ms),
@@ -3769,16 +3822,7 @@ impl PeerTlsRuntime {
             roots: evaluated.roots,
             certified_key: Arc::clone(&raw_material.certified_key),
         };
-        let client_config = build_client_config_with_time_provider(
-            &temp,
-            PeerChannel::Peer,
-            Arc::clone(&self.time_provider),
-        )?;
-        let server_config = build_server_config_with_time_provider(
-            &temp,
-            PeerChannel::Peer,
-            Arc::clone(&self.time_provider),
-        )?;
+        let configs = build_channel_configs(&temp, &self.time_provider)?;
         let now_ms = unix_time_to_unix_ms(now);
         let generation_bumped: Option<(u64, String, String)>;
         {
@@ -3795,7 +3839,9 @@ impl PeerTlsRuntime {
             let same_content = guard.active.raw_material.as_deref().is_some_and(|prev| {
                 prev.content_fingerprint_sha256 == raw_material.content_fingerprint_sha256
             }) && guard.active.client_config.is_some()
-                && guard.active.server_config.is_some();
+                && guard.active.server_config.is_some()
+                && guard.active.forward_client_config.is_some()
+                && guard.active.forward_server_config.is_some();
             if same_content {
                 return Ok(false);
             }
@@ -3813,8 +3859,10 @@ impl PeerTlsRuntime {
                 active_anchor_fingerprints: evaluated.active_anchor_fingerprints,
                 legacy_material: None,
                 raw_material: Some(Arc::new(raw_material)),
-                client_config: Some(client_config),
-                server_config: Some(server_config),
+                client_config: Some(configs.peer_client),
+                server_config: Some(configs.peer_server),
+                forward_client_config: Some(configs.forward_client),
+                forward_server_config: Some(configs.forward_server),
             };
             generation_bumped = Some((next_gen, new_leaf_fp, new_bundle_fp));
         }
@@ -3930,7 +3978,7 @@ impl PeerTlsRuntime {
                 };
             }
 
-            let (new_client, new_server) = if evaluated.usable {
+            let (new_client, new_server, new_fwd_client, new_fwd_server) = if evaluated.usable {
                 let temp = ValidatedLocalMaterial {
                     identity: raw.identity.clone(),
                     leaf_not_before_unix_secs: raw.leaf_not_before_unix_secs,
@@ -3947,23 +3995,17 @@ impl PeerTlsRuntime {
                     roots: evaluated.roots,
                     certified_key: Arc::clone(&raw.certified_key),
                 };
-                match (
-                    build_client_config_with_time_provider(
-                        &temp,
-                        PeerChannel::Peer,
-                        Arc::clone(&self.time_provider),
+                match build_channel_configs(&temp, &self.time_provider) {
+                    Ok(c) => (
+                        Some(c.peer_client),
+                        Some(c.peer_server),
+                        Some(c.forward_client),
+                        Some(c.forward_server),
                     ),
-                    build_server_config_with_time_provider(
-                        &temp,
-                        PeerChannel::Peer,
-                        Arc::clone(&self.time_provider),
-                    ),
-                ) {
-                    (Ok(c), Ok(s)) => (Some(c), Some(s)),
-                    _ => (None, None),
+                    Err(_) => (None, None, None, None),
                 }
             } else {
-                (None, None)
+                (None, None, None, None)
             };
 
             let mut bumped_gen = None;
@@ -3993,6 +4035,8 @@ impl PeerTlsRuntime {
                 if active_anchors_changed || usability_changed {
                     guard.active.client_config = new_client;
                     guard.active.server_config = new_server;
+                    guard.active.forward_client_config = new_fwd_client;
+                    guard.active.forward_server_config = new_fwd_server;
                 }
                 next_gen
             };
@@ -4076,19 +4120,15 @@ impl PeerTlsRuntime {
             if !usable {
                 guard.active.client_config = None;
                 guard.active.server_config = None;
-            } else if guard.active.client_config.is_none() {
-                guard.active.client_config = build_client_config_with_time_provider(
-                    &legacy,
-                    PeerChannel::Peer,
-                    Arc::clone(&self.time_provider),
-                )
-                .ok();
-                guard.active.server_config = build_server_config_with_time_provider(
-                    &legacy,
-                    PeerChannel::Peer,
-                    Arc::clone(&self.time_provider),
-                )
-                .ok();
+                guard.active.forward_client_config = None;
+                guard.active.forward_server_config = None;
+            } else if guard.active.client_config.is_none()
+                && let Ok(c) = build_channel_configs(&legacy, &self.time_provider)
+            {
+                guard.active.client_config = Some(c.peer_client);
+                guard.active.server_config = Some(c.peer_server);
+                guard.active.forward_client_config = Some(c.forward_client);
+                guard.active.forward_server_config = Some(c.forward_server);
             }
             return TimeTickOutcome {
                 usable,
@@ -5932,7 +5972,11 @@ impl PeerTlsRuntime {
         if now_secs >= active.leaf_not_after_unix_secs {
             return Err(PeerTlsError::LeafExpired);
         }
-        if active.client_config.is_none() || active.server_config.is_none() {
+        if active.client_config.is_none()
+            || active.server_config.is_none()
+            || active.forward_client_config.is_none()
+            || active.forward_server_config.is_none()
+        {
             return Err(PeerTlsError::AnchorExpired);
         }
         if let Some(raw) = active.raw_material.as_deref() {
@@ -6144,7 +6188,7 @@ impl PeerTlsRuntime {
                 "local TLS material not usable",
             ));
         }
-        let Some(server_config) = active.server_config.as_ref() else {
+        let Some(server_config) = active.server_config_for(channel) else {
             self.stats.auth_failures_in.fetch_add(1, Ordering::AcqRel);
             return Err(PeerTransportError::persistent(
                 PeerTlsError::TlsConfigError,
@@ -6302,7 +6346,7 @@ impl PeerTlsRuntime {
             self.record_persistent_refusal(target_id, addr, material_generation, &transport_err);
             return Err(transport_err);
         }
-        let Some(client_config) = active.client_config.as_ref() else {
+        let Some(client_config) = active.client_config_for(channel) else {
             self.stats.auth_failures_out.fetch_add(1, Ordering::AcqRel);
             return Err(PeerTransportError::persistent(
                 PeerTlsError::TlsConfigError,

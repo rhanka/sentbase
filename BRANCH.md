@@ -1,0 +1,98 @@
+# Feature: Authenticated Forwarding Production Path (ODB-RAFT-11i)
+
+## Objective
+Implement lot 11i of `docs/specs/2026-12-19-raft-peer-mtls-design.md` (ODB-RAFT-11 r5): move the forwarding transport into all builds behind mutually authenticated TLS 1.3 (`opendb-forward/1`), enforce the forwarding clock and suspend contract with injectable virtual clocks, gate both ends on `peer_fleet_enforced()`, keep the plaintext claim-trusting authenticator behind `test-forward-auth`, keep `OPENDB_FORWARD_WRITES=on` refused in shipping builds (no 11j k8s, no 11k enablement), and add deterministic clock, transport, and measurement tests.
+
+## Scope / Guardrails
+- Scope limited to lot 11i (`docs/specs/2026-12-19-raft-peer-mtls-design.md` §14 "11i — Forwarding production path").
+- Make-only workflow; branch work in worktree `tmp/raft11i` on `feat/raft-peer-tls-forwarding-path`.
+- Commits via `make commit`; no AI/agent attribution (hook + CI).
+- Zero Python. All new text in English.
+- No new dependencies.
+- Shipping binary still refuses `OPENDB_FORWARD_WRITES=on` and `OPENDB_TEST_FORWARD_WRITES=on`.
+- No changes to k8s manifests (11j) or final enablement (11k).
+- Clock tests separated from transport tests, using injectable virtual clocks and no wall-clock sleeps.
+- Deterministic interleavings with gates and pauses, not sleeps.
+
+## Branch Scope Boundaries (MANDATORY)
+- **Allowed Paths (implementation scope)**:
+  - `BRANCH.md`
+  - `crates/opendb-consensus/src/forward.rs`
+  - `crates/opendb-consensus/src/lib.rs`
+  - `crates/opendb-consensus/src/not_leader_retry.rs`
+  - `crates/opendb-consensus/src/root_range.rs`
+  - `crates/opendb-consensus/src/peer_tls.rs` (via `BR11i-EX1`)
+  - `crates/opendb-consensus/src/raft.rs` (via `BR11i-EX2`)
+  - `crates/opendb-node/src/database.rs`
+  - `crates/opendb-node/src/config.rs`
+  - `crates/opendb-node/src/main.rs`
+  - `crates/opendb-node/src/health.rs`
+  - `docs/notes/raft-not-leader-forwarding-v2-2026-12-11.md`
+  - `Makefile` (via `BR11i-EX3`)
+  - `.h2a/RAFT11I-REPORT.md`
+- **Forbidden Paths (must not change in this branch)**:
+  - `Cargo.toml`
+  - `Cargo.lock`
+  - `deploy/**`
+  - `crates/opendb-operator/**`
+  - `.github/workflows/**`
+  - `.githooks/**`
+  - `LICENSE`
+- **Conditional Paths (allowed only with explicit exception when not already listed in Allowed Paths)**:
+  - `Makefile`
+  - `crates/opendb-consensus/src/peer_tls.rs`
+  - `crates/opendb-consensus/src/raft.rs`
+- **Exception process**:
+  - Declare exception ID `BRxx-EXn` in `## Feedback Loop` before touching any conditional/forbidden path.
+  - Include reason, impact, and rollback strategy.
+
+## Feedback Loop
+- `BR11i-EX1` (conditional path `crates/opendb-consensus/src/peer_tls.rs`):
+  - Reason: `PeerTlsRuntime` currently builds TLS client/server configs only for `PeerChannel::Peer` (`opendb-peer/1`). Lot 11i (§8.1, §11.2, §14) requires mutually authenticated TLS 1.3 with ALPN `opendb-forward/1` (`PeerChannel::Forward`), plus `DialOptions::forward()`. No changes to 11g cutover barrier, fleet state machine, or evidence logic.
+  - Impact: `ActiveMaterialSnapshot` carries `forward_client_config` and `forward_server_config` built and rotated alongside the peer configs; `accept_tls` and `dial_peer` select config by `PeerChannel`. Zero wire change for `PeerChannel::Peer` or mode `off`.
+  - Rollback: revert the commit touching `peer_tls.rs`.
+- `BR11i-EX2` (conditional path `crates/opendb-consensus/src/raft.rs`):
+  - Reason: Lot 11i (§6.2, §11.2, §14) requires (a) authoritative sync membership/address/leadership accessors (`as_leader_id`, effective membership membership check & addr) for `ForwardAuthGate` re-checked at `Hello` and before dispatch, (b) checking `MonotonicClock` deadline and suspend epoch through the final poll of `submit_expect` before enqueue, and (c) release-profile internal TLS forwarding tests (`peer_tls_11i_tests`).
+  - Impact: Additive optional `SubmissionGuard` parameter on `submit_expect` (existing callers pass `None` with identical behavior), three read-only metric accessors, and a `#[cfg(test)] mod peer_tls_11i_tests` module. No change to 11h snapshot path or Raft core protocol.
+  - Rollback: revert the commits touching `raft.rs`.
+- `BR11i-EX3` (conditional path `Makefile`):
+  - Reason: Run the 11i release-profile real-TLS forwarding tests under `OPENDB_SHIPPING_BUILD=1` with no `test-forward-auth` feature by extending `test-release-snapshot-path`.
+  - Impact: Appends `peer_tls_11i_tests` execution to `test-release-snapshot-path` without changing existing checks or targets.
+  - Rollback: revert the single-line `Makefile` edit.
+- `deferred` — OQ-11 / `UNVERIFIED-8`: Real-platform empirical evidence for monotonic clock-rate bound `r` and OS suspend behavior across supported platforms cannot be proven inside a single Linux worktree lot. The clock contract, scaling (`r`), zero rejection, and suspend-guard enforcement are implemented and tested deterministically with virtual clocks; production enablement remains gated behind lot 11k and OQ-11.
+
+## Plan / Todo (lot-based)
+- [x] **Lot 0 — Baseline & constraints**
+  - [x] Confirm worktree `tmp/raft11i` and branch `feat/raft-peer-tls-forwarding-path`.
+  - [x] Confirm scope boundaries and declare `BR11i-EX1`, `BR11i-EX2`, `BR11i-EX3`.
+- [x] **Lot 1 — Forward ALPN configs on `PeerTlsRuntime` (`peer_tls.rs`)**
+  - [x] Add `forward_client_config` and `forward_server_config` (`PeerChannel::Forward`) to `ActiveMaterialSnapshot` and select by `PeerChannel` in `accept_tls` / `dial_peer`.
+  - [x] Add `DialOptions::forward()` with `allow_plaintext_retry: false`.
+  - [x] Commit atomically.
+- [ ] **Lot 2 — Clock contract & suspend guard (`not_leader_retry.rs`)**
+  - [ ] Add `MonotonicClock`, `SystemMonotonicClock`, `ClockRateBound`, `SuspendGuard`, `ForwardBudgetsAnchor`, `compute_forwarded_remaining_budgets`, and `poll_enqueue_with_clock`.
+  - [ ] Add separate virtual-clock unit tests (no transport, no wall-clock sleeps): skewed clocks, slow transit, suspend between `HelloAck` and enqueue, no submission poll after `S'`, cancellation before handoff, `08007` outcome semantics.
+  - [ ] Commit atomically.
+- [ ] **Lot 3 — Production TLS forwarding transport (`lib.rs`, `forward.rs`)**
+  - [ ] Expose `pub mod forward;` unconditionally in `lib.rs`; keep fixture plaintext `ForwardServer` / `forward_unit` behind `#[cfg(feature = "test-forward-auth")]`.
+  - [ ] Make framing generic over `AsyncRead + AsyncWrite + Unpin`; treat write-including-flush failures as `AfterSend`.
+  - [ ] Implement `ForwardAuthGate`, `TlsForwardServer`, `forward_unit_tls` / `forward_unit_tls_with_clock` (TLS-only, ALPN `opendb-forward/1`, T-4 `Hello` & `origin_node_id`, foreign origin closes silently in shipping builds / `57P03` in fixture builds, `peer_fleet_enforced` + leadership + membership re-checked at `Hello` and before dispatch, stream expiry/gen admission check, suspend check, `0A000` on version mismatch, `NotSent` before write, flush counted as write).
+  - [ ] Commit atomically.
+- [ ] **Lot 4 — Raft/RootRange auth gate & final-poll suspend check (`raft.rs`, `root_range.rs`)**
+  - [ ] Add `is_effective_member`, `effective_member_addr`, `is_current_leader`, `peer_tls`, and `forward_auth_gate` on `RootRangeRaftHarness` / `RootRange`.
+  - [ ] Thread optional `SubmissionGuard` (`MonotonicClock` + `suspend_epoch` + `submission_deadline`) through `Proposal` to `submit_expect` final poll.
+  - [ ] Commit atomically.
+- [ ] **Lot 5 — Node wiring, addressing & gates (`config.rs`, `database.rs`, `main.rs`, `health.rs`)**
+  - [ ] Add `resolve_forward_peer_addr` (explicit map precedence over membership address + forward port).
+  - [ ] Unify `execute_forward_unit` / `forward_to_leader` with TLS path gated on `peer_fleet_enforced()` while keeping `validate_forwarding_gates()` refusing `OPENDB_FORWARD_WRITES=on` in shipping builds and fixture behavior intact.
+  - [ ] Update `docs/notes/raft-not-leader-forwarding-v2-2026-12-11.md` with §8 (11i status).
+  - [ ] Commit atomically.
+- [ ] **Lot 6 — Deterministic transport tests, release tests & measurements**
+  - [ ] Add deterministic TLS forwarding transport tests in `forward.rs` and `raft.rs` (`peer_tls_11i_tests`): suspend through final poll, `Hello` mismatch, foreign origin (shipping silent close & fixture `57P03`), non-member, member removed / leadership change between `Hello` and dispatch, plaintext refused, `0A000`, `NotSent` before write, flush counted as write, forwarding-note items over TLS.
+  - [ ] Repeat forward measurements (release profile) and record numbers in report.
+  - [ ] Extend `test-release-snapshot-path` in `Makefile` (`BR11i-EX3`).
+  - [ ] Commit atomically.
+- [ ] **Lot 7 — Final gates & report**
+  - [ ] Run `make lint`, `make test`, `make test-test-forward`, `make test-release-forward-gates`, `make test-release-fixture-rejection`, `make test-release-snapshot-path`, `make check`, `make scope-check`, `make check-no-python`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD` inside locks.
+  - [ ] Write `.h2a/RAFT11I-REPORT.md`.
+  - [ ] Commit report and run `make clean-target`.
