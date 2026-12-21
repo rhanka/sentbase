@@ -36605,7 +36605,7 @@ mod peer_tls_11h_tests {
         write_cmd_with_retry(
             nodes,
             RootRangeCommand::single(CommitRecord::root_bootstrap(members)),
-            std::time::Duration::from_secs(30),
+            std::time::Duration::from_secs(10),
         )
         .await;
         write_cmd_with_retry(
@@ -36621,7 +36621,7 @@ mod peer_tls_11h_tests {
                     ],
                 }],
             )),
-            std::time::Duration::from_secs(30),
+            std::time::Duration::from_secs(10),
         )
         .await;
     }
@@ -36710,14 +36710,14 @@ mod peer_tls_11h_tests {
             nodes.push(n);
         }
         nodes[0].initialize_cluster().await.unwrap();
-        wait_for_any_leader(&nodes, Instant::now() + std::time::Duration::from_secs(30))
+        wait_for_any_leader(&nodes, Instant::now() + std::time::Duration::from_secs(10))
             .await
             .expect("timed out waiting for leader");
         bootstrap_11h_cluster(&nodes, vec![0, 1, 2]).await;
 
         // Wait for the live cutover latch on all 3 nodes (fleet confirmation
         // may still be pending when `wait_fleet == LatchOnly`).
-        let deadline = Instant::now() + std::time::Duration::from_secs(60);
+        let deadline = Instant::now() + std::time::Duration::from_secs(20);
         loop {
             for n in &nodes {
                 n.notify_peer_hello_prober();
@@ -36841,9 +36841,12 @@ mod peer_tls_11h_tests {
             nodes.push(n);
         }
         nodes[0].initialize_cluster().await.unwrap();
-        wait_for_any_leader(&nodes[..serve], Instant::now() + std::time::Duration::from_secs(30))
-            .await
-            .expect("timed out waiting for leader");
+        wait_for_any_leader(
+            &nodes[..serve],
+            Instant::now() + std::time::Duration::from_secs(30),
+        )
+        .await
+        .expect("timed out waiting for leader");
         bootstrap_11h_cluster(&nodes[..serve], vec![0, 1, 2]).await;
         (dir, clock, node_dirs, addrs, nodes, servers, listeners)
     }
@@ -36914,7 +36917,7 @@ mod peer_tls_11h_tests {
             ));
             nodes.push(n);
         }
-        wait_for_any_leader(&nodes, Instant::now() + std::time::Duration::from_secs(30))
+        wait_for_any_leader(&nodes, Instant::now() + std::time::Duration::from_secs(10))
             .await
             .expect("leader after restart");
         (nodes, servers)
@@ -36923,7 +36926,7 @@ mod peer_tls_11h_tests {
     /// Wait until the node's snapshot policy reports builds enabled
     /// (D-9 finalized + fleet enforced + arm), with a bounded deadline.
     async fn wait_build_enabled(node: &Arc<RootRangeRaftHarness>, what: &str) {
-        let deadline = Instant::now() + std::time::Duration::from_secs(60);
+        let deadline = Instant::now() + std::time::Duration::from_secs(20);
         loop {
             if node.snapshot_build_enabled() {
                 return;
@@ -36959,7 +36962,7 @@ mod peer_tls_11h_tests {
     }
 
     async fn wait_snapshot_selected(node: &Arc<RootRangeRaftHarness>, what: &str) -> u64 {
-        let deadline = Instant::now() + std::time::Duration::from_secs(60);
+        let deadline = Instant::now() + std::time::Duration::from_secs(20);
         loop {
             if let Some(idx) = current_snapshot_index(node).await {
                 return idx;
@@ -37110,8 +37113,12 @@ mod peer_tls_11h_tests {
         // the kept window (keep_logs=2): with snapshot at `first` the purged
         // log ID reaches `first - keep_logs` and exactly `keep_logs` entries
         // are retained. Compaction must advance the purged log ID there.
-        wait_purged_at_least(&leader, first.saturating_sub(2), "compaction after first snapshot")
-            .await;
+        wait_purged_at_least(
+            &leader,
+            first.saturating_sub(2),
+            "compaction after first snapshot",
+        )
+        .await;
         for tx in 20..30u64 {
             write_with_retry(&nodes, tx, "post-1", std::time::Duration::from_secs(30)).await;
         }
@@ -37590,8 +37597,10 @@ mod peer_tls_11h_tests {
             assert!(!st.snapshot_finalized());
         }
 
-        // (b) Fixture record (provenance present but wrong kind) is refused
-        // by the decoder.
+        // (b) Unknown `confirmation_provenance` kind is refused by the decoder.
+        // Note: a real fixture-written record omits `confirmation_provenance`
+        // (`skip_serializing_if = "Option::is_none"`), which takes the initial
+        // path just like the legacy record in case (a).
         let raw_fixture = format!(
             "{{\"finalized\":true,\"receive_version\":{},\"membership_log_id\":{},\"confirmed_voters\":[0],\"revoked_voters\":[],\"confirmation_provenance\":{{\"kind\":\"fixture\",\"enforcement_epoch\":\"{}\"}}}}",
             SNAPSHOT_CAPABILITY_RECEIVE_VERSION,
@@ -37670,6 +37679,46 @@ mod peer_tls_11h_tests {
             );
             assert!(!st.snapshot_finalized());
         }
+
+        // After case (d), invoke the planner directly with one silent remote
+        // voter on the SAME membership log ID `m1`: because the stale epoch
+        // forced the initial path, silence must block finalization.
+        let mem_voters = test_stored_membership(Some(m1), &[0, 1, 2], &[], &[]);
+        let clock2 = ManualProberClock::new(1_000);
+        let prober_cfg = SnapshotProberConfig::default();
+        observe_effective_membership(&policy, &mem_voters, clock2.now());
+        policy.set_applied_membership_id(Some(m1));
+        record_peer_capability_probe_outcome(
+            &policy,
+            1,
+            m1,
+            Ok(SnapshotCapabilityResponse {
+                snapshot_receive_version: SNAPSHOT_CAPABILITY_RECEIVE_VERSION,
+                binary_version: "0.1.0".to_owned(),
+                finalized: false,
+                build_active: false,
+            }),
+            clock2.now(),
+            &prober_cfg,
+        );
+        // Voter 2 stays silent (no probe outcome recorded).
+        let cand = plan_snapshot_cluster_latch_update(
+            &policy,
+            0,
+            m1,
+            Some(m1),
+            None,
+            clock2.now(),
+            prober_cfg.freshness_window,
+        );
+        assert!(
+            cand.is_none(),
+            "stale epoch with one silent remote voter on the same m1 must not finalize"
+        );
+        assert!(
+            !policy.lock_cluster().snapshot_finalized(),
+            "snapshot_finalized remains false while a voter is silent"
+        );
     }
 
     // ----- Acceptance item 4 (self confirmation only as a voter) + item 5
@@ -37805,9 +37854,10 @@ mod peer_tls_11h_tests {
     }
 
     // ----- Acceptance item 8: the shipping binary still refuses the
-    // switch. Covered by the release-profile negative test in the Makefile
-    // target (BR11h-EX1) and by config.rs validate_snapshot_gates; here we
-    // assert the config-level refusal directly. -----
+    // switch. Covered by `config.rs::tests::snapshot_gate_matrix_refuses_all_switches_in_shipping_build`
+    // (exact refusal strings in non-fixture builds) and the release-binary
+    // negative test in `make test-release-snapshot-path` (BR11h-EX1). Here
+    // we assert the policy-level arm/permission separation directly. -----
     #[test]
     fn h8_shipping_config_still_refuses_switch() {
         // A shipping build (no test feature) must refuse
