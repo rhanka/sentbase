@@ -155,6 +155,7 @@ enum ServerMessage {
     },
 }
 
+#[derive(Debug)]
 struct FrameHeader {
     submission_ms: u32,
     deadline_ms: u32,
@@ -1381,5 +1382,861 @@ mod tests {
             }) => assert_eq!(sqlstate, "57P03"),
             other => panic!("unexpected forged-origin reply: {other:?}"),
         }
+    }
+}
+
+/// Deterministic real-TLS 1.3 (`opendb-forward/1`) transport tests for
+/// ODB-RAFT-11i (spec §6.2, §8.1–§8.3, §9, §11.2, §12.1, §14).
+/// Runs in ALL builds (including shipping release builds without
+/// `test-forward-auth`), using gates and `Notify` pauses — zero sleeps.
+#[cfg(test)]
+mod tls_transport_tests {
+    use super::*;
+    use crate::peer_tls::test_x509::{
+        AdjustableTimeProvider, load_fixture_keypair, make_ca_cert, make_leaf_cert,
+    };
+    use crate::peer_tls::{
+        DirSyncFailure, LatchWriteCrashPoint, PeerEnforcedLatchFile, PeerFleetState,
+        PeerMemberAddress, PeerTlsEnforceMode, RawLocalMaterial, canonical_membership_record,
+        generate_enforcement_epoch, write_peer_enforced_latch_durable, write_peer_identity_durable,
+    };
+    use rustls_pki_types::UnixTime;
+    use std::collections::HashSet as TestHashSet;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use tokio::net::TcpStream;
+    use tokio::sync::Notify;
+
+    const T0: i64 = 1_769_904_000;
+    const DAY: i64 = 86_400;
+    const CLUSTER: &str = "forward-11i";
+
+    struct TestClock {
+        now_nanos: AtomicU64,
+        suspend_epoch: AtomicU64,
+    }
+
+    impl TestClock {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                now_nanos: AtomicU64::new(0),
+                suspend_epoch: AtomicU64::new(0),
+            })
+        }
+
+        fn trigger_suspend(&self) {
+            self.now_nanos.fetch_add(1_000_000, Ordering::SeqCst);
+            self.suspend_epoch.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl MonotonicClock for TestClock {
+        fn now(&self) -> Duration {
+            Duration::from_nanos(self.now_nanos.load(Ordering::SeqCst))
+        }
+
+        fn suspend_epoch(&self) -> u64 {
+            self.suspend_epoch.load(Ordering::SeqCst)
+        }
+    }
+
+    struct DynamicGate {
+        fleet_enforced: AtomicBool,
+        is_leader: AtomicBool,
+        members: Mutex<TestHashSet<u64>>,
+    }
+
+    impl DynamicGate {
+        fn new(members: &[u64]) -> Arc<Self> {
+            Arc::new(Self {
+                fleet_enforced: AtomicBool::new(true),
+                is_leader: AtomicBool::new(true),
+                members: Mutex::new(members.iter().copied().collect()),
+            })
+        }
+
+        fn remove_member(&self, id: u64) {
+            self.members.lock().unwrap().remove(&id);
+        }
+    }
+
+    impl ForwardAuthGate for DynamicGate {
+        fn peer_fleet_enforced(&self) -> bool {
+            self.fleet_enforced.load(Ordering::SeqCst)
+        }
+
+        fn is_leader(&self) -> bool {
+            self.is_leader.load(Ordering::SeqCst)
+        }
+
+        fn is_effective_member(&self, node_id: u64) -> bool {
+            self.members.lock().unwrap().contains(&node_id)
+        }
+    }
+
+    fn make_raw_material(
+        cluster: &str,
+        node_id: u64,
+        ca_key_name: (&str, &str),
+        leaf_key_name: (&str, &str),
+        leaf_not_after: i64,
+    ) -> RawLocalMaterial {
+        let ca_key = load_fixture_keypair(ca_key_name.0, ca_key_name.1);
+        let leaf_key = load_fixture_keypair(leaf_key_name.0, leaf_key_name.1);
+        let ca_cert = make_ca_cert(cluster, 1, T0 - DAY, T0 + 365 * DAY, &ca_key);
+        let san = format!("opendb://{cluster}/node/{node_id}");
+        let leaf = make_leaf_cert(
+            &format!("node-{node_id}"),
+            &san,
+            node_id + 10,
+            T0 - DAY,
+            leaf_not_after,
+            &leaf_key,
+            cluster,
+            &ca_key,
+        );
+        RawLocalMaterial::validate_with_signing_key(
+            vec![leaf],
+            leaf_key.signing_key.clone(),
+            vec![ca_cert],
+            cluster,
+            node_id,
+            None,
+            UnixTime::since_unix_epoch(Duration::from_secs(T0 as u64)),
+        )
+        .expect("valid test raw material")
+    }
+
+    fn build_strict_runtime(
+        cluster: &str,
+        node_id: u64,
+        leaf_not_after: i64,
+        time_provider: Arc<AdjustableTimeProvider>,
+        members: &[u64],
+    ) -> (tempfile::TempDir, Arc<PeerTlsRuntime>) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ca_pair = ("node-1.pem", "node-1-key.pem");
+        let leaf_pair = if node_id == 0 {
+            ("node-1.pem", "node-1-key.pem")
+        } else {
+            ("node-2.pem", "node-2-key.pem")
+        };
+        let raw = make_raw_material(cluster, node_id, ca_pair, leaf_pair, leaf_not_after);
+        let now = UnixTime::since_unix_epoch(Duration::from_secs(T0 as u64));
+        let rt = PeerTlsRuntime::strict_with_raw_material_and_time_provider(
+            node_id,
+            cluster,
+            None,
+            raw,
+            PeerTlsEnforceMode::Immediate,
+            None,
+            Some(dir.path().to_path_buf()),
+            time_provider,
+            now,
+        )
+        .expect("strict runtime");
+        let mem = canonical_membership_record(
+            "1-0-1".to_owned(),
+            vec![members.to_vec()],
+            Vec::new(),
+            members
+                .iter()
+                .map(|&id| PeerMemberAddress {
+                    node_id: id,
+                    address: format!("127.0.0.1:{}", 17000 + id),
+                })
+                .collect(),
+        );
+        let epoch = generate_enforcement_epoch();
+        write_peer_identity_durable(dir.path(), cluster, node_id).expect("identity");
+        let latch = PeerEnforcedLatchFile {
+            enforced: true,
+            cluster: cluster.to_owned(),
+            node_id,
+            enforcement_epoch: epoch,
+            enforced_at_unix_ms: T0 * 1000,
+            fleet: PeerFleetState::Confirmed {
+                membership: mem.clone(),
+            },
+        };
+        write_peer_enforced_latch_durable(
+            dir.path(),
+            &latch,
+            LatchWriteCrashPoint::None,
+            DirSyncFailure::None,
+        )
+        .expect("latch");
+        rt.initialize_from_durable_latch(&latch)
+            .expect("init latch");
+        rt.observe_membership(Some(mem.clone()), Some(mem));
+        assert!(rt.peer_auth_enforced());
+        assert!(rt.peer_fleet_enforced());
+        (dir, rt)
+    }
+
+    fn unit() -> WriteUnit {
+        WriteUnit {
+            clock_micros: 42,
+            statements: vec![ForwardStatement::Sql("INSERT INTO t VALUES (1)".to_owned())],
+            mode: UnitMode::Commit,
+            expect: None,
+            implicit: false,
+        }
+    }
+
+    fn counting_echo_handler(hits: Arc<AtomicUsize>) -> TlsForwardHandler {
+        Arc::new(move |env: TlsForwardEnvelope| {
+            let hits = Arc::clone(&hits);
+            Box::pin(async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(env.stream_auth.peer.node_id, env.envelope.origin_node_id);
+                assert_eq!(env.stream_auth.channel, PeerChannel::Forward);
+                ForwardOutcome::Completed {
+                    results: env
+                        .envelope
+                        .statements
+                        .iter()
+                        .map(|s| match s {
+                            ForwardStatement::Sql(sql) => {
+                                ForwardResult::Command { tag: sql.clone() }
+                            }
+                            ForwardStatement::Copy(_) => panic!("unexpected copy"),
+                        })
+                        .collect(),
+                    catalog: Default::default(),
+                }
+            })
+        })
+    }
+
+    async fn spawn_tls_server(
+        rt: Arc<PeerTlsRuntime>,
+        gate: Arc<DynamicGate>,
+        clock: Arc<dyn MonotonicClock>,
+        hits: Arc<AtomicUsize>,
+        hook: Option<BetweenHelloAndDispatchHook>,
+    ) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let mut server = TlsForwardServer::with_clock(
+            0,
+            rt,
+            gate,
+            counting_echo_handler(hits),
+            Duration::from_secs(10),
+            clock,
+        );
+        if let Some(h) = hook {
+            server = server.with_between_hello_hook(h);
+        }
+        let server = Arc::new(server);
+        tokio::spawn(async move {
+            let _ = server.serve_on(listener).await;
+        });
+        addr
+    }
+
+    async fn dial_raw_tls_forward(
+        client_rt: &PeerTlsRuntime,
+        leader_id: u64,
+        addr: SocketAddr,
+    ) -> crate::peer_tls::PeerStream {
+        let budget = PeerExchangeBudget::from_entry(Instant::now(), Duration::from_secs(5), 0);
+        client_rt
+            .dial_peer(
+                leader_id,
+                &addr.to_string(),
+                PeerChannel::Forward,
+                budget,
+                DialOptions::forward(),
+            )
+            .await
+            .expect("TLS forward dial")
+    }
+
+    #[tokio::test]
+    async fn tls_forward_round_trip_succeeds() {
+        let tp = AdjustableTimeProvider::new(T0);
+        let (_d0, rt0) = build_strict_runtime(CLUSTER, 0, T0 + 30 * DAY, tp.clone(), &[0, 1]);
+        let (_d1, rt1) = build_strict_runtime(CLUSTER, 1, T0 + 30 * DAY, tp, &[0, 1]);
+        let gate = DynamicGate::new(&[0, 1]);
+        let clock: Arc<dyn MonotonicClock> = TestClock::new();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let addr = spawn_tls_server(rt0, gate, clock, Arc::clone(&hits), None).await;
+
+        let outcome = forward_unit_tls(
+            &rt1,
+            &addr.to_string(),
+            1,
+            0,
+            &unit(),
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+            7,
+        )
+        .await
+        .expect("TLS forward round-trip");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(matches!(outcome, ForwardOutcome::Completed { .. }));
+    }
+
+    #[tokio::test]
+    async fn tls_forward_refuses_plaintext_before_hello() {
+        let tp = AdjustableTimeProvider::new(T0);
+        let (_d0, rt0) = build_strict_runtime(CLUSTER, 0, T0 + 30 * DAY, tp, &[0, 1]);
+        let gate = DynamicGate::new(&[0, 1]);
+        let clock: Arc<dyn MonotonicClock> = TestClock::new();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let addr = spawn_tls_server(Arc::clone(&rt0), gate, clock, Arc::clone(&hits), None).await;
+
+        let mut plain = TcpStream::connect(addr).await.expect("connect");
+        let hello = serde_json::to_vec(&ClientMessage::Hello {
+            node_id: 1,
+            unit_version: Some(FORWARD_UNIT_VERSION),
+        })
+        .unwrap();
+        write_frame(&mut plain, 0, 0, &hello, MAX_HELLO_LEN)
+            .await
+            .unwrap();
+        let res = read_frame(&mut plain, MAX_HELLO_LEN, Duration::from_secs(2)).await;
+        assert!(res.is_err(), "plaintext must be closed on TLS ingress");
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        assert!(rt0.stats().plaintext_rejected >= 1);
+    }
+
+    #[tokio::test]
+    async fn tls_forward_rejects_wrong_alpn_and_wrong_cluster() {
+        let tp = AdjustableTimeProvider::new(T0);
+        let (_d0, rt0) = build_strict_runtime(CLUSTER, 0, T0 + 30 * DAY, tp.clone(), &[0, 1]);
+        let (_d1, rt1) = build_strict_runtime(CLUSTER, 1, T0 + 30 * DAY, tp.clone(), &[0, 1]);
+        let (_d_other, rt_other) =
+            build_strict_runtime("other-cluster", 1, T0 + 30 * DAY, tp, &[0, 1]);
+        let gate = DynamicGate::new(&[0, 1]);
+        let clock: Arc<dyn MonotonicClock> = TestClock::new();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let addr = spawn_tls_server(rt0, gate, clock, Arc::clone(&hits), None).await;
+
+        // Wrong ALPN (opendb-peer/1 instead of opendb-forward/1).
+        let budget = PeerExchangeBudget::from_entry(Instant::now(), Duration::from_secs(2), 0);
+        let err = rt1
+            .dial_peer(
+                0,
+                &addr.to_string(),
+                PeerChannel::Peer,
+                budget,
+                DialOptions::forward(),
+            )
+            .await
+            .expect_err("wrong ALPN refused");
+        assert!(err.is_persistent(), "{err:?}");
+
+        // Wrong cluster cert (T-3).
+        let err = forward_unit_tls(
+            &rt_other,
+            &addr.to_string(),
+            1,
+            0,
+            &unit(),
+            Duration::from_secs(2),
+            Duration::from_secs(4),
+            1,
+        )
+        .await
+        .expect_err("wrong cluster refused");
+        assert!(matches!(err, ForwardClientError::NotSent(_)), "{err:?}");
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn tls_forward_rejects_hello_naming_another_node() {
+        let tp = AdjustableTimeProvider::new(T0);
+        let (_d0, rt0) = build_strict_runtime(CLUSTER, 0, T0 + 30 * DAY, tp.clone(), &[0, 1]);
+        let (_d1, rt1) = build_strict_runtime(CLUSTER, 1, T0 + 30 * DAY, tp, &[0, 1]);
+        let gate = DynamicGate::new(&[0, 1]);
+        let clock: Arc<dyn MonotonicClock> = TestClock::new();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let addr = spawn_tls_server(Arc::clone(&rt0), gate, clock, Arc::clone(&hits), None).await;
+
+        let mut stream = dial_raw_tls_forward(&rt1, 0, addr).await;
+        let forged_hello = serde_json::to_vec(&ClientMessage::Hello {
+            node_id: 99,
+            unit_version: Some(FORWARD_UNIT_VERSION),
+        })
+        .unwrap();
+        write_frame(&mut stream, 0, 0, &forged_hello, MAX_HELLO_LEN)
+            .await
+            .unwrap();
+        assert!(
+            read_frame(&mut stream, MAX_HELLO_LEN, Duration::from_secs(2))
+                .await
+                .is_err()
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        assert!(rt0.stats().t4_mismatches >= 1);
+    }
+
+    #[tokio::test]
+    async fn tls_forward_rejects_non_member_at_hello() {
+        let tp = AdjustableTimeProvider::new(T0);
+        let (_d0, rt0) = build_strict_runtime(CLUSTER, 0, T0 + 30 * DAY, tp.clone(), &[0, 2]);
+        let (_d1, rt1) = build_strict_runtime(CLUSTER, 1, T0 + 30 * DAY, tp, &[0, 1]);
+        // Node 1 has a valid same-cluster cert, but is NOT in leader's effective membership [0, 2].
+        let gate = DynamicGate::new(&[0, 2]);
+        let clock: Arc<dyn MonotonicClock> = TestClock::new();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let addr = spawn_tls_server(rt0, gate, clock, Arc::clone(&hits), None).await;
+
+        let err = forward_unit_tls(
+            &rt1,
+            &addr.to_string(),
+            1,
+            0,
+            &unit(),
+            Duration::from_secs(2),
+            Duration::from_secs(4),
+            1,
+        )
+        .await
+        .expect_err("non-member refused at Hello");
+        assert!(matches!(err, ForwardClientError::NotSent(_)), "{err:?}");
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn tls_forward_foreign_origin_follows_shipping_and_fixture_contract() {
+        let tp = AdjustableTimeProvider::new(T0);
+        let (_d0, rt0) = build_strict_runtime(CLUSTER, 0, T0 + 30 * DAY, tp.clone(), &[0, 1]);
+        let (_d1, rt1) = build_strict_runtime(CLUSTER, 1, T0 + 30 * DAY, tp, &[0, 1]);
+        let gate = DynamicGate::new(&[0, 1]);
+        let clock: Arc<dyn MonotonicClock> = TestClock::new();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let addr = spawn_tls_server(Arc::clone(&rt0), gate, clock, Arc::clone(&hits), None).await;
+
+        let mut stream = dial_raw_tls_forward(&rt1, 0, addr).await;
+        let hello = serde_json::to_vec(&ClientMessage::Hello {
+            node_id: 1,
+            unit_version: Some(FORWARD_UNIT_VERSION),
+        })
+        .unwrap();
+        write_frame(&mut stream, 0, 0, &hello, MAX_HELLO_LEN)
+            .await
+            .unwrap();
+        let (_, ack) = read_frame(&mut stream, MAX_HELLO_LEN, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(matches!(
+            serde_json::from_slice::<ServerMessage>(&ack),
+            Ok(ServerMessage::HelloAck { node_id: 0, .. })
+        ));
+
+        let forged = serde_json::to_vec(&ClientMessage::Unit {
+            request_id: 55,
+            origin_node_id: 9,
+            unit: unit(),
+        })
+        .unwrap();
+        write_frame(&mut stream, 1000, 2000, &forged, MAX_FORWARD_REQUEST_LEN)
+            .await
+            .unwrap();
+
+        let reply = read_frame(
+            &mut stream,
+            MAX_FORWARD_RESPONSE_LEN,
+            Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        assert!(rt0.stats().t4_mismatches >= 1);
+        if cfg!(feature = "test-forward-auth") {
+            let (_, body) = reply.expect("fixture build replies 57P03");
+            assert!(matches!(
+                serde_json::from_slice::<ServerMessage>(&body),
+                Ok(ServerMessage::Outcome {
+                    request_id: 55,
+                    outcome: ForwardOutcome::Rejected { ref sqlstate, .. }
+                }) if sqlstate == "57P03"
+            ));
+        } else {
+            assert!(
+                reply.is_err(),
+                "shipping build must close with NO outcome frame on foreign origin: {reply:?}"
+            );
+        }
+    }
+
+    async fn run_between_hello_and_dispatch_case(
+        mutate: impl FnOnce(&DynamicGate, &TestClock) + Send + 'static,
+    ) -> ForwardOutcome {
+        let tp = AdjustableTimeProvider::new(T0);
+        let (_d0, rt0) = build_strict_runtime(CLUSTER, 0, T0 + 30 * DAY, tp.clone(), &[0, 1]);
+        let (_d1, rt1) = build_strict_runtime(CLUSTER, 1, T0 + 30 * DAY, tp, &[0, 1]);
+        let gate = DynamicGate::new(&[0, 1]);
+        let clock = TestClock::new();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(Notify::new());
+        let proceed = Arc::new(Notify::new());
+        let hook_entered = Arc::clone(&entered);
+        let hook_proceed = Arc::clone(&proceed);
+        let hook: BetweenHelloAndDispatchHook = Arc::new(move |_| {
+            let e = Arc::clone(&hook_entered);
+            let p = Arc::clone(&hook_proceed);
+            Box::pin(async move {
+                e.notify_one();
+                p.notified().await;
+            })
+        });
+        let clock_dyn: Arc<dyn MonotonicClock> = Arc::clone(&clock) as Arc<dyn MonotonicClock>;
+        let addr = spawn_tls_server(
+            rt0,
+            Arc::clone(&gate),
+            clock_dyn,
+            Arc::clone(&hits),
+            Some(hook),
+        )
+        .await;
+
+        let cli_rt = Arc::clone(&rt1);
+        let client_task = tokio::spawn(async move {
+            forward_unit_tls(
+                &cli_rt,
+                &addr.to_string(),
+                1,
+                0,
+                &unit(),
+                Duration::from_secs(2),
+                Duration::from_secs(5),
+                12,
+            )
+            .await
+        });
+        entered.notified().await;
+        mutate(&gate, &clock);
+        proceed.notify_one();
+        let outcome = client_task.await.unwrap().expect("definite 57P03 outcome");
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "handler must not execute");
+        outcome
+    }
+
+    #[tokio::test]
+    async fn tls_forward_rechecks_member_removed_leadership_fleet_and_suspend_before_dispatch() {
+        let out = run_between_hello_and_dispatch_case(|gate, _| gate.remove_member(1)).await;
+        assert!(
+            matches!(out, ForwardOutcome::Rejected { ref sqlstate, .. } if sqlstate == "57P03")
+        );
+
+        let out = run_between_hello_and_dispatch_case(|gate, _| {
+            gate.is_leader.store(false, Ordering::SeqCst);
+        })
+        .await;
+        assert!(
+            matches!(out, ForwardOutcome::Rejected { ref sqlstate, .. } if sqlstate == "57P03")
+        );
+
+        let out = run_between_hello_and_dispatch_case(|gate, _| {
+            gate.fleet_enforced.store(false, Ordering::SeqCst);
+        })
+        .await;
+        assert!(
+            matches!(out, ForwardOutcome::Rejected { ref sqlstate, .. } if sqlstate == "57P03")
+        );
+
+        let out = run_between_hello_and_dispatch_case(|_, clock| {
+            clock.trigger_suspend();
+        })
+        .await;
+        assert!(
+            matches!(out, ForwardOutcome::Rejected { ref sqlstate, .. } if sqlstate == "57P03")
+        );
+    }
+
+    #[tokio::test]
+    async fn tls_forward_version_mismatch_is_incompatible_0a000() {
+        let tp = AdjustableTimeProvider::new(T0);
+        let (_d0, rt0) = build_strict_runtime(CLUSTER, 0, T0 + 30 * DAY, tp.clone(), &[0, 1]);
+        let (_d1, rt1) = build_strict_runtime(CLUSTER, 1, T0 + 30 * DAY, tp, &[0, 1]);
+        let gate = DynamicGate::new(&[0, 1]);
+        let clock: Arc<dyn MonotonicClock> = TestClock::new();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let addr = spawn_tls_server(rt0, gate, clock, Arc::clone(&hits), None).await;
+
+        let mut stream = dial_raw_tls_forward(&rt1, 0, addr).await;
+        write_frame(
+            &mut stream,
+            0,
+            0,
+            br#"{"kind":"hello","node_id":1}"#,
+            MAX_HELLO_LEN,
+        )
+        .await
+        .unwrap();
+        let (_, reply) = read_frame(&mut stream, MAX_HELLO_LEN, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(matches!(
+            serde_json::from_slice::<ServerMessage>(&reply),
+            Ok(ServerMessage::IncompatibleVersion { unit_version: 2 })
+        ));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn tls_forward_returns_not_sent_before_write_and_counts_flush_as_after_send() {
+        // 1. Pre-write NotSent: wrong intended leader, unconfirmed fleet.
+        let tp = AdjustableTimeProvider::new(T0);
+        let (_d0, rt0) = build_strict_runtime(CLUSTER, 0, T0 + 30 * DAY, tp.clone(), &[0, 1]);
+        let (_d1, rt1) = build_strict_runtime(CLUSTER, 1, T0 + 30 * DAY, tp.clone(), &[0, 1]);
+        let gate = DynamicGate::new(&[0, 1]);
+        let clock: Arc<dyn MonotonicClock> = TestClock::new();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let addr = spawn_tls_server(
+            rt0,
+            gate,
+            Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+            hits,
+            None,
+        )
+        .await;
+
+        // Wrong expected leader ID -> NotSent (T-3).
+        let err = forward_unit_tls(
+            &rt1,
+            &addr.to_string(),
+            1,
+            99,
+            &unit(),
+            Duration::from_secs(2),
+            Duration::from_secs(4),
+            1,
+        )
+        .await
+        .expect_err("wrong leader ID");
+        assert!(matches!(err, ForwardClientError::NotSent(_)), "{err:?}");
+
+        // Fleet not enforced -> NotSent.
+        rt1.observe_membership(None, None);
+        let err = forward_unit_tls(
+            &rt1,
+            &addr.to_string(),
+            1,
+            0,
+            &unit(),
+            Duration::from_secs(2),
+            Duration::from_secs(4),
+            2,
+        )
+        .await
+        .expect_err("fleet not enforced");
+        assert!(matches!(err, ForwardClientError::NotSent(_)), "{err:?}");
+
+        // 2. Flush failure after header+body write_all MUST map to AfterSend (§9).
+        struct FlushFailAfterUnit {
+            ack_buf: Vec<u8>,
+            ack_pos: usize,
+            writes_seen: usize,
+        }
+        impl AsyncRead for FlushFailAfterUnit {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                let rem = &self.ack_buf[self.ack_pos..];
+                let n = rem.len().min(buf.remaining());
+                buf.put_slice(&rem[..n]);
+                self.ack_pos += n;
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+        impl AsyncWrite for FlushFailAfterUnit {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                self.writes_seen += 1;
+                std::task::Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                // Hello flush (write_count <= 2) succeeds; Unit flush fails!
+                if self.writes_seen > 2 {
+                    std::task::Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "injected flush failure on unit frame",
+                    )))
+                } else {
+                    std::task::Poll::Ready(Ok(()))
+                }
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        let ack_payload = serde_json::to_vec(&ServerMessage::HelloAck {
+            node_id: 0,
+            unit_version: Some(FORWARD_UNIT_VERSION),
+        })
+        .unwrap();
+        let mut ack_buf = Vec::with_capacity(FRAME_HEADER_LEN + ack_payload.len());
+        ack_buf.push(FORWARD_FRAME_VERSION);
+        ack_buf.extend_from_slice(&(ack_payload.len() as u32).to_be_bytes());
+        ack_buf.extend_from_slice(&0_u32.to_be_bytes());
+        ack_buf.extend_from_slice(&0_u32.to_be_bytes());
+        ack_buf.extend_from_slice(&ack_payload);
+
+        let mut mock = FlushFailAfterUnit {
+            ack_buf,
+            ack_pos: 0,
+            writes_seen: 0,
+        };
+        let guard = SuspendGuard::capture(&*clock);
+        let now_inst = Instant::now();
+        let err = forward_unit_on_stream_with_clock(
+            &mut mock,
+            None,
+            1,
+            0,
+            &unit(),
+            Duration::from_secs(2),
+            Duration::from_secs(4),
+            now_inst + Duration::from_secs(2),
+            now_inst + Duration::from_secs(4),
+            42,
+            &*clock,
+            guard,
+            ClockRateBound::UNIT,
+        )
+        .await
+        .expect_err("flush failure must return AfterSend");
+        assert!(
+            matches!(err, ForwardClientError::AfterSend(_)),
+            "expected AfterSend on unit flush failure, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tls_forward_refuses_expired_stream_and_response_id_mismatch() {
+        let tp = AdjustableTimeProvider::new(T0);
+        let (_d0, rt0) = build_strict_runtime(CLUSTER, 0, T0 + 30 * DAY, tp.clone(), &[0, 1]);
+        let (_d1, rt1) = build_strict_runtime(CLUSTER, 1, T0 + 30 * DAY, tp.clone(), &[0, 1]);
+        let gate = DynamicGate::new(&[0, 1]);
+        let clock: Arc<dyn MonotonicClock> = TestClock::new();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let tp_hook = tp.clone();
+        let hook: BetweenHelloAndDispatchHook = Arc::new(move |_| {
+            let tp_hook = tp_hook.clone();
+            Box::pin(async move {
+                // Advance verifier clock past leaf notAfter (T0 + 30 days) before dispatch (§12.1).
+                tp_hook.set_secs(T0 + 31 * DAY);
+            })
+        });
+        let addr = spawn_tls_server(rt0, gate, clock, Arc::clone(&hits), Some(hook)).await;
+
+        let err = forward_unit_tls(
+            &rt1,
+            &addr.to_string(),
+            1,
+            0,
+            &unit(),
+            Duration::from_secs(2),
+            Duration::from_secs(4),
+            7,
+        )
+        .await
+        .expect_err("expired stream closed before dispatch");
+        assert!(matches!(err, ForwardClientError::AfterSend(_)), "{err:?}");
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // Response request_id mismatch must map to AfterSend (T-4).
+        let clock2 = TestClock::new();
+        struct WrongRequestIdStream {
+            buf: Vec<u8>,
+            pos: usize,
+        }
+        impl AsyncRead for WrongRequestIdStream {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                let rem = &self.buf[self.pos..];
+                let n = rem.len().min(buf.remaining());
+                buf.put_slice(&rem[..n]);
+                self.pos += n;
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+        impl AsyncWrite for WrongRequestIdStream {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                std::task::Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+        let push_msg = |buf: &mut Vec<u8>, payload: &[u8]| {
+            buf.push(FORWARD_FRAME_VERSION);
+            buf.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            buf.extend_from_slice(&0_u32.to_be_bytes());
+            buf.extend_from_slice(&0_u32.to_be_bytes());
+            buf.extend_from_slice(payload);
+        };
+        let mut buf = Vec::new();
+        push_msg(
+            &mut buf,
+            &serde_json::to_vec(&ServerMessage::HelloAck {
+                node_id: 0,
+                unit_version: Some(FORWARD_UNIT_VERSION),
+            })
+            .unwrap(),
+        );
+        push_msg(
+            &mut buf,
+            &serde_json::to_vec(&ServerMessage::Outcome {
+                request_id: 999,
+                outcome: rejected("57P03", "wrong id"),
+            })
+            .unwrap(),
+        );
+        let mut stream = WrongRequestIdStream { buf, pos: 0 };
+        let guard = SuspendGuard::capture(&*clock2);
+        let now_inst = Instant::now();
+        let err = forward_unit_on_stream_with_clock(
+            &mut stream,
+            None,
+            1,
+            0,
+            &unit(),
+            Duration::from_secs(2),
+            Duration::from_secs(4),
+            now_inst + Duration::from_secs(2),
+            now_inst + Duration::from_secs(4),
+            7,
+            &*clock2,
+            guard,
+            ClockRateBound::UNIT,
+        )
+        .await
+        .expect_err("mismatched reply request_id");
+        assert!(matches!(err, ForwardClientError::AfterSend(_)), "{err:?}");
     }
 }

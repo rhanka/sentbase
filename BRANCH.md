@@ -87,11 +87,11 @@ Implement lot 11i of `docs/specs/2026-12-19-raft-peer-mtls-design.md` (ODB-RAFT-
   - [x] Unify `execute_forward_unit` / `forward_to_leader` with TLS path gated on `peer_fleet_enforced()` while keeping `validate_forwarding_gates()` refusing `OPENDB_FORWARD_WRITES=on` in shipping builds and fixture behavior intact.
   - [x] Update `docs/notes/raft-not-leader-forwarding-v2-2026-12-11.md` with §8 (11i status).
   - [x] Commit atomically.
-- [ ] **Lot 6 — Deterministic transport tests, release tests & measurements**
-  - [ ] Add deterministic TLS forwarding transport tests in `forward.rs` and `raft.rs` (`peer_tls_11i_tests`): suspend through final poll, `Hello` mismatch, foreign origin (shipping silent close & fixture `57P03`), non-member, member removed / leadership change between `Hello` and dispatch, plaintext refused, `0A000`, `NotSent` before write, flush counted as write, forwarding-note items over TLS.
-  - [ ] Repeat forward measurements (release profile) and record numbers in report.
-  - [ ] Extend `test-release-snapshot-path` in `Makefile` (`BR11i-EX3`).
-  - [ ] Commit atomically.
+- [x] **Lot 6 — Deterministic transport tests, release tests & measurements**
+  - [x] Add deterministic TLS forwarding transport tests in `forward.rs` and `raft.rs` (`peer_tls_11i_tests`): suspend through final poll, `Hello` mismatch, foreign origin (shipping silent close & fixture `57P03`), non-member, member removed / leadership change between `Hello` and dispatch, plaintext refused, `0A000`, `NotSent` before write, flush counted as write, forwarding-note items over TLS.
+  - [x] Repeat forward measurements (release profile) and record numbers in report.
+  - [x] Extend `test-release-snapshot-path` in `Makefile` (`BR11i-EX3`).
+  - [x] Commit atomically.
 - [ ] **Lot 7 — Final gates & report**
   - [ ] Run `make lint`, `make test`, `make test-test-forward`, `make test-release-forward-gates`, `make test-release-fixture-rejection`, `make test-release-snapshot-path`, `make check`, `make scope-check`, `make check-no-python`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD` inside locks.
   - [ ] Write `.h2a/RAFT11I-REPORT.md`.

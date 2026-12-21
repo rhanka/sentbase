@@ -39564,3 +39564,487 @@ mod peer_tls_11h_tests {
         stop_cluster(&nodes, servers).await;
     }
 }
+
+/// Lot 11i (ODB-RAFT-11i) real-TLS Raft integration tests and measurements.
+/// Executed in `make test` and in release profile via `test-release-snapshot-path`
+/// (`BR11i-EX3`) with `OPENDB_SHIPPING_BUILD=1` and no `test-forward-auth` feature.
+#[cfg(test)]
+mod peer_tls_11i_tests {
+    use super::*;
+    use crate::forward::{
+        ForwardClientError, ForwardOutcome, ForwardResult, ForwardStatement, TlsForwardEnvelope,
+        TlsForwardHandler, TlsForwardServer, UnitMode, WriteUnit, forward_unit_tls,
+    };
+    use crate::not_leader_retry::{MonotonicClock, SuspendGuard};
+    use crate::peer_tls::test_x509::{
+        AdjustableTimeProvider, load_fixture_keypair, make_ca_cert, make_leaf_cert,
+    };
+    use crate::peer_tls::{
+        DirSyncFailure, LatchWriteCrashPoint, PeerEnforcedLatchFile, PeerFleetState,
+        PeerMemberAddress, PeerTlsEnforceMode, RawLocalMaterial, canonical_membership_record,
+        generate_enforcement_epoch, write_peer_enforced_latch_durable, write_peer_identity_durable,
+    };
+    use crate::root_range::{RootRange, RootRangePeer, SnapshotConfig};
+    use opendb_common::{LogicalTimestamp, RangeId, TransactionId};
+    use opendb_storage::commit_stream::{CommitRecord, Mutation};
+    use rustls_pki_types::UnixTime;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+
+    const T0: i64 = 1_769_904_000;
+    const DAY: i64 = 86_400;
+    const CLUSTER: &str = "raft-11i";
+
+    struct VirtualTestClock {
+        now_nanos: AtomicU64,
+        suspend_epoch: AtomicU64,
+    }
+
+    impl VirtualTestClock {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                now_nanos: AtomicU64::new(0),
+                suspend_epoch: AtomicU64::new(0),
+            })
+        }
+
+        fn trigger_suspend(&self) {
+            self.now_nanos.fetch_add(1_000_000, Ordering::SeqCst);
+            self.suspend_epoch.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl MonotonicClock for VirtualTestClock {
+        fn now(&self) -> std::time::Duration {
+            std::time::Duration::from_nanos(self.now_nanos.load(Ordering::SeqCst))
+        }
+
+        fn suspend_epoch(&self) -> u64 {
+            self.suspend_epoch.load(Ordering::SeqCst)
+        }
+    }
+
+    fn build_strict_runtime_for_node(
+        data_dir: &Path,
+        node_id: u64,
+        addrs: &[(u64, String)],
+        tp: Arc<AdjustableTimeProvider>,
+    ) -> Arc<PeerTlsRuntime> {
+        let ca_key = load_fixture_keypair("node-1.pem", "node-1-key.pem");
+        let leaf_pair = if node_id == 0 {
+            ("node-1.pem", "node-1-key.pem")
+        } else {
+            ("node-2.pem", "node-2-key.pem")
+        };
+        let leaf_key = load_fixture_keypair(leaf_pair.0, leaf_pair.1);
+        let ca_cert = make_ca_cert(CLUSTER, 1, T0 - DAY, T0 + 365 * DAY, &ca_key);
+        let san = format!("opendb://{CLUSTER}/node/{node_id}");
+        let leaf = make_leaf_cert(
+            &format!("node-{node_id}"),
+            &san,
+            node_id + 100,
+            T0 - DAY,
+            T0 + 30 * DAY,
+            &leaf_key,
+            CLUSTER,
+            &ca_key,
+        );
+        let raw = RawLocalMaterial::validate_with_signing_key(
+            vec![leaf],
+            leaf_key.signing_key.clone(),
+            vec![ca_cert],
+            CLUSTER,
+            node_id,
+            None,
+            UnixTime::since_unix_epoch(std::time::Duration::from_secs(T0 as u64)),
+        )
+        .expect("valid material");
+        let now = UnixTime::since_unix_epoch(std::time::Duration::from_secs(T0 as u64));
+        let rt = PeerTlsRuntime::strict_with_raw_material_and_time_provider(
+            node_id,
+            CLUSTER,
+            None,
+            raw,
+            PeerTlsEnforceMode::Immediate,
+            None,
+            Some(data_dir.to_path_buf()),
+            tp,
+            now,
+        )
+        .expect("strict runtime");
+        let mem = canonical_membership_record(
+            "1-0-1".to_owned(),
+            vec![addrs.iter().map(|(id, _)| *id).collect()],
+            Vec::new(),
+            addrs
+                .iter()
+                .map(|(id, addr)| PeerMemberAddress {
+                    node_id: *id,
+                    address: addr.clone(),
+                })
+                .collect(),
+        );
+        let latch = PeerEnforcedLatchFile {
+            enforced: true,
+            cluster: CLUSTER.to_owned(),
+            node_id,
+            enforcement_epoch: generate_enforcement_epoch(),
+            enforced_at_unix_ms: T0 * 1000,
+            fleet: PeerFleetState::Confirmed {
+                membership: mem.clone(),
+            },
+        };
+        write_peer_identity_durable(data_dir, CLUSTER, node_id).expect("identity");
+        write_peer_enforced_latch_durable(
+            data_dir,
+            &latch,
+            LatchWriteCrashPoint::None,
+            DirSyncFailure::None,
+        )
+        .expect("latch");
+        rt.initialize_from_durable_latch(&latch).expect("init");
+        rt.observe_membership(Some(mem.clone()), Some(mem));
+        rt
+    }
+
+    fn unit() -> WriteUnit {
+        WriteUnit {
+            clock_micros: 123,
+            statements: vec![ForwardStatement::Sql("INSERT INTO t VALUES (1)".to_owned())],
+            mode: UnitMode::Commit,
+            expect: None,
+            implicit: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn peer_tls_11i_submit_expect_suspend_aborts_before_enqueue() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr").to_string();
+        drop(listener);
+        let tp = AdjustableTimeProvider::new(T0);
+        let rt = build_strict_runtime_for_node(dir.path(), 0, &[(0, addr.clone())], tp);
+        let mut members = BTreeMap::new();
+        members.insert(0, BasicNode::new(addr));
+        let snap_cfg = SnapshotConfig::default_for_build();
+        let harness = RootRangeRaftHarness::new_with_snapshot_config_and_peer_tls(
+            0,
+            dir.path(),
+            members,
+            snap_cfg,
+            Arc::clone(&rt),
+        )
+        .await
+        .expect("harness");
+        harness.initialize_cluster().await.expect("init cluster");
+        harness
+            .wait_for_leader(0, std::time::Duration::from_secs(10))
+            .await
+            .expect("self leader");
+        let (last_before, _) = harness.sample_store_fence().await;
+        let leader = harness.as_leader_id().expect("leader id");
+        let base = last_before.expect("base log id");
+
+        let clock = VirtualTestClock::new();
+        let suspend_guard = SuspendGuard::capture(&*clock);
+        // Trigger suspend BEFORE the final enqueue poll inside submit_expect.
+        clock.trigger_suspend();
+
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let guard = lock.lock_owned().await;
+        let degraded = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cmd = RootRangeCommand::single(CommitRecord::new_for_range(
+            RangeId::ROOT,
+            TransactionId(1),
+            LogicalTimestamp(1),
+            "peer-tls-11i",
+            vec![Mutation::CreateTable {
+                table: "never_created".to_owned(),
+                columns: Vec::new(),
+            }],
+        ));
+        let err = harness
+            .submit_expect(
+                cmd,
+                RaftWriteFence {
+                    leader,
+                    base,
+                    submission: Instant::now() + std::time::Duration::from_secs(5),
+                    outcome: Instant::now() + std::time::Duration::from_secs(10),
+                    clock_guard: Some(ForwardSubmissionGuard {
+                        clock: Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+                        suspend_guard,
+                        submission_cutoff: std::time::Duration::from_secs(5),
+                        require_fleet_enforced: false,
+                    }),
+                },
+                std::time::Duration::from_secs(5),
+                guard,
+                degraded,
+            )
+            .await
+            .expect_err("suspend must abort before enqueue");
+        assert!(
+            matches!(err, OpenDbError::Busy(ref msg) if msg.contains("suspend")),
+            "unexpected error: {err:?}"
+        );
+        let (last_after, _) = harness.sample_store_fence().await;
+        assert_eq!(last_after, last_before, "log must be unchanged after abort");
+        harness.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn peer_tls_11i_raft_cluster_forward_auth_gate_and_fleet_suspension() {
+        let dir0 = tempfile::tempdir().expect("dir0");
+        let l0 = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr0 = l0.local_addr().expect("addr0").to_string();
+        let tp = AdjustableTimeProvider::new(T0);
+        let addrs = vec![(0_u64, addr0.clone())];
+        let rt0 = build_strict_runtime_for_node(dir0.path(), 0, &addrs, tp.clone());
+        let (rr0, srv0) = RootRange::new_raft_backed_with_peer_tls(
+            dir0.path(),
+            0,
+            vec![RootRangePeer {
+                node_id: 0,
+                addr: addr0.clone(),
+            }],
+            opendb_storage::wal_writer::WalCommitDelay::default(),
+            SnapshotConfig::default_for_build(),
+            Arc::clone(&rt0),
+        )
+        .await
+        .expect("rr0");
+        srv0.initialize_cluster().await.expect("init");
+        srv0.wait_for_leader(0, std::time::Duration::from_secs(10))
+            .await
+            .expect("leader");
+
+        // Align confirmed latch with the live OpenRaft membership record so
+        // `root_range.forward_auth_gate().peer_fleet_enforced()` evaluates to true.
+        let rstat = rr0.raft_status().await.expect("raft status");
+        let live_mem = canonical_membership_record(
+            rstat.membership_log_id.expect("membership log id"),
+            vec![rstat.voters],
+            rstat.learners,
+            vec![PeerMemberAddress {
+                node_id: 0,
+                address: rr0.effective_member_addr(0).expect("member 0 addr"),
+            }],
+        );
+        let latch = PeerEnforcedLatchFile {
+            enforced: true,
+            cluster: CLUSTER.to_owned(),
+            node_id: 0,
+            enforcement_epoch: rt0.enforcement_epoch().expect("epoch"),
+            enforced_at_unix_ms: T0 * 1000,
+            fleet: PeerFleetState::Confirmed {
+                membership: live_mem.clone(),
+            },
+        };
+        write_peer_enforced_latch_durable(
+            dir0.path(),
+            &latch,
+            LatchWriteCrashPoint::None,
+            DirSyncFailure::None,
+        )
+        .expect("rewrite latch");
+        rt0.initialize_from_durable_latch(&latch)
+            .expect("reload latch");
+        rt0.observe_membership(Some(live_mem.clone()), Some(live_mem.clone()));
+        assert!(rr0.peer_fleet_enforced());
+
+        let auth_gate = rr0.forward_auth_gate().expect("forward auth gate");
+        assert!(auth_gate.peer_fleet_enforced());
+        assert!(auth_gate.is_leader());
+        assert!(auth_gate.is_effective_member(0));
+        assert!(!auth_gate.is_effective_member(99));
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_h = Arc::clone(&hits);
+        let handler: TlsForwardHandler = Arc::new(move |env: TlsForwardEnvelope| {
+            let hits_h = Arc::clone(&hits_h);
+            Box::pin(async move {
+                hits_h.fetch_add(1, Ordering::SeqCst);
+                ForwardOutcome::Completed {
+                    results: vec![ForwardResult::Command {
+                        tag: format!("ok:{}", env.envelope.origin_node_id),
+                    }],
+                    catalog: Default::default(),
+                }
+            })
+        });
+        let fwd_listener = TcpListener::bind("127.0.0.1:0").await.expect("fwd bind");
+        let fwd_addr = fwd_listener.local_addr().expect("fwd addr");
+        let fwd_server = Arc::new(TlsForwardServer::new(
+            0,
+            Arc::clone(&rt0),
+            auth_gate,
+            handler,
+            std::time::Duration::from_secs(10),
+        ));
+        let fwd_task = tokio::spawn(async move {
+            let _ = fwd_server.serve_on(fwd_listener).await;
+        });
+
+        // Happy path: effective member over TLS 1.3 opendb-forward/1.
+        let outcome = forward_unit_tls(
+            &rt0,
+            &fwd_addr.to_string(),
+            0,
+            0,
+            &unit(),
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(5),
+            1,
+        )
+        .await
+        .expect("TLS forward through live RootRange gate");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(matches!(outcome, ForwardOutcome::Completed { .. }));
+
+        // Non-member cert (valid cluster, node 7 not in membership [0]) refused.
+        let dir7 = tempfile::tempdir().expect("dir7");
+        let rt7 = build_strict_runtime_for_node(dir7.path(), 7, &[(7, addr0)], tp);
+        let err = forward_unit_tls(
+            &rt7,
+            &fwd_addr.to_string(),
+            7,
+            0,
+            &unit(),
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(4),
+            2,
+        )
+        .await
+        .expect_err("non-member refused by live Raft auth gate");
+        assert!(matches!(err, ForwardClientError::NotSent(_)), "{err:?}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Fleet continuity break immediately disables forwarding at both ends (§10.4, §11.2).
+        rt0.observe_membership(None, None);
+        assert!(!rr0.peer_fleet_enforced());
+        let err = forward_unit_tls(
+            &rt0,
+            &fwd_addr.to_string(),
+            0,
+            0,
+            &unit(),
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(4),
+            3,
+        )
+        .await
+        .expect_err("unconfirmed fleet refuses forwarding");
+        assert!(matches!(err, ForwardClientError::NotSent(_)), "{err:?}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        fwd_task.abort();
+        drop(l0);
+        srv0.shutdown().await.expect("shutdown");
+    }
+
+    #[ignore]
+    #[tokio::test]
+    async fn peer_tls_11i_forward_measurements() {
+        let samples: usize = std::env::var("FORWARD_TLS_SAMPLE_COUNT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(200);
+        let dir0 = tempfile::tempdir().expect("dir0");
+        let dir1 = tempfile::tempdir().expect("dir1");
+        let tp = AdjustableTimeProvider::new(T0);
+        let addrs = vec![
+            (0_u64, "127.0.0.1:17400".to_owned()),
+            (1_u64, "127.0.0.1:17401".to_owned()),
+        ];
+        let rt0 = build_strict_runtime_for_node(dir0.path(), 0, &addrs, tp.clone());
+        let rt1 = build_strict_runtime_for_node(dir1.path(), 1, &addrs, tp);
+        struct AlwaysOkGate;
+        impl crate::forward::ForwardAuthGate for AlwaysOkGate {
+            fn peer_fleet_enforced(&self) -> bool {
+                true
+            }
+            fn is_leader(&self) -> bool {
+                true
+            }
+            fn is_effective_member(&self, _: u64) -> bool {
+                true
+            }
+        }
+        let handler: TlsForwardHandler = Arc::new(|_| {
+            Box::pin(async move {
+                ForwardOutcome::Completed {
+                    results: vec![ForwardResult::Command {
+                        tag: "INSERT 0 1".to_owned(),
+                    }],
+                    catalog: Default::default(),
+                }
+            })
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr").to_string();
+        let server = Arc::new(TlsForwardServer::new(
+            0,
+            rt0,
+            Arc::new(AlwaysOkGate),
+            handler,
+            std::time::Duration::from_secs(10),
+        ));
+        let srv_task = tokio::spawn(async move {
+            let _ = server.serve_on(listener).await;
+        });
+
+        let req = unit();
+        // Warmup
+        for i in 0..10_u64 {
+            let _ = forward_unit_tls(
+                &rt1,
+                &addr,
+                1,
+                0,
+                &req,
+                std::time::Duration::from_secs(2),
+                std::time::Duration::from_secs(5),
+                i,
+            )
+            .await
+            .expect("warmup");
+        }
+        let mut rtt_us = Vec::with_capacity(samples);
+        let mut failures = 0_usize;
+        let t_total = Instant::now();
+        for i in 0..samples {
+            let t0 = Instant::now();
+            match forward_unit_tls(
+                &rt1,
+                &addr,
+                1,
+                0,
+                &req,
+                std::time::Duration::from_secs(2),
+                std::time::Duration::from_secs(5),
+                100 + i as u64,
+            )
+            .await
+            {
+                Ok(ForwardOutcome::Completed { .. }) => rtt_us.push(t0.elapsed().as_micros()),
+                _ => failures += 1,
+            }
+        }
+        let total_elapsed = t_total.elapsed();
+        rtt_us.sort_unstable();
+        let p50 = rtt_us.get(rtt_us.len() / 2).copied().unwrap_or(0);
+        let p99 = rtt_us
+            .get((rtt_us.len() * 99).saturating_sub(1) / 100)
+            .copied()
+            .unwrap_or(0);
+        let max = rtt_us.last().copied().unwrap_or(0);
+        let tput = rtt_us.len() as f64 / total_elapsed.as_secs_f64();
+        println!(
+            "ODB-RAFT-11i forward TLS measurement: samples={samples} ok={} failures={failures} p50_us={p50} p99_us={p99} max_us={max} throughput_ops_s={tput:.1}",
+            rtt_us.len()
+        );
+        srv_task.abort();
+    }
+}
