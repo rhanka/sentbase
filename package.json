@@ -40,7 +40,10 @@
     "lab:cnpg:status": "tsx --conditions=@sentropic/source tools/cnpg-lab/cluster.ts status --kubeconfig tmp/cnpg-lab/kubeconfig --context k3d-sentbase-cnpg-lab",
     "lab:cnpg:admission": "tsx --conditions=@sentropic/source tools/cnpg-lab/admission-lab.ts --kubeconfig tmp/cnpg-lab/kubeconfig --context k3d-sentbase-cnpg-lab",
     "lab:cnpg:pitr": "tsx --conditions=@sentropic/source tools/cnpg-lab/pitr-lab.ts --kubeconfig tmp/cnpg-lab/kubeconfig --context k3d-sentbase-cnpg-lab",
-    "lab:cnpg:footprint": "tsx --conditions=@sentropic/source tools/cnpg-lab/footprint-lab.ts --kubeconfig tmp/cnpg-lab/kubeconfig --context k3d-sentbase-cnpg-lab"
+    "lab:cnpg:footprint": "tsx --conditions=@sentropic/source tools/cnpg-lab/footprint-lab.ts --kubeconfig tmp/cnpg-lab/kubeconfig --context k3d-sentbase-cnpg-lab",
+    "lab:peer-tls": "tsx --conditions=@sentropic/source tools/peer-tls-lab/lab.ts up",
+    "lab:peer-tls:down": "tsx --conditions=@sentropic/source tools/peer-tls-lab/lab.ts down",
+    "lab:peer-tls:status": "tsx --conditions=@sentropic/source tools/peer-tls-lab/lab.ts status"
   },
   "devDependencies": {
     "@types/node": "26.6.11",
