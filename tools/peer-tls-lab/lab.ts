@@ -562,6 +562,7 @@ interface PeerTlsPeerStatus {
 interface PeerTlsStatus {
   mode?: string;
   enforced?: boolean;
+  enforcementBlockedReason?: string | null;
   fleetState?: string;
   cluster?: string;
   nodeId?: number;
@@ -964,19 +965,15 @@ async function attemptPermissiveMigration(statuses: PodStatus[]): Promise<void> 
   await kubectlOrFail(["-n", LAB_NAMESPACE, "delete", "pod", target, "--wait=false"]);
   console.log(`lab: deleted ${target}; waiting for the replacement`);
 
-  let replacement: PodStatus | null = null;
   let replacementState: PodState | null = null;
-  const deadline = Date.now() + 180_000;
-  while (Date.now() < deadline) {
+  const startDeadline = Date.now() + 180_000;
+  while (Date.now() < startDeadline) {
     replacementState = await readPodState(target).catch(() => null);
-    if (replacementState !== null && nodeContainerStarted(replacementState)) {
-      replacement = await readPodStatus(target).catch(() => null);
-      if (replacement !== null) break;
-    }
+    if (replacementState !== null && nodeContainerStarted(replacementState)) break;
     await delay(2000);
   }
 
-  if (replacement === null || replacementState === null) {
+  if (replacementState === null || !nodeContainerStarted(replacementState)) {
     const stager = replacementState === null ? undefined : initContainerState(replacementState, "peer-tls-stager");
     const node = replacementState === null ? undefined : (replacementState.containerStatuses ?? [])[0];
     record(
@@ -990,20 +987,56 @@ async function attemptPermissiveMigration(statuses: PodStatus[]): Promise<void> 
     return;
   }
 
+  // The node's /status refresh interval means the peerTls block can lag the
+  // actual mode. Poll until the mode changes to permissive (or the timeout
+  // expires) and record whatever the node actually reports — an early read
+  // showing the old mode is not the migration's outcome.
+  let replacement: PodStatus | null = null;
+  const modeDeadline = Date.now() + 90_000;
+  while (Date.now() < modeDeadline) {
+    replacement = await readPodStatus(target).catch(() => null);
+    if (replacement !== null && replacement.peerTls?.mode === "permissive") break;
+    await delay(3000);
+  }
+
+  if (replacement === null) {
+    record(
+      "permissive replacement pod starts",
+      "failed",
+      `${target} node container is running but /status stayed unreadable for 90s`
+    );
+    return;
+  }
+
   const peerTls = replacement.peerTls;
+  const modeReached = peerTls?.mode === "permissive";
   record(
     "permissive replacement pod starts",
-    "ok",
-    `${target} running; peerTls.mode=${peerTls?.mode ?? "absent"} fleetState=${peerTls?.fleetState ?? "?"} ` +
-      `identity=${peerTls?.certificate?.identity ?? "none"} certState=${peerTls?.certificate?.state ?? "?"}`
+    modeReached ? "ok" : "failed",
+    `${target} running; peerTls.mode=${peerTls?.mode ?? "absent"} ` +
+      `fleetState=${peerTls?.fleetState ?? "?"} ` +
+      `identity=${peerTls?.certificate?.identity ?? "none"} certState=${peerTls?.certificate?.state ?? "?"} ` +
+      `enforced=${peerTls?.enforced ?? "?"} blockedReason=${peerTls?.enforcementBlockedReason ?? "none"}` +
+      (modeReached ? "" : " — mode never reached permissive within 90s")
   );
 
   // The fleet view from every pod after the first replacement: the §10.5
   // step-2 edge states (legacy connectivity toward not-yet-restarted nodes,
   // mutual TLS toward already-restarted ones) and the catch-up positions.
-  const fleetViews = await Promise.all(
-    POD_NAMES.map((p) => readPodStatus(p).catch(() => null))
-  );
+  // Peer edge states take a few seconds to populate after the replacement
+  // starts, so poll briefly and keep the last reading.
+  let fleetViews: Array<PodStatus | null> = [];
+  const fleetDeadline = Date.now() + 30_000;
+  while (Date.now() < fleetDeadline) {
+    fleetViews = await Promise.all(
+      POD_NAMES.map((p) => readPodStatus(p).catch(() => null))
+    );
+    const anyEdges = fleetViews.some(
+      (s) => (s?.peerTls?.peers ?? []).some((peer) => peer.outbound !== undefined && peer.outbound !== null)
+    );
+    if (anyEdges) break;
+    await delay(3000);
+  }
   const viewDetails = fleetViews
     .map((s, i) => {
       if (s === null) return `${POD_NAMES[i]}=unreadable`;
