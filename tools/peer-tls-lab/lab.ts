@@ -836,6 +836,22 @@ async function waitForPodCondition(
   throw new Error(`${description} not reached within ${timeoutMs}ms (last: ${last})`);
 }
 
+// ----- Shared pgwire credentials -------------------------------------------
+
+/**
+ * The lab's single pgwire run: the verifier document the nodes load AND the
+ * client credentials the write load authenticates with must come from the
+ * same run, or the password authentication fails (28P01). Created lazily on
+ * first use; cleaned up when the process exits (preparePgwireRun registers
+ * an exit handler).
+ */
+let labPgwireRun: ReturnType<typeof preparePgwireRun> | undefined;
+
+function pgwireRun(): ReturnType<typeof preparePgwireRun> {
+  labPgwireRun ??= preparePgwireRun({ label: "peer-tls-lab" });
+  return labPgwireRun;
+}
+
 // ----- Write load generator (pgwire) ---------------------------------------
 
 /**
@@ -866,7 +882,10 @@ async function startWriteLoad(tableName: string): Promise<WriteLoad> {
 
   await waitForTcpPort(localPort, 15_000);
 
-  const run = preparePgwireRun({ label: "peer-tls-lab-load" });
+  // Use the SAME pgwire run that provisioned the verifier Secret — a
+  // fresh run would have a different password and authentication would
+  // fail (28P01).
+  const run = pgwireRun();
   const tsxBin = join(repoRoot, "node_modules", ".bin", process.platform === "win32" ? "tsx.cmd" : "tsx");
   const pgwireExecPath = join(repoRoot, "tools", "pgwire-exec.ts");
 
@@ -913,7 +932,8 @@ async function startWriteLoad(tableName: string): Promise<WriteLoad> {
       stopped = true;
       await loop.catch(() => undefined);
       pf.kill("SIGTERM");
-      run.cleanup();
+      // Do NOT call run.cleanup() here: the run is shared with the
+      // verifier Secret and cleaned up on process exit.
       if (loopError !== null && count === 0) {
         throw new Error(`write load never inserted a row: ${formatError(loopError)}`);
       }
@@ -1003,19 +1023,17 @@ async function applyNamespace(): Promise<void> {
 async function applyPgwireVerifierSecret(): Promise<void> {
   // The verifier document is a credential: it is generated in this process,
   // written owner-only inside the worktree, and applied through a dry-run
-  // render. It never appears on a command line.
-  const run = preparePgwireRun({ label: "peer-tls-lab" });
-  try {
-    const rendered = await kubectl([
-      "create", "secret", "generic", "opendb-pgwire-verifiers",
-      "-n", LAB_NAMESPACE,
-      `--from-file=verifiers.json=${run.verifierFile}`,
-      "--dry-run=client", "-o", "yaml"
-    ]);
-    await kubectlWithStdin("lab: apply Secret opendb-pgwire-verifiers", ["apply", "-f", "-"], rendered);
-  } finally {
-    run.cleanup();
-  }
+  // render. It never appears on a command line. The SAME run supplies the
+  // write load's client credentials (a fresh run would have a different
+  // password and authentication would fail).
+  const run = pgwireRun();
+  const rendered = await kubectl([
+    "create", "secret", "generic", "opendb-pgwire-verifiers",
+    "-n", LAB_NAMESPACE,
+    `--from-file=verifiers.json=${run.verifierFile}`,
+    "--dry-run=client", "-o", "yaml"
+  ]);
+  await kubectlWithStdin("lab: apply Secret opendb-pgwire-verifiers", ["apply", "-f", "-"], rendered);
   console.log("lab: applied Secret opendb-pgwire-verifiers");
 }
 
