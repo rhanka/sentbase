@@ -2709,6 +2709,8 @@ impl RootRangeRaftHarness {
         let expired = || OpenDbError::Busy("proposal deadline expired before enqueue".to_owned());
         let send = std::future::poll_fn(|cx| {
             if let Some(guard) = fence.clock_guard.as_ref() {
+                // PENDING OQ-11: on SystemMonotonicClock, suspend_epoch() is always 0,
+                // so has_suspended() is a no-op in production builds until OQ-11 lands.
                 if guard.suspend_guard.has_suspended(&*guard.clock) {
                     return std::task::Poll::Ready(Err(OpenDbError::Busy(
                         "monotonic clock suspend detected before enqueue".to_owned(),
