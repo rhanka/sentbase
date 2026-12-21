@@ -58,8 +58,8 @@ pub struct PodRaftStatus {
 
 /// Lot 11j: the §13 `peerTls` block, restricted to the fields the operator
 /// condition reads (`mode`, `enforced`, `fleetState`, `cluster`, `nodeId`,
-/// `certificate`, `trustAnchors`, `reload`, `peers`). Counters and the
-/// remaining fields stay additive-ignored.
+/// `certificate`, `intermediates`, `trustAnchors`, `reload`, `peers`).
+/// Counters and the remaining fields stay additive-ignored.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PodPeerTlsStatus {
@@ -76,6 +76,8 @@ pub struct PodPeerTlsStatus {
     #[serde(default)]
     pub certificate: Option<PodPeerTlsCertificate>,
     #[serde(default)]
+    pub intermediates: Vec<PodPeerTlsIntermediate>,
+    #[serde(default)]
     pub trust_anchors: Vec<PodPeerTlsAnchor>,
     #[serde(default)]
     pub reload: Option<PodPeerTlsReload>,
@@ -85,12 +87,27 @@ pub struct PodPeerTlsStatus {
 
 /// Lot 11j: the leaf certificate summary of the §13 `peerTls.certificate`
 /// block. `state` is one of `ok`, `expiring`, `expired`, `not-yet-valid`
-/// (§12.1); anything else is not usable material.
+/// (§12.1); anything else is not usable material. `identity` is the leaf's
+/// URI SAN (`opendb://<cluster>/node/<id>`, §6.2) and is validated against
+/// the reported `cluster` and `nodeId` by the operator condition (review
+/// P1-5: a decoded-but-unchecked identity would let a foreign-cluster
+/// certificate pass as usable material).
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PodPeerTlsCertificate {
     #[serde(default)]
     pub identity: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
+}
+
+/// Lot 11j: one intermediate of the §13 `peerTls.intermediates` block.
+/// `state` is one of `ok`, `expiring`, `expired`, `not-yet-valid` (§12.1);
+/// an expired or not-yet-valid intermediate in the served chain is not
+/// usable material (review P1-5: the block was decoded-ignored before).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PodPeerTlsIntermediate {
     #[serde(default)]
     pub state: Option<String>,
 }
