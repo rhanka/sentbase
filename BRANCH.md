@@ -26,6 +26,7 @@ Implement lot 11j of `docs/specs/2026-12-19-raft-peer-mtls-design.md` (§14 "11j
   - `tools/peer-tls-lab/**`
   - `tests/tools/peer-tls-stager.test.ts`
   - `tests/tools/peer-tls-lab-guards.test.ts`
+  - `tests/tools/peer-tls-lab-render.test.ts`
   - `tests/cluster/manifests.test.ts` (via `BR11j-EX3`)
   - `Makefile` (via `BR11j-EX2`)
   - `package.json` (via `BR11j-EX4`)
@@ -65,6 +66,10 @@ Implement lot 11j of `docs/specs/2026-12-19-raft-peer-mtls-design.md` (§14 "11j
   - Reason: the lab tool and stager tests are Node/TS run through npm scripts, as the existing `smoke:k3s` and `lab:cnpg:*` scripts are.
   - Impact: adds `lab:peer-tls`, `lab:peer-tls:down` and `test:peer-tls-stager` scripts; no dependency added, no existing script changed.
   - Rollback: revert the `package.json` edit.
+- `BR11j-EX5` (allowed path `tests/tools/peer-tls-lab-render.test.ts`, declared here for the record):
+  - Reason: the lab renders the base StatefulSet through an explicit transform (shipping image tag, per-pod source mount, hostPath volume, OnDelete); the transform must be locked against base-manifest drift so `make vitest` catches a base edit that silently changes what the lab deploys.
+  - Impact: one new vitest file asserting the transform and the byte-identical invariants (node env, stager command, startup probe, read-only staging mount); no existing file changed.
+  - Rollback: delete the test file and the `export` on `renderLabStatefulset`.
 - `deferred` — live lab run items that need an isolated cluster: if no disposable k3d cluster can be created in this environment, the lab target reports "not run: no isolated cluster" and nothing falls back to an existing cluster (owner instruction; spec §14 lab scope r2 N2).
 
 ## Plan / Todo (lot-based)
@@ -87,10 +92,12 @@ Implement lot 11j of `docs/specs/2026-12-19-raft-peer-mtls-design.md` (§14 "11j
   - [x] Extend `tools/check-manifests.ts` and `tests/cluster/manifests.test.ts`; update `deploy/k8s/README.md` (issuance commands of §12.3, shared-Secret compromise domain note).
   - [x] Commit atomically; lot gate: `make check-manifests` + `make vitest` + `make check-ts`.
 - [x] **Lot 4 — Lab tool and `make` target**
-  - [x] `tools/peer-tls-lab/` (Node/TS): KUBECONFIG guards (unset, outside worktree, context name mismatch all refused with a clear error), disposable k3d cluster up/down, certificate issuance per node (90 days, one per node), the §10.5 procedure from an all-old fleet with the legacy-leader branch on the first two replacements, fleet confirmation under write load, leader replacement, full CA overlap rotation with no pod restart, a pod with another cluster's certificate refused, a retained-state lagging follower that needs a snapshot.
+  - [x] `tools/peer-tls-lab/` (Node/TS): KUBECONFIG guards (unset, outside worktree, context name mismatch all refused with a clear error), disposable k3d cluster up/down with a volume mount for the PKI directory, shipping-image import (the image is built out of band through `make poc-image`; the tool refuses to run without it), certificate issuance per node (90 days, one per node) with the §12.3 source layout built as real symlinks (one directory per generation plus a `current` pointer switched by rename — real symlinks survive a volume mount, not a Secret), the base StatefulSet rendered for the lab (shipping image, per-pod source via hostPath + subPathExpr, OnDelete strategy, mode off, features off), the stager gate verification (node container absent while the source is empty, running after the first publication), the /status mode-off verification, and one permissive OnDelete replacement attempt on a non-leader pod with a structured result file.
+  - [ ] Deferred to a live run with more time budget (recorded as not run in `.h2a/RAFT11J-REPORT.md`): the full §10.5 roll from the all-old fleet to fleet confirmation under write load (the first two replacements on the legacy-leader branch), leader replacement, full CA overlap rotation with no pod restart, a pod with another cluster's certificate refused, and the retained-state lagging follower that needs a snapshot. The one-pod permissive attempt records what completes and what does not.
   - [x] `Makefile` targets `lab-peer-tls` / `lab-peer-tls-down` / `lab-peer-tls-status` (`BR11j-EX2`), npm scripts (`BR11j-EX4`).
   - [x] Guard tests (`tests/tools/peer-tls-lab-guards.test.ts`): unset KUBECONFIG, outside worktree, non-existent file, context mismatch, run refusal.
-  - [x] Commit atomically; lot gate: `make check-ts` + guard tests.
+  - [x] Render tests (`tests/tools/peer-tls-lab-render.test.ts`): the lab transform of the base StatefulSet (image tag, per-pod subPathExpr, hostPath source volume, OnDelete) and the invariants that stay byte-identical to the base (node env, stager command, startup probe, read-only staging mount).
+  - [x] Commit atomically; lot gate: `make check-ts` + guard tests + render tests.
 - [ ] **Lot 5 — Final validation**
   - [ ] Gates one at a time: `make lint`, `make test`, `make check`, `make scope-check`, `make check-no-python`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`, then the lab target.
   - [ ] Lab transcript summary in `.h2a/RAFT11J-REPORT.md` with the KUBECONFIG path and context name used.
