@@ -56,7 +56,7 @@ Implement lot 11j of `docs/specs/2026-12-19-raft-peer-mtls-design.md` (§14 "11j
   - Rollback: revert the commits touching `crates/opendb-operator/`.
 - `BR11j-EX2` (conditional path `Makefile`):
   - Reason: §14 lot 11j requires a lab `make` target distinct from `make smoke-k3s` and from the destructive drill, plus stager unit-test targets. MASTER rules require every command through `make`.
-  - Impact: adds `lab-peer-tls` (and `lab-peer-tls-down`) targets invoking `tools/peer-tls-lab/` and a `test-peer-tls-stager` target; no change to existing targets.
+  - Impact: adds `lab-peer-tls` (and `lab-peer-tls-down`) targets invoking `tools/peer-tls-lab/`; no change to existing targets. (Review r1 P2-7: the original text also claimed a `test-peer-tls-stager` target; the stager tests run through `make vitest` like every other vitest suite, so no separate target exists and the claim was removed.)
   - Rollback: revert the `Makefile` edit.
 - `BR11j-EX3` (conditional path `tests/cluster/manifests.test.ts`):
   - Reason: the vitest manifest suite mirrors `tools/check-manifests.ts`; the new peer-TLS stager, NetworkPolicy and probe assertions must be covered there too so `make vitest` keeps testing the base.
@@ -64,7 +64,7 @@ Implement lot 11j of `docs/specs/2026-12-19-raft-peer-mtls-design.md` (§14 "11j
   - Rollback: revert the commit touching the test file.
 - `BR11j-EX4` (conditional path `package.json`):
   - Reason: the lab tool and stager tests are Node/TS run through npm scripts, as the existing `smoke:k3s` and `lab:cnpg:*` scripts are.
-  - Impact: adds `lab:peer-tls`, `lab:peer-tls:down` and `test:peer-tls-stager` scripts; no dependency added, no existing script changed.
+  - Impact: adds `lab:peer-tls`, `lab:peer-tls:down` and `lab:peer-tls:status` scripts; no dependency added, no existing script changed. (Review r1 P2-7: the original text also claimed a `test:peer-tls-stager` script; the stager tests run through `make vitest`, so no separate script exists and the claim was removed.)
   - Rollback: revert the `package.json` edit.
 - `BR11j-EX5` (allowed path `tests/tools/peer-tls-lab-render.test.ts`, declared here for the record):
   - Reason: the lab renders the base StatefulSet through an explicit transform (shipping image tag, per-pod source mount, hostPath volume, OnDelete); the transform must be locked against base-manifest drift so `make vitest` catches a base edit that silently changes what the lab deploys.
@@ -116,6 +116,6 @@ Implement lot 11j of `docs/specs/2026-12-19-raft-peer-mtls-design.md` (§14 "11j
   - [x] P2-4: pointer-move race covered by a deterministic test (PATH readlink wrapper) and a real execution test of the inline stager command.
   - [x] P2-5: NetworkPolicy assertion inspects every ingress rule and every `from[]` entry.
   - [x] P2-6: test scratch directories under the worktree's gitignored `tmp/`, never the OS temp dir.
-  - [ ] P2-7: BRANCH.md stale claims about `test-peer-tls-stager` / `test:peer-tls-stager` targets.
+  - [x] P2-7: BRANCH.md stale claims about `test-peer-tls-stager` / `test:peer-tls-stager` targets removed (the stager tests run through `make vitest`).
   - [ ] P1-8: permissive-to-off "unreachable" with rising `handshakeFailures` — root-cause write-up in the report.
   - [ ] P1-1: lab scenarios (a)–(e) run on the disposable cluster, or precisely documented blockers with owning lots.
