@@ -237,6 +237,19 @@ test("base StatefulSet carries the peer-TLS stager with features off", () => {
   expect(yaml).toContain("published");
 });
 
+test("the inline peer-TLS stager pruning loop guards the current symlink", () => {
+  // Regression (found by the 11j lab): the pruning loop iterates
+  // `"$DST"/*/`, and the shell glob matches the `current` symlink (it points
+  // at a directory). The `keep` list holds the readlink *target* (the
+  // generation name), not the literal name `current`, so without an explicit
+  // guard the loop ran `rm -rf` on the `current` symlink itself — the node
+  // then could not resolve /run/opendb/peer-tls/current in any mode that
+  // reads the material. The standalone tools/peer-tls-lab/peer-tls-stager.sh
+  // carries the same guard; the inline command must match it.
+  const yaml = readFileSync(join(repoRoot, "deploy", "k8s", "base", "statefulset.yaml"), "utf8");
+  expect(yaml).toContain('case "$n" in current|published) continue;; esac;');
+});
+
 afterEach(() => {
   for (const dir of tempDirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true });

@@ -111,6 +111,7 @@ spec:
               keep="$cur $(ls -1 "$DST" | grep -v '^current$' | grep -v '^published$' | grep -v '^\.' | sort -r | head -1)";
               for d in "$DST"/*/; do
               n=$(basename "$d");
+              case "$n" in current|published) continue;; esac;
               case " $keep " in *" $n "*) continue;; esac;
               rm -rf "$d";
               done
