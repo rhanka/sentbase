@@ -714,9 +714,13 @@ fn evaluate_peer_transport_secure(pods: &[PeerTransportPodView]) -> PeerConditio
             (Some(identity), Some(cluster), Some(node_id)) => {
                 identity == format!("opendb://{cluster}/node/{node_id}")
             }
-            // No identity decoded (older node): the state check above is
-            // the usable-material evidence; absence is not a mismatch.
-            (None, _, _) => true,
+            // No identity decoded: usable only when there is no
+            // certificate block at all (the leaf-state check above then
+            // already marks the material unusable). A present
+            // certificate without an identity is NOT proven to belong to
+            // this fleet — review R2-P2-5: absence must not pass as a
+            // match on the leaf state alone.
+            (None, _, _) => peer_tls.certificate.is_none(),
             // An identity that cannot be checked against a cluster/node ID
             // is not proven to belong to this fleet.
             (Some(_), _, _) => false,
@@ -2066,6 +2070,33 @@ mod tests {
                 .as_mut()
                 .expect("certificate")
                 .identity = Some("opendb://prod/node/2".to_string());
+            let (status, reason) = condition_of(&pods);
+            assert_eq!(status, "False");
+            assert_eq!(reason, "MaterialUnusable");
+        }
+
+        #[test]
+        fn certificate_without_identity_is_unusable_material() {
+            // Review R2-P2-5: a present certificate block whose identity
+            // did not decode must not pass on the leaf state alone — the
+            // old `(None, _, _) => true` arm accepted it. Mutating the
+            // arm back to `true` makes this test fail (False expected).
+            let mut pods = vec![
+                secure_pod("opendb-0", 0, 0),
+                secure_pod("opendb-1", 1, 0),
+                secure_pod("opendb-2", 2, 0),
+            ];
+            let Ok(status) = pods[1].status.as_mut() else {
+                panic!("secure pod");
+            };
+            status
+                .peer_tls
+                .as_mut()
+                .expect("peerTls block")
+                .certificate
+                .as_mut()
+                .expect("certificate")
+                .identity = None;
             let (status, reason) = condition_of(&pods);
             assert_eq!(status, "False");
             assert_eq!(reason, "MaterialUnusable");
