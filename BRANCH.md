@@ -56,9 +56,9 @@ Implement lot 11i of `docs/specs/2026-12-19-raft-peer-mtls-design.md` (ODB-RAFT-
   - Impact: Additive optional `SubmissionGuard` parameter on `submit_expect` (existing callers pass `None` with identical behavior), three read-only metric accessors, and a `#[cfg(test)] mod peer_tls_11i_tests` module. No change to 11h snapshot path or Raft core protocol.
   - Rollback: revert the commits touching `raft.rs`.
 - `BR11i-EX3` (conditional path `Makefile`):
-  - Reason: Run the 11i release-profile real-TLS forwarding tests under `OPENDB_SHIPPING_BUILD=1` with no `test-forward-auth` feature by extending `test-release-snapshot-path`.
-  - Impact: Appends `peer_tls_11i_tests` execution to `test-release-snapshot-path` without changing existing checks or targets.
-  - Rollback: revert the single-line `Makefile` edit.
+  - Reason: Run the 11i release-profile real-TLS forwarding tests under `OPENDB_SHIPPING_BUILD=1` with no `test-forward-auth` feature by extending `test-release-snapshot-path`, and expose `measure-forward-tls` so repeated release-profile forward measurements run strictly via `make`.
+  - Impact: Appends `clock_tests`, `tls_transport_tests`, and `peer_tls_11i_tests` execution to `test-release-snapshot-path` and adds `measure-forward-tls` beside `measure-peer-tls`. No change to existing checks or gates.
+  - Rollback: revert the `Makefile` edit.
 - `deferred` — OQ-11 / `UNVERIFIED-8`: Real-platform empirical evidence for monotonic clock-rate bound `r` and OS suspend behavior across supported platforms cannot be proven inside a single Linux worktree lot. The clock contract, scaling (`r`), zero rejection, and suspend-guard enforcement are implemented and tested deterministically with virtual clocks; production enablement remains gated behind lot 11k and OQ-11.
 
 ## Plan / Todo (lot-based)

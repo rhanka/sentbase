@@ -39629,6 +39629,7 @@ mod peer_tls_11i_tests {
         node_id: u64,
         addrs: &[(u64, String)],
         tp: Arc<AdjustableTimeProvider>,
+        confirmed: bool,
     ) -> Arc<PeerTlsRuntime> {
         let ca_key = load_fixture_keypair("node-1.pem", "node-1-key.pem");
         let leaf_pair = if node_id == 0 {
@@ -39673,7 +39674,7 @@ mod peer_tls_11i_tests {
         )
         .expect("strict runtime");
         let mem = canonical_membership_record(
-            "1-0-1".to_owned(),
+            "1:0:1".to_owned(),
             vec![addrs.iter().map(|(id, _)| *id).collect()],
             Vec::new(),
             addrs
@@ -39684,15 +39685,20 @@ mod peer_tls_11i_tests {
                 })
                 .collect(),
         );
+        let fleet = if confirmed {
+            PeerFleetState::Confirmed {
+                membership: mem.clone(),
+            }
+        } else {
+            PeerFleetState::Unconfirmed {}
+        };
         let latch = PeerEnforcedLatchFile {
             enforced: true,
             cluster: CLUSTER.to_owned(),
             node_id,
             enforcement_epoch: generate_enforcement_epoch(),
             enforced_at_unix_ms: T0 * 1000,
-            fleet: PeerFleetState::Confirmed {
-                membership: mem.clone(),
-            },
+            fleet,
         };
         write_peer_identity_durable(data_dir, CLUSTER, node_id).expect("identity");
         write_peer_enforced_latch_durable(
@@ -39724,7 +39730,7 @@ mod peer_tls_11i_tests {
         let addr = listener.local_addr().expect("addr").to_string();
         drop(listener);
         let tp = AdjustableTimeProvider::new(T0);
-        let rt = build_strict_runtime_for_node(dir.path(), 0, &[(0, addr.clone())], tp);
+        let rt = build_strict_runtime_for_node(dir.path(), 0, &[(0, addr.clone())], tp, true);
         let mut members = BTreeMap::new();
         members.insert(0, BasicNode::new(addr));
         let snap_cfg = SnapshotConfig::default_for_build();
@@ -39801,7 +39807,7 @@ mod peer_tls_11i_tests {
         let addr0 = l0.local_addr().expect("addr0").to_string();
         let tp = AdjustableTimeProvider::new(T0);
         let addrs = vec![(0_u64, addr0.clone())];
-        let rt0 = build_strict_runtime_for_node(dir0.path(), 0, &addrs, tp.clone());
+        let rt0 = build_strict_runtime_for_node(dir0.path(), 0, &addrs, tp.clone(), false);
         let (rr0, srv0) = RootRange::new_raft_backed_with_peer_tls(
             dir0.path(),
             0,
@@ -39819,6 +39825,9 @@ mod peer_tls_11i_tests {
         srv0.wait_for_leader(0, std::time::Duration::from_secs(10))
             .await
             .expect("leader");
+        // Ensure genesis membership and leader blank entry are committed so
+        // `effective == committed` holds on the live OpenRaft metrics.
+        srv0.ensure_leader().await.expect("linearizable leader");
 
         // Align confirmed latch with the live OpenRaft membership record so
         // `root_range.forward_auth_gate().peer_fleet_enforced()` evaluates to true.
@@ -39832,27 +39841,24 @@ mod peer_tls_11i_tests {
                 address: rr0.effective_member_addr(0).expect("member 0 addr"),
             }],
         );
-        let latch = PeerEnforcedLatchFile {
-            enforced: true,
-            cluster: CLUSTER.to_owned(),
-            node_id: 0,
-            enforcement_epoch: rt0.enforcement_epoch().expect("epoch"),
-            enforced_at_unix_ms: T0 * 1000,
-            fleet: PeerFleetState::Confirmed {
-                membership: live_mem.clone(),
-            },
-        };
-        write_peer_enforced_latch_durable(
-            dir0.path(),
-            &latch,
-            LatchWriteCrashPoint::None,
-            DirSyncFailure::None,
-        )
-        .expect("rewrite latch");
-        rt0.initialize_from_durable_latch(&latch)
-            .expect("reload latch");
         rt0.observe_membership(Some(live_mem.clone()), Some(live_mem.clone()));
-        assert!(rr0.peer_fleet_enforced());
+        let confirm = rt0
+            .attempt_fleet_confirm(|| (Some(live_mem.clone()), Some(live_mem.clone())))
+            .await;
+        assert!(
+            matches!(
+                confirm,
+                crate::peer_tls::FleetRewriteOutcome::Confirmed
+                    | crate::peer_tls::FleetRewriteOutcome::NoChange
+            ),
+            "expected fleet confirmation via 11g API, got {confirm:?}; live_mem={live_mem:?} status={:?}",
+            rr0.peer_tls_status().await
+        );
+        assert!(
+            rr0.peer_fleet_enforced(),
+            "fleet must be enforced after ensure_leader + attempt_fleet_confirm; status={:?}",
+            rr0.peer_tls_status().await
+        );
 
         let auth_gate = rr0.forward_auth_gate().expect("forward auth gate");
         assert!(auth_gate.peer_fleet_enforced());
@@ -39905,7 +39911,7 @@ mod peer_tls_11i_tests {
 
         // Non-member cert (valid cluster, node 7 not in membership [0]) refused.
         let dir7 = tempfile::tempdir().expect("dir7");
-        let rt7 = build_strict_runtime_for_node(dir7.path(), 7, &[(7, addr0)], tp);
+        let rt7 = build_strict_runtime_for_node(dir7.path(), 7, &[(7, addr0)], tp, true);
         let err = forward_unit_tls(
             &rt7,
             &fwd_addr.to_string(),
@@ -39958,8 +39964,8 @@ mod peer_tls_11i_tests {
             (0_u64, "127.0.0.1:17400".to_owned()),
             (1_u64, "127.0.0.1:17401".to_owned()),
         ];
-        let rt0 = build_strict_runtime_for_node(dir0.path(), 0, &addrs, tp.clone());
-        let rt1 = build_strict_runtime_for_node(dir1.path(), 1, &addrs, tp);
+        let rt0 = build_strict_runtime_for_node(dir0.path(), 0, &addrs, tp.clone(), true);
+        let rt1 = build_strict_runtime_for_node(dir1.path(), 1, &addrs, tp, true);
         struct AlwaysOkGate;
         impl crate::forward::ForwardAuthGate for AlwaysOkGate {
             fn peer_fleet_enforced(&self) -> bool {
