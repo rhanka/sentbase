@@ -2026,37 +2026,74 @@ async function scenarioForeignCertificate(): Promise<void> {
   console.log(`lab: issued foreign-cluster leaf for ${target} (identity opendb://${foreignCluster}/node/${nodeId})`);
 
   // Save the correct material, then publish the foreign leaf into the
-  // target pod's source directory only.
+  // target pod's source directory only — atomically (temp file + rename,
+  // as in publishSourceGeneration) so the sidecar never stages a torn
+  // cert/key pair from this pod's still-running predecessor (R2-P2-2).
   const nodesRoot = join(PKI_MOUNT_HOST, TLS_CLUSTER_NAME, "nodes");
   const podDir = join(nodesRoot, target);
   const savedCrt = readFileSync(join(podDir, "tls.crt"));
   const savedKey = readFileSync(join(podDir, "tls.key"));
-  writeFileSync(join(podDir, "tls.crt"), readFileSync(foreignCrt), { mode: 0o644 });
-  writeFileSync(join(podDir, "tls.key"), readFileSync(foreignKey), { mode: 0o644 });
+  const publishAtomically = (name: string, bytes: Buffer): void => {
+    const tmp = join(podDir, `.${name}.tmp.${process.pid}`);
+    writeFileSync(tmp, bytes, { mode: 0o644 });
+    renameSync(tmp, join(podDir, name));
+  };
+  publishAtomically("tls.crt", readFileSync(foreignCrt));
+  publishAtomically("tls.key", readFileSync(foreignKey));
 
-  // Delete the pod; the replacement must refuse to start.
+  // Delete the pod; the replacement must refuse to start BECAUSE the leaf
+  // identity names another cluster — any other crash does not count.
   await kubectlOrFail(["-n", LAB_NAMESPACE, "delete", "pod", target, "--wait=false"]);
-  console.log(`lab: deleted ${target} with foreign certificate; waiting for the refusal`);
+  console.log(`lab: deleted ${target} with foreign certificate; waiting for the identity refusal`);
 
-  // The node should fail its startup classification or material validation.
-  // Poll the pod state for a terminated/crashlooping node container.
+  const isIdentityRefusal = (text: string): boolean =>
+    /does not match local cluster|ClusterMismatch|cluster name does not match|cluster mismatch/i.test(text) ||
+    (/identity/i.test(text) && /cluster/i.test(text));
+  const refusalExcerpt = (text: string): string => {
+    const line = text
+      .split("\n")
+      .find((l) => isIdentityRefusal(l) && /does not match local cluster|ClusterMismatch/i.test(l)) ??
+      text.split("\n").find((l) => /identity/i.test(l) && /cluster/i.test(l)) ??
+      "";
+    return line.trim().slice(0, 240);
+  };
+  const nodeLogText = async (): Promise<string> => {
+    let text = "";
+    for (const previous of [false, true]) {
+      try {
+        text +=
+          (await kubectl(
+            ["-n", LAB_NAMESPACE, "logs", `pod/${target}`, "-c", "opendb-node", ...(previous ? ["--previous"] : [])],
+            { timeout: 15_000 }
+          )) + "\n";
+      } catch {
+        // No logs yet / no previous container: keep polling.
+      }
+    }
+    return text;
+  };
+
   const refuseDeadline = Date.now() + 180_000;
   let refused = false;
   let refuseDetail = "";
+  let lastCrashDetail = "no terminated/crashlooping node container observed";
   while (Date.now() < refuseDeadline) {
     const state = await readPodState(target).catch(() => null);
-    if (state !== null) {
-      const node = (state.containerStatuses ?? []).find((c) => c.name === "opendb-node");
-      const terminated = node?.state?.terminated;
-      const waiting = node?.state?.waiting;
-      if (terminated !== undefined && terminated.exitCode !== 0) {
+    const node = state === null ? undefined : (state.containerStatuses ?? []).find((c) => c.name === "opendb-node");
+    const terminated = node?.state?.terminated;
+    const waiting = node?.state?.waiting;
+    const crashed =
+      (terminated !== undefined && terminated.exitCode !== 0) ||
+      waiting?.reason === "CrashLoopBackOff" ||
+      waiting?.reason === "Error";
+    if (crashed) {
+      lastCrashDetail =
+        `node crash observed (terminated exitCode=${terminated?.exitCode ?? "?"} reason=${terminated?.reason ?? waiting?.reason ?? "?"}) ` +
+        `waitingMessage=${(waiting?.message ?? "").slice(0, 160)}`;
+      const evidence = `${waiting?.message ?? ""}\n${terminated?.message ?? ""}\n${await nodeLogText()}`;
+      if (isIdentityRefusal(evidence)) {
         refused = true;
-        refuseDetail = `node terminated exitCode=${terminated.exitCode} reason=${terminated.reason ?? "?"}`;
-        break;
-      }
-      if (waiting?.reason === "CrashLoopBackOff" || waiting?.reason === "Error") {
-        refused = true;
-        refuseDetail = `node waiting reason=${waiting.reason} message=${(waiting.message ?? "").slice(0, 200)}`;
+        refuseDetail = `${lastCrashDetail}; identity refusal in log: ${refusalExcerpt(evidence) || "(matched cluster/identity text)"}`;
         break;
       }
     }
@@ -2066,12 +2103,15 @@ async function scenarioForeignCertificate(): Promise<void> {
   record(
     "foreign-cluster certificate refused",
     refused ? "ok" : "failed",
-    refused ? refuseDetail : `${target} was not refused within 180s; the foreign leaf may have been accepted`
+    refused
+      ? refuseDetail
+      : `${target} identity refusal not proven within 180s: ${lastCrashDetail}; a refusal without the cluster-identity text does not count`
   );
 
-  // Restore the correct material and delete the pod again to recover.
-  writeFileSync(join(podDir, "tls.crt"), savedCrt, { mode: 0o644 });
-  writeFileSync(join(podDir, "tls.key"), savedKey, { mode: 0o644 });
+  // Restore the correct material atomically and delete the pod again;
+  // recovery is verified through /status, not container start alone.
+  publishAtomically("tls.crt", savedCrt);
+  publishAtomically("tls.key", savedKey);
   await kubectlOrFail(["-n", LAB_NAMESPACE, "delete", "pod", target, "--wait=false"]);
   await waitForPodCondition(
     "pod recovered with correct certificate",
@@ -2082,7 +2122,30 @@ async function scenarioForeignCertificate(): Promise<void> {
     record("foreign-cert recovery", "failed", formatError(error));
     throw error;
   });
-  record("foreign-cert recovery", "ok", `${target} restarted with the correct certificate`);
+  const expectedIdentity = `opendb://${TLS_CLUSTER_NAME}/node/${nodeId}`;
+  const recoveryDeadline = Date.now() + 180_000;
+  let recovered = false;
+  let recoveryDetail = "no /status read";
+  while (Date.now() < recoveryDeadline) {
+    const status = await readPodStatus(target).catch(() => null);
+    const identity = status?.peerTls?.certificate?.identity ?? null;
+    const mode = status?.peerTls?.mode ?? null;
+    const fleetState = status?.peerTls?.fleetState ?? null;
+    recoveryDetail = `identity=${identity ?? "null"} mode=${mode ?? "?"} fleetState=${fleetState ?? "?"}`;
+    if (identity === expectedIdentity && mode === "strict" && fleetState === "confirmed") {
+      recovered = true;
+      break;
+    }
+    await delay(3000);
+  }
+  record(
+    "foreign-cert recovery",
+    recovered ? "ok" : "failed",
+    recovered
+      ? `${target} restarted with the correct certificate (${recoveryDetail})`
+      : `${target} did not recover to the correct identity/strict/confirmed /status within 180s (${recoveryDetail})`
+  );
+  if (!recovered) throw new Error("foreign-cert recovery not proven via /status");
 }
 
 /** PVC identity bound to a pod (claim name, PVC uid, volume name) for retention checks. */
