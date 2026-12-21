@@ -2132,7 +2132,10 @@ impl DialOptions {
 
     pub const fn snapshot_transfer() -> Self {
         Self {
-            allow_plaintext_retry: true,
+            // §8.3 / T-10 defense in depth (review r1 P2-3): a shipping build
+            // never retries a snapshot transfer in plaintext; enforcing nodes
+            // already block the retry via `is_plaintext_closed()`.
+            allow_plaintext_retry: cfg!(feature = "test-forward-auth"),
             is_authority_probe: false,
             use_persistent_refusal_cache: false,
         }
