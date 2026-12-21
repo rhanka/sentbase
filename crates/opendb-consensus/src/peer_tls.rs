@@ -5336,12 +5336,16 @@ impl PeerTlsRuntime {
                         fleet: rollback_fleet,
                     };
                     let rollback_seq = st.fleet_write_seq;
+                    #[cfg(test)]
+                    let rollback_dir_sync_failure = st.fleet_dir_sync_failure;
+                    #[cfg(not(test))]
+                    let rollback_dir_sync_failure = dir_sync_failure;
                     drop(st);
                     match rewrite_peer_enforced_latch_durable(
                         &data_dir,
                         &rollback_latch,
                         &epoch,
-                        dir_sync_failure,
+                        rollback_dir_sync_failure,
                     ) {
                         Ok(_) => {
                             let mut st =
