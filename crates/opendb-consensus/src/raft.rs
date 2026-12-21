@@ -36757,12 +36757,16 @@ mod peer_tls_11h_tests {
         nodes: &[Arc<RootRangeRaftHarness>],
         servers: Vec<tokio::task::JoinHandle<OpenDbResult<()>>>,
     ) {
-        for s in servers {
+        for (i, s) in servers.into_iter().enumerate() {
             s.abort();
-            let _ = s.await;
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(15), s)
+                .await
+                .unwrap_or_else(|_| panic!("timed out awaiting aborted server {i}"));
         }
-        for n in nodes {
-            let _ = n.shutdown().await;
+        for (i, n) in nodes.iter().enumerate() {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(15), n.shutdown())
+                .await
+                .unwrap_or_else(|_| panic!("timed out shutting down node {i}"));
         }
     }
 
@@ -38660,8 +38664,12 @@ mod peer_tls_11h_tests {
         .await;
 
         server4.abort();
-        let _ = server4.await;
-        let _ = node4.shutdown().await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(15), server4)
+            .await
+            .expect("timed out awaiting aborted server4");
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(15), node4.shutdown())
+            .await
+            .expect("timed out shutting down node4");
         stop_cluster(&nodes, servers).await;
     }
 
