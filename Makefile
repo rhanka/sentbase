@@ -164,6 +164,19 @@ test-release-fixture-rejection: toolchain ## Verify release refuses the forwardi
 	    done; \
 	  done'
 
+.PHONY: test-release-snapshot-path
+test-release-snapshot-path: toolchain ## Run 11h release-profile internal tests (real TLS) + shipping-binary refusal (ODB-RAFT-11h BR11h-EX1)
+	$(TOOLCHAIN_RUN) env OPENDB_SHIPPING_BUILD=1 $(CARGO) test -p opendb-consensus --release --locked --lib -- peer_tls_11h_tests
+	$(TOOLCHAIN_RUN) env OPENDB_SHIPPING_BUILD=1 $(CARGO) build -p opendb-node --release --locked
+	$(TOOLCHAIN_RUN) bash -ec '\
+	  test_dir=$$(mktemp -d); trap "rm -r \"$$test_dir\"" EXIT; \
+	  for flag in OPENDB_RAFT_SNAPSHOTS OPENDB_TEST_RAFT_SNAPSHOTS; do \
+	    if message=$$(timeout 10s env OPENDB_RAFT_SNAPSHOTS=off OPENDB_TEST_RAFT_SNAPSHOTS=off "$$flag=on" \
+	      target/release/opendb-node --node-id 0 --data-dir "$$test_dir/data" 2>&1); then exit 1; fi; \
+	    printf "%s\n" "$$message"; printf "%s\n" "$$message" | grep -Fq "$$flag"; \
+	    test ! -e "$$test_dir/data"; \
+	  done'
+
 .PHONY: build-test-forward
 build-test-forward: toolchain ## Build with the test-forward-auth fixture feature (ODB-RAFT-08 BR08-EX2)
 	$(TOOLCHAIN_RUN) $(CARGO) build --workspace --locked --features test-forward-auth
