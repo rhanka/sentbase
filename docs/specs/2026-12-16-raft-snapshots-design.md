@@ -3770,6 +3770,66 @@ cargo build or test run, per brief):
 - r5c rechecked `fe4281a` (including `trigger_snapshot_fixture_one_shot`)
   and openraft 0.10.2 by source inspection. See [Part r5c](#part-r5c).
 
+### Part r6 — ODB-RAFT-11h snapshot production path (2026-12-19)
+
+Lot 11h of `docs/specs/2026-12-19-raft-peer-mtls-design.md` (ODB-RAFT-11 r5)
+implements the §11.1 snapshot production path on top of the r5c as-built
+code. This note records the deltas against the r5c text; the r5c sections
+themselves are unchanged.
+
+- **Arm/permission separation (§11.1).** `SnapshotConfig.build_configured`
+  is renamed `build_armed` and carried independently of
+  `snapshots_permitted`. `validate()` no longer requires permission for the
+  arm. `root_range_raft_config` arms `SnapshotPolicy::LogsSinceLast(N)`
+  from `build_armed` alone, so an armed node is built with its log and byte
+  thresholds whether or not it is permitted yet (the arm survives a pending
+  start). `config.rs::validate_snapshot_gates` still refuses
+  `OPENDB_RAFT_SNAPSHOTS=on` in shipping builds; the fixture path is
+  unchanged.
+- **Production permission predicates (§11.1).** `SnapshotRuntimePolicy`
+  gains `peer_tls: Arc<PeerTlsRuntime>` and `fleet_enforced: AtomicBool`.
+  `snapshots_permitted()` = static fixture permission OR
+  `peer_tls.peer_auth_enforced()` (runtime, monotonic).
+  `snapshot_receive_permitted_for(auth)` requires a `Tls` stream record plus
+  `production_permitted()` on the production path; the fixture path permits
+  as today. The build predicate ANDs `fleet_build_ok()` =
+  `fixture_permission || fleet_enforced`; the forwarder loop refreshes the
+  fleet term each pass from live metrics via `set_fleet_enforced()` and
+  wakes the watchdog on change, so a fleet resumption reconstructs pending
+  work.
+- **Evidence binding (§11.1).** `SnapshotClusterVersionLatch` gains
+  `confirmation_provenance: Option<SnapshotConfirmationProvenance>`
+  (`{kind: "peer-mtls", enforcement_epoch}`). The raw decoder refuses
+  unknown kinds. `initialize_from_startup` checks the epoch against
+  `peer_tls.enforcement_epoch()`; a mismatch (legacy record, fixture
+  record, stopped-reset survivor) takes the initial path: confirmed voters
+  cleared, revocations carried apart in `carried_revocations` until fresh
+  positives clear them, `update_pending = true`. `(None, None)` — no
+  provenance and no current epoch — keeps the fixture/off-mode behavior.
+  The planner stamps new latches with `current_confirmation_provenance()`
+  (present only under production permission). Self confirms only as a voter
+  via local receive eligibility.
+- **Plaintext binary snapshot dispatch** now requires fixture permission
+  only; the production path refuses plaintext binary snapshots.
+  Post-handshake dispatch and the install_permitted capture use
+  `snapshot_receive_permitted_for(&auth)`.
+- **Tests.** `mod peer_tls_11h_tests` in `raft.rs` covers the §14 lot 11h
+  acceptance items: armed log-count builds after activation and after
+  restart (h1), fleet last-prerequisite and suspension/resumption (h2),
+  evidence binding initial path and provenance (h4), self-as-voter and
+  explicit `0` (h5), failed transfer (h5b), installed-snapshot restart
+  (h5c), shipping config refusal (h8). The `make
+  test-release-snapshot-path` target (BR11h-EX1) runs the module under
+  `--release` with `OPENDB_SHIPPING_BUILD=1` and real TLS, plus the
+  negative release-binary refusal check for both snapshot switches.
+- **Deferred acceptance items** (precise reasons in
+  `.h2a/RAFT11H-REPORT.md`): joint membership change under the production
+  path, CA rotation mid-install, and the empty-joiner-under-new-ID scenario
+  after leader purge — each requires multi-node orchestration beyond what
+  this lot's disk and time budget allows; the single-node and policy-level
+  primitives they compose from are covered by h1-h5c and the existing
+  09f/11g suites.
+
 
 
 
