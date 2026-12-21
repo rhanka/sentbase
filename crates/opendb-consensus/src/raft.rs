@@ -1185,12 +1185,12 @@ impl SnapshotRuntimePolicy {
         if !self.production_permitted() {
             return None;
         }
-        self.peer_tls.enforcement_epoch().map(|enforcement_epoch| {
-            SnapshotConfirmationProvenance {
+        self.peer_tls
+            .enforcement_epoch()
+            .map(|enforcement_epoch| SnapshotConfirmationProvenance {
                 kind: "peer-mtls".to_owned(),
                 enforcement_epoch,
-            }
-        })
+            })
     }
 
     /// Static (fixture/test-gate) permission, as opposed to the production
@@ -1843,7 +1843,10 @@ impl RootRangeRaftHarness {
         peer_tls: Arc<PeerTlsRuntime>,
     ) -> OpenDbResult<Self> {
         snapshot_config.validate()?;
-        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&snapshot_config, Arc::clone(&peer_tls)));
+        let policy = Arc::new(SnapshotRuntimePolicy::from_config(
+            &snapshot_config,
+            Arc::clone(&peer_tls),
+        ));
         Self::new_with_policy_config_and_prober(
             node_id,
             false,
@@ -1887,7 +1890,10 @@ impl RootRangeRaftHarness {
         peer_tls: Arc<PeerTlsRuntime>,
     ) -> OpenDbResult<Self> {
         snapshot_config.validate()?;
-        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&snapshot_config, Arc::clone(&peer_tls)));
+        let policy = Arc::new(SnapshotRuntimePolicy::from_config(
+            &snapshot_config,
+            Arc::clone(&peer_tls),
+        ));
         Self::new_with_policy_config_and_prober(
             node_id,
             true,
@@ -4681,7 +4687,7 @@ impl RootRangeRaftHarness {
         // flip between this check and SM execution can never surface an `Err`
         // (Fatal::StorageError) to openraft (Rule S-8). §11.1 / T-10: the
         // decision is a property of the stream record.
-        let install_permitted = self.policy.snapshot_receive_permitted_for(&auth);
+        let install_permitted = self.policy.snapshot_receive_permitted_for(auth);
         if !install_permitted {
             drop(install_gate);
             drop(file);
@@ -12110,128 +12116,128 @@ fn plan_snapshot_cluster_latch_update(
         }
     } else {
         match &st.latch {
-        Some(cur) if cur.membership_log_id == curr_id => {
-            // Same membership: retain confirmed/revoked sets across silence
-            // and expiry; fresh `1` adds or clears revocation; fresh `0` on
-            // a confirmed voter adds to `revoked_voters`.
-            let mut new_confirmed: BTreeSet<OpenDbRaftNodeId> = cur
-                .confirmed_voters
-                .intersection(&voters)
-                .copied()
-                .collect();
-            new_confirmed.extend(freshly_confirmed.iter().copied());
-            let mut new_revoked: BTreeSet<OpenDbRaftNodeId> = cur
-                .revoked_voters
-                .intersection(&new_confirmed)
-                .copied()
-                .filter(|v| !freshly_confirmed.contains(v))
-                .collect();
-            // Preserve unpersisted pending revocations across reply expiry
-            // until durably persisted or explicitly cleared by a fresh `1`
-            // (design §§9.2, 10.1, 12).
-            for &p in &st.pending_revocations {
-                if new_confirmed.contains(&p) && !freshly_confirmed.contains(&p) {
-                    new_revoked.insert(p);
-                }
-            }
-            for &z in &explicit_zeros {
-                if new_confirmed.contains(&z) {
-                    new_revoked.insert(z);
-                }
-            }
-            if !new_confirmed.is_empty()
-                && (new_confirmed != cur.confirmed_voters
-                    || new_revoked != cur.revoked_voters
-                    || st.latch_error.is_some())
-            {
-                st.pending_revocations = new_revoked
-                    .difference(&cur.revoked_voters)
+            Some(cur) if cur.membership_log_id == curr_id => {
+                // Same membership: retain confirmed/revoked sets across silence
+                // and expiry; fresh `1` adds or clears revocation; fresh `0` on
+                // a confirmed voter adds to `revoked_voters`.
+                let mut new_confirmed: BTreeSet<OpenDbRaftNodeId> = cur
+                    .confirmed_voters
+                    .intersection(&voters)
                     .copied()
                     .collect();
-                st.update_pending = true;
-                Some(SnapshotClusterVersionLatch {
-                    finalized: true,
-                    receive_version: SNAPSHOT_CAPABILITY_RECEIVE_VERSION,
-                    membership_log_id: curr_id,
-                    confirmed_voters: new_confirmed,
-                    revoked_voters: new_revoked,
-                    confirmation_provenance: provenance.clone(),
-                })
-            } else {
-                st.pending_revocations.clear();
-                st.update_pending = false;
-                None
-            }
-        }
-        Some(cur) => {
-            // Membership changed (`cur.membership_log_id != curr_id`):
-            // evaluate R-1 `apply()` pair continuity only when
-            // `applied_id == Some(curr_id)` (no pair yet means retry).
-            let carryover = match &st.prev_observed_membership {
-                Some((prev_id, prev_voters)) if *prev_id == cur.membership_log_id => {
-                    if applied_id != Some(curr_id) {
-                        CarryoverCheck::PendingApply
-                    } else if applied_pair == Some((Some(*prev_id), curr_id)) {
-                        let carried = voters
-                            .iter()
-                            .copied()
-                            .filter(|v| {
-                                prev_voters.contains(v)
-                                    && cur.confirmed_voters.contains(v)
-                                    && !cur.revoked_voters.contains(v)
-                            })
-                            .collect();
-                        CarryoverCheck::Resolved(carried)
-                    } else {
-                        CarryoverCheck::Resolved(BTreeSet::new())
+                new_confirmed.extend(freshly_confirmed.iter().copied());
+                let mut new_revoked: BTreeSet<OpenDbRaftNodeId> = cur
+                    .revoked_voters
+                    .intersection(&new_confirmed)
+                    .copied()
+                    .filter(|v| !freshly_confirmed.contains(v))
+                    .collect();
+                // Preserve unpersisted pending revocations across reply expiry
+                // until durably persisted or explicitly cleared by a fresh `1`
+                // (design §§9.2, 10.1, 12).
+                for &p in &st.pending_revocations {
+                    if new_confirmed.contains(&p) && !freshly_confirmed.contains(&p) {
+                        new_revoked.insert(p);
                     }
                 }
-                _ => CarryoverCheck::Resolved(BTreeSet::new()),
-            };
-
-            match carryover {
-                CarryoverCheck::PendingApply => {
-                    st.update_pending = true;
-                    if freshly_confirmed == voters && explicit_zeros.is_empty() {
-                        Some(SnapshotClusterVersionLatch {
-                            finalized: true,
-                            receive_version: SNAPSHOT_CAPABILITY_RECEIVE_VERSION,
-                            membership_log_id: curr_id,
-                            confirmed_voters: voters,
-                            revoked_voters: BTreeSet::new(),
-                            confirmation_provenance: provenance.clone(),
-                        })
-                    } else {
-                        None
+                for &z in &explicit_zeros {
+                    if new_confirmed.contains(&z) {
+                        new_revoked.insert(z);
                     }
                 }
-                CarryoverCheck::Resolved(continuously_confirmed) => {
-                    let mut next_confirmed = continuously_confirmed;
-                    next_confirmed.extend(freshly_confirmed.iter().copied());
-                    let next_revoked: BTreeSet<OpenDbRaftNodeId> = next_confirmed
-                        .intersection(&explicit_zeros)
+                if !new_confirmed.is_empty()
+                    && (new_confirmed != cur.confirmed_voters
+                        || new_revoked != cur.revoked_voters
+                        || st.latch_error.is_some())
+                {
+                    st.pending_revocations = new_revoked
+                        .difference(&cur.revoked_voters)
                         .copied()
                         .collect();
                     st.update_pending = true;
-                    if next_confirmed.is_empty() {
-                        // Design §9.2: if no confirmed IDs survive, keep the
-                        // old record inactive on disk until a non-empty
-                        // replacement is possible.
-                        None
-                    } else {
-                        Some(SnapshotClusterVersionLatch {
-                            finalized: true,
-                            receive_version: SNAPSHOT_CAPABILITY_RECEIVE_VERSION,
-                            membership_log_id: curr_id,
-                            confirmed_voters: next_confirmed,
-                            revoked_voters: next_revoked,
-                            confirmation_provenance: provenance.clone(),
-                        })
+                    Some(SnapshotClusterVersionLatch {
+                        finalized: true,
+                        receive_version: SNAPSHOT_CAPABILITY_RECEIVE_VERSION,
+                        membership_log_id: curr_id,
+                        confirmed_voters: new_confirmed,
+                        revoked_voters: new_revoked,
+                        confirmation_provenance: provenance.clone(),
+                    })
+                } else {
+                    st.pending_revocations.clear();
+                    st.update_pending = false;
+                    None
+                }
+            }
+            Some(cur) => {
+                // Membership changed (`cur.membership_log_id != curr_id`):
+                // evaluate R-1 `apply()` pair continuity only when
+                // `applied_id == Some(curr_id)` (no pair yet means retry).
+                let carryover = match &st.prev_observed_membership {
+                    Some((prev_id, prev_voters)) if *prev_id == cur.membership_log_id => {
+                        if applied_id != Some(curr_id) {
+                            CarryoverCheck::PendingApply
+                        } else if applied_pair == Some((Some(*prev_id), curr_id)) {
+                            let carried = voters
+                                .iter()
+                                .copied()
+                                .filter(|v| {
+                                    prev_voters.contains(v)
+                                        && cur.confirmed_voters.contains(v)
+                                        && !cur.revoked_voters.contains(v)
+                                })
+                                .collect();
+                            CarryoverCheck::Resolved(carried)
+                        } else {
+                            CarryoverCheck::Resolved(BTreeSet::new())
+                        }
+                    }
+                    _ => CarryoverCheck::Resolved(BTreeSet::new()),
+                };
+
+                match carryover {
+                    CarryoverCheck::PendingApply => {
+                        st.update_pending = true;
+                        if freshly_confirmed == voters && explicit_zeros.is_empty() {
+                            Some(SnapshotClusterVersionLatch {
+                                finalized: true,
+                                receive_version: SNAPSHOT_CAPABILITY_RECEIVE_VERSION,
+                                membership_log_id: curr_id,
+                                confirmed_voters: voters,
+                                revoked_voters: BTreeSet::new(),
+                                confirmation_provenance: provenance.clone(),
+                            })
+                        } else {
+                            None
+                        }
+                    }
+                    CarryoverCheck::Resolved(continuously_confirmed) => {
+                        let mut next_confirmed = continuously_confirmed;
+                        next_confirmed.extend(freshly_confirmed.iter().copied());
+                        let next_revoked: BTreeSet<OpenDbRaftNodeId> = next_confirmed
+                            .intersection(&explicit_zeros)
+                            .copied()
+                            .collect();
+                        st.update_pending = true;
+                        if next_confirmed.is_empty() {
+                            // Design §9.2: if no confirmed IDs survive, keep the
+                            // old record inactive on disk until a non-empty
+                            // replacement is possible.
+                            None
+                        } else {
+                            Some(SnapshotClusterVersionLatch {
+                                finalized: true,
+                                receive_version: SNAPSHOT_CAPABILITY_RECEIVE_VERSION,
+                                membership_log_id: curr_id,
+                                confirmed_voters: next_confirmed,
+                                revoked_voters: next_revoked,
+                                confirmation_provenance: provenance.clone(),
+                            })
+                        }
                     }
                 }
             }
-        }
-        None => unreachable!("initial_path covers None"),
+            None => unreachable!("initial_path covers None"),
         }
     };
     st.recompute_build_eligible(permitted, configured);
@@ -22514,7 +22520,10 @@ mod tests {
         let mut cfg = SnapshotConfig::default_for_build();
         cfg.snapshots_permitted = true;
         cfg.build_armed = true;
-        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg, PeerTlsRuntime::off(0)));
+        let policy = Arc::new(SnapshotRuntimePolicy::from_config(
+            &cfg,
+            PeerTlsRuntime::off(0),
+        ));
         let root_range = RootRange::new_with_authority_and_bootstrap_replicas(
             dir.path(),
             crate::root_range::RootRangeAuthority::Standalone,
@@ -22674,7 +22683,10 @@ mod tests {
         let mut cfg = SnapshotConfig::default_for_build();
         cfg.snapshots_permitted = true;
         cfg.build_armed = true;
-        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg, PeerTlsRuntime::off(0)));
+        let policy = Arc::new(SnapshotRuntimePolicy::from_config(
+            &cfg,
+            PeerTlsRuntime::off(0),
+        ));
         let root_range = RootRange::new_with_authority_and_bootstrap_replicas(
             dir.path(),
             crate::root_range::RootRangeAuthority::Standalone,
@@ -22798,7 +22810,10 @@ mod tests {
         let mut cfg = SnapshotConfig::default_for_build();
         cfg.snapshots_permitted = true;
         cfg.build_armed = true;
-        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg, PeerTlsRuntime::off(0)));
+        let policy = Arc::new(SnapshotRuntimePolicy::from_config(
+            &cfg,
+            PeerTlsRuntime::off(0),
+        ));
         let root_range = RootRange::new_with_authority_and_bootstrap_replicas(
             dir.path(),
             crate::root_range::RootRangeAuthority::Standalone,
@@ -22922,7 +22937,10 @@ mod tests {
         let mut cfg = SnapshotConfig::default_for_build();
         cfg.snapshots_permitted = true;
         cfg.build_armed = true;
-        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg, PeerTlsRuntime::off(0)));
+        let policy = Arc::new(SnapshotRuntimePolicy::from_config(
+            &cfg,
+            PeerTlsRuntime::off(0),
+        ));
         let clock = ManualProberClock::new(1_000);
         let prober_cfg = SnapshotProberConfig::default();
         let write_lock = tokio::sync::Mutex::new(());
@@ -23102,7 +23120,10 @@ mod tests {
         let mut cfg = SnapshotConfig::default_for_build();
         cfg.snapshots_permitted = true;
         cfg.build_armed = true;
-        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg, PeerTlsRuntime::off(0)));
+        let policy = Arc::new(SnapshotRuntimePolicy::from_config(
+            &cfg,
+            PeerTlsRuntime::off(0),
+        ));
         let clock = ManualProberClock::new(10_000);
         let prober_cfg = SnapshotProberConfig {
             freshness_window: std::time::Duration::from_secs(30),
@@ -23313,7 +23334,10 @@ mod tests {
         let mut cfg = SnapshotConfig::default_for_build();
         cfg.snapshots_permitted = true;
         cfg.build_armed = true;
-        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg, PeerTlsRuntime::off(0)));
+        let policy = Arc::new(SnapshotRuntimePolicy::from_config(
+            &cfg,
+            PeerTlsRuntime::off(0),
+        ));
         let clock = ManualProberClock::new(5_000);
         let prober_cfg = SnapshotProberConfig {
             freshness_window: std::time::Duration::from_secs(30),
@@ -23494,7 +23518,10 @@ mod tests {
         let mut cfg = SnapshotConfig::default_for_build();
         cfg.snapshots_permitted = true;
         cfg.build_armed = true;
-        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg, PeerTlsRuntime::off(0)));
+        let policy = Arc::new(SnapshotRuntimePolicy::from_config(
+            &cfg,
+            PeerTlsRuntime::off(0),
+        ));
         let clock = ManualProberClock::new(10_000);
         let prober_cfg = SnapshotProberConfig {
             freshness_window: std::time::Duration::from_secs(30),
@@ -23697,7 +23724,10 @@ mod tests {
         let mut cfg = SnapshotConfig::default_for_build();
         cfg.snapshots_permitted = true;
         cfg.build_armed = true;
-        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg, PeerTlsRuntime::off(0)));
+        let policy = Arc::new(SnapshotRuntimePolicy::from_config(
+            &cfg,
+            PeerTlsRuntime::off(0),
+        ));
         let root_range = RootRange::new_with_authority_and_bootstrap_replicas(
             dir.path(),
             crate::root_range::RootRangeAuthority::Standalone,
@@ -24102,7 +24132,10 @@ mod tests {
         let mut cfg = SnapshotConfig::default_for_build();
         cfg.snapshots_permitted = true;
         cfg.build_armed = true;
-        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg, PeerTlsRuntime::off(0)));
+        let policy = Arc::new(SnapshotRuntimePolicy::from_config(
+            &cfg,
+            PeerTlsRuntime::off(0),
+        ));
         let clock = ManualProberClock::new(1_000);
         let prober_cfg = SnapshotProberConfig::default();
 
@@ -24282,7 +24315,10 @@ mod tests {
             let mut cfg = SnapshotConfig::default_for_build();
             cfg.snapshots_permitted = true;
             cfg.build_armed = true;
-            let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg, PeerTlsRuntime::off(0)));
+            let policy = Arc::new(SnapshotRuntimePolicy::from_config(
+                &cfg,
+                PeerTlsRuntime::off(0),
+            ));
             if send_enabled {
                 policy.set_gates(SnapshotGates::enabled());
             }
@@ -24398,7 +24434,10 @@ mod tests {
         let mut cfg = SnapshotConfig::default_for_build();
         cfg.snapshots_permitted = true;
         cfg.build_armed = true;
-        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg, PeerTlsRuntime::off(0)));
+        let policy = Arc::new(SnapshotRuntimePolicy::from_config(
+            &cfg,
+            PeerTlsRuntime::off(0),
+        ));
         observe_effective_membership(&policy, &mem1, now);
         policy.set_applied_membership_id(Some(m1));
         {
@@ -24694,7 +24733,10 @@ mod tests {
         let mut cfg = SnapshotConfig::default_for_build();
         cfg.snapshots_permitted = true;
         cfg.build_armed = true;
-        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg, PeerTlsRuntime::off(0)));
+        let policy = Arc::new(SnapshotRuntimePolicy::from_config(
+            &cfg,
+            PeerTlsRuntime::off(0),
+        ));
         policy.set_gates(SnapshotGates::enabled());
         observe_effective_membership(&policy, &mem1, std::time::Duration::from_secs(1));
         policy.set_applied_membership_id(Some(m1));
@@ -24799,7 +24841,10 @@ mod tests {
         let mut cfg = SnapshotConfig::default_for_build();
         cfg.snapshots_permitted = true;
         cfg.build_armed = true;
-        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg, PeerTlsRuntime::off(0)));
+        let policy = Arc::new(SnapshotRuntimePolicy::from_config(
+            &cfg,
+            PeerTlsRuntime::off(0),
+        ));
         policy.set_gates(SnapshotGates::enabled());
         observe_effective_membership(&policy, &mem1, std::time::Duration::from_secs(1));
         policy.set_applied_membership_id(Some(m1));
@@ -26959,7 +27004,10 @@ mod tests {
         p_cfg.snapshots_permitted = true;
         p_cfg.build_armed = true;
         p_cfg.binary_version = "0.9.9".to_owned();
-        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&p_cfg, PeerTlsRuntime::off(0)));
+        let policy = Arc::new(SnapshotRuntimePolicy::from_config(
+            &p_cfg,
+            PeerTlsRuntime::off(0),
+        ));
 
         // 3a. Empty voter set: both `confirmedVoters` and `peers` are `[]`.
         assert_eq!(
@@ -28192,7 +28240,10 @@ mod tests {
             cfg.build_armed = case.configured;
             cfg.byte_threshold = 1;
             cfg.log_threshold = 100_000;
-            let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg, PeerTlsRuntime::off(0)));
+            let policy = Arc::new(SnapshotRuntimePolicy::from_config(
+                &cfg,
+                PeerTlsRuntime::off(0),
+            ));
             let root_range = RootRange::new_with_authority_and_bootstrap_replicas(
                 &case_dir,
                 crate::root_range::RootRangeAuthority::Standalone,
@@ -28570,7 +28621,10 @@ mod tests {
         let mut cfg = SnapshotConfig::default_for_build();
         cfg.snapshots_permitted = true;
         cfg.build_armed = true;
-        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg, PeerTlsRuntime::off(0)));
+        let policy = Arc::new(SnapshotRuntimePolicy::from_config(
+            &cfg,
+            PeerTlsRuntime::off(0),
+        ));
         let clock = ManualProberClock::new(1_000);
         let prober_cfg = SnapshotProberConfig {
             probe_interval: std::time::Duration::from_millis(50),
@@ -28687,7 +28741,10 @@ mod tests {
             let mut cfg = SnapshotConfig::default_for_build();
             cfg.snapshots_permitted = true;
             cfg.build_armed = true;
-            let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg, PeerTlsRuntime::off(0)));
+            let policy = Arc::new(SnapshotRuntimePolicy::from_config(
+                &cfg,
+                PeerTlsRuntime::off(0),
+            ));
             observe_effective_membership(&policy, &mem1, std::time::Duration::from_secs(1));
             policy.set_applied_membership_id(Some(m1));
             {
@@ -36191,7 +36248,9 @@ mod peer_tls_11g_tests {
 #[cfg(test)]
 mod peer_tls_11h_tests {
     use super::*;
-    use crate::peer_tls::test_x509::{AdjustableTimeProvider, load_fixture_keypair, make_ca_cert, make_leaf_cert};
+    use crate::peer_tls::test_x509::{
+        AdjustableTimeProvider, load_fixture_keypair, make_ca_cert, make_leaf_cert,
+    };
     use crate::peer_tls::{
         DirSyncFailure, LatchWriteCrashPoint, PeerEnforcedLatchFile, PeerFleetState,
         PeerTlsEnforceMode, ROOT_RANGE_SUBDIR, RawLocalMaterial, generate_enforcement_epoch,
@@ -36397,8 +36456,7 @@ mod peer_tls_11h_tests {
         write_cmd_with_retry(nodes, mk_cmd(tx, tag), timeout).await;
     }
 
-    async fn bootstrap_11h_cluster(
-        nodes: &[Arc<RootRangeRaftHarness>], members: Vec<u64>) {
+    async fn bootstrap_11h_cluster(nodes: &[Arc<RootRangeRaftHarness>], members: Vec<u64>) {
         write_cmd_with_retry(
             nodes,
             RootRangeCommand::single(CommitRecord::root_bootstrap(members)),
@@ -36460,7 +36518,12 @@ mod peer_tls_11h_tests {
         let mut nodes: Vec<Arc<RootRangeRaftHarness>> = Vec::new();
         let mut servers = Vec::new();
         for i in 0..3 {
-            let rt = make_strict_rt(i as u64, &node_dirs[i], PeerTlsEnforceMode::Confirmed, &clock);
+            let rt = make_strict_rt(
+                i as u64,
+                &node_dirs[i],
+                PeerTlsEnforceMode::Confirmed,
+                &clock,
+            );
             let n = Arc::new(
                 RootRangeRaftHarness::new_with_snapshot_config_and_peer_tls(
                     i as u64,
@@ -36604,7 +36667,12 @@ mod peer_tls_11h_tests {
         let members = members_from_addrs(&addrs);
         for i in 0..3 {
             let listener = TcpListener::bind(addrs[i]).await.unwrap();
-            let rt = make_strict_rt(i as u64, &node_dirs[i], PeerTlsEnforceMode::Confirmed, &clock);
+            let rt = make_strict_rt(
+                i as u64,
+                &node_dirs[i],
+                PeerTlsEnforceMode::Confirmed,
+                &clock,
+            );
             // Shipping-binary startup: load the durable enforcement latch so
             // the production path reopens with the same enforcement epoch.
             let latch = read_and_validate_latch_file(&node_dirs[i], "prod", i as u64)
@@ -36621,7 +36689,9 @@ mod peer_tls_11h_tests {
                 .await
                 .unwrap(),
             );
-            servers2.push(tokio::spawn(Arc::clone(&n).serve_peer_rpc_with_listener(listener)));
+            servers2.push(tokio::spawn(
+                Arc::clone(&n).serve_peer_rpc_with_listener(listener),
+            ));
             nodes2.push(n);
         }
         wait_for_any_leader(&nodes2, Instant::now() + std::time::Duration::from_secs(10))
@@ -36637,7 +36707,13 @@ mod peer_tls_11h_tests {
             .clone();
         // Again after restart: crossing the threshold produces a snapshot.
         for tx in 30..40u64 {
-            write_with_retry(&nodes2, tx, "post-restart", std::time::Duration::from_secs(10)).await;
+            write_with_retry(
+                &nodes2,
+                tx,
+                "post-restart",
+                std::time::Duration::from_secs(10),
+            )
+            .await;
         }
         wait_snapshot_selected(&leader2, "post-restart snapshot").await;
 
@@ -36721,8 +36797,13 @@ mod peer_tls_11h_tests {
             enforced_at_unix_ms: T0 * 1000,
             fleet: PeerFleetState::Unconfirmed {},
         };
-        write_peer_enforced_latch_durable(&nd, &latch, LatchWriteCrashPoint::None, DirSyncFailure::None)
-            .unwrap();
+        write_peer_enforced_latch_durable(
+            &nd,
+            &latch,
+            LatchWriteCrashPoint::None,
+            DirSyncFailure::None,
+        )
+        .unwrap();
         rt.initialize_from_durable_latch(&latch).unwrap();
         assert!(rt.peer_auth_enforced());
         let epoch = rt.enforcement_epoch().expect("epoch");
@@ -36772,7 +36853,11 @@ mod peer_tls_11h_tests {
             serde_json::json!(m1),
             epoch
         );
-        std::fs::write(snapshot_cluster_latch_path(&snap_dir), raw_fixture.as_bytes()).unwrap();
+        std::fs::write(
+            snapshot_cluster_latch_path(&snap_dir),
+            raw_fixture.as_bytes(),
+        )
+        .unwrap();
         let decode = load_and_validate_snapshot_cluster_latch(&snap_dir).await;
         assert!(
             decode.is_err(),
@@ -36859,8 +36944,13 @@ mod peer_tls_11h_tests {
             enforced_at_unix_ms: T0 * 1000,
             fleet: PeerFleetState::Unconfirmed {},
         };
-        write_peer_enforced_latch_durable(&nd, &latch, LatchWriteCrashPoint::None, DirSyncFailure::None)
-            .unwrap();
+        write_peer_enforced_latch_durable(
+            &nd,
+            &latch,
+            LatchWriteCrashPoint::None,
+            DirSyncFailure::None,
+        )
+        .unwrap();
         rt.initialize_from_durable_latch(&latch).unwrap();
 
         let mut cfg = SnapshotConfig::default_for_build();
@@ -37008,7 +37098,8 @@ mod peer_tls_11h_tests {
     // policy; a subsequent successful build still works. -----
     #[tokio::test]
     async fn h5b_failed_transfer_keeps_core_progress() {
-        let (_dir, _clock, _node_dirs, _addrs, nodes, servers) = start_strict_cluster(1_000_000).await;
+        let (_dir, _clock, _node_dirs, _addrs, nodes, servers) =
+            start_strict_cluster(1_000_000).await;
         for n in &nodes {
             wait_build_enabled(n, "build enabled").await;
         }
@@ -37042,7 +37133,9 @@ mod peer_tls_11h_tests {
         );
         // The send path refuses: target 99 is not in the membership and the
         // production path requires a Tls stream to an authorized peer.
-        let send_result = leader.policy.snapshot_receive_permitted_for(&StreamAuth::Plaintext);
+        let send_result = leader
+            .policy
+            .snapshot_receive_permitted_for(&StreamAuth::Plaintext);
         assert!(
             !send_result,
             "production path refuses plaintext snapshot receive"
@@ -37056,7 +37149,13 @@ mod peer_tls_11h_tests {
         );
 
         // Writes still flow after the failed transfer.
-        write_with_retry(&nodes, 100, "after-failed-transfer", std::time::Duration::from_secs(10)).await;
+        write_with_retry(
+            &nodes,
+            100,
+            "after-failed-transfer",
+            std::time::Duration::from_secs(10),
+        )
+        .await;
 
         let _ = bad_target.shutdown().await;
         for s in servers {
@@ -37078,7 +37177,13 @@ mod peer_tls_11h_tests {
 
         // Write some records so there is log content to snapshot.
         for tx in 1..10u64 {
-            write_with_retry(&nodes, tx, "pre-restart", std::time::Duration::from_secs(10)).await;
+            write_with_retry(
+                &nodes,
+                tx,
+                "pre-restart",
+                std::time::Duration::from_secs(10),
+            )
+            .await;
         }
 
         // Restart all nodes (simulating an installed-snapshot restart: the
@@ -37097,7 +37202,12 @@ mod peer_tls_11h_tests {
         let mut servers2 = Vec::new();
         for i in 0..3 {
             let listener = TcpListener::bind(addrs[i]).await.unwrap();
-            let rt = make_strict_rt(i as u64, &node_dirs[i], PeerTlsEnforceMode::Confirmed, &clock);
+            let rt = make_strict_rt(
+                i as u64,
+                &node_dirs[i],
+                PeerTlsEnforceMode::Confirmed,
+                &clock,
+            );
             let latch = read_and_validate_latch_file(&node_dirs[i], "prod", i as u64)
                 .expect("durable latch persisted");
             rt.initialize_from_durable_latch(&latch).unwrap();
@@ -37112,7 +37222,9 @@ mod peer_tls_11h_tests {
                 .await
                 .unwrap(),
             );
-            servers2.push(tokio::spawn(Arc::clone(&n).serve_peer_rpc_with_listener(listener)));
+            servers2.push(tokio::spawn(
+                Arc::clone(&n).serve_peer_rpc_with_listener(listener),
+            ));
             nodes2.push(n);
         }
         wait_for_any_leader(&nodes2, Instant::now() + std::time::Duration::from_secs(10))
@@ -37120,7 +37232,13 @@ mod peer_tls_11h_tests {
             .expect("leader after restart");
 
         // Core progress continues after the restart.
-        write_with_retry(&nodes2, 50, "post-restart", std::time::Duration::from_secs(10)).await;
+        write_with_retry(
+            &nodes2,
+            50,
+            "post-restart",
+            std::time::Duration::from_secs(10),
+        )
+        .await;
         let leader2 = nodes2
             .iter()
             .find(|n| n.as_leader_id().is_ok())
@@ -37140,4 +37258,3 @@ mod peer_tls_11h_tests {
         }
     }
 }
-
