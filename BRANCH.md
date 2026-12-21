@@ -25,6 +25,7 @@ Implement lot 11j of `docs/specs/2026-12-19-raft-peer-mtls-design.md` (§14 "11j
   - `tools/check-manifests.ts`
   - `tools/peer-tls-lab/**`
   - `tests/tools/peer-tls-stager.test.ts`
+  - `tests/tools/peer-tls-lab-guards.test.ts`
   - `tests/cluster/manifests.test.ts` (via `BR11j-EX3`)
   - `Makefile` (via `BR11j-EX2`)
   - `package.json` (via `BR11j-EX4`)
@@ -85,10 +86,11 @@ Implement lot 11j of `docs/specs/2026-12-19-raft-peer-mtls-design.md` (§14 "11j
   - [x] `deploy/k8s/base`: peer-TLS Secret + stager init container + startup probe + read-only node mount, NetworkPolicy restricting the peer and forward ports to the cluster's own pods (§12.2 Isolation), features-off env (`OPENDB_PEER_TLS_MODE: "off"`).
   - [x] Extend `tools/check-manifests.ts` and `tests/cluster/manifests.test.ts`; update `deploy/k8s/README.md` (issuance commands of §12.3, shared-Secret compromise domain note).
   - [x] Commit atomically; lot gate: `make check-manifests` + `make vitest` + `make check-ts`.
-- [ ] **Lot 4 — Lab tool and `make` target**
-  - [ ] `tools/peer-tls-lab/` (Node/TS): KUBECONFIG guards (unset, outside worktree, context name mismatch all refused with a clear error), disposable k3d cluster up/down, certificate issuance per node (90 days, one per node), the §10.5 procedure from an all-old fleet with the legacy-leader branch on the first two replacements, fleet confirmation under write load, leader replacement, full CA overlap rotation with no pod restart, a pod with another cluster's certificate refused, a retained-state lagging follower that needs a snapshot.
-  - [ ] `Makefile` targets `lab-peer-tls` / `lab-peer-tls-down` (`BR11j-EX2`), npm scripts (`BR11j-EX4`).
-  - [ ] Commit atomically; lot gate: `make lint` + `make check-ts`.
+- [x] **Lot 4 — Lab tool and `make` target**
+  - [x] `tools/peer-tls-lab/` (Node/TS): KUBECONFIG guards (unset, outside worktree, context name mismatch all refused with a clear error), disposable k3d cluster up/down, certificate issuance per node (90 days, one per node), the §10.5 procedure from an all-old fleet with the legacy-leader branch on the first two replacements, fleet confirmation under write load, leader replacement, full CA overlap rotation with no pod restart, a pod with another cluster's certificate refused, a retained-state lagging follower that needs a snapshot.
+  - [x] `Makefile` targets `lab-peer-tls` / `lab-peer-tls-down` / `lab-peer-tls-status` (`BR11j-EX2`), npm scripts (`BR11j-EX4`).
+  - [x] Guard tests (`tests/tools/peer-tls-lab-guards.test.ts`): unset KUBECONFIG, outside worktree, non-existent file, context mismatch, run refusal.
+  - [x] Commit atomically; lot gate: `make check-ts` + guard tests.
 - [ ] **Lot 5 — Final validation**
   - [ ] Gates one at a time: `make lint`, `make test`, `make check`, `make scope-check`, `make check-no-python`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`, then the lab target.
   - [ ] Lab transcript summary in `.h2a/RAFT11J-REPORT.md` with the KUBECONFIG path and context name used.

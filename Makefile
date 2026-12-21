@@ -379,6 +379,22 @@ lab-recovery-prove: npm-ci ## Run the recovery scenario suite and write one rece
 lab-recovery-drill: npm-ci ## Timed restore drill on a synthetic database: SIZE_GB=n (default 1)
 	cd $(WORKTREE) && node --conditions=@sentropic/source --import tsx tools/recovery-lab/drill.ts --size-gb $(or $(strip $(SIZE_GB)),1)
 
+# BR11j-EX2: ODB-RAFT-11j peer TLS lab (spec §14 lot 11j). Distinct from
+# smoke-k3s and from the destructive drill. The tool refuses to run unless
+# KUBECONFIG points inside this worktree and the context name matches the
+# lab's own cluster; it never falls back to an existing cluster.
+.PHONY: lab-peer-tls
+lab-peer-tls: npm-ci ## Run the ODB-RAFT-11j peer TLS lab on a disposable k3d cluster (isolated kubeconfig)
+	cd $(WORKTREE) && node --conditions=@sentropic/source --import tsx tools/peer-tls-lab/lab.ts up
+
+.PHONY: lab-peer-tls-down
+lab-peer-tls-down: npm-ci ## Tear down the ODB-RAFT-11j peer TLS lab cluster
+	cd $(WORKTREE) && node --conditions=@sentropic/source --import tsx tools/peer-tls-lab/lab.ts down
+
+.PHONY: lab-peer-tls-status
+lab-peer-tls-status: npm-ci ## Check the ODB-RAFT-11j lab KUBECONFIG safety guards
+	cd $(WORKTREE) && node --conditions=@sentropic/source --import tsx tools/peer-tls-lab/lab.ts status
+
 .PHONY: check
 check: lint test test-release-fixture-rejection check-ts check-no-python check-manifests vitest test-recovery test-image-receipt test-attribution test-workflow check-license check-image-inputs test-image-inputs check-admission check-ci scope-check ## Full check pipeline
 
