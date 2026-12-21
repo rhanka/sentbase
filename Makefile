@@ -165,8 +165,11 @@ test-release-fixture-rejection: toolchain ## Verify release refuses the forwardi
 	  done'
 
 .PHONY: test-release-snapshot-path
-test-release-snapshot-path: toolchain npm-ci ## Run 11h release-profile internal tests (real TLS) + shipping-binary refusal (ODB-RAFT-11h BR11h-EX1)
+test-release-snapshot-path: toolchain npm-ci ## Run 11h/11i release-profile internal tests (real TLS) + shipping-binary refusal (BR11h-EX1, BR11i-EX3)
 	$(TOOLCHAIN_RUN) env OPENDB_SHIPPING_BUILD=1 $(CARGO) test -p opendb-consensus --release --locked --lib -- peer_tls_11h_tests
+	$(TOOLCHAIN_RUN) env OPENDB_SHIPPING_BUILD=1 $(CARGO) test -p opendb-consensus --release --locked --lib -- not_leader_retry::clock_tests
+	$(TOOLCHAIN_RUN) env OPENDB_SHIPPING_BUILD=1 $(CARGO) test -p opendb-consensus --release --locked --lib -- forward::tls_transport_tests
+	$(TOOLCHAIN_RUN) env OPENDB_SHIPPING_BUILD=1 $(CARGO) test -p opendb-consensus --release --locked --lib -- peer_tls_11i_tests
 	$(TOOLCHAIN_RUN) env OPENDB_SHIPPING_BUILD=1 $(CARGO) build -p opendb-node --release --locked
 	$(TOOLCHAIN_RUN) bash -ec '\
 	  test_dir=$$(mktemp -d); trap "rm -r \"$$test_dir\"" EXIT; \
