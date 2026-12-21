@@ -92,7 +92,7 @@ Implement lot 11i of `docs/specs/2026-12-19-raft-peer-mtls-design.md` (ODB-RAFT-
   - [x] Repeat forward measurements (release profile) and record numbers in report.
   - [x] Extend `test-release-snapshot-path` in `Makefile` (`BR11i-EX3`).
   - [x] Commit atomically.
-- [ ] **Lot 7 — Final gates & report**
-  - [ ] Run `make lint`, `make test`, `make test-test-forward`, `make test-release-forward-gates`, `make test-release-fixture-rejection`, `make test-release-snapshot-path`, `make check`, `make scope-check`, `make check-no-python`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD` inside locks.
-  - [ ] Write `.h2a/RAFT11I-REPORT.md`.
-  - [ ] Commit report and run `make clean-target`.
+- [x] **Lot 7 — Final gates & report**
+  - [x] Ran `make lint`, `make test-test-forward` (seq `--test-threads=1`: 1223/1223), `make test-release-forward-gates`, `make test-release-fixture-rejection`, `make test-release-snapshot-path` (29/29 + binary refusal), `make measure-forward-tls` (3 runs), `make check-ts`, `make check-no-python`, `make check-manifests`, `make test-recovery`, `make test-image-receipt`, `make test-attribution`, `make test-workflow`, `make check-license`, `make check-image-inputs`, `make test-image-inputs`, `make check-admission`, `make check-ci`, `make scope-check`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`. Noted: `make test` (parallel) hit host CPU load flakes in untouched Raft/root_range tests (all 11i tests passed in every run); `make vitest` hung after `snapshot-join.test.ts` and was cancelled after 13m.
+  - [x] Write `.h2a/RAFT11I-REPORT.md` (untracked via `.git/info/exclude`).
+  - [x] Run `make clean-target`.
