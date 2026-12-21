@@ -1344,6 +1344,199 @@ async function waitForFleetCondition(
   throw new Error(`${description} not reached within ${timeoutMs}ms (last: ${details})`);
 }
 
+// ----- Scenario (a) helpers: §10.5 catch-up and edge rules ----------------
+
+interface LeaderSample {
+  leaderId: number | null;
+  commit: number | null;
+  membershipLogId: string | null;
+}
+
+/**
+ * Sample the leader's committed position and the membership log ID
+ * BEFORE a restart (§10.5 step 2, exposed-`raft` branch: the lab leader
+ * is the current binary and exposes the `raft` block).
+ */
+async function sampleLeaderCommit(): Promise<LeaderSample> {
+  const leaderId = await readLeaderId();
+  if (leaderId === null) return { leaderId: null, commit: null, membershipLogId: null };
+  const leaderStatus = await readPodStatus(podNameForNodeId(leaderId)).catch(() => null);
+  return {
+    leaderId,
+    commit: leaderStatus?.raft?.clusterCommittedIndex ?? leaderStatus?.raft?.lastAppliedIndex ?? null,
+    membershipLogId: leaderStatus?.raft?.membershipLogId ?? null
+  };
+}
+
+/**
+ * The §10.5 catch-up rule, fail-closed (review R2-P1-1): exactly one
+ * record per replacement, never skipped. Pass requires all of:
+ *   - applied >= the leader commit sampled before the restart (when the
+ *     leader exposes one; the legacy-leader shape below still applies);
+ *   - the restarted node's cluster commit advanced since its first
+ *     post-restart read, then advanced again, with applied through the
+ *     final commit (advance-then-advance-again);
+ *   - the membership log ID unchanged (membership is frozen);
+ *   - the leader ID unchanged — a leader change re-samples the leader
+ *     commit and restarts the wait per §10.5 (counted in the record),
+ *     it does not skip the check.
+ * Null samples keep polling until the deadline, then fail loudly.
+ */
+async function verifyCatchUp(
+  target: string,
+  mode: "permissive" | "strict",
+  sampleBefore: LeaderSample
+): Promise<void> {
+  const step = mode === "permissive" ? `legacy-leader catch-up ${target}` : `strict catch-up ${target}`;
+  let sample = sampleBefore;
+  let waitsRestarted = 0;
+  let firstCommit: number | null = null;
+  let secondCommit: number | null = null;
+  let finalCommit: number | null = null;
+  let finalApplied: number | null = null;
+  let failure: string | null = null;
+  const deadline = Date.now() + 120_000;
+  while (Date.now() < deadline) {
+    const status = await readPodStatus(target).catch(() => null);
+    const raft = status?.raft;
+    const membership = raft?.membershipLogId ?? null;
+    if (membership !== null && sample.membershipLogId !== null && membership !== sample.membershipLogId) {
+      failure =
+        `membership log ID changed ${sample.membershipLogId} -> ${membership} during the roll ` +
+        "(membership must stay frozen)";
+      break;
+    }
+    if (sample.membershipLogId === null && membership !== null) {
+      sample = { ...sample, membershipLogId: membership };
+    }
+    const leaderNow = raft?.leaderId ?? null;
+    if (leaderNow !== null && sample.leaderId !== null && leaderNow !== sample.leaderId) {
+      waitsRestarted++;
+      sample = await sampleLeaderCommit();
+      firstCommit = null;
+      secondCommit = null;
+      continue;
+    }
+    if (sample.leaderId === null && leaderNow !== null) sample = { ...sample, leaderId: leaderNow };
+    const commit = raft?.clusterCommittedIndex ?? null;
+    const applied = raft?.lastAppliedIndex ?? null;
+    if (commit !== null) finalCommit = commit;
+    if (applied !== null) finalApplied = applied;
+    if (commit !== null && firstCommit === null) {
+      firstCommit = commit;
+    } else if (commit !== null && firstCommit !== null && secondCommit === null && commit > firstCommit) {
+      secondCommit = commit;
+    }
+    const sampledOk = sample.commit === null || (applied !== null && applied >= sample.commit);
+    const advanceOk =
+      secondCommit !== null && commit !== null && applied !== null && commit > secondCommit && applied >= commit;
+    if (sampledOk && advanceOk) {
+      record(
+        step,
+        "ok",
+        `sampled leader commit=${sample.commit ?? "none exposed"} (leader ${sample.leaderId ?? "?"}) ` +
+          `applied=${finalApplied ?? "?"}; commit advanced ${firstCommit} -> ${secondCommit} -> ${finalCommit} ` +
+          `(advance-then-advance-again, applied through it); membership=${sample.membershipLogId ?? "?"} unchanged; ` +
+          `leader-change wait restarts=${waitsRestarted}`
+      );
+      return;
+    }
+    await delay(2000);
+  }
+  record(
+    step,
+    "failed",
+    failure ??
+      `catch-up not proven within 120s: sampledCommit=${sample.commit ?? "null"} leader=${sample.leaderId ?? "null"} ` +
+        `firstCommit=${firstCommit ?? "null"} secondCommit=${secondCommit ?? "null"} ` +
+        `finalCommit=${finalCommit ?? "null"} applied=${finalApplied ?? "null"} ` +
+        `membership=${sample.membershipLogId ?? "null"} leader-change wait restarts=${waitsRestarted}`
+  );
+}
+
+/**
+ * §10.5 step-2 edges after a permissive restart: mutual TLS in both
+ * directions toward already-restarted peers (peers[] outbound+inbound
+ * `tls-ok`), legacy plaintext connectivity toward peers not yet
+ * restarted (fresh process: plaintextAccepted/plaintextRetries moved).
+ */
+async function verifyStep2Edges(target: string, restartedMutualTls: ReadonlySet<string>): Promise<void> {
+  const step = `step-2 edges ${target}`;
+  const deadline = Date.now() + 90_000;
+  let lastDetail = "no /status read";
+  while (Date.now() < deadline) {
+    const status = await readPodStatus(target).catch(() => null);
+    const byId = new Map((status?.peerTls?.peers ?? []).map((p) => [p.nodeId, p]));
+    const mutual: string[] = [];
+    const mutualBad: string[] = [];
+    for (const peer of POD_NAMES) {
+      if (peer === target || !restartedMutualTls.has(peer)) continue;
+      const edge = byId.get(nodeIdForPodName(peer));
+      (edge?.outbound === "tls-ok" && edge?.inbound === "tls-ok" ? mutual : mutualBad).push(peer);
+    }
+    const legacyPeers = POD_NAMES.filter((p) => p !== target && !restartedMutualTls.has(p));
+    const plaintext =
+      (status?.peerTls?.inbound?.plaintextAccepted ?? 0) + (status?.peerTls?.outbound?.plaintextRetries ?? 0);
+    const legacyOk = legacyPeers.length === 0 || plaintext > 0;
+    lastDetail =
+      `mutual-TLS peers=${mutual.join(",") || "none"} not-yet-tls=${mutualBad.join(",") || "none"} ` +
+      `legacyPeers=${legacyPeers.join(",") || "none"} plaintextAccepted+Retries=${plaintext}`;
+    if (mutualBad.length === 0 && legacyOk) {
+      record(step, "ok", lastDetail);
+      return;
+    }
+    await delay(3000);
+  }
+  record(step, "failed", `step-2 edges not in the expected state within 90s: ${lastDetail}`);
+}
+
+/** §10.5 step-4 edges after a strict restart: every peer edge is mutual TLS. */
+async function verifyStrictEdges(target: string): Promise<void> {
+  const step = `strict edges ${target}`;
+  const deadline = Date.now() + 90_000;
+  let lastDetail = "no /status read";
+  while (Date.now() < deadline) {
+    const status = await readPodStatus(target).catch(() => null);
+    const peers = status?.peerTls?.peers ?? [];
+    const bad = peers
+      .filter((p) => !(p.outbound === "tls-ok" && p.inbound === "tls-ok"))
+      .map((p) => String(p.nodeId));
+    lastDetail = `peers=${peers.length} not-mutual-TLS=${bad.join(",") || "none"}`;
+    if (peers.length >= POD_NAMES.length - 1 && bad.length === 0) {
+      record(step, "ok", lastDetail);
+      return;
+    }
+    await delay(3000);
+  }
+  record(step, "failed", `strict edges not mutual TLS within 90s: ${lastDetail}`);
+}
+
+/** §10.5 step 3: after the last permissive restart, every edge is mutual TLS both ways on every node. */
+async function verifyStep3Gate(): Promise<void> {
+  const deadline = Date.now() + 180_000;
+  let lastDetail = "no /status read";
+  while (Date.now() < deadline) {
+    const statuses = await Promise.all(POD_NAMES.map((p) => readPodStatus(p).catch(() => null)));
+    const badPods: string[] = [];
+    for (const [index, status] of statuses.entries()) {
+      const peers = status?.peerTls?.peers ?? [];
+      const others = POD_NAMES.filter((p) => p !== POD_NAMES[index]);
+      const covered = new Set(peers.map((p) => p.nodeId));
+      const allTls = peers.every((p) => p.outbound === "tls-ok" && p.inbound === "tls-ok");
+      const complete = others.every((p) => covered.has(nodeIdForPodName(p)));
+      if (!complete || !allTls) badPods.push(POD_NAMES[index] as string);
+    }
+    lastDetail = `nodes without complete bidirectional tls-ok edges: ${badPods.join(",") || "none"}`;
+    if (badPods.length === 0) {
+      record("step-3 all-mutual-TLS gate", "ok", "every node reports every peer edge outbound+inbound tls-ok");
+      return;
+    }
+    await delay(3000);
+  }
+  record("step-3 all-mutual-TLS gate", "failed", `not every edge was mutual TLS within 180s: ${lastDetail}`);
+  throw new Error("step-3 all-mutual-TLS gate not reached");
+}
+
 // ----- Scenario (a): full §10.5 nonleader-first roll to fleet confirmed -----
 
 /**
@@ -1354,12 +1547,16 @@ async function waitForFleetCondition(
  *      reads).
  *   2. Patch the template to `permissive`; replace each non-leader one at a
  *      time, re-evaluating the leader before each restart (§10.5 step 2).
- *      The first replacements of the all-off fleet take the legacy-leader
- *      branch: the restarted node's cluster commit position must advance
- *      under an unchanged leader ID and membership log ID.
- *   3. Replace the leader last (still permissive).
+ *      Every replacement proves the catch-up rule fail-closed: the leader
+ *      commit sampled before the restart is applied, and the commit
+ *      advances again afterwards, under an unchanged leader ID (a change
+ *      re-samples) and membership log ID. Step-2 edges are asserted per
+ *      replacement (mutual TLS toward already-restarted peers, legacy
+ *      plaintext toward the rest).
+ *   3. Replace the leader last (still permissive); assert every edge is
+ *      mutual TLS in both directions on every node (§10.5 step 3).
  *   4. Patch the template to `strict`; replace each node one at a time
- *      (§10.5 step 4).
+ *      under the same catch-up rule (§10.5 step 4).
  *   5. Wait for `enforced: true` and `fleetState: confirmed` on every node
  *      (§10.5 step 5).
  *   6. Stop the write load and verify the inserted rows survived.
@@ -1379,16 +1576,21 @@ async function scenarioFullRoll(): Promise<void> {
     ]);
     record("template patched to permissive", "ok", "OPENDB_PEER_TLS_MODE=permissive on the node container");
 
-    // Replace non-leaders first, re-evaluating the leader before each.
-    for (let replaced = 0; replaced < POD_NAMES.length; replaced++) {
+    // Phase 1: non-leaders first, re-evaluating the leader before each
+    // restart (§10.5 step 2). Every replacement gets a fail-closed
+    // catch-up record and a step-2 edge record (R2-P1-1/R2-P1-3): a
+    // leader change re-samples, a null sample polls to a loud failure,
+    // and the exact replacement count is asserted below.
+    const permissiveReplaced = new Set<string>();
+    for (let i = 0; i < POD_NAMES.length; i++) {
       const leaderId = await readLeaderId();
-      const candidates = POD_NAMES.filter((p) => {
-        const id = nodeIdForPodName(p);
-        return leaderId === null || id !== leaderId;
-      });
-      // Pick the first candidate that is still in mode off.
+      if (leaderId === null) {
+        record("permissive roll order", "failed", "no leader id readable before a permissive replacement; §10.5 step 2 unverified");
+        throw new Error("no leader id readable before a permissive replacement");
+      }
       let target: string | null = null;
-      for (const candidate of candidates) {
+      for (const candidate of POD_NAMES) {
+        if (nodeIdForPodName(candidate) === leaderId || permissiveReplaced.has(candidate)) continue;
         const status = await readPodStatus(candidate).catch(() => null);
         if (status?.peerTls?.mode === "off") {
           target = candidate;
@@ -1397,11 +1599,10 @@ async function scenarioFullRoll(): Promise<void> {
       }
       if (target === null) break; // all non-leaders already replaced
 
-      const leaderBefore = await readLeaderId();
-      const membershipBefore = (await readPodStatus(target).catch(() => null))?.raft?.membershipLogId ?? null;
-      console.log(`lab: replacing ${target} (leader=${leaderBefore ?? "?"}) to permissive`);
-
+      const sample = await sampleLeaderCommit();
+      console.log(`lab: replacing ${target} (leader=${sample.leaderId ?? "?"}) to permissive`);
       const status = await replacePodWithMode(target, "permissive");
+      permissiveReplaced.add(target);
       record(
         `permissive replacement ${target}`,
         "ok",
@@ -1409,56 +1610,45 @@ async function scenarioFullRoll(): Promise<void> {
         `identity=${status.peerTls?.certificate?.identity ?? "none"} ` +
         `applied=${status.raft?.lastAppliedIndex ?? "?"}`
       );
-
-      // Legacy-leader catch-up branch (§10.5 step 2): under an unchanged
-      // leader ID and membership log ID, the cluster commit position must
-      // advance (the write load supplies the entries) and the node must
-      // apply through it.
-      if (leaderBefore !== null && membershipBefore !== null) {
-        const leaderAfter = await readLeaderId();
-        if (leaderAfter === leaderBefore) {
-          const firstRead = await readPodStatus(target).catch(() => null);
-          const firstCommit = firstRead?.raft?.clusterCommittedIndex ?? null;
-          if (firstCommit !== null) {
-            // Poll for the commit position to advance and be applied.
-            const catchupDeadline = Date.now() + 60_000;
-            let caughtUp = false;
-            while (Date.now() < catchupDeadline) {
-              const s = await readPodStatus(target).catch(() => null);
-              const commit = s?.raft?.clusterCommittedIndex ?? null;
-              const applied = s?.raft?.lastAppliedIndex ?? null;
-              if (commit !== null && applied !== null && commit > firstCommit && applied >= commit) {
-                caughtUp = true;
-                break;
-              }
-              await delay(2000);
-            }
-            record(
-              `legacy-leader catch-up ${target}`,
-              caughtUp ? "ok" : "failed",
-              caughtUp
-                ? `cluster commit advanced past ${firstCommit} and applied under unchanged leader ${leaderBefore}`
-                : `cluster commit did not advance past ${firstCommit} within 60s under leader ${leaderBefore}`
-            );
-          }
-        }
-      }
+      await verifyCatchUp(target, "permissive", sample);
+      await verifyStep2Edges(target, permissiveReplaced);
     }
 
-    // Replace the leader last (still permissive).
+    // Replace the leader last (still permissive) — never silently
+    // skipped: either it still needs the replacement, or it was already
+    // replaced above, which gets its own explicit ok record.
     const leaderId = await readLeaderId();
-    if (leaderId !== null) {
-      const leaderPod = podNameForNodeId(leaderId);
-      const leaderStatus = await readPodStatus(leaderPod).catch(() => null);
-      if (leaderStatus?.peerTls?.mode === "off") {
-        console.log(`lab: replacing leader ${leaderPod} to permissive`);
-        const status = await replacePodWithMode(leaderPod, "permissive");
-        record(
-          `permissive replacement ${leaderPod} (leader)`,
-          "ok",
-          `mode=${status.peerTls?.mode} fleet=${status.peerTls?.fleetState ?? "?"}`
-        );
-      }
+    if (leaderId === null) {
+      record("permissive leader replacement", "failed", "no leader id readable for the leader-last replacement; §10.5 step 2 unverified");
+      throw new Error("no leader id readable for the leader-last replacement");
+    }
+    const leaderPod = podNameForNodeId(leaderId);
+    if (permissiveReplaced.has(leaderPod)) {
+      record(
+        `permissive replacement ${leaderPod} (leader)`,
+        "ok",
+        "leader was already replaced earlier in the roll while it was a non-leader; counted in the replaced set"
+      );
+    } else {
+      const sample = await sampleLeaderCommit();
+      console.log(`lab: replacing leader ${leaderPod} to permissive`);
+      const status = await replacePodWithMode(leaderPod, "permissive");
+      permissiveReplaced.add(leaderPod);
+      record(
+        `permissive replacement ${leaderPod} (leader)`,
+        "ok",
+        `mode=${status.peerTls?.mode} fleet=${status.peerTls?.fleetState ?? "?"}`
+      );
+      await verifyCatchUp(leaderPod, "permissive", sample);
+      await verifyStep2Edges(leaderPod, permissiveReplaced);
+    }
+    record(
+      "permissive roll replacement count",
+      permissiveReplaced.size === POD_NAMES.length ? "ok" : "failed",
+      `expected ${POD_NAMES.length} replacements, got ${permissiveReplaced.size}: ${[...permissiveReplaced].sort().join(", ") || "none"}`
+    );
+    if (permissiveReplaced.size !== POD_NAMES.length) {
+      throw new Error(`permissive roll replaced ${permissiveReplaced.size}/${POD_NAMES.length} pods; refusing to continue`);
     }
 
     // Verify all pods are now permissive.
@@ -1469,6 +1659,10 @@ async function scenarioFullRoll(): Promise<void> {
     );
     record("all pods permissive", "ok", "every pod reports peerTls.mode=permissive");
 
+    // §10.5 step 3: before any strict restart, every edge must be mutual
+    // TLS in both directions on every node.
+    await verifyStep3Gate();
+
     // Phase 2: strict, one at a time.
     await kubectlOrFail([
       "-n", LAB_NAMESPACE, "set", "env", "statefulset/opendb", "-c", "opendb-node",
@@ -1477,17 +1671,54 @@ async function scenarioFullRoll(): Promise<void> {
     ]);
     record("template patched to strict", "ok", "OPENDB_PEER_TLS_MODE=strict on the node container");
 
-    for (const podName of POD_NAMES) {
-      const status = await readPodStatus(podName).catch(() => null);
-      if (status?.peerTls?.mode === "strict") continue; // already strict
-      console.log(`lab: replacing ${podName} to strict`);
-      const strictStatus = await replacePodWithMode(podName, "strict");
+    // §10.5 step 4: strict one at a time under the same catch-up rule,
+    // non-leaders first with the leader re-evaluated before each restart.
+    // Every replacement gets a strict catch-up record and a strict-edge
+    // record; the exact count is asserted (R2-P1-1/R2-P1-3).
+    const strictReplaced = new Set<string>();
+    for (let i = 0; i < POD_NAMES.length; i++) {
+      const leaderId = await readLeaderId();
+      if (leaderId === null) {
+        record("strict roll order", "failed", "no leader id readable before a strict replacement; §10.5 step 4 unverified");
+        throw new Error("no leader id readable before a strict replacement");
+      }
+      let target: string | null = null;
+      for (const candidate of POD_NAMES) {
+        if (strictReplaced.has(candidate) || nodeIdForPodName(candidate) === leaderId) continue;
+        const status = await readPodStatus(candidate).catch(() => null);
+        if (status?.peerTls?.mode !== "strict") {
+          target = candidate;
+          break;
+        }
+      }
+      if (target === null) {
+        const leaderPod = podNameForNodeId(leaderId);
+        if (!strictReplaced.has(leaderPod)) {
+          const leaderStatus = await readPodStatus(leaderPod).catch(() => null);
+          if (leaderStatus?.peerTls?.mode !== "strict") target = leaderPod;
+        }
+      }
+      if (target === null) break;
+      const sample = await sampleLeaderCommit();
+      console.log(`lab: replacing ${target} to strict`);
+      const strictStatus = await replacePodWithMode(target, "strict");
+      strictReplaced.add(target);
       record(
-        `strict replacement ${podName}`,
+        `strict replacement ${target}`,
         "ok",
         `mode=${strictStatus.peerTls?.mode} enforced=${strictStatus.peerTls?.enforced ?? "?"} ` +
         `fleet=${strictStatus.peerTls?.fleetState ?? "?"}`
       );
+      await verifyCatchUp(target, "strict", sample);
+      await verifyStrictEdges(target);
+    }
+    record(
+      "strict roll replacement count",
+      strictReplaced.size === POD_NAMES.length ? "ok" : "failed",
+      `expected ${POD_NAMES.length} replacements, got ${strictReplaced.size}: ${[...strictReplaced].sort().join(", ") || "none"}`
+    );
+    if (strictReplaced.size !== POD_NAMES.length) {
+      throw new Error(`strict roll replaced ${strictReplaced.size}/${POD_NAMES.length} pods; refusing to continue`);
     }
 
     // Wait for fleet confirmation (§10.5 step 5).
