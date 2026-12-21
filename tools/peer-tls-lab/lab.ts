@@ -292,12 +292,58 @@ async function importShippingImage(): Promise<void> {
         "(check df -BG / first; at most 2 builds). The lab never builds outside make."
     );
   }
-  console.log(`lab: importing ${LAB_IMAGE_TAG} into k3d cluster ${LAB_CLUSTER_NAME}`);
-  await execFileAsync("k3d", ["image", "import", LAB_IMAGE_TAG, "-c", LAB_CLUSTER_NAME], {
-    timeout: 300_000,
-    maxBuffer: 16 * 1024 * 1024
-  });
-  record("import shipping image", "ok", `${LAB_IMAGE_TAG} imported into ${LAB_CLUSTER_NAME}`);
+
+  // k3d image import mounts /var/run/docker.sock into its tools container
+  // unconditionally (k3d issues #762, #1272): on a host whose docker daemon
+  // lives at a non-standard socket (this one: the kiri context at
+  // /run/kiri/docker.sock) the tools container talks to the wrong daemon and
+  // the import fails with "No such image". The lab therefore imports the
+  // image the way k3d does internally, but through the ambient docker
+  // context: `docker save` on the host piped to `ctr -n k8s.io image import`
+  // inside each k3s node container. Both sides use the same ambient context,
+  // so the image always comes from the daemon that has it.
+  const { stdout } = await execFileAsync(
+    "docker",
+    ["ps", "--filter", `label=k3d.cluster=${LAB_CLUSTER_NAME}`, "--format", "{{.Names}}"],
+    { timeout: 30_000 }
+  );
+  const nodes = stdout
+    .split("\n")
+    .map((n) => n.trim())
+    .filter((n) => /-server-\d+$|-agent-\d+$/.test(n));
+  if (nodes.length === 0) {
+    throw new Error(`no k3s node containers found for cluster ${LAB_CLUSTER_NAME}`);
+  }
+
+  console.log(`lab: importing ${LAB_IMAGE_TAG} into ${nodes.length} k3s nodes of ${LAB_CLUSTER_NAME}`);
+  for (const node of nodes) {
+    await new Promise<void>((resolvePromise, reject) => {
+      const save = spawn("docker", ["save", LAB_IMAGE_TAG], { stdio: ["ignore", "pipe", "pipe"] });
+      const load = spawn("docker", ["exec", "-i", node, "ctr", "-n", "k8s.io", "image", "import", "-"], {
+        stdio: ["pipe", "pipe", "pipe"]
+      });
+      let stderr = "";
+      load.stderr.setEncoding("utf8");
+      load.stderr.on("data", (chunk: string) => {
+        stderr += chunk;
+      });
+      save.stdout.pipe(load.stdin);
+      save.once("error", (error) => reject(new Error(`docker save failed: ${formatError(error)}`)));
+      save.once("close", (code) => {
+        if (code !== 0) reject(new Error(`docker save exited ${String(code)}`));
+      });
+      load.once("error", (error) => reject(new Error(`docker exec on ${node} failed: ${formatError(error)}`)));
+      load.once("close", (code) => {
+        if (code === 0) {
+          resolvePromise();
+          return;
+        }
+        reject(new Error(`ctr import on ${node} exited ${String(code)}: ${stderr.trim()}`));
+      });
+    });
+    console.log(`lab:   imported into ${node}`);
+  }
+  record("import shipping image", "ok", `${LAB_IMAGE_TAG} imported into ${nodes.length} k3s nodes via docker save | ctr import`);
 }
 
 // ----- Certificate issuance (§12.3, owner decisions) ----------------------
