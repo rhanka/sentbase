@@ -1,13 +1,22 @@
-//! Dedicated forward ingress and follower client (design §3.7, §3.10).
+//! Dedicated forward ingress and follower client (design §3.7, §3.10;
+//! ODB-RAFT-11i spec §6.2, §8.1–§8.3, §9, §11.2, §12.1).
 //!
-//! This module exists only in `test-forward-auth` fixture builds until
-//! ODB-RAFT-11 provides production peer authentication. The fixture
-//! authenticator is the configured member set: a connection must open
-//! with `Hello{node_id}` naming a current member before it gets a slot,
-//! the leader records its Hello receipt time (the budget anchor `t_h`),
-//! and every unit's declared origin is verified against that
-//! authenticated peer before dispatch. Responses are accepted only on
-//! the same connection with the matching request ID.
+//! In all builds, [`TlsForwardServer`] and [`forward_unit_tls`] carry
+//! follower write forwarding over mutually authenticated TLS 1.3 with ALPN
+//! `opendb-forward/1` (`PeerChannel::Forward`). The server accepts TLS only
+//! (plaintext connections are closed before `Hello`), binds `Hello.node_id`
+//! and `origin_node_id` to the verified certificate identity (Rule T-4),
+//! checks `peer_fleet_enforced()`, leadership, and effective membership at
+//! `Hello` and again before dispatch, checks per-stream expiry and material
+//! generation (Rule T-10, §12.1), anchors remote budgets at `t_h` immediately
+//! before writing `HelloAck`, and detects monotonic clock suspends through
+//! the final enqueue poll.
+//!
+//! In a shipping build, a forwarded unit with a foreign `origin_node_id`
+//! releases its slot, runs no handler, and closes the connection with no
+//! outcome frame (§6.2). The plaintext claim-trusting fixture authenticator
+//! ([`ForwardServer`], [`forward_unit`], [`forward_unit_until`]) remains
+//! strictly behind the `test-forward-auth` feature gate.
 //!
 //! Wire framing is a fixed 13-byte header (version, body length, `S`/`D`
 //! budget milliseconds) followed by one JSON body. Header length and
@@ -16,14 +25,23 @@
 //! own bound so a stalled or saturating forward cannot starve raft
 //! replication, which uses a separate ingress.
 
-use crate::not_leader_retry::clamp_remote_budgets;
-use opendb_common::{OpenDbError, OpenDbResult};
-use std::{
-    collections::HashSet, future::Future, net::SocketAddr, pin::Pin, sync::Arc, time::Duration,
+use crate::not_leader_retry::{
+    ClockRateBound, ForwardBudgetsAnchor, MonotonicClock, SuspendGuard, SystemMonotonicClock,
+    clamp_remote_budgets, compute_forwarded_remaining_budgets,
 };
+use crate::peer_tls::{
+    DialOptions, PeerChannel, PeerExchangeBudget, PeerFirstByteClass, PeerTlsRuntime, StreamAuth,
+    TlsStreamAuth, classify_peer_first_byte, peek_first_byte_bounded,
+};
+use opendb_common::{OpenDbError, OpenDbResult};
+#[cfg(feature = "test-forward-auth")]
+use std::collections::HashSet;
+use std::{future::Future, net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
+#[cfg(feature = "test-forward-auth")]
+use tokio::net::TcpStream;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::TcpListener,
     sync::Semaphore,
     time::Instant,
 };
@@ -31,7 +49,7 @@ use tokio::{
 pub const FORWARD_FRAME_VERSION: u8 = 1;
 // Keep Hello readable by v1 peers so version mismatch is definite before SQL
 // is sent. A missing capability identifies the legacy unit protocol.
-const FORWARD_UNIT_VERSION: u8 = 2;
+pub const FORWARD_UNIT_VERSION: u8 = 2;
 const FRAME_HEADER_LEN: usize = 13;
 const MAX_PENDING_HANDSHAKES: usize = 32;
 const MAX_HELLO_LEN: usize = 128;
@@ -66,10 +84,44 @@ pub struct ForwardEnvelope {
     pub outcome_deadline: Instant,
 }
 
+/// Extended handler input carried on the production TLS forwarding path
+/// (ODB-RAFT-11i, spec §11.2 / §12.1), adding the injectable monotonic clock,
+/// suspend guard, anchored cutoffs, and immutable TLS stream auth record.
+#[derive(Clone)]
+pub struct TlsForwardEnvelope {
+    pub envelope: ForwardEnvelope,
+    pub clock: Arc<dyn MonotonicClock>,
+    pub suspend_guard: SuspendGuard,
+    pub submission_cutoff: Duration,
+    pub outcome_cutoff: Duration,
+    pub stream_auth: TlsStreamAuth,
+}
+
 pub type ForwardHandlerFuture = Pin<Box<dyn Future<Output = ForwardOutcome> + Send>>;
 /// The node handler executes the unit locally (design §3.7); consensus
 /// owns only framing and authentication-facing plumbing.
 pub type ForwardHandler = Arc<dyn Fn(ForwardEnvelope) -> ForwardHandlerFuture + Send + Sync>;
+/// Production TLS handler carrying clock/suspend/stream-auth context.
+pub type TlsForwardHandler = Arc<dyn Fn(TlsForwardEnvelope) -> ForwardHandlerFuture + Send + Sync>;
+
+/// Authorization predicate consulted at `Hello` and again immediately before
+/// dispatch on the production TLS forward ingress (§6.2, §11.2).
+pub trait ForwardAuthGate: Send + Sync {
+    /// True iff `peer_fleet_enforced()` holds on this node (§10.4).
+    fn peer_fleet_enforced(&self) -> bool;
+
+    /// True iff this node currently believes it is the Raft leader (§6.2).
+    fn is_leader(&self) -> bool;
+
+    /// True iff `node_id` is in the leader's effective membership (§6.2).
+    fn is_effective_member(&self, node_id: u64) -> bool;
+}
+
+/// Optional deterministic test hook invoked between `HelloAck` and dispatch
+/// on [`TlsForwardServer`] (no sleeps).
+#[cfg(test)]
+pub type BetweenHelloAndDispatchHook =
+    Arc<dyn Fn(u64) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -108,8 +160,8 @@ struct FrameHeader {
     deadline_ms: u32,
 }
 
-async fn write_frame(
-    stream: &mut TcpStream,
+async fn write_frame<S: AsyncWrite + Unpin>(
+    stream: &mut S,
     submission_ms: u32,
     deadline_ms: u32,
     payload: &[u8],
@@ -142,16 +194,16 @@ async fn write_frame(
         .map_err(|err| OpenDbError::Storage(format!("flush forward frame: {err}")))
 }
 
-async fn read_frame(
-    stream: &mut TcpStream,
+async fn read_frame<S: AsyncRead + Unpin>(
+    stream: &mut S,
     cap: usize,
     timeout: Duration,
 ) -> OpenDbResult<(FrameHeader, Vec<u8>)> {
     read_frame_until(stream, cap, Instant::now() + timeout, |_| Ok(None)).await
 }
 
-async fn read_frame_until(
-    stream: &mut TcpStream,
+async fn read_frame_until<S: AsyncRead + Unpin>(
+    stream: &mut S,
     cap: usize,
     stage_deadline: Instant,
     submission: impl FnOnce(&FrameHeader) -> OpenDbResult<Option<Instant>>,
@@ -207,8 +259,653 @@ fn remote_deadlines(
     Ok((hello + submission, hello + outcome))
 }
 
-/// Fixture-authenticated forward ingress (design §3.7/§3.10). Own socket
-/// and slot budget, separate from raft replication.
+fn rejected(sqlstate: &str, message: &str) -> ForwardOutcome {
+    ForwardOutcome::Rejected {
+        sqlstate: sqlstate.to_owned(),
+        message: message.to_owned(),
+        hint: None,
+        statement_index: None,
+    }
+}
+
+async fn write_json<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    message: &ServerMessage,
+    deadline: Instant,
+) -> OpenDbResult<()> {
+    opendb_storage::wal::bounded_json_len(message, MAX_FORWARD_RESPONSE_LEN)?;
+    let payload = serde_json::to_vec(message)
+        .map_err(|err| OpenDbError::Storage(format!("encode forward message: {err}")))?;
+    tokio::time::timeout_at(
+        deadline.min(Instant::now() + RESPONSE_WRITE_TIMEOUT),
+        write_frame(stream, 0, 0, &payload, MAX_FORWARD_RESPONSE_LEN),
+    )
+    .await
+    .map_err(|_| OpenDbError::Storage("write forward response timed out".to_owned()))?
+}
+
+impl ClientMessage {
+    fn deserialize_unit(body: &[u8]) -> Option<(u64, u64, WriteUnit)> {
+        match serde_json::from_slice::<ClientMessage>(body) {
+            Ok(ClientMessage::Unit {
+                request_id,
+                origin_node_id,
+                unit,
+            }) => Some((request_id, origin_node_id, unit)),
+            _ => None,
+        }
+    }
+}
+
+fn incompatible_version(peer_version: u8) -> ForwardClientError {
+    ForwardClientError::IncompatibleVersion(format!(
+        "forward unit protocol version {FORWARD_UNIT_VERSION} is incompatible with peer version {peer_version}"
+    ))
+}
+
+/// Why a forward attempt did not produce the leader's outcome.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ForwardClientError {
+    /// Nothing was sent that could have been received as a unit (connect,
+    /// TLS auth, Hello, budget scaling, suspend before write, or leader-identity
+    /// failure): definite, may re-enter leader resolution within `R` (design §3.7).
+    NotSent(String),
+    /// The peer uses a different SQL unit protocol. No unit was sent.
+    IncompatibleVersion(String),
+    /// The unit write (including its flush) started or the reply was lost:
+    /// a Commit unit maps to 08007, a DryRun transport failure is definite (§3.7, §9).
+    AfterSend(String),
+}
+
+/// Production TLS-only forward ingress (ODB-RAFT-11i, spec §6.2, §8.1–§8.2,
+/// §11.2, §12.1). Uses its own socket and admission pools, separate from Raft
+/// replication.
+#[derive(Clone)]
+pub struct TlsForwardServer {
+    node_id: u64,
+    peer_tls: Arc<PeerTlsRuntime>,
+    auth_gate: Arc<dyn ForwardAuthGate>,
+    handler: TlsForwardHandler,
+    max_write_deadline: Duration,
+    clock: Arc<dyn MonotonicClock>,
+    slots: Arc<Semaphore>,
+    handshakes: Arc<Semaphore>,
+    decoders: Arc<Semaphore>,
+    #[cfg(test)]
+    between_hello_and_dispatch: Option<BetweenHelloAndDispatchHook>,
+}
+
+impl TlsForwardServer {
+    pub fn new(
+        node_id: u64,
+        peer_tls: Arc<PeerTlsRuntime>,
+        auth_gate: Arc<dyn ForwardAuthGate>,
+        handler: TlsForwardHandler,
+        max_write_deadline: Duration,
+    ) -> Self {
+        Self::with_clock(
+            node_id,
+            peer_tls,
+            auth_gate,
+            handler,
+            max_write_deadline,
+            Arc::new(SystemMonotonicClock::new()),
+        )
+    }
+
+    pub fn with_clock(
+        node_id: u64,
+        peer_tls: Arc<PeerTlsRuntime>,
+        auth_gate: Arc<dyn ForwardAuthGate>,
+        handler: TlsForwardHandler,
+        max_write_deadline: Duration,
+        clock: Arc<dyn MonotonicClock>,
+    ) -> Self {
+        Self {
+            node_id,
+            peer_tls,
+            auth_gate,
+            handler,
+            max_write_deadline,
+            clock,
+            slots: Arc::new(Semaphore::new(MAX_FORWARD_SLOTS)),
+            handshakes: Arc::new(Semaphore::new(MAX_PENDING_HANDSHAKES)),
+            decoders: Arc::new(Semaphore::new(MAX_DECODERS)),
+            #[cfg(test)]
+            between_hello_and_dispatch: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_between_hello_hook(mut self, hook: BetweenHelloAndDispatchHook) -> Self {
+        self.between_hello_and_dispatch = Some(hook);
+        self
+    }
+
+    /// Convenience wrapper adapting a plain [`ForwardHandler`] to [`TlsForwardServer`].
+    pub fn with_forward_handler(
+        node_id: u64,
+        peer_tls: Arc<PeerTlsRuntime>,
+        auth_gate: Arc<dyn ForwardAuthGate>,
+        handler: ForwardHandler,
+        max_write_deadline: Duration,
+    ) -> Self {
+        let adapted: TlsForwardHandler = Arc::new(move |env: TlsForwardEnvelope| {
+            let h = Arc::clone(&handler);
+            Box::pin(async move { h(env.envelope).await })
+        });
+        Self::new(node_id, peer_tls, auth_gate, adapted, max_write_deadline)
+    }
+
+    pub async fn serve(self: Arc<Self>, addr: SocketAddr) -> OpenDbResult<()> {
+        let listener = TcpListener::bind(addr).await.map_err(|err| {
+            OpenDbError::Storage(format!("bind TLS forward listener on {addr}: {err}"))
+        })?;
+        self.serve_on(listener).await
+    }
+
+    pub async fn serve_on(self: Arc<Self>, listener: TcpListener) -> OpenDbResult<()> {
+        loop {
+            let (stream, _) = listener
+                .accept()
+                .await
+                .map_err(|err| OpenDbError::Storage(format!("accept forward connection: {err}")))?;
+            let Ok(handshake) = Arc::clone(&self.handshakes).try_acquire_owned() else {
+                continue;
+            };
+            let server = Arc::clone(&self);
+            tokio::spawn(async move {
+                let _ = server.handle_connection(stream, handshake).await;
+            });
+        }
+    }
+
+    async fn handle_connection(
+        &self,
+        stream: tokio::net::TcpStream,
+        handshake: tokio::sync::OwnedSemaphorePermit,
+    ) -> OpenDbResult<()> {
+        let _ = stream.set_nodelay(true);
+        let hs_deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+
+        // TLS-only ingress (§8.2, §11.2): peek the first byte and close anything
+        // that is not a TLS ClientHello (0x16).
+        let first = peek_first_byte_bounded(&stream, hs_deadline)
+            .await
+            .map_err(|err| OpenDbError::Storage(format!("peek forward first byte: {err}")))?;
+        if classify_peer_first_byte(first) != PeerFirstByteClass::TlsHandshake {
+            self.peer_tls.record_plaintext_rejected();
+            return Ok(());
+        }
+
+        let mut tls_stream = self
+            .peer_tls
+            .accept_tls(stream, PeerChannel::Forward, hs_deadline)
+            .await
+            .map_err(|err| OpenDbError::Storage(format!("forward TLS accept: {err}")))?;
+        let tls_auth = match tls_stream.auth() {
+            StreamAuth::Tls(auth) => auth.clone(),
+            StreamAuth::Plaintext => {
+                self.peer_tls.record_plaintext_rejected();
+                return Ok(());
+            }
+        };
+        let peer_id = tls_auth.peer.node_id;
+
+        if self
+            .peer_tls
+            .authorize_stream_admission(tls_stream.auth())
+            .is_err()
+        {
+            return Ok(());
+        }
+
+        let (_, hello_body) = read_frame(
+            &mut tls_stream,
+            MAX_HELLO_LEN,
+            hs_deadline.saturating_duration_since(Instant::now()),
+        )
+        .await?;
+        let (hello_node_id, unit_version) =
+            match serde_json::from_slice::<ClientMessage>(&hello_body) {
+                Ok(ClientMessage::Hello {
+                    node_id,
+                    unit_version,
+                }) => (node_id, unit_version),
+                _ => return Ok(()),
+            };
+        // Rule T-4: Hello.node_id must equal the authenticated certificate node ID.
+        if hello_node_id != peer_id {
+            self.peer_tls.record_t4_mismatch();
+            return Ok(());
+        }
+        // §6.2 & §11.2: only an effective member on a fleet-enforced leader gets a slot.
+        if !self.auth_gate.peer_fleet_enforced()
+            || !self.auth_gate.is_leader()
+            || !self.auth_gate.is_effective_member(peer_id)
+        {
+            return Ok(());
+        }
+        if unit_version != Some(FORWARD_UNIT_VERSION) {
+            return write_json(
+                &mut tls_stream,
+                &ServerMessage::IncompatibleVersion {
+                    unit_version: FORWARD_UNIT_VERSION,
+                },
+                Instant::now() + HANDSHAKE_TIMEOUT,
+            )
+            .await;
+        }
+        let Ok(slot) = Arc::clone(&self.slots).try_acquire_owned() else {
+            return Ok(());
+        };
+        drop(handshake);
+
+        // Anchor t_h and suspend epoch immediately before writing HelloAck (§11.2).
+        let hello_anchor = self.clock.now();
+        let suspend_guard = SuspendGuard::capture(&*self.clock);
+        let hello_instant = Instant::now();
+        let ack = serde_json::to_vec(&ServerMessage::HelloAck {
+            node_id: self.node_id,
+            unit_version: Some(FORWARD_UNIT_VERSION),
+        })
+        .map_err(|err| OpenDbError::Storage(format!("encode forward hello ack: {err}")))?;
+        tokio::time::timeout_at(
+            hello_instant + HANDSHAKE_TIMEOUT,
+            write_frame(&mut tls_stream, 0, 0, &ack, MAX_HELLO_LEN),
+        )
+        .await
+        .map_err(|_| OpenDbError::Busy("forward Hello deadline expired".to_owned()))??;
+
+        let (header, body) = read_frame_until(
+            &mut tls_stream,
+            MAX_FORWARD_REQUEST_LEN,
+            hello_instant + FRAME_READ_TIMEOUT,
+            |header| {
+                remote_deadlines(header, hello_instant, self.max_write_deadline)
+                    .map(|(submission, _)| Some(submission))
+            },
+        )
+        .await?;
+
+        #[cfg(test)]
+        if let Some(hook) = self.between_hello_and_dispatch.as_ref() {
+            hook(peer_id).await;
+        }
+
+        let Some(anchor) = ForwardBudgetsAnchor::from_wire_budgets(
+            header.submission_ms,
+            header.deadline_ms,
+            hello_anchor,
+            suspend_guard,
+            self.max_write_deadline,
+        ) else {
+            return Ok(());
+        };
+        let (submission_deadline, outcome_deadline) =
+            remote_deadlines(&header, hello_instant, self.max_write_deadline)?;
+        let decoder = tokio::time::timeout_at(
+            submission_deadline,
+            Arc::clone(&self.decoders).acquire_owned(),
+        )
+        .await
+        .map_err(|_| OpenDbError::Busy("forward decoder deadline expired".to_owned()))?
+        .map_err(|_| OpenDbError::Busy("forward decoder stopped".to_owned()))?;
+        let decode = tokio::task::spawn_blocking(move || {
+            let _decoder = decoder;
+            ClientMessage::deserialize_unit(&body)
+        });
+        let decoded = tokio::time::timeout_at(submission_deadline, decode)
+            .await
+            .map_err(|_| OpenDbError::Busy("forward decode deadline expired".to_owned()))?
+            .map_err(|error| OpenDbError::Storage(format!("forward decode worker: {error}")))?;
+        let Some((request_id, origin_node_id, unit)) = decoded else {
+            return Ok(());
+        };
+
+        // Rule T-4: foreign origin after slot acquisition (§6.2):
+        // - shipping build: release slot, run no handler, close with NO outcome frame.
+        // - fixture build: keep 57P03 reply.
+        if origin_node_id != peer_id {
+            self.peer_tls.record_t4_mismatch();
+            drop(slot);
+            if cfg!(feature = "test-forward-auth") {
+                return write_json(
+                    &mut tls_stream,
+                    &ServerMessage::Outcome {
+                        request_id,
+                        outcome: rejected(
+                            "57P03",
+                            "forward origin does not match authenticated peer",
+                        ),
+                    },
+                    outcome_deadline,
+                )
+                .await;
+            }
+            return Ok(());
+        }
+
+        // §12.1: re-check per-stream generation and earliest notAfter before dispatch.
+        if self
+            .peer_tls
+            .authorize_stream_admission(&StreamAuth::Tls(tls_auth.clone()))
+            .is_err()
+        {
+            drop(slot);
+            return Ok(());
+        }
+
+        // §6.2 & §11.2: re-check fleet enforcement, leadership, membership, suspend,
+        // and submission cutoff immediately before dispatch.
+        let outcome = if !self.auth_gate.peer_fleet_enforced() {
+            rejected("57P03", "peer fleet is not enforced")
+        } else if !self.auth_gate.is_leader() {
+            rejected("57P03", "not leader")
+        } else if !self.auth_gate.is_effective_member(peer_id) {
+            rejected("57P03", "forward peer is not an effective member")
+        } else if let Err(reason) = anchor.check_before_handoff(&*self.clock) {
+            rejected("57P03", reason)
+        } else if unit.statements.len() > MAX_FORWARD_STATEMENTS {
+            rejected("54000", "forward unit exceeds the statement limit")
+        } else {
+            (self.handler)(TlsForwardEnvelope {
+                envelope: ForwardEnvelope {
+                    origin_node_id,
+                    clock_micros: unit.clock_micros,
+                    mode: unit.mode,
+                    statements: unit.statements,
+                    expect: unit.expect,
+                    implicit: unit.implicit,
+                    submission_deadline,
+                    outcome_deadline,
+                },
+                clock: Arc::clone(&self.clock),
+                suspend_guard: anchor.suspend_guard,
+                submission_cutoff: anchor.submission_deadline,
+                outcome_cutoff: anchor.outcome_deadline,
+                stream_auth: tls_auth,
+            })
+            .await
+        };
+        write_json(
+            &mut tls_stream,
+            &ServerMessage::Outcome {
+                request_id,
+                outcome,
+            },
+            outcome_deadline,
+        )
+        .await
+    }
+}
+
+/// Forward one unit over mutually authenticated TLS 1.3 (`opendb-forward/1`)
+/// using the system monotonic clock and unit rate bound.
+#[allow(clippy::too_many_arguments)]
+pub async fn forward_unit_tls(
+    peer_tls: &PeerTlsRuntime,
+    addr: &str,
+    self_node_id: u64,
+    expected_leader_id: u64,
+    unit: &WriteUnit,
+    submission: Duration,
+    deadline: Duration,
+    request_id: u64,
+) -> Result<ForwardOutcome, ForwardClientError> {
+    let clock = SystemMonotonicClock::new();
+    let now = clock.now();
+    forward_unit_tls_with_clock(
+        peer_tls,
+        addr,
+        self_node_id,
+        expected_leader_id,
+        unit,
+        now + submission,
+        now + deadline,
+        request_id,
+        &clock,
+        ClockRateBound::UNIT,
+    )
+    .await
+}
+
+/// Forward one unit over mutually authenticated TLS 1.3 (`opendb-forward/1`)
+/// with an injectable monotonic clock and conservative rate bound `r` (§11.2).
+#[allow(clippy::too_many_arguments)]
+pub async fn forward_unit_tls_with_clock(
+    peer_tls: &PeerTlsRuntime,
+    addr: &str,
+    self_node_id: u64,
+    expected_leader_id: u64,
+    unit: &WriteUnit,
+    submission_cutoff: Duration,
+    outcome_cutoff: Duration,
+    request_id: u64,
+    clock: &dyn MonotonicClock,
+    rate_bound: ClockRateBound,
+) -> Result<ForwardOutcome, ForwardClientError> {
+    let suspend_guard = SuspendGuard::capture(clock);
+    if !peer_tls.peer_fleet_enforced() {
+        return Err(ForwardClientError::NotSent(
+            "peer fleet is not enforced".to_owned(),
+        ));
+    }
+    let now_clk = clock.now();
+    let rem_sub = submission_cutoff.saturating_sub(now_clk);
+    let rem_out = outcome_cutoff.saturating_sub(now_clk);
+    if rem_sub.is_zero() || rem_out.is_zero() {
+        return Err(ForwardClientError::NotSent(
+            "forward submission deadline expired before dial".to_owned(),
+        ));
+    }
+    let entry_instant = Instant::now();
+    let submission_instant = entry_instant + rem_sub;
+    let outcome_instant = entry_instant + rem_out;
+    let budget = PeerExchangeBudget::from_entry(entry_instant, rem_sub, 0);
+    let mut stream = peer_tls
+        .dial_peer(
+            expected_leader_id,
+            addr,
+            PeerChannel::Forward,
+            budget,
+            DialOptions::forward(),
+        )
+        .await
+        .map_err(|err| ForwardClientError::NotSent(format!("forward TLS dial failed: {err}")))?;
+    match stream.auth() {
+        StreamAuth::Tls(auth) if auth.peer.node_id == expected_leader_id => {}
+        StreamAuth::Tls(auth) => {
+            return Err(ForwardClientError::NotSent(format!(
+                "forward TLS peer {} is not the intended leader {expected_leader_id}",
+                auth.peer.node_id
+            )));
+        }
+        StreamAuth::Plaintext => {
+            return Err(ForwardClientError::NotSent(
+                "forward TLS dial produced plaintext stream".to_owned(),
+            ));
+        }
+    }
+    if let Err(err) = peer_tls.authorize_stream_admission(stream.auth()) {
+        return Err(ForwardClientError::NotSent(format!(
+            "forward TLS stream admission refused: {err}"
+        )));
+    }
+    if suspend_guard.has_suspended(clock) {
+        return Err(ForwardClientError::NotSent(
+            "monotonic clock suspend detected before hello".to_owned(),
+        ));
+    }
+    forward_unit_on_stream_with_clock(
+        &mut stream,
+        Some(peer_tls),
+        self_node_id,
+        expected_leader_id,
+        unit,
+        submission_cutoff,
+        outcome_cutoff,
+        submission_instant,
+        outcome_instant,
+        request_id,
+        clock,
+        suspend_guard,
+        rate_bound,
+    )
+    .await
+}
+
+/// Executes the `Hello` / `Unit` / `Outcome` exchange on an already-established
+/// stream, enforcing flush-counted-as-write semantics (§9) and post-`HelloAck`
+/// clock scaling (§11.2). Exposed to crate tests for deterministic fault
+/// injection on flush failure after `write_all`.
+#[allow(clippy::too_many_arguments)]
+async fn forward_unit_on_stream_with_clock<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    peer_tls: Option<&PeerTlsRuntime>,
+    self_node_id: u64,
+    expected_leader_id: u64,
+    unit: &WriteUnit,
+    submission_cutoff: Duration,
+    outcome_cutoff: Duration,
+    submission_instant: Instant,
+    outcome_instant: Instant,
+    request_id: u64,
+    clock: &dyn MonotonicClock,
+    suspend_guard: SuspendGuard,
+    rate_bound: ClockRateBound,
+) -> Result<ForwardOutcome, ForwardClientError> {
+    let hello = serde_json::to_vec(&ClientMessage::Hello {
+        node_id: self_node_id,
+        unit_version: Some(FORWARD_UNIT_VERSION),
+    })
+    .map_err(|err| ForwardClientError::NotSent(format!("encode forward hello: {err}")))?;
+    tokio::time::timeout_at(
+        submission_instant,
+        write_frame(stream, 0, 0, &hello, MAX_FORWARD_REQUEST_LEN),
+    )
+    .await
+    .map_err(|_| ForwardClientError::NotSent("forward hello timed out".to_owned()))?
+    .map_err(|err| ForwardClientError::NotSent(format!("forward hello failed: {err}")))?;
+
+    let (_, ack_body) = tokio::time::timeout_at(
+        submission_instant,
+        read_frame(
+            stream,
+            MAX_FORWARD_RESPONSE_LEN,
+            submission_instant.saturating_duration_since(Instant::now()),
+        ),
+    )
+    .await
+    .map_err(|_| ForwardClientError::NotSent("forward hello ack timed out".to_owned()))?
+    .map_err(|err| ForwardClientError::NotSent(format!("forward hello ack failed: {err}")))?;
+    let ack_leader = match serde_json::from_slice::<ServerMessage>(&ack_body) {
+        Ok(ServerMessage::HelloAck {
+            node_id,
+            unit_version,
+        }) if unit_version == Some(FORWARD_UNIT_VERSION) => node_id,
+        Ok(ServerMessage::HelloAck { unit_version, .. }) => {
+            return Err(incompatible_version(unit_version.unwrap_or(1)));
+        }
+        Ok(ServerMessage::IncompatibleVersion { unit_version }) => {
+            return Err(incompatible_version(unit_version));
+        }
+        _ => {
+            return Err(ForwardClientError::NotSent(
+                "unexpected forward hello ack".to_owned(),
+            ));
+        }
+    };
+    if ack_leader != expected_leader_id {
+        return Err(ForwardClientError::NotSent(format!(
+            "forward hello leader {ack_leader} is not the intended leader {expected_leader_id}"
+        )));
+    }
+    if let Some(rt) = peer_tls
+        && !rt.peer_fleet_enforced()
+    {
+        return Err(ForwardClientError::NotSent(
+            "peer fleet ceased to be enforced before unit write".to_owned(),
+        ));
+    }
+    if suspend_guard.has_suspended(clock) {
+        return Err(ForwardClientError::NotSent(
+            "monotonic clock suspend detected after hello ack".to_owned(),
+        ));
+    }
+
+    let request = ClientMessage::Unit {
+        request_id,
+        origin_node_id: self_node_id,
+        unit: unit.clone(),
+    };
+    opendb_storage::wal::bounded_json_len(&request, MAX_FORWARD_REQUEST_LEN)
+        .map_err(|error| ForwardClientError::NotSent(error.to_string()))?;
+    let message = serde_json::to_vec(&request)
+        .map_err(|err| ForwardClientError::NotSent(format!("encode forward unit: {err}")))?;
+
+    // §11.2: measure both remaining budgets AFTER receiving HelloAck, scale
+    // once by r rounding down, and reject a zero result.
+    let now_after_ack = clock.now();
+    let rem_sub = submission_cutoff.saturating_sub(now_after_ack);
+    let rem_out = outcome_cutoff.saturating_sub(now_after_ack);
+    let Some((submission_ms, deadline_ms)) =
+        compute_forwarded_remaining_budgets(rem_sub, rem_out, rate_bound)
+    else {
+        return Err(ForwardClientError::NotSent(
+            "forward remaining budget scaled to zero after hello ack".to_owned(),
+        ));
+    };
+    if suspend_guard.has_suspended(clock) {
+        return Err(ForwardClientError::NotSent(
+            "monotonic clock suspend detected before unit write".to_owned(),
+        ));
+    }
+
+    // §9: once the unit write (including its flush) starts, ANY error or
+    // timeout maps to `AfterSend`.
+    tokio::time::timeout_at(
+        submission_instant,
+        write_frame(
+            stream,
+            submission_ms,
+            deadline_ms,
+            &message,
+            MAX_FORWARD_REQUEST_LEN,
+        ),
+    )
+    .await
+    .map_err(|_| ForwardClientError::AfterSend("forward unit write timed out".to_owned()))?
+    .map_err(|err| ForwardClientError::AfterSend(format!("forward unit write failed: {err}")))?;
+
+    let (_, body) = tokio::time::timeout_at(
+        outcome_instant,
+        read_frame(
+            stream,
+            MAX_FORWARD_RESPONSE_LEN,
+            outcome_instant.saturating_duration_since(Instant::now()),
+        ),
+    )
+    .await
+    .map_err(|_| ForwardClientError::AfterSend("forward response timed out".to_owned()))?
+    .map_err(|err| ForwardClientError::AfterSend(format!("forward response read failed: {err}")))?;
+    match serde_json::from_slice::<ServerMessage>(&body) {
+        Ok(ServerMessage::Outcome {
+            request_id: reply_id,
+            outcome,
+        }) if reply_id == request_id => Ok(outcome),
+        Ok(ServerMessage::Outcome { .. }) => Err(ForwardClientError::AfterSend(
+            "forward response request id mismatch".to_owned(),
+        )),
+        _ => Err(ForwardClientError::AfterSend(
+            "unexpected forward response".to_owned(),
+        )),
+    }
+}
+
+/// Fixture-authenticated plaintext forward ingress (design §3.7/§3.10).
+/// Compiled ONLY in `test-forward-auth` fixture builds.
+#[cfg(feature = "test-forward-auth")]
 #[derive(Clone)]
 pub struct ForwardServer {
     node_id: u64,
@@ -220,6 +917,7 @@ pub struct ForwardServer {
     decoders: Arc<Semaphore>,
 }
 
+#[cfg(feature = "test-forward-auth")]
 impl ForwardServer {
     pub fn new(
         node_id: u64,
@@ -364,61 +1062,8 @@ impl ForwardServer {
     }
 }
 
-fn rejected(sqlstate: &str, message: &str) -> ForwardOutcome {
-    ForwardOutcome::Rejected {
-        sqlstate: sqlstate.to_owned(),
-        message: message.to_owned(),
-        hint: None,
-        statement_index: None,
-    }
-}
-
-async fn write_json(
-    stream: &mut TcpStream,
-    message: &ServerMessage,
-    deadline: Instant,
-) -> OpenDbResult<()> {
-    opendb_storage::wal::bounded_json_len(message, MAX_FORWARD_RESPONSE_LEN)?;
-    let payload = serde_json::to_vec(message)
-        .map_err(|err| OpenDbError::Storage(format!("encode forward message: {err}")))?;
-    tokio::time::timeout_at(
-        deadline.min(Instant::now() + RESPONSE_WRITE_TIMEOUT),
-        write_frame(stream, 0, 0, &payload, MAX_FORWARD_RESPONSE_LEN),
-    )
-    .await
-    .map_err(|_| OpenDbError::Storage("write forward response timed out".to_owned()))?
-}
-
-impl ClientMessage {
-    fn deserialize_unit(body: &[u8]) -> Option<(u64, u64, WriteUnit)> {
-        match serde_json::from_slice::<ClientMessage>(body) {
-            Ok(ClientMessage::Unit {
-                request_id,
-                origin_node_id,
-                unit,
-            }) => Some((request_id, origin_node_id, unit)),
-            _ => None,
-        }
-    }
-}
-
-/// Why a forward attempt did not produce the leader's outcome.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum ForwardClientError {
-    /// Nothing was sent that could have been received as a unit (connect,
-    /// Hello or leader-identity failure): definite, may re-enter leader
-    /// resolution within `R` (design §3.7).
-    NotSent(String),
-    /// The peer uses a different SQL unit protocol. No unit was sent.
-    IncompatibleVersion(String),
-    /// The unit write started or the reply was lost: a Commit unit maps
-    /// to 08007, a DryRun transport failure is definite (§3.7).
-    AfterSend(String),
-}
-
-/// Forward one unit to the leader at `addr` (design §3.7). The intended
-/// leader is verified from the authenticated HelloAck before any SQL is
-/// sent, and the reply is accepted only with the matching request ID.
+/// Forward one unit to the leader at `addr` over plaintext (fixture builds only).
+#[cfg(feature = "test-forward-auth")]
 pub async fn forward_unit(
     addr: &str,
     self_node_id: u64,
@@ -441,6 +1086,7 @@ pub async fn forward_unit(
     .await
 }
 
+#[cfg(feature = "test-forward-auth")]
 pub async fn forward_unit_until(
     addr: &str,
     self_node_id: u64,
@@ -456,118 +1102,31 @@ pub async fn forward_unit_until(
         .map_err(|err| ForwardClientError::NotSent(format!("forward connect failed: {err}")))?;
     let _ = stream.set_nodelay(true);
 
-    let hello = serde_json::to_vec(&ClientMessage::Hello {
-        node_id: self_node_id,
-        unit_version: Some(FORWARD_UNIT_VERSION),
-    })
-    .map_err(|err| ForwardClientError::NotSent(format!("encode forward hello: {err}")))?;
-    tokio::time::timeout_at(
+    let clock = SystemMonotonicClock::new();
+    let now_clk = clock.now();
+    let now_inst = Instant::now();
+    let submission_cutoff = now_clk + submission.saturating_duration_since(now_inst);
+    let outcome_cutoff = now_clk + deadline.saturating_duration_since(now_inst);
+    let suspend_guard = SuspendGuard::capture(&clock);
+    forward_unit_on_stream_with_clock(
+        &mut stream,
+        None,
+        self_node_id,
+        expected_leader_id,
+        unit,
+        submission_cutoff,
+        outcome_cutoff,
         submission,
-        write_frame(&mut stream, 0, 0, &hello, MAX_FORWARD_REQUEST_LEN),
-    )
-    .await
-    .map_err(|_| ForwardClientError::NotSent("forward hello timed out".to_owned()))?
-    .map_err(|err| ForwardClientError::NotSent(format!("forward hello failed: {err}")))?;
-
-    let (_, ack_body) = tokio::time::timeout_at(
-        submission,
-        read_frame(
-            &mut stream,
-            MAX_FORWARD_RESPONSE_LEN,
-            submission.saturating_duration_since(Instant::now()),
-        ),
-    )
-    .await
-    .map_err(|_| ForwardClientError::NotSent("forward hello ack timed out".to_owned()))?
-    .map_err(|err| ForwardClientError::NotSent(format!("forward hello ack failed: {err}")))?;
-    let ack_leader = match serde_json::from_slice::<ServerMessage>(&ack_body) {
-        Ok(ServerMessage::HelloAck {
-            node_id,
-            unit_version,
-        }) if unit_version == Some(FORWARD_UNIT_VERSION) => node_id,
-        Ok(ServerMessage::HelloAck { unit_version, .. }) => {
-            return Err(incompatible_version(unit_version.unwrap_or(1)));
-        }
-        Ok(ServerMessage::IncompatibleVersion { unit_version }) => {
-            return Err(incompatible_version(unit_version));
-        }
-        _ => {
-            return Err(ForwardClientError::NotSent(
-                "unexpected forward hello ack".to_owned(),
-            ));
-        }
-    };
-    if ack_leader != expected_leader_id {
-        return Err(ForwardClientError::NotSent(format!(
-            "forward hello leader {ack_leader} is not the intended leader {expected_leader_id}"
-        )));
-    }
-
-    let request = ClientMessage::Unit {
-        request_id,
-        origin_node_id: self_node_id,
-        unit: unit.clone(),
-    };
-    opendb_storage::wal::bounded_json_len(&request, MAX_FORWARD_REQUEST_LEN)
-        .map_err(|error| ForwardClientError::NotSent(error.to_string()))?;
-    let message = serde_json::to_vec(&request)
-        .map_err(|err| ForwardClientError::NotSent(format!("encode forward unit: {err}")))?;
-    let now = Instant::now();
-    let submission_ms =
-        u32::try_from(submission.saturating_duration_since(now).as_millis()).unwrap_or(u32::MAX);
-    let deadline_ms =
-        u32::try_from(deadline.saturating_duration_since(now).as_millis()).unwrap_or(u32::MAX);
-    if submission_ms == 0 || message.len() > MAX_FORWARD_REQUEST_LEN {
-        return Err(ForwardClientError::NotSent(
-            "forward request exceeds its deadline or frame limit".to_owned(),
-        ));
-    }
-    tokio::time::timeout_at(
-        submission,
-        write_frame(
-            &mut stream,
-            submission_ms,
-            deadline_ms,
-            &message,
-            MAX_FORWARD_REQUEST_LEN,
-        ),
-    )
-    .await
-    .map_err(|_| ForwardClientError::AfterSend("forward unit write timed out".to_owned()))?
-    .map_err(|err| ForwardClientError::AfterSend(format!("forward unit write failed: {err}")))?;
-
-    let (_, body) = tokio::time::timeout_at(
         deadline,
-        read_frame(
-            &mut stream,
-            MAX_FORWARD_RESPONSE_LEN,
-            deadline.saturating_duration_since(Instant::now()),
-        ),
+        request_id,
+        &clock,
+        suspend_guard,
+        ClockRateBound::UNIT,
     )
     .await
-    .map_err(|_| ForwardClientError::AfterSend("forward response timed out".to_owned()))?
-    .map_err(|err| ForwardClientError::AfterSend(format!("forward response read failed: {err}")))?;
-    match serde_json::from_slice::<ServerMessage>(&body) {
-        Ok(ServerMessage::Outcome {
-            request_id: reply_id,
-            outcome,
-        }) if reply_id == request_id => Ok(outcome),
-        Ok(ServerMessage::Outcome { .. }) => Err(ForwardClientError::AfterSend(
-            "forward response request id mismatch".to_owned(),
-        )),
-        _ => Err(ForwardClientError::AfterSend(
-            "unexpected forward response".to_owned(),
-        )),
-    }
 }
 
-fn incompatible_version(peer_version: u8) -> ForwardClientError {
-    ForwardClientError::IncompatibleVersion(format!(
-        "forward unit protocol version {FORWARD_UNIT_VERSION} is incompatible with peer version {peer_version}"
-    ))
-}
-
-#[cfg(test)]
+#[cfg(all(test, feature = "test-forward-auth"))]
 mod tests {
     use super::*;
     use std::collections::HashSet as TestHashSet;
