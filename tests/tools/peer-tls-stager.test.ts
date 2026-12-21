@@ -1,4 +1,4 @@
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -188,7 +188,14 @@ describe("peer TLS stager", () => {
     expect(existsSync(join(staging, "gen-2"))).toBe(false);
   });
 
-  test("source pointer moving during the copy discards the attempt", async () => {
+  test("a generation whose source directory disappears before staging is refused and the previous pointer stays", async () => {
+    // Review R2-P2-3: this test was titled as covering the pointer-move
+    // race, but it deletes the source generation BEFORE invoking the
+    // stager, so it cannot catch removal of the gen_after re-check. The
+    // deterministic pointer-move coverage is the PATH-wrapper test below
+    // ("source pointer moving between the two reads…"). What this test
+    // does prove: a pointed-at generation that no longer exists is
+    // refused, and the previously published pointer stays intact.
     const root = makeTempDir("opendb-stager-race-");
     const source = makeSource(root, {
       "gen-1": completeGeneration("one"),
@@ -203,16 +210,6 @@ describe("peer TLS stager", () => {
     expect(first.code).toBe(0);
     expect(currentTarget(staging)).toBe("gen-1");
 
-    // Simulate the race directly: stage gen-2 but move the source pointer
-    // between the copy and the re-check. We do this by pointing the source
-    // at gen-2, starting the stager, and switching the pointer to gen-1
-    // mid-flight is not deterministic from outside; instead we verify the
-    // re-check logic by making the source unreadable after copy: replace
-    // the `current` symlink with a dangling one during the run is also
-    // racy. The deterministic check is the unit-level one: a generation
-    // whose source directory disappears mid-copy is discarded. We emulate
-    // it by removing the source generation between two runs and confirming
-    // the stager refuses to publish it.
     pointSourceAt(source, "gen-2");
     rmSync(join(source, "gen-2"), { recursive: true, force: true });
     const second = await runStager(source, staging);
@@ -476,5 +473,67 @@ describe("peer TLS stager", () => {
     expect(currentTarget(staging)).toBe("gen-1");
     expect(readStaged(staging, "gen-1", "tls.crt")).toBe("CERT-one\n");
     expect(existsSync(join(staging, "gen-2"))).toBe(false);
+  });
+
+  // ----- Review R2-P2-3: watch mode ----------------------------------------
+
+  test("watch mode stages a rotation without a process restart", async () => {
+    // Every other stager execution test uses --once; the watch loop is
+    // what makes rotation-without-restart work in the pod (native
+    // sidecar). Start the stager with NO --once, let it publish gen-1,
+    // rotate the source, and require the SAME process to move the
+    // pointer to gen-2. Replacing the watch loop with
+    // exit-after-first-stage fails here (the process exits, the pointer
+    // never moves).
+    const root = makeTempDir("opendb-stager-watch-");
+    const source = makeSource(root, {
+      "gen-1": completeGeneration("one"),
+      "gen-2": completeGeneration("two")
+    });
+    pointSourceAt(source, "gen-1");
+    const staging = join(root, "staging");
+    mkdirSync(staging, { recursive: true });
+
+    const child = spawn("sh", [stagerPath, source, staging], {
+      env: {
+        ...process.env,
+        PEER_TLS_STAGER_MAX_ATTEMPTS: "3",
+        PEER_TLS_STAGER_POLL_SECS: "1"
+      },
+      stdio: ["ignore", "pipe", "pipe"]
+    });
+    let stderr = "";
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk: string) => {
+      stderr += chunk;
+    });
+    const waitForPointer = async (expected: string, timeoutMs: number): Promise<void> => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        try {
+          if (currentTarget(staging) === expected) return;
+        } catch {
+          // Pointer not published yet.
+        }
+        await new Promise((resolvePromise) => setTimeout(resolvePromise, 200));
+      }
+      throw new Error(
+        `staging pointer never became ${expected} within ${timeoutMs}ms (exitCode=${String(child.exitCode)}); ` +
+          `stager stderr tail: ${stderr.slice(-500)}`
+      );
+    };
+    try {
+      await waitForPointer("gen-1", 30_000);
+      expect(child.exitCode).toBeNull();
+      pointSourceAt(source, "gen-2");
+      await waitForPointer("gen-2", 30_000);
+      expect(child.exitCode).toBeNull();
+      expect(readStaged(staging, "gen-2", "tls.crt")).toBe("CERT-two\n");
+      expect(readStaged(staging, "gen-2", "tls.key")).toBe("KEY-two\n");
+    } finally {
+      child.kill("SIGTERM");
+      await new Promise((resolvePromise) => setTimeout(resolvePromise, 300));
+      if (child.exitCode === null) child.kill("SIGKILL");
+    }
   });
 });
