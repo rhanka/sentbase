@@ -510,7 +510,7 @@ mod wal_commit_delay_tests {
         let peer_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
         let mut snap_cfg = SnapshotConfig::default_for_build();
         snap_cfg.snapshots_permitted = true;
-        snap_cfg.build_configured = true;
+        snap_cfg.build_armed = true;
         let (raft_rr, peer_server) = RootRange::new_raft_backed_with_commit_delay(
             raft_dir.path(),
             0,
@@ -580,7 +580,7 @@ mod wal_commit_delay_tests {
 
         let mut snap_cfg = SnapshotConfig::default_for_build();
         snap_cfg.snapshots_permitted = true;
-        snap_cfg.build_configured = true;
+        snap_cfg.build_armed = true;
 
         let (root_range, peer_server) = open_root_range(
             &cfg,

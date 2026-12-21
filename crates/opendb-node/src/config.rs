@@ -405,7 +405,7 @@ impl NodeConfig {
         })?;
         let config = SnapshotConfig {
             snapshots_permitted,
-            build_configured: snapshots_permitted && master_switch,
+            build_armed: master_switch,
             log_threshold: self.raft_snapshot_log_threshold,
             byte_threshold: self.raft_snapshot_byte_threshold,
             chunk_bytes,
@@ -1468,7 +1468,7 @@ pub(crate) mod tests {
                 let config = NodeConfig::try_parse_from(["opendb-node", "--node-id=0"]).unwrap();
                 let validated = config.validate_snapshot_gates().expect("defaults valid");
                 assert!(!validated.snapshots_permitted);
-                assert!(!validated.build_configured);
+                assert!(!validated.build_armed);
                 assert_eq!(validated.log_threshold, 5_000);
                 assert_eq!(validated.byte_threshold, 256 * 1024 * 1024);
                 assert_eq!(validated.chunk_bytes, 1024 * 1024);
@@ -1614,7 +1614,7 @@ pub(crate) mod tests {
             .validate_snapshot_gates()
             .expect("both off allowed");
         assert!(!cfg.snapshots_permitted);
-        assert!(!cfg.build_configured);
+        assert!(!cfg.build_armed);
         assert!(!both_off.snapshot_test_enabled().unwrap());
     }
 
@@ -1643,7 +1643,7 @@ pub(crate) mod tests {
             .validate_snapshot_gates()
             .expect("test on + master off allowed");
         assert!(cfg.snapshots_permitted);
-        assert!(!cfg.build_configured);
+        assert!(!cfg.build_armed);
         assert!(install_only.snapshot_test_enabled().unwrap());
 
         // Test switch on + master on => permitted + armed (build_configured = true).
@@ -1657,7 +1657,7 @@ pub(crate) mod tests {
             .validate_snapshot_gates()
             .expect("both switches on allowed in fixture build");
         assert!(cfg.snapshots_permitted);
-        assert!(cfg.build_configured);
+        assert!(cfg.build_armed);
         assert!(armed.snapshot_test_enabled().unwrap());
 
         // Both off => not permitted.
@@ -1671,7 +1671,7 @@ pub(crate) mod tests {
             .validate_snapshot_gates()
             .expect("both off allowed");
         assert!(!cfg.snapshots_permitted);
-        assert!(!cfg.build_configured);
+        assert!(!cfg.build_armed);
         assert!(!disabled.snapshot_test_enabled().unwrap());
     }
 
