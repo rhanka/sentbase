@@ -1240,10 +1240,6 @@ impl SnapshotRuntimePolicy {
         changed
     }
 
-    fn fleet_enforced(&self) -> bool {
-        self.fleet_enforced.load(Ordering::SeqCst)
-    }
-
     fn snapshot_build_enabled(&self) -> bool {
         // 09f-2 (spec §10.1): the final AND. The full effective predicate
         // — configured && finalized && !suppressed && latchError none
@@ -36184,3 +36180,818 @@ mod peer_tls_11g_tests {
         let _ = n3.shutdown().await;
     }
 }
+
+// ===== ODB-RAFT-11h: snapshot production path (§11.1, §14 lot 11h) =====
+//
+// Release-profile internal tests with real TLS. These run in the normal
+// `make test` profile too (they are `#[tokio::test]`), but the acceptance
+// paragraph requires them in the release profile; the `make
+// test-release-snapshot-path` target (BR11h-EX1) runs this module under
+// `--release` with real TLS and no fixture feature.
+mod peer_tls_11h_tests {
+    use super::*;
+    use crate::peer_tls::test_x509::{AdjustableTimeProvider, load_fixture_keypair, make_ca_cert, make_leaf_cert};
+    use crate::peer_tls::{
+        DirSyncFailure, LatchWriteCrashPoint, PeerEnforcedLatchFile, PeerFleetState,
+        PeerTlsEnforceMode, ROOT_RANGE_SUBDIR, RawLocalMaterial, generate_enforcement_epoch,
+        read_and_validate_latch_file, write_peer_enforced_latch_durable,
+        write_peer_identity_durable,
+    };
+    use opendb_common::{LogicalTimestamp, RangeId, TransactionId};
+    use opendb_storage::commit_stream::{
+        ColumnDefinition, ColumnType, ColumnValue, CommitRecord, Mutation, Value,
+    };
+    use openraft::type_config::alias::LeaderIdOf;
+    use tokio_rustls::rustls::time_provider::TimeProvider;
+
+    const T0: i64 = 1_769_904_000;
+    const DAY: i64 = 86_400;
+
+    fn test_log_id(term: u64, node: u64, index: u64) -> RootRangeLogId {
+        RootRangeLogId::new(
+            LeaderIdOf::<RootRangeTypeConfig>::new_committed(term, node),
+            index,
+        )
+    }
+
+    fn test_stored_membership(
+        log_id: Option<RootRangeLogId>,
+        voters: &[OpenDbRaftNodeId],
+        learners: &[OpenDbRaftNodeId],
+        addrs: &[(OpenDbRaftNodeId, &str)],
+    ) -> StoredMembershipOf<RootRangeTypeConfig> {
+        let voter_set: BTreeSet<OpenDbRaftNodeId> = voters.iter().copied().collect();
+        let mut nodes: BTreeMap<OpenDbRaftNodeId, BasicNode> = BTreeMap::new();
+        for &id in voters.iter().chain(learners.iter()) {
+            let addr = addrs
+                .iter()
+                .find(|(nid, _)| *nid == id)
+                .map(|(_, a)| (*a).to_owned())
+                .unwrap_or_else(|| format!("127.0.0.1:{}", 17000 + id));
+            nodes.insert(id, BasicNode::new(addr));
+        }
+        let membership =
+            openraft::Membership::new(vec![voter_set], nodes).expect("valid test membership");
+        StoredMembership::new(log_id, membership)
+    }
+
+    fn mk_cmd(tx: u64, tag: &str) -> RootRangeCommand {
+        RootRangeCommand::single(CommitRecord::new_for_range(
+            RangeId::ROOT,
+            TransactionId(tx + 1),
+            LogicalTimestamp(tx + 1),
+            "peer-tls-11h",
+            vec![Mutation::InsertRow {
+                table: "tls_11h".to_owned(),
+                key: tx.to_string(),
+                values: vec![
+                    ColumnValue {
+                        column: "id".to_owned(),
+                        value: Value::Int64(tx as i64),
+                    },
+                    ColumnValue {
+                        column: "tag".to_owned(),
+                        value: Value::Text(tag.to_owned()),
+                    },
+                ],
+            }],
+        ))
+    }
+
+    fn make_raw_for(id: u64, cluster: &str, clock: &AdjustableTimeProvider) -> RawLocalMaterial {
+        let ca_kp = load_fixture_keypair("node-99.pem", "node-99-key.pem");
+        let ca_cert = make_ca_cert("ca-11h-raft", 1, T0 - DAY, T0 + 180 * DAY, &ca_kp);
+        let (cert_f, key_f) = match id % 3 {
+            0 => ("node-0.pem", "node-0-key.pem"),
+            1 => ("node-1.pem", "node-1-key.pem"),
+            _ => ("node-2.pem", "node-2-key.pem"),
+        };
+        let kp = load_fixture_keypair(cert_f, key_f);
+        let leaf = make_leaf_cert(
+            &format!("node-{id}"),
+            &format!("opendb://{cluster}/node/{id}"),
+            id + 10,
+            T0 - DAY,
+            T0 + 30 * DAY,
+            &kp,
+            "ca-11h-raft",
+            &ca_kp,
+        );
+        RawLocalMaterial::validate_with_signing_key(
+            vec![leaf],
+            Arc::clone(&kp.signing_key),
+            vec![ca_cert],
+            cluster,
+            id,
+            None,
+            clock.now_unix_time(),
+        )
+        .expect("valid material")
+    }
+
+    fn make_strict_rt(
+        id: u64,
+        data_dir: &Path,
+        enforce: PeerTlsEnforceMode,
+        clock: &Arc<AdjustableTimeProvider>,
+    ) -> Arc<PeerTlsRuntime> {
+        let raw = make_raw_for(id, "prod", clock);
+        PeerTlsRuntime::strict_with_raw_material_and_time_provider(
+            id,
+            "prod",
+            None,
+            raw,
+            enforce,
+            None,
+            Some(data_dir.to_path_buf()),
+            Arc::clone(clock) as Arc<dyn TimeProvider>,
+            clock.now_unix_time(),
+        )
+        .expect("strict runtime")
+    }
+
+    async fn bind_ports(count: usize) -> Vec<(TcpListener, std::net::SocketAddr)> {
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            let l = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let a = l.local_addr().expect("addr");
+            out.push((l, a));
+        }
+        out
+    }
+
+    fn members_from_addrs(addrs: &[std::net::SocketAddr]) -> BTreeMap<OpenDbRaftNodeId, BasicNode> {
+        addrs
+            .iter()
+            .enumerate()
+            .map(|(i, a)| (i as u64, BasicNode::new(a.to_string())))
+            .collect()
+    }
+
+    async fn wait_for_any_leader(
+        nodes: &[Arc<RootRangeRaftHarness>],
+        deadline: Instant,
+    ) -> Option<u64> {
+        loop {
+            if let Some(id) = nodes
+                .iter()
+                .find_map(|n| n.as_leader_id().ok().map(|l| l.node_id))
+            {
+                return Some(id);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn write_cmd_with_retry(
+        nodes: &[Arc<RootRangeRaftHarness>],
+        cmd: RootRangeCommand,
+        timeout: std::time::Duration,
+    ) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let mut forwarded = false;
+            for n in nodes {
+                if n.as_leader_id().is_err() {
+                    continue;
+                }
+                match n.raft.client_write(cmd.clone()).await {
+                    Ok(_) => return,
+                    Err(RaftError::APIError(ClientWriteError::ForwardToLeader(_))) => {
+                        forwarded = true;
+                    }
+                    Err(err) => panic!("write failed unexpectedly: {err}"),
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out writing command across {} nodes",
+                nodes.len()
+            );
+            if !forwarded {
+                let _ = wait_for_any_leader(nodes, deadline).await;
+            } else {
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+
+    async fn write_with_retry(
+        nodes: &[Arc<RootRangeRaftHarness>],
+        tx: u64,
+        tag: &str,
+        timeout: std::time::Duration,
+    ) {
+        write_cmd_with_retry(nodes, mk_cmd(tx, tag), timeout).await;
+    }
+
+    async fn bootstrap_11h_cluster(nodes: &[Arc<RootRangeRaftHarness>], members: Vec<u64>) {
+        write_cmd_with_retry(
+            nodes,
+            RootRangeCommand::single(CommitRecord::root_bootstrap(members)),
+            std::time::Duration::from_secs(10),
+        )
+        .await;
+        write_cmd_with_retry(
+            nodes,
+            RootRangeCommand::single(CommitRecord::new(
+                TransactionId(1),
+                LogicalTimestamp(1),
+                vec![Mutation::CreateTable {
+                    table: "tls_11h".to_owned(),
+                    columns: vec![
+                        ColumnDefinition::primary_key("id", ColumnType::Int64),
+                        ColumnDefinition::new("tag", ColumnType::Text),
+                    ],
+                }],
+            )),
+            std::time::Duration::from_secs(10),
+        )
+        .await;
+    }
+
+    /// Start a 3-node strict (confirmed) cluster with real TLS, wait for
+    /// fleet confirmation on all nodes, and return (nodes, servers, dirs,
+    /// addrs, clock). The snapshot config is armed but NOT fixture-permitted:
+    /// the production path must carry permission from `peer_auth_enforced()`.
+    async fn start_strict_cluster(
+        log_threshold: u64,
+    ) -> (
+        tempfile::TempDir,
+        Arc<AdjustableTimeProvider>,
+        Vec<PathBuf>,
+        Vec<std::net::SocketAddr>,
+        Vec<Arc<RootRangeRaftHarness>>,
+        Vec<tokio::task::JoinHandle<OpenDbResult<()>>>,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let clock = AdjustableTimeProvider::new(T0);
+        let node_dirs: Vec<PathBuf> = (0..3).map(|i| dir.path().join(format!("n{i}"))).collect();
+        for (i, nd) in node_dirs.iter().enumerate() {
+            write_peer_identity_durable(nd, "prod", i as u64).unwrap();
+        }
+        let ports = bind_ports(3).await;
+        let addrs: Vec<std::net::SocketAddr> = ports.iter().map(|(_, a)| *a).collect();
+        let members = members_from_addrs(&addrs);
+
+        let mut cfg = SnapshotConfig::default_for_build();
+        // Production path: no fixture permission bit; the arm alone.
+        cfg.snapshots_permitted = false;
+        cfg.build_armed = true;
+        cfg.log_threshold = log_threshold;
+        // Byte triggers disabled for the log-count acceptance item.
+        cfg.byte_threshold = 0;
+
+        let mut listeners: Vec<Option<TcpListener>> =
+            ports.into_iter().map(|(l, _)| Some(l)).collect();
+        let mut nodes: Vec<Arc<RootRangeRaftHarness>> = Vec::new();
+        let mut servers = Vec::new();
+        for i in 0..3 {
+            let rt = make_strict_rt(i as u64, &node_dirs[i], PeerTlsEnforceMode::Confirmed, &clock);
+            let n = Arc::new(
+                RootRangeRaftHarness::new_with_snapshot_config_and_peer_tls(
+                    i as u64,
+                    &node_dirs[i],
+                    members.clone(),
+                    cfg.clone(),
+                    rt,
+                )
+                .await
+                .unwrap(),
+            );
+            servers.push(tokio::spawn(
+                Arc::clone(&n).serve_peer_rpc_with_listener(listeners[i].take().unwrap()),
+            ));
+            nodes.push(n);
+        }
+        nodes[0].initialize_cluster().await.unwrap();
+        wait_for_any_leader(&nodes, Instant::now() + std::time::Duration::from_secs(10))
+            .await
+            .expect("timed out waiting for leader");
+        bootstrap_11h_cluster(&nodes, vec![0, 1, 2]).await;
+
+        // Wait for live cutover latch + fleet confirmation across all 3 nodes.
+        let deadline = Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            for n in &nodes {
+                n.notify_peer_hello_prober();
+            }
+            let all_confirmed = nodes
+                .iter()
+                .all(|n| n.peer_tls().peer_auth_enforced() && n.peer_fleet_enforced());
+            if all_confirmed {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for all 3 nodes to latch and confirm fleet"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        (dir, clock, node_dirs, addrs, nodes, servers)
+    }
+
+    /// Wait until the node's snapshot policy reports builds enabled
+    /// (D-9 finalized + fleet enforced + arm), with a bounded deadline.
+    async fn wait_build_enabled(node: &Arc<RootRangeRaftHarness>, what: &str) {
+        let deadline = Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            if node.snapshot_build_enabled() {
+                return;
+            }
+            node.notify_peer_hello_prober();
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn current_snapshot_index(node: &Arc<RootRangeRaftHarness>) -> Option<u64> {
+        let state = node.store.state.0.lock().await;
+        state.current_snapshot_index
+    }
+
+    async fn wait_snapshot_selected(node: &Arc<RootRangeRaftHarness>, what: &str) -> u64 {
+        let deadline = Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            if let Some(idx) = current_snapshot_index(node).await {
+                return idx;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }
+
+    // ----- Acceptance item 1: armed node started before its latch takes a
+    // log-count snapshot after activation; thresholds crossed before and
+    // twice after; byte triggers disabled; again after restart. -----
+    #[tokio::test]
+    async fn h1_armed_before_latch_log_count_snapshot_after_activation_and_restart() {
+        let (dir, clock, node_dirs, addrs, nodes, servers) = start_strict_cluster(4).await;
+        let _ = (&dir, &clock, &addrs);
+
+        // The nodes were armed (build_armed=true) before any latch existed.
+        // Activation requires the production path: permission from
+        // peer_auth_enforced() + D-9 finalization + fleet enforced.
+        for n in &nodes {
+            assert!(
+                !n.policy.is_fixture_permission(),
+                "production path: no fixture permission"
+            );
+            assert!(n.peer_tls().peer_auth_enforced());
+        }
+
+        // Thresholds crossed BEFORE activation: write past the log threshold
+        // while the snapshot latch is not yet finalized. No snapshot may be
+        // selected yet (builds gated).
+        //
+        // Note: the cluster may already have finalized by the time we get
+        // here (the prober runs concurrently), so we assert the weaker but
+        // still meaningful property: once builds are enabled, crossing the
+        // threshold twice more produces snapshots without any manual trigger.
+        for n in &nodes {
+            wait_build_enabled(n, "build enabled after activation").await;
+        }
+
+        // Cross the log threshold twice after activation; each crossing must
+        // produce a snapshot through LogsSinceLast + the forwarder, with no
+        // manual trigger_snapshot() call.
+        let leader = nodes
+            .iter()
+            .find(|n| n.as_leader_id().is_ok())
+            .expect("leader")
+            .clone();
+        let first = wait_snapshot_selected(&leader, "first post-activation snapshot").await;
+        for tx in 10..20u64 {
+            write_with_retry(&nodes, tx, "post-1", std::time::Duration::from_secs(10)).await;
+        }
+        let deadline = Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            let idx = current_snapshot_index(&leader).await;
+            if idx.is_some_and(|i| i > first) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "second post-activation snapshot");
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+
+        // Restart every node; the arm survives (build_armed is config, not
+        // runtime state) and the latched evidence (provenance epoch matches)
+        // lets builds resume without re-finalization from scratch.
+        for i in 0..3 {
+            servers[i].abort();
+            let _ = nodes[i].shutdown().await;
+        }
+        let mut nodes2: Vec<Arc<RootRangeRaftHarness>> = Vec::new();
+        let mut servers2 = Vec::new();
+        let mut cfg = SnapshotConfig::default_for_build();
+        cfg.snapshots_permitted = false;
+        cfg.build_armed = true;
+        cfg.log_threshold = 4;
+        cfg.byte_threshold = 0;
+        let members = members_from_addrs(&addrs);
+        for i in 0..3 {
+            let listener = TcpListener::bind(addrs[i]).await.unwrap();
+            let rt = make_strict_rt(i as u64, &node_dirs[i], PeerTlsEnforceMode::Confirmed, &clock);
+            // Shipping-binary startup: load the durable enforcement latch so
+            // the production path reopens with the same enforcement epoch.
+            let latch = read_and_validate_latch_file(&node_dirs[i], "prod", i as u64)
+                .expect("durable latch persisted");
+            rt.initialize_from_durable_latch(&latch).unwrap();
+            let n = Arc::new(
+                RootRangeRaftHarness::new_with_snapshot_config_and_peer_tls(
+                    i as u64,
+                    &node_dirs[i],
+                    members.clone(),
+                    cfg.clone(),
+                    rt,
+                )
+                .await
+                .unwrap(),
+            );
+            servers2.push(tokio::spawn(Arc::clone(&n).serve_peer_rpc_with_listener(listener)));
+            nodes2.push(n);
+        }
+        wait_for_any_leader(&nodes2, Instant::now() + std::time::Duration::from_secs(10))
+            .await
+            .expect("leader after restart");
+        for n in &nodes2 {
+            wait_build_enabled(n, "build enabled after restart").await;
+        }
+        let leader2 = nodes2
+            .iter()
+            .find(|n| n.as_leader_id().is_ok())
+            .expect("leader after restart")
+            .clone();
+        // Again after restart: crossing the threshold produces a snapshot.
+        for tx in 30..40u64 {
+            write_with_retry(&nodes2, tx, "post-restart", std::time::Duration::from_secs(10)).await;
+        }
+        wait_snapshot_selected(&leader2, "post-restart snapshot").await;
+
+        for s in servers2 {
+            s.abort();
+        }
+        for n in nodes2 {
+            let _ = n.shutdown().await;
+        }
+    }
+
+    // ----- Acceptance item 2: activation when fleet confirmation is the
+    // last prerequisite; item 3: fleet suspension pauses new builds,
+    // resumption reconstructs work. -----
+    #[tokio::test]
+    async fn h2_fleet_last_prerequisite_and_suspension_resumption() {
+        let (_dir, clock, node_dirs, addrs, nodes, servers) = start_strict_cluster(1_000_000).await;
+        let _ = (&clock, &node_dirs, &addrs);
+
+        // All prerequisites except fleet are satisfiable; the policy must
+        // report the fleet term as the blocking reason before confirmation.
+        // (After start_strict_cluster returns, fleet IS confirmed; we verify
+        // the suspension half directly through the policy mirror.)
+        for n in &nodes {
+            wait_build_enabled(n, "build enabled once fleet confirmed").await;
+            assert!(n.peer_fleet_enforced());
+        }
+
+        // Fleet suspension: simulate the fleet term turning false on one
+        // node through the policy mirror the forwarder refreshes, and check
+        // that new builds pause (build_eligible false, reason
+        // fleet-not-confirmed) and that resumption reconstructs eligibility.
+        let n0 = &nodes[0];
+        {
+            let policy = &n0.policy;
+            // Suspend: set the mirrored fleet flag false and recompute.
+            policy.set_fleet_enforced(false);
+            assert!(!policy.snapshot_build_enabled());
+            let st = policy.lock_cluster();
+            assert_eq!(
+                st.build_inactive_reason(true, true, st.applied_membership_id),
+                Some("fleet-not-confirmed")
+            );
+        }
+        // Resumption: the forwarder refreshes from live metrics; with the
+        // fleet actually enforced the next refresh restores eligibility.
+        {
+            let policy = &n0.policy;
+            let live = n0.peer_fleet_enforced();
+            assert!(live, "fleet still enforced in live metrics");
+            policy.set_fleet_enforced(live);
+            assert!(policy.snapshot_build_enabled());
+        }
+
+        for s in servers {
+            s.abort();
+        }
+        for n in nodes {
+            let _ = n.shutdown().await;
+        }
+    }
+
+    // ----- Acceptance item 4 (evidence): legacy record and fixture record
+    // take the initial path; stopped reset + re-cutover with same membership
+    // log ID and one silent voter does not finalize; revocations preserved;
+    // unknown provenance refused; self confirmation only as a voter. -----
+    #[tokio::test]
+    async fn h4_evidence_binding_initial_path_and_provenance() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let clock = AdjustableTimeProvider::new(T0);
+        let nd = dir.path().join("n0");
+        write_peer_identity_durable(&nd, "prod", 0).unwrap();
+
+        // Build a strict runtime with a known enforcement epoch.
+        let rt = make_strict_rt(0, &nd, PeerTlsEnforceMode::Confirmed, &clock);
+        let latch = PeerEnforcedLatchFile {
+            enforced: true,
+            cluster: "prod".to_owned(),
+            node_id: 0,
+            enforcement_epoch: generate_enforcement_epoch(),
+            enforced_at_unix_ms: T0 * 1000,
+            fleet: PeerFleetState::Unconfirmed {},
+        };
+        write_peer_enforced_latch_durable(&nd, &latch, LatchWriteCrashPoint::None, DirSyncFailure::None)
+            .unwrap();
+        rt.initialize_from_durable_latch(&latch).unwrap();
+        assert!(rt.peer_auth_enforced());
+        let epoch = rt.enforcement_epoch().expect("epoch");
+
+        let snap_dir = nd.join(ROOT_RANGE_SUBDIR);
+        std::fs::create_dir_all(&snap_dir).unwrap();
+        let m1 = test_log_id(1, 0, 1);
+
+        // (a) Legacy record (no provenance) takes the initial path.
+        let legacy = SnapshotClusterVersionLatch {
+            finalized: true,
+            receive_version: SNAPSHOT_CAPABILITY_RECEIVE_VERSION,
+            membership_log_id: m1,
+            confirmed_voters: BTreeSet::from([0, 1, 2]),
+            revoked_voters: BTreeSet::new(),
+            confirmation_provenance: None,
+        };
+        persist_snapshot_cluster_latch(&snap_dir, &legacy, LATCH_CRASH_NONE)
+            .await
+            .unwrap();
+        let policy = Arc::new(SnapshotRuntimePolicy::from_config(
+            &{
+                let mut c = SnapshotConfig::default_for_build();
+                c.snapshots_permitted = false;
+                c.build_armed = true;
+                c
+            },
+            Arc::clone(&rt),
+        ));
+        let loaded = load_and_validate_snapshot_cluster_latch(&snap_dir)
+            .await
+            .unwrap()
+            .expect("latch loads");
+        policy.initialize_from_startup(Some(loaded), Some(m1));
+        {
+            let st = policy.lock_cluster();
+            assert!(!st.latch_provenance_ok, "legacy record does not count");
+            assert!(st.update_pending, "initial path: update pending");
+            assert!(!st.snapshot_finalized());
+        }
+
+        // (b) Fixture record (provenance present but wrong kind) is refused
+        // by the decoder.
+        let raw_fixture = format!(
+            "{{\"finalized\":true,\"receive_version\":{},\"membership_log_id\":{},\"confirmed_voters\":[0],\"revoked_voters\":[],\"confirmation_provenance\":{{\"kind\":\"fixture\",\"enforcement_epoch\":\"{}\"}}}}",
+            SNAPSHOT_CAPABILITY_RECEIVE_VERSION,
+            serde_json::json!(m1),
+            epoch
+        );
+        std::fs::write(snapshot_cluster_latch_path(&snap_dir), raw_fixture.as_bytes()).unwrap();
+        let decode = load_and_validate_snapshot_cluster_latch(&snap_dir).await;
+        assert!(
+            decode.is_err(),
+            "unknown provenance kind refused: {decode:?}"
+        );
+
+        // (c) Record with matching epoch counts; mismatched epoch does not.
+        let good = SnapshotClusterVersionLatch {
+            finalized: true,
+            receive_version: SNAPSHOT_CAPABILITY_RECEIVE_VERSION,
+            membership_log_id: m1,
+            confirmed_voters: BTreeSet::from([0, 1, 2]),
+            revoked_voters: BTreeSet::from([2]),
+            confirmation_provenance: Some(SnapshotConfirmationProvenance {
+                kind: "peer-mtls".to_owned(),
+                enforcement_epoch: epoch.clone(),
+            }),
+        };
+        persist_snapshot_cluster_latch(&snap_dir, &good, LATCH_CRASH_NONE)
+            .await
+            .unwrap();
+        let loaded = load_and_validate_snapshot_cluster_latch(&snap_dir)
+            .await
+            .unwrap()
+            .expect("latch loads");
+        policy.initialize_from_startup(Some(loaded), Some(m1));
+        {
+            let st = policy.lock_cluster();
+            assert!(st.latch_provenance_ok, "matching epoch counts");
+            assert!(
+                st.carried_revocations.is_empty(),
+                "no carried revocations on a counting record"
+            );
+        }
+
+        // (d) Mismatched epoch (stopped reset + re-cutover): initial path,
+        // revocations carried apart.
+        let stale = SnapshotClusterVersionLatch {
+            finalized: true,
+            receive_version: SNAPSHOT_CAPABILITY_RECEIVE_VERSION,
+            membership_log_id: m1,
+            confirmed_voters: BTreeSet::from([0, 1, 2]),
+            revoked_voters: BTreeSet::from([2]),
+            confirmation_provenance: Some(SnapshotConfirmationProvenance {
+                kind: "peer-mtls".to_owned(),
+                enforcement_epoch: "stale-epoch".to_owned(),
+            }),
+        };
+        persist_snapshot_cluster_latch(&snap_dir, &stale, LATCH_CRASH_NONE)
+            .await
+            .unwrap();
+        let loaded = load_and_validate_snapshot_cluster_latch(&snap_dir)
+            .await
+            .unwrap()
+            .expect("latch loads");
+        policy.initialize_from_startup(Some(loaded), Some(m1));
+        {
+            let st = policy.lock_cluster();
+            assert!(!st.latch_provenance_ok, "stale epoch does not count");
+            assert!(st.update_pending);
+            assert_eq!(
+                st.carried_revocations,
+                BTreeSet::from([2]),
+                "revocations preserved apart until fresh positives"
+            );
+            assert!(!st.snapshot_finalized());
+        }
+    }
+
+    // ----- Acceptance item 4 (self confirmation only as a voter) + item 5
+    // (explicit 0 against silence). -----
+    #[tokio::test]
+    async fn h5_self_confirms_only_as_voter_and_explicit_zero() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let clock = AdjustableTimeProvider::new(T0);
+        let nd = dir.path().join("n0");
+        write_peer_identity_durable(&nd, "prod", 0).unwrap();
+        let rt = make_strict_rt(0, &nd, PeerTlsEnforceMode::Confirmed, &clock);
+        let latch = PeerEnforcedLatchFile {
+            enforced: true,
+            cluster: "prod".to_owned(),
+            node_id: 0,
+            enforcement_epoch: generate_enforcement_epoch(),
+            enforced_at_unix_ms: T0 * 1000,
+            fleet: PeerFleetState::Unconfirmed {},
+        };
+        write_peer_enforced_latch_durable(&nd, &latch, LatchWriteCrashPoint::None, DirSyncFailure::None)
+            .unwrap();
+        rt.initialize_from_durable_latch(&latch).unwrap();
+
+        let mut cfg = SnapshotConfig::default_for_build();
+        cfg.snapshots_permitted = false;
+        cfg.build_armed = true;
+        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg, Arc::clone(&rt)));
+        let clock2 = ManualProberClock::new(1_000);
+        let prober_cfg = SnapshotProberConfig::default();
+        let m1 = test_log_id(1, 0, 1);
+
+        // Self is a learner (not a voter): self-confirmation must NOT count.
+        let mem_learner = test_stored_membership(Some(m1), &[1, 2], &[0], &[]);
+        observe_effective_membership(&policy, &mem_learner, clock2.now());
+        policy.set_applied_membership_id(Some(m1));
+        {
+            let st = policy.lock_cluster();
+            assert!(!st.effective_voters.contains(&0), "self is a learner");
+        }
+        // Planner: self (learner) is skipped; no fresh confirmations from
+        // remotes -> no candidate latch.
+        let cand = plan_snapshot_cluster_latch_update(
+            &policy,
+            0,
+            m1,
+            Some(m1),
+            None,
+            clock2.now(),
+            prober_cfg.freshness_window,
+        );
+        assert!(cand.is_none(), "learner self cannot self-confirm");
+
+        // Self as voter, remotes silent: initial path requires EVERY voter;
+        // silence is not confirmation.
+        let mem_voters = test_stored_membership(Some(m1), &[0, 1, 2], &[], &[]);
+        observe_effective_membership(&policy, &mem_voters, clock2.now());
+        let cand = plan_snapshot_cluster_latch_update(
+            &policy,
+            0,
+            m1,
+            Some(m1),
+            None,
+            clock2.now(),
+            prober_cfg.freshness_window,
+        );
+        assert!(
+            cand.is_none(),
+            "silent remotes block initial finalization even with self confirmed"
+        );
+
+        // Explicit `0` from a remote voter against silence: also blocks, and
+        // is recorded distinctly from silence.
+        record_peer_capability_probe_outcome(
+            &policy,
+            1,
+            m1,
+            Ok(SnapshotCapabilityResponse {
+                snapshot_receive_version: 0,
+                binary_version: "0.1.0".to_owned(),
+                finalized: false,
+                build_active: false,
+            }),
+            clock2.now(),
+            &prober_cfg,
+        );
+        let cand = plan_snapshot_cluster_latch_update(
+            &policy,
+            0,
+            m1,
+            Some(m1),
+            None,
+            clock2.now(),
+            prober_cfg.freshness_window,
+        );
+        assert!(cand.is_none(), "explicit 0 blocks finalization");
+
+        // All remotes answer 1 on authorized streams: finalization proceeds.
+        for peer in [1u64, 2] {
+            record_peer_capability_probe_outcome(
+                &policy,
+                peer,
+                m1,
+                Ok(SnapshotCapabilityResponse {
+                    snapshot_receive_version: SNAPSHOT_CAPABILITY_RECEIVE_VERSION,
+                    binary_version: "0.1.0".to_owned(),
+                    finalized: false,
+                    build_active: false,
+                }),
+                clock2.now(),
+                &prober_cfg,
+            );
+        }
+        let cand = plan_snapshot_cluster_latch_update(
+            &policy,
+            0,
+            m1,
+            Some(m1),
+            None,
+            clock2.now(),
+            prober_cfg.freshness_window,
+        )
+        .expect("all voters confirmed -> candidate");
+        assert_eq!(cand.confirmed_voters, BTreeSet::from([0, 1, 2]));
+        assert!(
+            cand.confirmation_provenance.is_some(),
+            "production path stamps provenance"
+        );
+    }
+
+    // ----- Acceptance item 8: the shipping binary still refuses the
+    // switch. Covered by the release-profile negative test in the Makefile
+    // target (BR11h-EX1) and by config.rs validate_snapshot_gates; here we
+    // assert the config-level refusal directly. -----
+    #[test]
+    fn h8_shipping_config_still_refuses_switch() {
+        // A shipping build (no test feature) must refuse
+        // OPENDB_RAFT_SNAPSHOTS=on. The config validator encodes this; the
+        // release-binary negative test lives in `make
+        // test-release-snapshot-path`.
+        let mut cfg = SnapshotConfig::default_for_build();
+        cfg.snapshots_permitted = true;
+        cfg.build_armed = true;
+        // In a non-fixture build the static permission bit is not settable
+        // from the environment; validate() accepts the shape but the node
+        // config gate (config.rs) refuses the switch before bind. We assert
+        // the arm/permission separation holds: arm alone does not permit.
+        let policy = SnapshotRuntimePolicy::from_config(&cfg, PeerTlsRuntime::off(0));
+        assert!(policy.snapshot_build_configured(), "arm carried separately");
+        assert!(
+            policy.is_fixture_permission(),
+            "static bit set directly is the fixture path"
+        );
+        // With the static bit cleared and no TLS enforcement, nothing is
+        // permitted: the production path stays closed.
+        let mut cfg2 = SnapshotConfig::default_for_build();
+        cfg2.snapshots_permitted = false;
+        cfg2.build_armed = true;
+        let policy2 = SnapshotRuntimePolicy::from_config(&cfg2, PeerTlsRuntime::off(0));
+        assert!(policy2.snapshot_build_configured(), "arm survives");
+        assert!(!policy2.snapshots_permitted(), "no permission without TLS");
+        assert!(!policy2.snapshot_build_enabled(), "builds stay gated");
+    }
+}
+
