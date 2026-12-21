@@ -35560,7 +35560,6 @@ mod peer_tls_11g_tests {
         let clock = AdjustableTimeProvider::new(T0);
         let d0 = dir.path().join("n0");
         let d1 = dir.path().join("n1");
-        let d2 = dir.path().join("n2");
         write_peer_identity_durable(&d0, "prod", 0).unwrap();
         let latch0 = PeerEnforcedLatchFile {
             enforced: true,
@@ -35583,7 +35582,11 @@ mod peer_tls_11g_tests {
         let mut iter = ports.into_iter();
         let (l0, _) = iter.next().unwrap();
         let (l1, _) = iter.next().unwrap();
+        // Drop node 2's listener immediately to simulate a 3-voter cluster {0, 1, 2} where
+        // node 2 is offline, node 1 is still plaintext (`off`), and node 0 latched `immediate`.
+        // Quorum requires 2 of 3 voters, so cutting off node 1 must lose quorum for both sides.
         let (l2, _) = iter.next().unwrap();
+        drop(l2);
         let members = members_from_addrs(&addrs);
 
         let rt0 = make_strict_rt(0, &d0, PeerTlsEnforceMode::Immediate, &clock);
@@ -35604,27 +35607,18 @@ mod peer_tls_11g_tests {
             RootRangeRaftHarness::new_with_snapshot_config_and_peer_tls(
                 1,
                 &d1,
-                members.clone(),
+                members,
                 SnapshotConfig::default_for_build(),
                 PeerTlsRuntime::off(1),
             )
             .await
             .unwrap(),
         );
-        let n2 = Arc::new(
-            RootRangeRaftHarness::new_with_snapshot_config_and_peer_tls(
-                2,
-                &d2,
-                members,
-                SnapshotConfig::default_for_build(),
-                PeerTlsRuntime::off(2),
-            )
-            .await
-            .unwrap(),
-        );
         let s0 = tokio::spawn(Arc::clone(&n0).serve_peer_rpc_with_listener(l0));
         let s1 = tokio::spawn(Arc::clone(&n1).serve_peer_rpc_with_listener(l1));
-        let s2 = tokio::spawn(Arc::clone(&n2).serve_peer_rpc_with_listener(l2));
+
+        n0.initialize_cluster().await.unwrap();
+        n1.initialize_cluster().await.unwrap();
 
         // Direct plaintext connection to node 0 is refused and counted.
         let mut plain = TcpStream::connect(addrs[0]).await.unwrap();
@@ -35638,15 +35632,45 @@ mod peer_tls_11g_tests {
         }
         assert!(rt0.stats().plaintext_rejected >= 1);
 
-        // Node 0's own outbound dials to plaintext peers fail TLS and never downgrade.
-        assert!(rt0.stats().plaintext_retries == 0);
+        // Drive both running nodes to attempt elections: neither can obtain a 2-of-3 quorum
+        // because node 0 refuses plaintext from node 1 and never downgrades outbound dials.
+        let _ = n0.raft.trigger().elect().await;
+        let _ = n1.raft.trigger().elect().await;
+        let elected = wait_for_any_leader(
+            &[Arc::clone(&n0), Arc::clone(&n1)],
+            Instant::now() + std::time::Duration::from_secs(2),
+        )
+        .await;
+        assert!(
+            elected.is_none(),
+            "quorum must be lost after immediate cutover (unexpected leader {elected:?})"
+        );
+        let w0 = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            n0.raft.client_write(mk_cmd(1, "no-quorum-0")),
+        )
+        .await;
+        assert!(
+            !matches!(w0, Ok(Ok(_))),
+            "node 0 must not commit writes without quorum, got {w0:?}"
+        );
+        let w1 = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            n1.raft.client_write(mk_cmd(2, "no-quorum-1")),
+        )
+        .await;
+        assert!(
+            !matches!(w1, Ok(Ok(_))),
+            "node 1 must not commit writes without quorum, got {w1:?}"
+        );
+
+        // Node 0's own outbound dials to plaintext peer 1 fail TLS and never downgrade.
+        assert_eq!(rt0.stats().plaintext_retries, 0);
 
         s0.abort();
         s1.abort();
-        s2.abort();
         let _ = n0.shutdown().await;
         let _ = n1.shutdown().await;
-        let _ = n2.shutdown().await;
     }
 
     #[tokio::test]
