@@ -24,6 +24,7 @@ Implement lot 11j of `docs/specs/2026-12-19-raft-peer-mtls-design.md` (§14 "11j
   - `deploy/k8s/README.md`
   - `tools/check-manifests.ts`
   - `tools/peer-tls-lab/**`
+  - `tests/tools/peer-tls-stager.test.ts`
   - `tests/cluster/manifests.test.ts` (via `BR11j-EX3`)
   - `Makefile` (via `BR11j-EX2`)
   - `package.json` (via `BR11j-EX4`)
@@ -75,11 +76,11 @@ Implement lot 11j of `docs/specs/2026-12-19-raft-peer-mtls-design.md` (§14 "11j
   - [x] Wire into the reconcile loop in `main.rs`.
   - [x] Unit tests for each reason: all-permissive fleet (not `True`), zero pods, duplicate IDs, contradictory memberships.
   - [x] Commit atomically; lot gate: `make lint` + `make test`.
-- [ ] **Lot 2 — Peer-TLS stager**
-  - [ ] Restartable stager (Node/TS run as the pod UID, or shell in the node image): copy each complete mounted generation into a new directory of the memory-backed volume, pin the source generation while copying (re-check the source pointer afterwards, discard on change), switch one pointer by atomic rename, keep at most two generations.
-  - [ ] Startup probe on the stager holds the node container until the first generation is published; the node mounts it read-only.
-  - [ ] Tests under the real UID: first publication gates node start, failed rotation, retention of two generations.
-  - [ ] Commit atomically; lot gate: `make lint` + `make test`.
+- [x] **Lot 2 — Peer-TLS stager**
+  - [x] Restartable stager (`tools/peer-tls-lab/peer-tls-stager.sh`, shell in the node image): copy each complete mounted generation into a new directory of the memory-backed volume, pin the source generation while copying (re-check the source pointer afterwards, discard on change), switch one pointer by atomic rename, keep at most two generations.
+  - [x] Startup probe on the stager holds the node container until the first generation is published; the node mounts it read-only.
+  - [x] Tests under the real UID (`tests/tools/peer-tls-stager.test.ts`): first publication gates node start, failed rotation, retention of two generations.
+  - [x] Commit atomically; lot gate: `make lint` + `make test`.
 - [ ] **Lot 3 — Manifests and static checks**
   - [ ] `deploy/k8s/base`: peer-TLS Secret + stager init container + startup probe + read-only node mount, NetworkPolicy restricting the peer and forward ports to the cluster's own pods (§12.2 Isolation), features-off env.
   - [ ] Extend `tools/check-manifests.ts` and `tests/cluster/manifests.test.ts`; update `deploy/k8s/README.md` (issuance commands of §12.3, shared-Secret compromise domain note).
