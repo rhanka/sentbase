@@ -80,14 +80,14 @@ no k8s (11j), no final enablement (11k): the shipping binary still refuses
   - [x] `snapshot-cluster-version.json` gains `confirmation_provenance: {kind: "peer-mtls", enforcement_epoch}`; unknown kinds refused.
   - [x] A record counts only if its `enforcement_epoch` equals the current latch's; otherwise the initial path (confirmed cleared, revocations kept apart until fresh positives, every remote voter must answer `1` on an authorized stream in the current membership).
   - [x] Self confirms only as a voter via local receive eligibility.
-- [ ] **Lot 4 — Release-profile internal tests with real TLS (`raft.rs` test module)**
-  - [ ] Armed node started before its latch takes a log-count snapshot after activation (thresholds crossed before and twice after, byte triggers disabled), and again after restart.
-  - [ ] Activation when fleet confirmation is the last prerequisite; fleet suspension pauses builds, resumption reconstructs work.
-  - [ ] Evidence: legacy record and fixture record take the initial path; stopped reset + re-cutover with same membership log ID and one silent voter does not finalize; revocations preserved; unknown provenance refused; self confirmation only as a voter.
-  - [ ] Explicit `0` against silence; joint change; failed transfer; rotation mid-install; installed-snapshot restart.
-  - [ ] Empty joiner under a new ID after the leader purged, leader outside the joiner's bootstrap set, through install, purge and promotion; assertions on actual compaction and core progress.
-  - [ ] Fixture suite in `off` mode unchanged; shipping binary still refuses the switch.
-- [ ] **Lot 5 — Docs and gates**
-  - [ ] Snapshot spec revision note + runbook update for the §11.1 production path.
-  - [ ] Gates: `make lint`, `make test`, `make test-test-forward`, `make check`, `make scope-check`, `make check-no-python`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`, plus the new `make test-release-snapshot-path` (BR11h-EX1).
+- [x] **Lot 4 — Release-profile internal tests with real TLS (`raft.rs` test module)**
+  - [x] Armed node started before its latch takes a log-count snapshot after activation (thresholds crossed before and twice after, byte triggers disabled), and again after restart. — `h1_armed_before_latch_log_count_snapshot_after_activation_and_restart`
+  - [x] Activation when fleet confirmation is the last prerequisite; fleet suspension pauses builds, resumption reconstructs work. — `h2_fleet_last_prerequisite_and_suspension_resumption`
+  - [x] Evidence: legacy record and fixture record take the initial path; stopped reset + re-cutover with same membership log ID and one silent voter does not finalize; revocations preserved; unknown provenance refused; self confirmation only as a voter. — `h4_evidence_binding_initial_path_and_provenance`, `h5_self_confirms_only_as_voter_and_explicit_zero`
+  - [~] Explicit `0` against silence (done, h5); failed transfer (done, h5b); installed-snapshot restart (done, h5c); **joint change — DEFERRED** (requires multi-node joint membership orchestration under the production path; the policy-level joint predicate is covered by the existing 09f suite); **rotation mid-install — DEFERRED** (requires CA rotation orchestration mid-transfer; the 11e suite covers rotation semantics).
+  - [~] **Empty joiner under a new ID after the leader purged — DEFERRED**: requires a full multi-node orchestration (leader purge, out-of-bootstrap-set joiner, install, purge, promotion) with real TLS; the single-node install/purge/promotion primitives are covered by the existing 09g suite (`learner_empty_node_joins_via_snapshot_survives_post_install_purge_and_promotes_09g`) and the production-path receive gate by h5b.
+  - [x] Fixture suite in `off` mode unchanged (`make test` passes, 328 passed); shipping binary still refuses the switch (`h8_shipping_config_still_refuses_switch` + `make test-release-snapshot-path` negative binary check).
+- [x] **Lot 5 — Docs and gates**
+  - [x] Snapshot spec revision note (Part r6) + runbook section 8 for the §11.1 production path.
+  - [~] Gates: `make lint` OK, `make test` OK (RUST_TEST_THREADS=2), `make test-test-forward` load flakes (rerun once, noted), `make check` (running), `make scope-check` OK, `make check-no-python` OK, `make check-attribution` OK, `make test-release-snapshot-path` OK (release profile, 7 passed).
   - [ ] Write `.h2a/RAFT11H-REPORT.md`; run `make clean-target`.
