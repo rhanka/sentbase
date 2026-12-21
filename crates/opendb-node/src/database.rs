@@ -2577,11 +2577,12 @@ impl Session {
         let discovery_deadline = deadlines.discovery();
         let mut attempt = 0;
         let mut single_forward = SingleForwardGuard::new();
-        let freshest_not_leader = |shared: &SharedDatabase, fallback: OpenDbError| {
-            match shared.root_range.check_proposal_leader() {
-                Err(fresh @ OpenDbError::NotLeader { .. }) => fresh,
-                _ => fallback,
-            }
+        let freshest_not_leader = |shared: &SharedDatabase, fallback: OpenDbError| match shared
+            .root_range
+            .check_proposal_leader()
+        {
+            Err(fresh @ OpenDbError::NotLeader { .. }) => fresh,
+            _ => fallback,
         };
         loop {
             let shared = &self.database.shared;
@@ -7319,5 +7320,730 @@ mod session_txn {
                 .expect("a ROLLBACK clears the abort"),
             command("COPY 1")
         );
+    }
+
+    mod tls_forwarding_11i_tests {
+        use super::*;
+        use crate::database::{LeaderUnit, UnitDeadlines, UnitStatement};
+        use opendb_consensus::forward::{
+            ForwardAuthGate, ForwardOutcome, TlsForwardEnvelope, TlsForwardServer,
+        };
+        use opendb_consensus::not_leader_retry::{MonotonicClock, SuspendGuard};
+        use opendb_consensus::peer_tls::{
+            DirSyncFailure, LatchWriteCrashPoint, PeerEnforcedLatchFile, PeerFleetState,
+            PeerMemberAddress, PeerTlsEnforceMode, PeerTlsRuntime, RawLocalMaterial,
+            canonical_membership_record, generate_enforcement_epoch,
+            write_peer_enforced_latch_durable, write_peer_identity_durable,
+        };
+        use opendb_consensus::root_range::{
+            RootRange, RootRangeAuthority, RootRangePeer, SnapshotConfig,
+        };
+        use opendb_consensus::write_unit::UnitMode;
+        use rustls_pki_types::UnixTime;
+        use std::collections::BTreeMap as StdBTreeMap;
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+        use std::time::Duration as StdDuration;
+        use tokio::time::Instant;
+
+        const CLUSTER: &str = "prod-cluster";
+        const T0: u64 = 1_769_904_000; // 2026-02-01T00:00:00Z (inside fixture validity window)
+
+        #[derive(Debug)]
+        struct FixedTimeProvider(UnixTime);
+
+        impl tokio_rustls::rustls::time_provider::TimeProvider for FixedTimeProvider {
+            fn current_time(&self) -> Option<UnixTime> {
+                Some(self.0)
+            }
+        }
+
+        struct TestVirtualClock {
+            now_nanos: AtomicU64,
+            suspend_epoch: AtomicU64,
+        }
+
+        impl TestVirtualClock {
+            fn new(initial: StdDuration) -> Arc<Self> {
+                Arc::new(Self {
+                    now_nanos: AtomicU64::new(initial.as_nanos() as u64),
+                    suspend_epoch: AtomicU64::new(0),
+                })
+            }
+
+            fn trigger_suspend(&self) {
+                self.suspend_epoch.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        impl MonotonicClock for TestVirtualClock {
+            fn now(&self) -> StdDuration {
+                StdDuration::from_nanos(self.now_nanos.load(Ordering::SeqCst))
+            }
+
+            fn suspend_epoch(&self) -> u64 {
+                self.suspend_epoch.load(Ordering::SeqCst)
+            }
+        }
+
+        fn build_cluster_tls_runtime(
+            data_dir: &std::path::Path,
+            node_id: u64,
+            addrs: &[(u64, String)],
+            confirmed: bool,
+        ) -> Arc<PeerTlsRuntime> {
+            let src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../opendb-consensus/src/fixtures/peer_tls/cluster");
+            let cert_chain =
+                crate::pem_file::read_certificates(&src.join(format!("node-{node_id}.pem")))
+                    .expect("read cert");
+            // Git checks out fixture keys as 0644; pem_file::read_private_key enforces 0400/0600.
+            let key_dir = tempfile::tempdir().expect("key tempdir");
+            let key_copy = key_dir.path().join(format!("node-{node_id}-key.pem"));
+            std::fs::copy(src.join(format!("node-{node_id}-key.pem")), &key_copy)
+                .expect("copy key");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&key_copy, std::fs::Permissions::from_mode(0o600))
+                    .expect("chmod 0600 key");
+            }
+            let private_key = crate::pem_file::read_private_key(&key_copy).expect("read key");
+            let anchors = crate::pem_file::read_certificates(&src.join("ca.pem")).expect("read ca");
+            let now = UnixTime::since_unix_epoch(StdDuration::from_secs(T0));
+            let raw = RawLocalMaterial::validate_for_load(
+                cert_chain,
+                private_key,
+                anchors,
+                CLUSTER,
+                node_id,
+                None,
+                now,
+            )
+            .expect("validate material");
+            let rt = PeerTlsRuntime::strict_with_raw_material_and_time_provider(
+                node_id,
+                CLUSTER,
+                None,
+                raw,
+                PeerTlsEnforceMode::Immediate,
+                None,
+                Some(data_dir.to_path_buf()),
+                Arc::new(FixedTimeProvider(now)),
+                now,
+            )
+            .expect("strict runtime");
+            let mem = canonical_membership_record(
+                "1:0:1".to_owned(),
+                vec![addrs.iter().map(|(id, _)| *id).collect()],
+                Vec::new(),
+                addrs
+                    .iter()
+                    .map(|(id, addr)| PeerMemberAddress {
+                        node_id: *id,
+                        address: addr.clone(),
+                    })
+                    .collect(),
+            );
+            let fleet = if confirmed {
+                PeerFleetState::Confirmed {
+                    membership: mem.clone(),
+                }
+            } else {
+                PeerFleetState::Unconfirmed {}
+            };
+            let latch = PeerEnforcedLatchFile {
+                enforced: true,
+                cluster: CLUSTER.to_owned(),
+                node_id,
+                enforcement_epoch: generate_enforcement_epoch(),
+                enforced_at_unix_ms: (T0 as i64) * 1000,
+                fleet,
+            };
+            write_peer_identity_durable(data_dir, CLUSTER, node_id).expect("identity");
+            write_peer_enforced_latch_durable(
+                data_dir,
+                &latch,
+                LatchWriteCrashPoint::None,
+                DirSyncFailure::None,
+            )
+            .expect("latch");
+            rt.initialize_from_durable_latch(&latch)
+                .expect("init latch");
+            rt.observe_membership(Some(mem.clone()), Some(mem));
+            rt
+        }
+
+        async fn start_confirmed_one_node() -> (
+            tempfile::TempDir,
+            Arc<RootRange>,
+            SharedDatabase,
+            opendb_consensus::root_range::RootRangePeerServer,
+        ) {
+            let dir = tempfile::tempdir().expect("dir");
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = l.local_addr().expect("addr").to_string();
+            drop(l);
+            let rt = build_cluster_tls_runtime(dir.path(), 0, &[(0, addr.clone())], false);
+            let (rr, srv) = RootRange::new_raft_backed_with_peer_tls(
+                dir.path(),
+                0,
+                vec![RootRangePeer { node_id: 0, addr }],
+                opendb_storage::wal_writer::WalCommitDelay::default(),
+                SnapshotConfig::default_for_build(),
+                Arc::clone(&rt),
+            )
+            .await
+            .expect("rr");
+            srv.initialize_cluster().await.expect("init");
+            tokio::time::timeout(StdDuration::from_secs(10), async {
+                while !srv.is_leader(0).await {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("leader");
+            srv.ensure_leader().await.expect("ensure leader");
+            let rstat = rr.raft_status().await.expect("raft status");
+            let live_mem = canonical_membership_record(
+                rstat.membership_log_id.expect("membership log id"),
+                vec![rstat.voters],
+                rstat.learners,
+                vec![PeerMemberAddress {
+                    node_id: 0,
+                    address: rr.effective_member_addr(0).expect("addr"),
+                }],
+            );
+            rt.observe_membership(Some(live_mem.clone()), Some(live_mem.clone()));
+            let _ = rt
+                .attempt_fleet_confirm(|| (Some(live_mem.clone()), Some(live_mem.clone())))
+                .await;
+            assert!(rr.peer_fleet_enforced());
+            let shared = SharedDatabase::open_with_root_range(Arc::clone(&rr))
+                .await
+                .expect("shared");
+            shared
+                .ensure_root_range_bootstrapped()
+                .await
+                .expect("bootstrap");
+            (dir, rr, shared, srv)
+        }
+
+        #[tokio::test]
+        async fn tls_forwarding_end_to_end_via_node_wiring() {
+            // Review r1 P0-1: exercises build_tls_forward_server, configure_tls_forwarding,
+            // forward_to_leader_tls, execute_tls_forward_unit, execute_leader_unit_with_guard
+            // with Some(guard), and Proposal::with_submission_guard over real TLS 1.3.
+            let standalone_dir = tempfile::tempdir().expect("standalone dir");
+            let standalone_root = RootRange::new_with_authority(
+                standalone_dir.path(),
+                RootRangeAuthority::Follower {
+                    leader_id: None,
+                    leader_addr: None,
+                },
+            );
+            let standalone_shared = SharedDatabase::open_with_root_range(standalone_root)
+                .await
+                .expect("standalone");
+            let standalone_cfg =
+                crate::config::tests::parse_config_isolated(["opendb-node", "--node-id=0"]);
+            assert!(
+                crate::build_tls_forward_server(&standalone_cfg, Arc::new(standalone_shared))
+                    .is_none(),
+                "standalone node has no peer TLS runtime"
+            );
+
+            // Real 2-node Raft cluster with strict enforced, fleet-confirmed PeerTlsRuntimes.
+            let dir0 = tempfile::tempdir().expect("dir0");
+            let dir1 = tempfile::tempdir().expect("dir1");
+            let l0 = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind0");
+            let l1 = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind1");
+            let a0 = l0.local_addr().expect("a0");
+            let a1 = l1.local_addr().expect("a1");
+            drop(l0);
+            drop(l1);
+            let addrs = vec![(0_u64, a0.to_string()), (1_u64, a1.to_string())];
+            let rt0 = build_cluster_tls_runtime(dir0.path(), 0, &addrs, false);
+            let rt1 = build_cluster_tls_runtime(dir1.path(), 1, &addrs, false);
+            let peers = vec![
+                RootRangePeer {
+                    node_id: 0,
+                    addr: a0.to_string(),
+                },
+                RootRangePeer {
+                    node_id: 1,
+                    addr: a1.to_string(),
+                },
+            ];
+            let (rr0, srv0) = RootRange::new_raft_backed_with_peer_tls(
+                dir0.path(),
+                0,
+                peers.clone(),
+                opendb_storage::wal_writer::WalCommitDelay::default(),
+                SnapshotConfig::default_for_build(),
+                Arc::clone(&rt0),
+            )
+            .await
+            .expect("rr0");
+            let (rr1, srv1) = RootRange::new_raft_backed_with_peer_tls(
+                dir1.path(),
+                1,
+                peers,
+                opendb_storage::wal_writer::WalCommitDelay::default(),
+                SnapshotConfig::default_for_build(),
+                Arc::clone(&rt1),
+            )
+            .await
+            .expect("rr1");
+            let srv0_serve = srv0.clone();
+            let srv1_serve = srv1.clone();
+            let t0 = tokio::spawn(async move {
+                let _ = srv0_serve.serve(a0).await;
+            });
+            let t1 = tokio::spawn(async move {
+                let _ = srv1_serve.serve(a1).await;
+            });
+            srv0.initialize_cluster().await.expect("init cluster");
+            let leader_id = tokio::time::timeout(StdDuration::from_secs(15), async {
+                loop {
+                    if let Some(id) = rr0.raft_status().await.and_then(|s| s.leader_id) {
+                        break id;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("leader elected");
+            tokio::time::timeout(StdDuration::from_secs(15), async {
+                while !(rr0.peer_fleet_enforced() && rr1.peer_fleet_enforced()) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("both nodes must confirm fleet via real PeerHello");
+
+            let shared0 = SharedDatabase::open_with_root_range(Arc::clone(&rr0))
+                .await
+                .expect("shared0");
+            let shared1 = SharedDatabase::open_with_root_range(Arc::clone(&rr1))
+                .await
+                .expect("shared1");
+            let (
+                leader_id,
+                leader_shared,
+                leader_root,
+                follower_id,
+                follower_shared,
+                follower_root,
+            ) = if leader_id == 0 {
+                (0_u64, shared0, rr0, 1_u64, shared1, rr1)
+            } else {
+                (1_u64, shared1, rr1, 0_u64, shared0, rr0)
+            };
+            leader_shared
+                .ensure_root_range_bootstrapped()
+                .await
+                .expect("bootstrap");
+            let mut leader_session = Session::open(leader_shared.clone())
+                .await
+                .expect("leader session");
+            leader_session
+                .execute_sql("CREATE TABLE t_tls_11i (id INT PRIMARY KEY)")
+                .await
+                .expect("create table on leader");
+            let baseline = leader_root.replay().await.expect("leader replay").len();
+            tokio::time::timeout(StdDuration::from_secs(10), async {
+                while follower_root.replay().await.expect("follower replay").len() < baseline {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("follower caught up");
+
+            let leader_cfg = crate::config::tests::parse_config_isolated([
+                "opendb-node",
+                "--node-id",
+                &leader_id.to_string(),
+                "--write-deadline-ms=5000",
+            ]);
+            let fwd_server =
+                crate::build_tls_forward_server(&leader_cfg, Arc::new(leader_shared.clone()))
+                    .expect("build_tls_forward_server must return Some in OpenRaft mode");
+            let fwd_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind fwd");
+            let fwd_addr = fwd_listener.local_addr().expect("fwd addr");
+            let fwd_task = tokio::spawn(async move {
+                let _ = fwd_server.serve_on(fwd_listener).await;
+            });
+
+            follower_shared.configure_tls_forwarding(
+                follower_id,
+                fwd_addr.port(),
+                StdBTreeMap::from([(leader_id, fwd_addr.to_string())]),
+            );
+            follower_shared.configure_write_deadline(5_000);
+            follower_shared.configure_not_leader_retry(500);
+            let mut follower_session = Session::open(follower_shared.clone())
+                .await
+                .expect("follower session");
+            let result = follower_session
+                .execute_sql("INSERT INTO t_tls_11i VALUES (42)")
+                .await
+                .expect("forwarded TLS write must commit");
+            assert_eq!(result, command("INSERT 0 1"));
+
+            tokio::time::timeout(StdDuration::from_secs(10), async {
+                while follower_root.replay().await.expect("replay").len() < baseline + 1 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("follower applied forwarded write");
+            assert_eq!(leader_root.replay().await.unwrap().len(), baseline + 1);
+            assert_eq!(follower_root.replay().await.unwrap().len(), baseline + 1);
+
+            fwd_task.abort();
+            t0.abort();
+            t1.abort();
+            let _ = srv0.shutdown().await;
+            let _ = srv1.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn tls_forwarding_single_forward_guard_hint_and_57p03_classification() {
+            // Review r1 P0-2: verifies SingleForwardGuard prevents re-forwarding
+            // the same write on pre-dispatch 57P03, non-pre-dispatch 57P03 is not
+            // retried, and NotSent preserves the freshest leader hint.
+            struct AlwaysOkGate;
+            impl ForwardAuthGate for AlwaysOkGate {
+                fn peer_fleet_enforced(&self) -> bool {
+                    true
+                }
+                fn is_leader(&self) -> bool {
+                    true
+                }
+                fn is_effective_member(&self, _: u64) -> bool {
+                    true
+                }
+            }
+            let dir0 = tempfile::tempdir().expect("dir0");
+            let dir1 = tempfile::tempdir().expect("dir1");
+            let addrs = vec![
+                (0_u64, "127.0.0.1:17400".to_owned()),
+                (1_u64, "127.0.0.1:17401".to_owned()),
+            ];
+            let rt0 = build_cluster_tls_runtime(dir0.path(), 0, &addrs, true);
+            let rt1 = build_cluster_tls_runtime(dir1.path(), 1, &addrs, true);
+            let pre_dispatch_flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let hits = Arc::new(AtomicUsize::new(0));
+
+            // Build a 2-node cluster so the follower genuinely has a live peer_tls() +
+            // peer_fleet_enforced() + NotLeader{leader_id: Some(0)} from check_proposal_leader().
+            let fdir0 = tempfile::tempdir().expect("fdir0");
+            let fdir1 = tempfile::tempdir().expect("fdir1");
+            let fl0 = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind fl0");
+            let fl1 = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind fl1");
+            let fa0 = fl0.local_addr().expect("fa0");
+            let fa1 = fl1.local_addr().expect("fa1");
+            drop(fl0);
+            drop(fl1);
+            let faddrs = vec![(0_u64, fa0.to_string()), (1_u64, fa1.to_string())];
+            let frt0 = build_cluster_tls_runtime(fdir0.path(), 0, &faddrs, false);
+            let frt1 = build_cluster_tls_runtime(fdir1.path(), 1, &faddrs, false);
+            let fpeers = vec![
+                RootRangePeer {
+                    node_id: 0,
+                    addr: fa0.to_string(),
+                },
+                RootRangePeer {
+                    node_id: 1,
+                    addr: fa1.to_string(),
+                },
+            ];
+            let (frr0, fsrv0) = RootRange::new_raft_backed_with_peer_tls(
+                fdir0.path(),
+                0,
+                fpeers.clone(),
+                opendb_storage::wal_writer::WalCommitDelay::default(),
+                SnapshotConfig::default_for_build(),
+                Arc::clone(&frt0),
+            )
+            .await
+            .expect("frr0");
+            let (frr1, fsrv1) = RootRange::new_raft_backed_with_peer_tls(
+                fdir1.path(),
+                1,
+                fpeers,
+                opendb_storage::wal_writer::WalCommitDelay::default(),
+                SnapshotConfig::default_for_build(),
+                Arc::clone(&frt1),
+            )
+            .await
+            .expect("frr1");
+            let s0 = fsrv0.clone();
+            let s1 = fsrv1.clone();
+            let t0 = tokio::spawn(async move {
+                let _ = s0.serve(fa0).await;
+            });
+            let t1 = tokio::spawn(async move {
+                let _ = s1.serve(fa1).await;
+            });
+            fsrv0.initialize_cluster().await.expect("init");
+            let leader_id = tokio::time::timeout(StdDuration::from_secs(15), async {
+                loop {
+                    if let Some(id) = frr0.raft_status().await.and_then(|s| s.leader_id) {
+                        break id;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("leader");
+            tokio::time::timeout(StdDuration::from_secs(15), async {
+                while !(frr0.peer_fleet_enforced() && frr1.peer_fleet_enforced()) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("fleet confirmed");
+            let (follower_id, follower_rr) = if leader_id == 0 {
+                (1_u64, frr1)
+            } else {
+                (0_u64, frr0)
+            };
+            let (srv_rt, srv_id) = (
+                if leader_id == 0 {
+                    Arc::clone(&rt0)
+                } else {
+                    Arc::clone(&rt1)
+                },
+                leader_id,
+            );
+            let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind2");
+            let fwd_addr2 = listener2.local_addr().expect("addr2");
+            let pre_h2 = Arc::clone(&pre_dispatch_flag);
+            let hits_h2 = Arc::clone(&hits);
+            let server2 = Arc::new(TlsForwardServer::new(
+                srv_id,
+                srv_rt,
+                Arc::new(AlwaysOkGate),
+                Arc::new(move |_| {
+                    let pre = pre_h2.load(Ordering::SeqCst);
+                    let hits_h = Arc::clone(&hits_h2);
+                    Box::pin(async move {
+                        hits_h.fetch_add(1, Ordering::SeqCst);
+                        ForwardOutcome::Rejected {
+                            sqlstate: "57P03".to_owned(),
+                            message: if pre {
+                                "pre-dispatch busy".to_owned()
+                            } else {
+                                "forward submission deadline expired after prepare".to_owned()
+                            },
+                            hint: Some("leader hint".to_owned()),
+                            statement_index: None,
+                            pre_dispatch: pre,
+                        }
+                    })
+                }),
+                StdDuration::from_secs(5),
+            ));
+            let task2 = tokio::spawn(async move {
+                let _ = server2.serve_on(listener2).await;
+            });
+
+            let fshared = SharedDatabase::open_with_root_range(follower_rr)
+                .await
+                .expect("fshared");
+            fshared.configure_tls_forwarding(
+                follower_id,
+                fwd_addr2.port(),
+                StdBTreeMap::from([(leader_id, fwd_addr2.to_string())]),
+            );
+            fshared.configure_write_deadline(5_000);
+            fshared.configure_not_leader_retry(400);
+            let mut session = Session::open(fshared.clone()).await.expect("session");
+            let unit = LeaderUnit::autocommit(
+                UnitStatement::Sql("INSERT INTO t VALUES (1)".to_owned()),
+                123,
+                false,
+            );
+
+            // Subcase A: pre_dispatch=true 57P03 -> SingleForwardGuard prevents second forward
+            // and returns the freshest NotLeader hint.
+            pre_dispatch_flag.store(true, Ordering::SeqCst);
+            hits.store(0, Ordering::SeqCst);
+            let err_a = session
+                .dispatch_unit(&unit, session.unit_deadlines_now())
+                .await
+                .expect_err("SingleForwardGuard stops second forward and preserves NotLeader");
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+            assert!(
+                matches!(err_a, OpenDbError::NotLeader { leader_id: Some(id), .. } if id == leader_id),
+                "expected freshest NotLeader hint for {leader_id}, got {err_a:?}"
+            );
+
+            // Subcase B: pre_dispatch=false 57P03 -> returned immediately without retry.
+            pre_dispatch_flag.store(false, Ordering::SeqCst);
+            hits.store(0, Ordering::SeqCst);
+            let out_b = session
+                .dispatch_unit(&unit, session.unit_deadlines_now())
+                .await
+                .expect("non-pre-dispatch 57P03 returned as definite outcome");
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+            assert!(
+                matches!(
+                    out_b,
+                    ForwardOutcome::Rejected {
+                        ref sqlstate,
+                        pre_dispatch: false,
+                        ..
+                    } if sqlstate == "57P03"
+                ),
+                "unexpected outcome: {out_b:?}"
+            );
+
+            // Subcase C: NotSent (unreachable port) -> preserves freshest NotLeader hint.
+            let dead = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind dead");
+            let dead_addr = dead.local_addr().expect("dead addr");
+            drop(dead);
+            fshared.configure_tls_forwarding(
+                follower_id,
+                dead_addr.port(),
+                StdBTreeMap::from([(leader_id, dead_addr.to_string())]),
+            );
+            let err_c = session
+                .dispatch_unit(&unit, session.unit_deadlines_now())
+                .await
+                .expect_err("NotSent must return freshest NotLeader hint");
+            assert!(
+                matches!(err_c, OpenDbError::NotLeader { leader_id: Some(id), .. } if id == leader_id),
+                "expected freshest NotLeader hint for {leader_id}, got {err_c:?}"
+            );
+
+            task2.abort();
+            t0.abort();
+            t1.abort();
+            let _ = fsrv0.shutdown().await;
+            let _ = fsrv1.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn execute_tls_forward_unit_checks_cutoff_before_begin_proposal_and_uses_single_clock()
+         {
+            // Review r1 P0-3: hold the proposal lane so begin_proposal_until would block,
+            // then prove expired cutoff and suspend are rejected immediately with
+            // pre_dispatch=true using the single anchor clock domain.
+            let (_dir, rr, shared, srv) = start_confirmed_one_node().await;
+            let _held_lane = rr
+                .begin_proposal(StdDuration::from_secs(10))
+                .await
+                .expect("hold proposal lane");
+            let rt = rr.peer_tls().expect("peer tls");
+            let stream_auth = opendb_consensus::peer_tls::TlsStreamAuth {
+                peer: opendb_consensus::peer_tls::PeerIdentity {
+                    cluster: CLUSTER.to_owned(),
+                    node_id: 0,
+                },
+                channel: opendb_consensus::peer_tls::PeerChannel::Forward,
+                material_generation: rt.material_generation(),
+                earliest_not_after_unix_secs: (T0 as i64) + 86_400,
+            };
+
+            // Case 1: VirtualClock already past submission_cutoff, even though
+            // envelope.submission_deadline is far in the future.
+            let clock = TestVirtualClock::new(StdDuration::from_secs(10));
+            let suspend_guard = SuspendGuard::capture(&*clock);
+            let env = TlsForwardEnvelope {
+                envelope: opendb_consensus::forward::ForwardEnvelope {
+                    origin_node_id: 0,
+                    clock_micros: 123,
+                    mode: UnitMode::Commit,
+                    statements: vec![opendb_consensus::write_unit::ForwardStatement::Sql(
+                        "SELECT 1".to_owned(),
+                    )],
+                    expect: None,
+                    implicit: false,
+                    submission_deadline: Instant::now() + StdDuration::from_secs(60),
+                    outcome_deadline: Instant::now() + StdDuration::from_secs(60),
+                },
+                clock: Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+                suspend_guard,
+                submission_cutoff: StdDuration::from_secs(5),
+                outcome_cutoff: StdDuration::from_secs(15),
+                stream_auth: stream_auth.clone(),
+            };
+            let out = tokio::time::timeout(
+                StdDuration::from_millis(200),
+                shared.execute_tls_forward_unit(env),
+            )
+            .await
+            .expect("cutoff check must NOT wait for held proposal lane");
+            assert!(
+                matches!(
+                    out,
+                    ForwardOutcome::Rejected {
+                        ref sqlstate,
+                        pre_dispatch: true,
+                        ..
+                    } if sqlstate == "57P03"
+                ),
+                "unexpected outcome: {out:?}"
+            );
+
+            // Case 2: execute_leader_unit_with_guard directly with suspended clock
+            // while proposal lane is held.
+            let clock2 = TestVirtualClock::new(StdDuration::ZERO);
+            let suspend_guard2 = SuspendGuard::capture(&*clock2);
+            clock2.trigger_suspend();
+            let guard = opendb_consensus::root_range::ForwardSubmissionGuard {
+                clock: clock2,
+                suspend_guard: suspend_guard2,
+                submission_cutoff: StdDuration::from_secs(30),
+                require_fleet_enforced: true,
+            };
+            let unit =
+                LeaderUnit::autocommit(UnitStatement::Sql("SELECT 1".to_owned()), 123, false);
+            let deadlines = UnitDeadlines {
+                started: Instant::now(),
+                submission: Instant::now() + StdDuration::from_secs(60),
+                outcome: Instant::now() + StdDuration::from_secs(60),
+                retry: StdDuration::ZERO,
+            };
+            let out2 = tokio::time::timeout(
+                StdDuration::from_millis(200),
+                shared.execute_leader_unit_with_guard(&unit, deadlines, Some(guard)),
+            )
+            .await
+            .expect("suspend check must run BEFORE begin_proposal_until");
+            assert!(
+                matches!(
+                    out2,
+                    ForwardOutcome::Rejected {
+                        ref sqlstate,
+                        pre_dispatch: true,
+                        ..
+                    } if sqlstate == "57P03"
+                ),
+                "unexpected outcome: {out2:?}"
+            );
+
+            drop(_held_lane);
+            srv.shutdown().await.expect("shutdown");
+        }
     }
 }

@@ -2296,6 +2296,10 @@ impl fmt::Debug for RootRangePeerServer {
 }
 
 impl RootRangePeerServer {
+    #[cfg(test)]
+    pub(crate) async fn pause_apply_for_test(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.raft.pause_apply().await
+    }
     #[cfg(feature = "test-forward-auth")]
     pub async fn serve_fixture_on(&self, listener: tokio::net::TcpListener) -> OpenDbResult<()> {
         self.raft
