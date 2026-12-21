@@ -9,8 +9,8 @@
 //! parameter so negative and boundary cases are tested deterministically against
 //! committed fixtures.
 
-use std::collections::{BTreeSet, HashMap};
 use std::collections::hash_map::RandomState;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{ErrorKind, Read};
@@ -2861,9 +2861,7 @@ impl InboundPlaintextGuard {
 
     pub fn mark_quiesced(&self) {
         if !self.quiesced.swap(true, Ordering::AcqRel) {
-            self.stats
-                .plaintext_quiesced
-                .fetch_add(1, Ordering::AcqRel);
+            self.stats.plaintext_quiesced.fetch_add(1, Ordering::AcqRel);
         }
     }
 }
@@ -2871,9 +2869,7 @@ impl InboundPlaintextGuard {
 impl Drop for InboundPlaintextGuard {
     fn drop(&mut self) {
         if self.epoch.is_cancelled() && !self.quiesced.swap(true, Ordering::AcqRel) {
-            self.stats
-                .plaintext_quiesced
-                .fetch_add(1, Ordering::AcqRel);
+            self.stats.plaintext_quiesced.fetch_add(1, Ordering::AcqRel);
         }
         let mut st = self.strict.lock().unwrap_or_else(|e| e.into_inner());
         st.active_inbound_plaintext.remove(&self.id);
@@ -3001,8 +2997,6 @@ struct StrictRuntimeState {
     #[cfg(test)]
     dir_sync_failure: DirSyncFailure,
     #[cfg(test)]
-    latch_crash_point: LatchWriteCrashPoint,
-    #[cfg(test)]
     fleet_dir_sync_failure: DirSyncFailure,
 }
 
@@ -3031,8 +3025,6 @@ impl Default for StrictRuntimeState {
             #[cfg(test)]
             dir_sync_failure: DirSyncFailure::None,
             #[cfg(test)]
-            latch_crash_point: LatchWriteCrashPoint::None,
-            #[cfg(test)]
             fleet_dir_sync_failure: DirSyncFailure::None,
         }
     }
@@ -3047,8 +3039,6 @@ pub(crate) type AsyncTestHook =
 #[derive(Default)]
 struct PeerTlsTestHooks {
     pre_rename_revalidate: Option<AsyncTestHook>,
-    post_latch_sync_before_fleet: Option<AsyncTestHook>,
-    pre_fleet_confirm_write: Option<AsyncTestHook>,
     post_fleet_sync_before_publish: Option<AsyncTestHook>,
     inbound_plaintext_post_check: Option<AsyncTestHook>,
     outbound_plaintext_post_read: Option<AsyncTestHook>,
@@ -3516,6 +3506,7 @@ impl PeerTlsRuntime {
 
     /// Creates a `strict` runtime backed by [`RawLocalMaterial`] and a data directory
     /// for the §10.3 enforcement latch and §10.4 fleet state machine (ODB-RAFT-11g).
+    #[allow(clippy::too_many_arguments)]
     pub fn strict_with_raw_material(
         node_id: u64,
         cluster: impl Into<String>,
@@ -4215,7 +4206,10 @@ impl PeerTlsRuntime {
     /// (§10.6). Called BEFORE binding the peer RPC listener on fresh, immediate, and
     /// enforcing restarts so `peer_auth_enforced()` is already `true` and plaintext is
     /// closed before the first socket is accepted.
-    pub fn initialize_from_durable_latch(&self, latch: &PeerEnforcedLatchFile) -> Result<(), String> {
+    pub fn initialize_from_durable_latch(
+        &self,
+        latch: &PeerEnforcedLatchFile,
+    ) -> Result<(), String> {
         if self.mode != PeerTlsMode::Strict {
             return Err("cannot initialize enforcement latch on non-strict runtime".to_owned());
         }
@@ -4710,14 +4704,12 @@ impl PeerTlsRuntime {
                 continue;
             }
             let ok = ph.peers.get(&peer_id).is_some_and(|rec| {
-                let out_fresh = rec
-                    .outbound
-                    .observed_at
-                    .is_some_and(|t| now.saturating_duration_since(t) <= PEER_HELLO_FRESHNESS_WINDOW);
-                let in_fresh = rec
-                    .inbound
-                    .observed_at
-                    .is_some_and(|t| now.saturating_duration_since(t) <= PEER_HELLO_FRESHNESS_WINDOW);
+                let out_fresh = rec.outbound.observed_at.is_some_and(|t| {
+                    now.saturating_duration_since(t) <= PEER_HELLO_FRESHNESS_WINDOW
+                });
+                let in_fresh = rec.inbound.observed_at.is_some_and(|t| {
+                    now.saturating_duration_since(t) <= PEER_HELLO_FRESHNESS_WINDOW
+                });
                 let out_mode_ok = matches!(
                     rec.outbound.peer_mode.as_deref(),
                     Some("permissive") | Some("strict")
@@ -4763,14 +4755,12 @@ impl PeerTlsRuntime {
                 continue;
             }
             let ok = ph.peers.get(&peer_id).is_some_and(|rec| {
-                let out_fresh = rec
-                    .outbound
-                    .observed_at
-                    .is_some_and(|t| now.saturating_duration_since(t) <= PEER_HELLO_FRESHNESS_WINDOW);
-                let in_fresh = rec
-                    .inbound
-                    .observed_at
-                    .is_some_and(|t| now.saturating_duration_since(t) <= PEER_HELLO_FRESHNESS_WINDOW);
+                let out_fresh = rec.outbound.observed_at.is_some_and(|t| {
+                    now.saturating_duration_since(t) <= PEER_HELLO_FRESHNESS_WINDOW
+                });
+                let in_fresh = rec.inbound.observed_at.is_some_and(|t| {
+                    now.saturating_duration_since(t) <= PEER_HELLO_FRESHNESS_WINDOW
+                });
                 out_fresh
                     && in_fresh
                     && rec.outbound.state == "tls-ok"
@@ -4967,25 +4957,13 @@ impl PeerTlsRuntime {
         #[cfg(test)]
         let (crash_point, dir_sync_failure) = {
             let st = self.strict_state.lock().unwrap_or_else(|e| e.into_inner());
-            (st.latch_crash_point, st.dir_sync_failure)
+            (LatchWriteCrashPoint::None, st.dir_sync_failure)
         };
         #[cfg(not(test))]
         let (crash_point, dir_sync_failure) = (LatchWriteCrashPoint::None, DirSyncFailure::None);
 
         match write_peer_enforced_latch_durable(&data_dir, &latch, crash_point, dir_sync_failure) {
             Ok(_) => {
-                #[cfg(test)]
-                let post_sync_hook = self
-                    .test_hooks
-                    .lock()
-                    .await
-                    .post_latch_sync_before_fleet
-                    .clone();
-                #[cfg(test)]
-                if let Some(hook) = post_sync_hook {
-                    hook().await;
-                }
-
                 // Step 6: After directory sync succeeds, publish peer_auth_enforced().
                 {
                     let mut st = self.strict_state.lock().unwrap_or_else(|e| e.into_inner());
@@ -5184,7 +5162,9 @@ impl PeerTlsRuntime {
         let (Some(eff), Some(comm)) = (eff_opt, comm_opt) else {
             return FleetRewriteOutcome::NoChange;
         };
-        if eff != comm || !membership_is_non_empty(&eff) || !membership_contains_node(&eff, self.node_id)
+        if eff != comm
+            || !membership_is_non_empty(&eff)
+            || !membership_contains_node(&eff, self.node_id)
         {
             return FleetRewriteOutcome::NoChange;
         }
@@ -5194,13 +5174,6 @@ impl PeerTlsRuntime {
             return FleetRewriteOutcome::AwaitingEvidence {
                 pending_members: pending,
             };
-        }
-
-        #[cfg(test)]
-        let pre_write_hook = self.test_hooks.lock().await.pre_fleet_confirm_write.clone();
-        #[cfg(test)]
-        if let Some(hook) = pre_write_hook {
-            hook().await;
         }
 
         // Re-check before writing: discard stale confirmation if anything moved.
@@ -5242,7 +5215,8 @@ impl PeerTlsRuntime {
 
                 // Re-check after sync: withhold publication if anything changed during sync.
                 let (eff_after, comm_after) = current_view();
-                let evidence_still_ok = self.missing_fleet_evidence(&eff, Instant::now()).is_empty();
+                let evidence_still_ok =
+                    self.missing_fleet_evidence(&eff, Instant::now()).is_empty();
                 let mut st = self.strict_state.lock().unwrap_or_else(|e| e.into_inner());
                 let changed_during_sync = st.fleet_write_seq != seq_before
                     || self.material_generation() != captured_gen
@@ -5269,12 +5243,14 @@ impl PeerTlsRuntime {
                     };
                     let rollback_seq = st.fleet_write_seq;
                     drop(st);
-                    if let Ok(_) = rewrite_peer_enforced_latch_durable(
+                    if rewrite_peer_enforced_latch_durable(
                         &data_dir,
                         &rollback_latch,
                         &epoch,
                         dir_sync_failure,
-                    ) {
+                    )
+                    .is_ok()
+                    {
                         let mut st = self.strict_state.lock().unwrap_or_else(|e| e.into_inner());
                         if st.fleet_write_seq == rollback_seq {
                             st.fleet_write_dirty = false;
@@ -5323,14 +5299,10 @@ impl PeerTlsRuntime {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let rec = ce.entries.entry((node_id, addr.to_owned())).or_default();
-        if rec
-            .inbound
-            .as_ref()
-            .is_some_and(|h| {
-                h.process_generation != payload.process_generation
-                    || h.material_generation != payload.material_generation
-            })
-        {
+        if rec.inbound.as_ref().is_some_and(|h| {
+            h.process_generation != payload.process_generation
+                || h.material_generation != payload.material_generation
+        }) {
             rec.inbound = None;
         }
         rec.outbound = Some(CandidateHalfObservation {
@@ -5354,14 +5326,10 @@ impl PeerTlsRuntime {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let rec = ce.entries.entry((node_id, addr.to_owned())).or_default();
-        if rec
-            .outbound
-            .as_ref()
-            .is_some_and(|h| {
-                h.process_generation != payload.process_generation
-                    || h.material_generation != payload.material_generation
-            })
-        {
+        if rec.outbound.as_ref().is_some_and(|h| {
+            h.process_generation != payload.process_generation
+                || h.material_generation != payload.material_generation
+        }) {
             rec.outbound = None;
         }
         rec.inbound = Some(CandidateHalfObservation {
@@ -5475,14 +5443,6 @@ impl PeerTlsRuntime {
     }
 
     #[cfg(test)]
-    pub(crate) fn set_latch_crash_point(&self, crash_point: LatchWriteCrashPoint) {
-        self.strict_state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .latch_crash_point = crash_point;
-    }
-
-    #[cfg(test)]
     pub(crate) fn set_fleet_dir_sync_failure(&self, failure: DirSyncFailure) {
         self.strict_state
             .lock()
@@ -5493,16 +5453,6 @@ impl PeerTlsRuntime {
     #[cfg(test)]
     pub(crate) async fn set_pre_rename_revalidate_hook(&self, hook: Option<AsyncTestHook>) {
         self.test_hooks.lock().await.pre_rename_revalidate = hook;
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn set_post_latch_sync_hook(&self, hook: Option<AsyncTestHook>) {
-        self.test_hooks.lock().await.post_latch_sync_before_fleet = hook;
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn set_pre_fleet_confirm_write_hook(&self, hook: Option<AsyncTestHook>) {
-        self.test_hooks.lock().await.pre_fleet_confirm_write = hook;
     }
 
     #[cfg(test)]
@@ -5544,14 +5494,6 @@ impl PeerTlsRuntime {
         if let Some(hook) = hook {
             hook().await;
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_min_reverse_probe_interval(&self, interval: Duration) {
-        self.candidate_evidence
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .min_reverse_probe_interval = interval;
     }
 
     /// Builds the §13 `peerTls` status block for `/status`.
@@ -8225,10 +8167,7 @@ pub fn membership_is_non_empty(membership: &PeerMembershipRecord) -> bool {
 
 /// True iff `node_id` appears in any voter set or in `learners`.
 pub fn membership_contains_node(membership: &PeerMembershipRecord, node_id: u64) -> bool {
-    membership
-        .voter_sets
-        .iter()
-        .any(|s| s.contains(&node_id))
+    membership.voter_sets.iter().any(|s| s.contains(&node_id))
         || membership.learners.contains(&node_id)
 }
 
@@ -11889,5 +11828,919 @@ mod peer_tls_11e_tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+}
+
+#[cfg(test)]
+mod peer_tls_11g_tests {
+    use super::test_x509::{
+        AdjustableTimeProvider, load_fixture_keypair, make_ca_cert, make_leaf_cert,
+    };
+    use super::*;
+
+    const T0: i64 = 1_769_904_000;
+    const DAY: i64 = 86_400;
+
+    fn make_raw(
+        id: u64,
+        cluster: &str,
+        cert_file: &str,
+        key_file: &str,
+        serial: u64,
+        clock: &AdjustableTimeProvider,
+    ) -> RawLocalMaterial {
+        let ca_kp = load_fixture_keypair("node-99.pem", "node-99-key.pem");
+        let ca_cert = make_ca_cert("ca-11g", 1, T0 - DAY, T0 + 180 * DAY, &ca_kp);
+        let kp = load_fixture_keypair(cert_file, key_file);
+        let leaf = make_leaf_cert(
+            &format!("node-{id}"),
+            &format!("opendb://{cluster}/node/{id}"),
+            serial,
+            T0 - DAY,
+            T0 + 30 * DAY,
+            &kp,
+            "ca-11g",
+            &ca_kp,
+        );
+        RawLocalMaterial::validate_with_signing_key(
+            vec![leaf],
+            Arc::clone(&kp.signing_key),
+            vec![ca_cert],
+            cluster,
+            id,
+            None,
+            clock.now_unix_time(),
+        )
+        .expect("valid raw material")
+    }
+
+    fn make_strict_runtime(
+        id: u64,
+        data_dir: &Path,
+        ack_regression: Option<String>,
+        clock: &Arc<AdjustableTimeProvider>,
+    ) -> Arc<PeerTlsRuntime> {
+        let (cert, key) = match id % 3 {
+            0 => ("node-0.pem", "node-0-key.pem"),
+            1 => ("node-1.pem", "node-1-key.pem"),
+            _ => ("node-2.pem", "node-2-key.pem"),
+        };
+        let raw = make_raw(id, "prod", cert, key, id + 1, clock);
+        PeerTlsRuntime::strict_with_raw_material_and_time_provider(
+            id,
+            "prod",
+            None,
+            raw,
+            PeerTlsEnforceMode::Confirmed,
+            ack_regression,
+            Some(data_dir.to_path_buf()),
+            Arc::clone(clock) as Arc<dyn TimeProvider>,
+            clock.now_unix_time(),
+        )
+        .expect("strict runtime")
+    }
+
+    fn sample_membership(log_id: &str, voters: &[u64], learners: &[u64]) -> PeerMembershipRecord {
+        let mut addresses = Vec::new();
+        for &id in voters.iter().chain(learners.iter()) {
+            addresses.push(PeerMemberAddress {
+                node_id: id,
+                address: format!("127.0.0.1:{}", 7000 + id),
+            });
+        }
+        canonical_membership_record(
+            log_id.to_owned(),
+            vec![voters.to_vec()],
+            learners.to_vec(),
+            addresses,
+        )
+    }
+
+    fn hello_payload(id: u64, mode: &str, enforced: bool, pg: u64, mg: u64) -> PeerHelloPayload {
+        PeerHelloPayload {
+            hello_version: PEER_HELLO_VERSION,
+            cluster: "prod".to_owned(),
+            node_id: id,
+            advertised_addr: format!("127.0.0.1:{}", 7000 + id),
+            mode: mode.to_owned(),
+            enforced,
+            fleet_state: if enforced { "confirmed" } else { "unconfirmed" }.to_owned(),
+            process_generation: pg,
+            material_generation: mg,
+            binary_version: "0.1.0".to_owned(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_both_halves(
+        rt: &PeerTlsRuntime,
+        peer_id: u64,
+        log_id: &str,
+        mode: &str,
+        enforced: bool,
+        pg: u64,
+        mg: u64,
+        now: Instant,
+    ) {
+        let local_mg = rt.material_generation();
+        let payload = hello_payload(peer_id, mode, enforced, pg, mg);
+        let seq = rt.begin_peer_hello_request(peer_id);
+        assert!(rt.record_peer_hello_outbound_success(
+            peer_id,
+            seq,
+            Some(log_id),
+            &payload,
+            T0 + 30 * DAY,
+            local_mg,
+            now,
+        ));
+        assert!(rt.record_peer_hello_inbound(
+            peer_id,
+            Some(log_id),
+            &payload,
+            T0 + 30 * DAY,
+            local_mg,
+            now,
+        ));
+    }
+
+    async fn latch_and_confirm(
+        rt: &PeerTlsRuntime,
+        membership: &PeerMembershipRecord,
+        peers: &[(u64, u64)],
+    ) -> String {
+        let now = Instant::now();
+        rt.observe_membership(Some(membership.clone()), Some(membership.clone()));
+        for &(peer_id, pg) in peers {
+            record_both_halves(rt, peer_id, &membership.log_id, "strict", true, pg, 1, now);
+        }
+        let outcome = rt.attempt_cutover(|| Some(membership.clone())).await;
+        let CutoverOutcome::Latched { enforcement_epoch } = outcome else {
+            panic!("expected Latched, got {outcome:?}");
+        };
+        assert!(rt.peer_auth_enforced());
+        let fleet_out = rt
+            .attempt_fleet_confirm(|| (Some(membership.clone()), Some(membership.clone())))
+            .await;
+        assert_eq!(fleet_out, FleetRewriteOutcome::Confirmed);
+        assert!(rt.peer_fleet_enforced());
+        enforcement_epoch
+    }
+
+    #[tokio::test]
+    async fn cutover_blocks_on_mixed_generations_asymmetric_failure_and_unavailable_voter() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let clock = AdjustableTimeProvider::new(T0);
+        let rt = make_strict_runtime(0, dir.path(), None, &clock);
+        let m = sample_membership("1:0:1", &[0, 1, 2], &[]);
+        rt.observe_membership(Some(m.clone()), Some(m.clone()));
+        let now = Instant::now();
+
+        // Mixed processGeneration between outbound and inbound for peer 1; peer 2 unavailable.
+        let seq1 = rt.begin_peer_hello_request(1);
+        assert!(rt.record_peer_hello_outbound_success(
+            1,
+            seq1,
+            Some("1:0:1"),
+            &hello_payload(1, "permissive", false, 100, 1),
+            T0 + 30 * DAY,
+            1,
+            now,
+        ));
+        assert!(rt.record_peer_hello_inbound(
+            1,
+            Some("1:0:1"),
+            &hello_payload(1, "permissive", false, 200, 1),
+            T0 + 30 * DAY,
+            1,
+            now,
+        ));
+        assert_eq!(
+            rt.attempt_cutover(|| Some(m.clone())).await,
+            CutoverOutcome::AwaitingPeerEvidence {
+                blocked_by: vec![1, 2]
+            }
+        );
+
+        // Status reports awaiting-peer-confirmation and both missing voters.
+        let status = rt.build_status(
+            PeerAdmissionSnapshot::default(),
+            &[(0, "voter"), (1, "voter"), (2, "voter")],
+            Some("1:0:1"),
+            now,
+        );
+        assert_eq!(
+            status.enforcement_blocked_reason.as_deref(),
+            Some("awaiting-peer-confirmation")
+        );
+        assert_eq!(status.enforcement_blocked_by, vec![1, 2]);
+
+        // Asymmetric: peer 1 has outbound only, peer 2 has mixed materialGeneration.
+        let seq1b = rt.begin_peer_hello_request(1);
+        assert!(rt.record_peer_hello_outbound_success(
+            1,
+            seq1b,
+            Some("1:0:1"),
+            &hello_payload(1, "permissive", false, 200, 1),
+            T0 + 30 * DAY,
+            1,
+            now,
+        ));
+        let seq2 = rt.begin_peer_hello_request(2);
+        assert!(rt.record_peer_hello_outbound_success(
+            2,
+            seq2,
+            Some("1:0:1"),
+            &hello_payload(2, "permissive", false, 300, 1),
+            T0 + 30 * DAY,
+            1,
+            now,
+        ));
+        assert!(rt.record_peer_hello_inbound(
+            2,
+            Some("1:0:1"),
+            &hello_payload(2, "permissive", false, 300, 2),
+            T0 + 30 * DAY,
+            1,
+            now,
+        ));
+        assert_eq!(rt.missing_cutover_evidence(&m, now), vec![2]);
+        assert!(!rt.peer_auth_enforced());
+    }
+
+    #[tokio::test]
+    async fn cutover_joint_membership_missing_blocks_and_complete_latches() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let clock = AdjustableTimeProvider::new(T0);
+        let rt = make_strict_runtime(0, dir.path(), None, &clock);
+        let joint = canonical_membership_record(
+            "2:0:5".to_owned(),
+            vec![vec![0, 1], vec![0, 1, 2]],
+            vec![3],
+            vec![
+                PeerMemberAddress {
+                    node_id: 0,
+                    address: "127.0.0.1:7000".to_owned(),
+                },
+                PeerMemberAddress {
+                    node_id: 1,
+                    address: "127.0.0.1:7001".to_owned(),
+                },
+                PeerMemberAddress {
+                    node_id: 2,
+                    address: "127.0.0.1:7002".to_owned(),
+                },
+                PeerMemberAddress {
+                    node_id: 3,
+                    address: "127.0.0.1:7003".to_owned(),
+                },
+            ],
+        );
+        rt.observe_membership(Some(joint.clone()), Some(joint.clone()));
+        let now = Instant::now();
+        record_both_halves(&rt, 1, "2:0:5", "permissive", false, 11, 1, now);
+        record_both_halves(&rt, 2, "2:0:5", "strict", false, 22, 1, now);
+        // Learner 3 missing -> blocks.
+        assert_eq!(
+            rt.attempt_cutover(|| Some(joint.clone())).await,
+            CutoverOutcome::AwaitingPeerEvidence {
+                blocked_by: vec![3]
+            }
+        );
+        assert!(!rt.peer_auth_enforced());
+
+        // Complete joint coverage (including learner 3) -> latches!
+        record_both_halves(&rt, 3, "2:0:5", "strict", false, 33, 1, now);
+        assert!(matches!(
+            rt.attempt_cutover(|| Some(joint.clone())).await,
+            CutoverOutcome::Latched { .. }
+        ));
+        assert!(rt.peer_auth_enforced());
+        assert!(rt.is_plaintext_closed());
+    }
+
+    #[tokio::test]
+    async fn cutover_quiescence_timeout_aborts_reopens_and_retries_to_latch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let clock = AdjustableTimeProvider::new(T0);
+        let rt = make_strict_runtime(0, dir.path(), None, &clock);
+        rt.set_cutover_drain_timeout(Duration::from_millis(20));
+        let m = sample_membership("1:0:1", &[0, 1], &[]);
+        rt.observe_membership(Some(m.clone()), Some(m.clone()));
+        record_both_halves(&rt, 1, "1:0:1", "permissive", false, 10, 1, Instant::now());
+
+        let out_guard = rt
+            .try_enter_outbound_plaintext()
+            .expect("plaintext initially open");
+        assert_eq!(
+            rt.attempt_cutover(|| Some(m.clone())).await,
+            CutoverOutcome::AbortedDrainTimeout
+        );
+        assert!(!rt.peer_auth_enforced());
+        assert!(!rt.is_plaintext_closed(), "admission must reopen on abort");
+        assert!(!rt.peer_fleet_enforced());
+        drop(out_guard);
+
+        // Retry with no active plaintext succeeds and latches.
+        let in_guard_before = rt
+            .try_register_inbound_plaintext()
+            .expect("reopened inbound");
+        drop(in_guard_before);
+        assert!(matches!(
+            rt.attempt_cutover(|| Some(m.clone())).await,
+            CutoverOutcome::Latched { .. }
+        ));
+        assert!(rt.peer_auth_enforced());
+        assert!(rt.try_register_inbound_plaintext().is_none());
+        assert!(rt.try_enter_outbound_plaintext().is_none());
+    }
+
+    #[tokio::test]
+    async fn cutover_aborts_on_pre_rename_change_and_concurrent_reload() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let clock = AdjustableTimeProvider::new(T0);
+        let rt = make_strict_runtime(0, dir.path(), None, &clock);
+        let m = sample_membership("1:0:1", &[0, 1], &[]);
+        rt.observe_membership(Some(m.clone()), Some(m.clone()));
+        record_both_halves(&rt, 1, "1:0:1", "permissive", false, 10, 1, Instant::now());
+
+        // Case 1: membership changes right before rename.
+        let changed = Arc::new(AtomicBool::new(false));
+        let changed_hook = Arc::clone(&changed);
+        rt.set_pre_rename_revalidate_hook(Some(Arc::new(move || {
+            let changed_hook = Arc::clone(&changed_hook);
+            Box::pin(async move {
+                changed_hook.store(true, Ordering::SeqCst);
+            })
+        })))
+        .await;
+        let m2 = sample_membership("1:0:2", &[0, 1], &[]);
+        let outcome = rt
+            .attempt_cutover(|| {
+                if changed.load(Ordering::SeqCst) {
+                    Some(m2.clone())
+                } else {
+                    Some(m.clone())
+                }
+            })
+            .await;
+        assert_eq!(outcome, CutoverOutcome::AbortedStateChanged);
+        assert!(!rt.peer_auth_enforced());
+        assert!(!rt.is_plaintext_closed());
+        assert!(
+            !dir.path()
+                .join(ROOT_RANGE_SUBDIR)
+                .join(PEER_ENFORCED_FILENAME)
+                .exists()
+        );
+
+        // Case 2: concurrent reload bumps material generation before rename.
+        let rt_reload = Arc::clone(&rt);
+        let clock_reload = Arc::clone(&clock);
+        rt.set_pre_rename_revalidate_hook(Some(Arc::new(move || {
+            let rt_reload = Arc::clone(&rt_reload);
+            let clock_reload = Arc::clone(&clock_reload);
+            Box::pin(async move {
+                let renewed =
+                    make_raw(0, "prod", "node-0.pem", "node-0-key.pem", 99, &clock_reload);
+                let seq = rt_reload.allocate_reload_attempt_seq();
+                assert!(
+                    rt_reload
+                        .reload_material(renewed, seq, clock_reload.now_unix_time())
+                        .expect("reload ok")
+                );
+            })
+        })))
+        .await;
+        assert_eq!(
+            rt.attempt_cutover(|| Some(m.clone())).await,
+            CutoverOutcome::AbortedStateChanged
+        );
+        assert!(!rt.peer_auth_enforced());
+        assert!(!rt.is_plaintext_closed());
+    }
+
+    #[tokio::test]
+    async fn cutover_post_rename_sync_failure_keeps_plaintext_closed_until_resync() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let clock = AdjustableTimeProvider::new(T0);
+        let rt = make_strict_runtime(0, dir.path(), None, &clock);
+        let m = sample_membership("1:0:1", &[0, 1], &[]);
+        rt.observe_membership(Some(m.clone()), Some(m.clone()));
+        record_both_halves(&rt, 1, "1:0:1", "permissive", false, 10, 1, Instant::now());
+
+        rt.set_dir_sync_failure(DirSyncFailure::FailRootRangeSync);
+        let res = rt.attempt_cutover(|| Some(m.clone())).await;
+        assert!(matches!(
+            res,
+            CutoverOutcome::LatchSyncPendingAfterRename { .. }
+        ));
+        // Irreversible point passed: plaintext stays closed, enforcement NOT yet published!
+        assert!(rt.is_plaintext_closed());
+        assert!(!rt.peer_auth_enforced());
+        assert!(rt.latch_error().is_some());
+        assert!(rt.try_register_inbound_plaintext().is_none());
+        assert!(rt.try_enter_outbound_plaintext().is_none());
+
+        // Clear fault and retry -> re-establishes durability without overwriting, publishes!
+        rt.set_dir_sync_failure(DirSyncFailure::None);
+        assert!(matches!(
+            rt.attempt_cutover(|| Some(m.clone())).await,
+            CutoverOutcome::Latched { .. }
+        ));
+        assert!(rt.peer_auth_enforced());
+        assert!(rt.latch_error().is_none());
+    }
+
+    #[tokio::test]
+    async fn cutover_old_probe_completing_late_is_discarded() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let clock = AdjustableTimeProvider::new(T0);
+        let rt = make_strict_runtime(0, dir.path(), None, &clock);
+        let now = Instant::now();
+        let old_seq = rt.begin_peer_hello_request(1);
+        let newer_seq = rt.begin_peer_hello_request(1);
+        assert!(rt.record_peer_hello_outbound_failure(
+            1,
+            newer_seq,
+            Some("1:0:1"),
+            "unreachable",
+            "unreachable",
+            1,
+            now,
+        ));
+        // Old probe completes later -> discarded!
+        assert!(!rt.record_peer_hello_outbound_success(
+            1,
+            old_seq,
+            Some("1:0:1"),
+            &hello_payload(1, "strict", true, 10, 1),
+            T0 + 30 * DAY,
+            1,
+            now,
+        ));
+        let m = sample_membership("1:0:1", &[0, 1], &[]);
+        assert_eq!(rt.missing_cutover_evidence(&m, now), vec![1]);
+    }
+
+    #[tokio::test]
+    async fn fleet_withholds_publication_when_changed_during_sync() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let clock = AdjustableTimeProvider::new(T0);
+        let rt = make_strict_runtime(0, dir.path(), None, &clock);
+        let m = sample_membership("1:0:1", &[0, 1], &[]);
+        rt.observe_membership(Some(m.clone()), Some(m.clone()));
+        record_both_halves(&rt, 1, "1:0:1", "strict", true, 10, 1, Instant::now());
+        let CutoverOutcome::Latched { enforcement_epoch } =
+            rt.attempt_cutover(|| Some(m.clone())).await
+        else {
+            panic!("expected Latched");
+        };
+
+        let rt_hook = Arc::clone(&rt);
+        let m2 = sample_membership("1:0:2", &[0, 1], &[]);
+        let m2_hook = m2.clone();
+        rt.set_post_fleet_sync_hook(Some(Arc::new(move || {
+            let rt_hook = Arc::clone(&rt_hook);
+            let m2_hook = m2_hook.clone();
+            Box::pin(async move {
+                rt_hook.observe_membership(Some(m2_hook.clone()), Some(m2_hook));
+            })
+        })))
+        .await;
+        let out = rt
+            .attempt_fleet_confirm(|| (Some(m.clone()), Some(m.clone())))
+            .await;
+        assert_eq!(out, FleetRewriteOutcome::DiscardedStale);
+        assert!(!rt.peer_fleet_enforced());
+        assert_eq!(rt.fleet_state_snapshot(), PeerFleetState::Unconfirmed {});
+        let disk = read_and_validate_latch_file(dir.path(), "prod", 0).expect("latch on disk");
+        assert_eq!(disk.fleet, PeerFleetState::Unconfirmed {});
+        assert_eq!(disk.enforcement_epoch, enforcement_epoch);
+    }
+
+    #[tokio::test]
+    async fn fleet_regression_false_silence_restart_ack_and_epoch_stability() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let clock = AdjustableTimeProvider::new(T0);
+        let rt = make_strict_runtime(0, dir.path(), None, &clock);
+        let m = sample_membership("1:0:1", &[0, 1], &[]);
+        let epoch = latch_and_confirm(&rt, &m, &[(1, 100)]).await;
+
+        // Fresh enforced=false from a NEW process_generation suspends immediately.
+        let seq_false = rt.begin_peer_hello_request(1);
+        assert!(rt.record_peer_hello_outbound_success(
+            1,
+            seq_false,
+            Some("1:0:1"),
+            &hello_payload(1, "permissive", false, 200, 1),
+            T0 + 30 * DAY,
+            1,
+            Instant::now(),
+        ));
+        let PeerFleetState::Suspended {
+            regression_id, by, ..
+        } = rt.fleet_state_snapshot()
+        else {
+            panic!("expected Suspended");
+        };
+        assert_eq!(by, 1);
+        assert!(!rt.peer_fleet_enforced());
+
+        // Synced suspension (no fleetWriteError).
+        assert_eq!(
+            rt.flush_pending_fleet_write().await,
+            FleetRewriteOutcome::DowngradePersisted
+        );
+        assert!(rt.fleet_write_error().is_none());
+
+        // Later silence does NOT clear suspension.
+        let seq_sil = rt.begin_peer_hello_request(1);
+        assert!(rt.record_peer_hello_outbound_failure(
+            1,
+            seq_sil,
+            Some("1:0:1"),
+            "unreachable",
+            "unreachable",
+            1,
+            Instant::now(),
+        ));
+        assert!(matches!(
+            rt.fleet_state_snapshot(),
+            PeerFleetState::Suspended { .. }
+        ));
+
+        // Later enforced=true without ack does NOT clear suspension.
+        record_both_halves(&rt, 1, "1:0:1", "strict", true, 300, 1, Instant::now());
+        assert_eq!(
+            rt.attempt_fleet_confirm(|| (Some(m.clone()), Some(m.clone())))
+                .await,
+            FleetRewriteOutcome::AwaitingRegressionAck {
+                regression_id: regression_id.clone()
+            }
+        );
+
+        // Restart with WRONG ack stays suspended; epoch preserved.
+        let rt_wrong = make_strict_runtime(0, dir.path(), Some("deadbeef".to_owned()), &clock);
+        let disk = read_and_validate_latch_file(dir.path(), "prod", 0).expect("latch");
+        assert_eq!(disk.enforcement_epoch, epoch);
+        rt_wrong.initialize_from_durable_latch(&disk).unwrap();
+        rt_wrong.observe_membership(Some(m.clone()), Some(m.clone()));
+        record_both_halves(
+            &rt_wrong,
+            1,
+            "1:0:1",
+            "strict",
+            true,
+            300,
+            1,
+            Instant::now(),
+        );
+        assert!(matches!(
+            rt_wrong
+                .attempt_fleet_confirm(|| (Some(m.clone()), Some(m.clone())))
+                .await,
+            FleetRewriteOutcome::AwaitingRegressionAck { .. }
+        ));
+        assert!(!rt_wrong.peer_fleet_enforced());
+
+        // Restart with EXACT ack + fresh positive evidence resumes to Confirmed; epoch unchanged!
+        let rt_ack = make_strict_runtime(0, dir.path(), Some(regression_id), &clock);
+        rt_ack.initialize_from_durable_latch(&disk).unwrap();
+        rt_ack.observe_membership(Some(m.clone()), Some(m.clone()));
+        record_both_halves(&rt_ack, 1, "1:0:1", "strict", true, 300, 1, Instant::now());
+        assert_eq!(
+            rt_ack
+                .attempt_fleet_confirm(|| (Some(m.clone()), Some(m.clone())))
+                .await,
+            FleetRewriteOutcome::Confirmed
+        );
+        assert!(rt_ack.peer_fleet_enforced());
+        let disk_after = read_and_validate_latch_file(dir.path(), "prod", 0).expect("latch after");
+        assert_eq!(disk_after.enforcement_epoch, epoch);
+    }
+
+    #[tokio::test]
+    async fn fleet_stale_false_and_true_ordering_and_clean_outage() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let clock = AdjustableTimeProvider::new(T0);
+        let rt = make_strict_runtime(0, dir.path(), None, &clock);
+        let m = sample_membership("1:0:1", &[0, 1], &[]);
+        latch_and_confirm(&rt, &m, &[(1, 100)]).await;
+        let now = Instant::now();
+
+        // Stale enforced=false for the SAME process_generation (100) after true -> ignored (T-7).
+        let seq_stale = rt.begin_peer_hello_request(1);
+        assert!(!rt.record_peer_hello_outbound_success(
+            1,
+            seq_stale,
+            Some("1:0:1"),
+            &hello_payload(1, "permissive", false, 100, 1),
+            T0 + 30 * DAY,
+            1,
+            now,
+        ));
+        assert!(rt.peer_fleet_enforced());
+
+        // Stale enforced=false with OLDER request_seq (even new pg) -> ignored.
+        let seq_old = rt.begin_peer_hello_request(1);
+        let seq_new = rt.begin_peer_hello_request(1);
+        assert!(rt.record_peer_hello_outbound_success(
+            1,
+            seq_new,
+            Some("1:0:1"),
+            &hello_payload(1, "strict", true, 100, 1),
+            T0 + 30 * DAY,
+            1,
+            now,
+        ));
+        assert!(!rt.record_peer_hello_outbound_success(
+            1,
+            seq_old,
+            Some("1:0:1"),
+            &hello_payload(1, "permissive", false, 999, 1),
+            T0 + 30 * DAY,
+            1,
+            now,
+        ));
+        assert!(rt.peer_fleet_enforced());
+
+        // Clean outage (unreachable) changes nothing on unchanged confirmed membership.
+        let seq_down = rt.begin_peer_hello_request(1);
+        assert!(rt.record_peer_hello_outbound_failure(
+            1,
+            seq_down,
+            Some("1:0:1"),
+            "unreachable",
+            "unreachable",
+            1,
+            now,
+        ));
+        assert!(rt.peer_fleet_enforced());
+        assert!(matches!(
+            rt.fleet_state_snapshot(),
+            PeerFleetState::Confirmed { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn fleet_continuity_pending_revert_skipped_config_self_removal_and_empty_view() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let clock = AdjustableTimeProvider::new(T0);
+        let rt = make_strict_runtime(0, dir.path(), None, &clock);
+        let m = sample_membership("1:0:1", &[0, 1], &[]);
+        let epoch = latch_and_confirm(&rt, &m, &[(1, 10)]).await;
+
+        // Pending removal that later reverts to the SAME log ID stays unconfirmed across restart.
+        let pending_removed = sample_membership("1:0:2", &[0], &[]);
+        assert!(rt.observe_membership(Some(pending_removed), Some(m.clone())));
+        assert!(!rt.peer_fleet_enforced());
+        assert_eq!(
+            rt.flush_pending_fleet_write().await,
+            FleetRewriteOutcome::DowngradePersisted
+        );
+        // Revert to m (same log_id) -> still unconfirmed!
+        rt.observe_membership(Some(m.clone()), Some(m.clone()));
+        assert!(!rt.peer_fleet_enforced());
+        let disk = read_and_validate_latch_file(dir.path(), "prod", 0).expect("latch");
+        assert_eq!(disk.fleet, PeerFleetState::Unconfirmed {});
+        assert_eq!(disk.enforcement_epoch, epoch);
+        let rt_restart = make_strict_runtime(0, dir.path(), None, &clock);
+        rt_restart.initialize_from_durable_latch(&disk).unwrap();
+        rt_restart.observe_membership(Some(m.clone()), Some(m.clone()));
+        assert!(!rt_restart.peer_fleet_enforced());
+
+        // Re-confirm, then observe a skipped config with the same IDs but changed address.
+        record_both_halves(
+            &rt_restart,
+            1,
+            "1:0:1",
+            "strict",
+            true,
+            10,
+            1,
+            Instant::now(),
+        );
+        assert_eq!(
+            rt_restart
+                .attempt_fleet_confirm(|| (Some(m.clone()), Some(m.clone())))
+                .await,
+            FleetRewriteOutcome::Confirmed
+        );
+        let mut skipped = m.clone();
+        skipped.addresses[1].address = "127.0.0.1:9999".to_owned();
+        assert!(rt_restart.observe_membership(Some(skipped.clone()), Some(skipped)));
+        assert!(!rt_restart.peer_fleet_enforced());
+        assert_eq!(
+            rt_restart.flush_pending_fleet_write().await,
+            FleetRewriteOutcome::DowngradePersisted
+        );
+
+        // Re-confirm under `m` (observe `m` first so `last_membership_record` is updated
+        // from the skipped config that shares the same log_id), then observe removal of self.
+        rt_restart.observe_membership(Some(m.clone()), Some(m.clone()));
+        record_both_halves(
+            &rt_restart,
+            1,
+            "1:0:1",
+            "strict",
+            true,
+            10,
+            1,
+            Instant::now(),
+        );
+        assert_eq!(
+            rt_restart
+                .attempt_fleet_confirm(|| (Some(m.clone()), Some(m.clone())))
+                .await,
+            FleetRewriteOutcome::Confirmed
+        );
+        let no_self = sample_membership("1:0:3", &[1], &[]);
+        assert!(rt_restart.observe_membership(Some(no_self.clone()), Some(no_self)));
+        assert!(!rt_restart.peer_fleet_enforced());
+
+        // Re-confirm under `m` (after self-removal changed last_membership_record).
+        rt_restart.observe_membership(Some(m.clone()), Some(m.clone()));
+        record_both_halves(
+            &rt_restart,
+            1,
+            "1:0:1",
+            "strict",
+            true,
+            10,
+            1,
+            Instant::now(),
+        );
+        assert_eq!(
+            rt_restart
+                .attempt_fleet_confirm(|| (Some(m.clone()), Some(m.clone())))
+                .await,
+            FleetRewriteOutcome::Confirmed
+        );
+        assert!(rt_restart.observe_membership(None, None));
+        assert!(!rt_restart.peer_fleet_enforced());
+    }
+
+    #[tokio::test]
+    async fn fleet_failed_downgrade_write_reports_fleet_write_error_apart_from_synced_suspension() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let clock = AdjustableTimeProvider::new(T0);
+        let rt = make_strict_runtime(0, dir.path(), None, &clock);
+        let m = sample_membership("1:0:1", &[0, 1], &[]);
+        latch_and_confirm(&rt, &m, &[(1, 10)]).await;
+
+        rt.set_fleet_dir_sync_failure(DirSyncFailure::FailDataDirSync);
+        let seq = rt.begin_peer_hello_request(1);
+        assert!(rt.record_peer_hello_outbound_success(
+            1,
+            seq,
+            Some("1:0:1"),
+            &hello_payload(1, "permissive", false, 20, 1),
+            T0 + 30 * DAY,
+            1,
+            Instant::now(),
+        ));
+        assert!(!rt.peer_fleet_enforced());
+        assert!(matches!(
+            rt.flush_pending_fleet_write().await,
+            FleetRewriteOutcome::WriteFailed { .. }
+        ));
+        assert!(rt.fleet_write_error().is_some());
+        let status = rt.build_status(
+            PeerAdmissionSnapshot::default(),
+            &[(0, "voter"), (1, "voter")],
+            Some("1:0:1"),
+            Instant::now(),
+        );
+        assert!(status.fleet_write_error.is_some());
+        assert_eq!(status.fleet_state, "suspended");
+
+        // Clearing fault lets the retry sync and clear fleetWriteError.
+        rt.set_fleet_dir_sync_failure(DirSyncFailure::None);
+        assert_eq!(
+            rt.flush_pending_fleet_write().await,
+            FleetRewriteOutcome::DowngradePersisted
+        );
+        assert!(rt.fleet_write_error().is_none());
+    }
+
+    #[tokio::test]
+    async fn d22_candidate_evidence_isolation_dedup_rate_limit_and_member_refresh() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let clock = AdjustableTimeProvider::new(T0);
+        let rt = make_strict_runtime(0, dir.path(), None, &clock);
+        let m = sample_membership("1:0:1", &[0, 1], &[]);
+        rt.observe_membership(Some(m.clone()), Some(m.clone()));
+        let now = Instant::now();
+
+        // Both halves of candidate evidence for node 2 (NOT in membership).
+        let p = hello_payload(2, "strict", true, 50, 1);
+        rt.record_candidate_outbound(2, "127.0.0.1:7002", &p, now);
+        assert!(!rt.has_fresh_candidate_evidence(2, "127.0.0.1:7002", now));
+        rt.record_candidate_inbound(2, "127.0.0.1:7002", &p, now);
+        assert!(rt.has_fresh_candidate_evidence(2, "127.0.0.1:7002", now));
+        // Wrong address has NO evidence.
+        assert!(!rt.has_fresh_candidate_evidence(2, "127.0.0.1:9999", now));
+
+        // Candidate evidence grants NO cutover or fleet authority!
+        let m_with_2 = sample_membership("1:0:2", &[0, 1], &[2]);
+        assert_eq!(rt.missing_cutover_evidence(&m_with_2, now), vec![1, 2]);
+        assert_eq!(rt.missing_fleet_evidence(&m_with_2, now), vec![1, 2]);
+        assert!(!rt.peer_fleet_enforced());
+
+        // Post-admission refresh: even while candidate evidence is fresh, member check is false.
+        assert!(rt.has_fresh_outbound_evidence_for_peer(2, "127.0.0.1:7002", false, now));
+        assert!(!rt.has_fresh_outbound_evidence_for_peer(2, "127.0.0.1:7002", true, now));
+
+        // Reverse probe dedup and rate limiting per caller.
+        assert!(rt.try_begin_reverse_probe(2, now));
+        assert!(!rt.try_begin_reverse_probe(2, now), "inflight dedup");
+        rt.finish_reverse_probe(2);
+        assert!(!rt.try_begin_reverse_probe(2, now), "rate bounded");
+        assert!(rt.try_begin_reverse_probe(2, now + REVERSE_PROBE_MIN_INTERVAL));
+    }
+
+    #[test]
+    fn rewrite_latch_enforces_whole_record_invariants_and_epoch_preservation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let epoch = generate_enforcement_epoch();
+        let initial = PeerEnforcedLatchFile {
+            enforced: true,
+            cluster: "prod".to_owned(),
+            node_id: 0,
+            enforcement_epoch: epoch.clone(),
+            enforced_at_unix_ms: T0 * 1000,
+            fleet: PeerFleetState::Unconfirmed {},
+        };
+        write_peer_enforced_latch_durable(
+            dir.path(),
+            &initial,
+            LatchWriteCrashPoint::None,
+            DirSyncFailure::None,
+        )
+        .expect("write initial");
+
+        // Changing epoch is refused.
+        let mut wrong_epoch = initial.clone();
+        wrong_epoch.enforcement_epoch = generate_enforcement_epoch();
+        assert!(
+            rewrite_peer_enforced_latch_durable(
+                dir.path(),
+                &wrong_epoch,
+                &epoch,
+                DirSyncFailure::None
+            )
+            .is_err()
+        );
+
+        // Unsorted voter set violates §10.4 canonical order -> refused.
+        let mut unsorted = initial.clone();
+        unsorted.fleet = PeerFleetState::Confirmed {
+            membership: PeerMembershipRecord {
+                log_id: "1:0:1".to_owned(),
+                voter_sets: vec![vec![2, 0]],
+                learners: vec![],
+                addresses: vec![
+                    PeerMemberAddress {
+                        node_id: 0,
+                        address: "127.0.0.1:7000".to_owned(),
+                    },
+                    PeerMemberAddress {
+                        node_id: 2,
+                        address: "127.0.0.1:7002".to_owned(),
+                    },
+                ],
+            },
+        };
+        assert!(
+            rewrite_peer_enforced_latch_durable(
+                dir.path(),
+                &unsorted,
+                &epoch,
+                DirSyncFailure::None
+            )
+            .is_err()
+        );
+
+        // Missing self violates §10.4 contains-self -> refused.
+        let mut no_self = initial.clone();
+        no_self.fleet = PeerFleetState::Confirmed {
+            membership: sample_membership("1:0:1", &[1, 2], &[]),
+        };
+        assert!(
+            rewrite_peer_enforced_latch_durable(dir.path(), &no_self, &epoch, DirSyncFailure::None)
+                .is_err()
+        );
+
+        // Valid canonical self-containing record succeeds.
+        let mut valid = initial;
+        valid.fleet = PeerFleetState::Confirmed {
+            membership: sample_membership("1:0:1", &[0, 1], &[]),
+        };
+        rewrite_peer_enforced_latch_durable(dir.path(), &valid, &epoch, DirSyncFailure::None)
+            .expect("valid canonical rewrite");
+        let read_back = read_and_validate_latch_file(dir.path(), "prod", 0).expect("read back");
+        assert_eq!(read_back.enforcement_epoch, epoch);
+        assert_eq!(read_back.fleet, valid.fleet);
     }
 }

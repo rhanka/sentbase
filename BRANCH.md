@@ -69,10 +69,10 @@ path (11h), no forwarding (11i), and no k8s changes (11j).
 - [x] **Lot 5 — Node-side strict startup wiring (`config.rs`, `peer_tls_config.rs`, `main.rs`)**
   - [x] Add `OPENDB_PEER_TLS_ENFORCE` and `OPENDB_PEER_TLS_ACK_REGRESSION`.
   - [x] Lift `strict` refusal in `--peer-tls-check` and startup; run full §10.6 classification before directory mutation/bind and apply durable latch before bind.
-- [ ] **Lot 6 — Acceptance tests**
-  - [ ] Barrier suite (deterministic interleavings with gates/pauses, no sleeps).
-  - [ ] Evidence and fleet suite (joint configs, reload, regression, continuity, `fleetWriteError`, epoch stability).
-  - [ ] Procedure and D-22 suite (§10.5 in-process, failed startup, rollback before latch, stopped-cluster drill, `immediate` quorum loss, D-22).
+- [x] **Lot 6 — Acceptance tests**
+  - [x] Barrier suite (deterministic interleavings with gates/pauses, no sleeps).
+  - [x] Evidence and fleet suite (joint configs, reload, regression, continuity, `fleetWriteError`, epoch stability).
+  - [x] Procedure and D-22 suite (§10.5 in-process, failed startup, rollback before latch, stopped-cluster drill, `immediate` quorum loss, D-22).
 - [ ] **Lot 7 — Final gates & report**
   - [ ] `make lint`, `make test`, `make test-test-forward`, `make check`, `make scope-check`, `make check-no-python`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`.
   - [ ] Write `.h2a/RAFT11G-REPORT.md` and run `make clean-target`.
