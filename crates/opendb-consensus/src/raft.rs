@@ -184,17 +184,20 @@ impl SnapshotGates {
 }
 
 /// Validated snapshot runtime configuration threaded from `NodeConfig`
-/// into consensus (design §10.1, lot 09f-1). Consensus never reads the
-/// process environment directly.
+/// into consensus (design §10.1, lot 09f-1; §11.1, lot 11h). Consensus never
+/// reads the process environment directly.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SnapshotConfig {
+    /// Runtime receive/install permission. In a shipping build this is
+    /// derived from `peer_auth_enforced()` (§11.1 `production_permitted()`);
+    /// in a fixture build from `OPENDB_TEST_RAFT_SNAPSHOTS=on`
+    /// (`fixture_permitted()`). It is NOT the operator arm.
     pub snapshots_permitted: bool,
-    /// D-9 operator arm (`OPENDB_RAFT_SNAPSHOTS=on` on top of
-    /// `snapshots_permitted`). In 09f-1 this arms capability finalization
-    /// and latching while `SnapshotPolicy` stays `Never`, the byte
-    /// threshold stays `0`, and ordinary builds/sends stay inactive until
-    /// 09f-2 (ODB-RAFT-17 R-3).
-    pub build_configured: bool,
+    /// D-9 operator arm (`OPENDB_RAFT_SNAPSHOTS=on`), kept separately from
+    /// permission (§11.1 `build_armed`): an armed node is built with
+    /// `LogsSinceLast(N)` and its byte threshold whether or not it is
+    /// permitted yet, so the arm survives a pending start.
+    pub build_armed: bool,
     pub log_threshold: u64,
     pub byte_threshold: u64,
     pub chunk_bytes: usize,
@@ -215,7 +218,7 @@ impl SnapshotConfig {
         let gates = SnapshotGates::default_for_build();
         Self {
             snapshots_permitted: gates.snapshots_permitted,
-            build_configured: gates.snapshots_permitted && gates.snapshot_build_enabled,
+            build_armed: gates.snapshots_permitted && gates.snapshot_build_enabled,
             log_threshold: DEFAULT_SNAPSHOT_LOG_THRESHOLD,
             byte_threshold: DEFAULT_SNAPSHOT_BYTE_THRESHOLD,
             chunk_bytes: DEFAULT_SNAPSHOT_CHUNK_BYTES,
@@ -228,11 +231,9 @@ impl SnapshotConfig {
     }
 
     pub fn validate(&self) -> OpenDbResult<()> {
-        if self.build_configured && !self.snapshots_permitted {
-            return Err(OpenDbError::InvalidInput(
-                "snapshot build arm requires snapshots_permitted to be enabled".to_owned(),
-            ));
-        }
+        // §11.1: the arm is kept separately from permission; an armed node
+        // that is not yet permitted is valid (pending start) and builds
+        // nothing until the runtime permission turns true.
         if self.log_threshold == 0 {
             return Err(OpenDbError::InvalidInput(
                 "OPENDB_RAFT_SNAPSHOT_LOG_THRESHOLD must be >= 1".to_owned(),
@@ -675,6 +676,24 @@ impl Drop for IncomingTransferGuard {
 #[derive(Clone, Debug, Default)]
 struct SnapshotClusterPolicyState {
     latch: Option<SnapshotClusterVersionLatch>,
+    /// §11.1 evidence binding: false when the loaded latch's
+    /// `confirmation_provenance` does not match the current enforcement
+    /// epoch (legacy record, fixture record, or a stopped reset). The
+    /// record then takes the initial path: confirmed voters are cleared
+    /// and every remote voter must answer `1` on an authorized stream in
+    /// the current membership before a fresh latch is written.
+    latch_provenance_ok: bool,
+    /// Revocations carried apart from a non-counting record (§11.1): kept
+    /// until fresh positives clear them; never merged into a new latch
+    /// without a fresh `1` from that voter.
+    carried_revocations: BTreeSet<OpenDbRaftNodeId>,
+    /// Mirrors the policy's static (fixture/test-gate) permission so the
+    /// §11.1 build predicate can tell fixture permission (no fleet test)
+    /// from production permission (fleet required).
+    fixture_permission: bool,
+    /// Mirrors the policy's `fleet_enforced` flag (§11.1): builds and
+    /// sends require `peer_fleet_enforced()` on the production path.
+    fleet_enforced: bool,
     applied_membership_id: Option<RootRangeLogId>,
     effective_membership_log_id: Option<RootRangeLogId>,
     effective_voters: BTreeSet<OpenDbRaftNodeId>,
@@ -713,6 +732,11 @@ impl SnapshotClusterPolicyState {
         let Some(latch) = &self.latch else {
             return false;
         };
+        // §11.1: a record whose provenance does not match the current
+        // enforcement epoch does not count; it takes the initial path.
+        if !self.latch_provenance_ok {
+            return false;
+        }
         if !latch.finalized || self.effective_voters.is_empty() || self.update_pending {
             return false;
         }
@@ -746,6 +770,7 @@ impl SnapshotClusterPolicyState {
         let previous = self.build_eligible;
         self.build_eligible = permitted
             && build_configured
+            && self.fleet_build_ok()
             && self.snapshot_finalized()
             && self.latch_error.is_none()
             && !self.snapshot_build_suppressed();
@@ -782,6 +807,12 @@ impl SnapshotClusterPolicyState {
         });
     }
 
+    /// §11.1 fleet term for builds/sends: the fixture path has no fleet
+    /// test; the production path requires `peer_fleet_enforced()`.
+    fn fleet_build_ok(&self) -> bool {
+        self.fixture_permission || self.fleet_enforced
+    }
+
     fn effective_snapshot_build_enabled(
         &self,
         permitted: bool,
@@ -790,6 +821,7 @@ impl SnapshotClusterPolicyState {
     ) -> bool {
         let eligible = permitted
             && build_configured
+            && self.fleet_build_ok()
             && self.snapshot_finalized()
             && self.latch_error.is_none()
             && !self.snapshot_build_suppressed();
@@ -812,6 +844,9 @@ impl SnapshotClusterPolicyState {
         if !build_configured {
             return Some("build-switch-off");
         }
+        if !self.fleet_build_ok() {
+            return Some("fleet-not-confirmed");
+        }
         let Some(latch) = &self.latch else {
             return Some("awaiting-voter-confirmation");
         };
@@ -833,9 +868,25 @@ impl SnapshotClusterPolicyState {
 /// consistent across sender, receiver, and state machine.
 #[derive(Debug)]
 struct SnapshotRuntimePolicy {
+    /// Static permission: fixture builds (`OPENDB_TEST_RAFT_SNAPSHOTS=on`)
+    /// and legacy test gates (`set_gates()`). Never set from the production
+    /// switch; the production path is evaluated at runtime from
+    /// `peer_tls.peer_auth_enforced()` (§11.1 `production_permitted()`).
     snapshots_permitted: AtomicBool,
-    /// D-9 operator arm (`OPENDB_RAFT_SNAPSHOTS=on` with permission).
-    build_configured: AtomicBool,
+    /// D-9 operator arm (`OPENDB_RAFT_SNAPSHOTS=on`), kept separately from
+    /// permission (§11.1 `build_armed`): an armed node is built with
+    /// `LogsSinceLast(N)` and its byte threshold whether or not it is
+    /// permitted yet, so the arm survives a pending start.
+    build_armed: AtomicBool,
+    /// §11.1 production permission source: `peer_auth_enforced()` is
+    /// runtime and monotonic (T-7). Also the source of the current
+    /// `enforcement_epoch` for evidence binding (§11.1).
+    peer_tls: Arc<PeerTlsRuntime>,
+    /// §11.1 fleet term for builds/sends: `peer_fleet_enforced()`, refreshed
+    /// by the snapshot forwarder from live openraft metrics. The fixture
+    /// path has no fleet test, so the predicate reads
+    /// `fixture_permission || fleet_enforced`.
+    fleet_enforced: AtomicBool,
     /// Test/fixture-only legacy build override (09f-2): set by
     /// `set_gates()`/`new()` when tests enable builds directly, bypassing
     /// the prober finalization flow. `snapshot_build_enabled()` returns
@@ -878,10 +929,17 @@ struct SnapshotRuntimePolicy {
 impl SnapshotRuntimePolicy {
     #[cfg(test)]
     fn new(gates: SnapshotGates) -> Self {
+        Self::new_with_peer_tls(gates, PeerTlsRuntime::off(0))
+    }
+
+    #[cfg(test)]
+    fn new_with_peer_tls(gates: SnapshotGates, peer_tls: Arc<PeerTlsRuntime>) -> Self {
         let build = gates.snapshots_permitted && gates.snapshot_build_enabled;
         let policy = Self {
             snapshots_permitted: AtomicBool::new(gates.snapshots_permitted),
-            build_configured: AtomicBool::new(build),
+            build_armed: AtomicBool::new(build),
+            peer_tls,
+            fleet_enforced: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-forward-auth"))]
             fixture_build_override: AtomicBool::new(build),
             #[cfg(any(test, feature = "test-forward-auth"))]
@@ -906,17 +964,21 @@ impl SnapshotRuntimePolicy {
         if build {
             let mut st = policy.lock_cluster();
             policy.set_test_finalized_cluster_state(&mut st);
+            st.fixture_permission = gates.snapshots_permitted;
             st.recompute_build_eligible(gates.snapshots_permitted, build);
+        } else {
+            let mut st = policy.lock_cluster();
+            st.fixture_permission = gates.snapshots_permitted;
         }
         policy
     }
 
-    fn from_config(config: &SnapshotConfig) -> Self {
-        Self {
+    fn from_config(config: &SnapshotConfig, peer_tls: Arc<PeerTlsRuntime>) -> Self {
+        let policy = Self {
             snapshots_permitted: AtomicBool::new(config.snapshots_permitted),
-            build_configured: AtomicBool::new(
-                config.snapshots_permitted && config.build_configured,
-            ),
+            build_armed: AtomicBool::new(config.build_armed),
+            peer_tls,
+            fleet_enforced: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-forward-auth"))]
             fixture_build_override: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-forward-auth"))]
@@ -941,7 +1003,9 @@ impl SnapshotRuntimePolicy {
             transfer_bytes_received: AtomicU64::new(0),
             learner_snapshot_probe_refusals: AtomicU64::new(0),
             active_transfers: std::sync::Mutex::new(ActiveTransferTelemetry::default()),
-        }
+        };
+        policy.lock_cluster().fixture_permission = config.snapshots_permitted;
+        policy
     }
 
     fn lock_cluster(&self) -> std::sync::MutexGuard<'_, SnapshotClusterPolicyState> {
@@ -986,11 +1050,45 @@ impl SnapshotRuntimePolicy {
     ) {
         let permitted = self.snapshots_permitted();
         let configured = self.snapshot_build_configured();
-        let finalized = loaded_latch.as_ref().is_some_and(|l| l.finalized);
+        // §11.1 evidence binding: a record counts only if its
+        // `confirmation_provenance.enforcement_epoch` equals the current
+        // latch's. A legacy record (no provenance), a fixture record, and
+        // one that survived a stopped reset have no matching epoch and take
+        // the initial path: confirmed voters are cleared, revocations are
+        // kept apart until fresh positives clear them, and every remote
+        // voter must answer `1` on an authorized stream in the current
+        // membership.
+        let current_epoch = self.peer_tls.enforcement_epoch();
+        let (latch, provenance_ok, carried_revocations, finalized) = match loaded_latch {
+            Some(latch) => {
+                let ok = match (&latch.confirmation_provenance, &current_epoch) {
+                    (Some(prov), Some(epoch)) => prov.enforcement_epoch == *epoch,
+                    // No production enforcement in this process: there is no
+                    // epoch to match, so a provenance-less record keeps
+                    // today's fixture/off-mode behavior.
+                    (None, None) => true,
+                    _ => false,
+                };
+                let finalized = ok && latch.finalized;
+                let carried = if ok {
+                    BTreeSet::new()
+                } else {
+                    latch.revoked_voters.clone()
+                };
+                (Some(latch), ok, carried, finalized)
+            }
+            None => (None, true, BTreeSet::new(), false),
+        };
         self.durable_latch_finalized
             .store(finalized, Ordering::SeqCst);
         let mut st = self.lock_cluster();
-        st.latch = loaded_latch;
+        st.latch = latch;
+        st.latch_provenance_ok = provenance_ok;
+        st.carried_revocations = carried_revocations;
+        if !provenance_ok {
+            // Initial path: the prober must re-confirm every voter.
+            st.update_pending = true;
+        }
         st.applied_membership_id = applied_membership_id;
         st.recompute_build_eligible(permitted, configured);
     }
@@ -1060,9 +1158,9 @@ impl SnapshotRuntimePolicy {
         self.lock_cluster().activation_edge_seq
     }
 
-    fn local_capability_response(&self) -> SnapshotCapabilityResponse {
+    fn local_capability_response(&self, auth: &StreamAuth) -> SnapshotCapabilityResponse {
         SnapshotCapabilityResponse {
-            snapshot_receive_version: if self.snapshots_permitted() {
+            snapshot_receive_version: if self.snapshot_receive_permitted_for(auth) {
                 SNAPSHOT_CAPABILITY_RECEIVE_VERSION
             } else {
                 0
@@ -1073,12 +1171,77 @@ impl SnapshotRuntimePolicy {
         }
     }
 
-    fn snapshots_permitted(&self) -> bool {
+    /// §11.1 `production_permitted()`: runtime and monotonic (T-7), read
+    /// from the peer TLS runtime's enforcement latch.
+    fn production_permitted(&self) -> bool {
+        self.peer_tls.peer_auth_enforced()
+    }
+
+    /// §11.1 evidence binding: the provenance stamped on a newly written
+    /// `snapshot-cluster-version.json`. Present only when this node
+    /// enforces peer mTLS (production path); the fixture path never writes
+    /// production evidence (T-10).
+    fn current_confirmation_provenance(&self) -> Option<SnapshotConfirmationProvenance> {
+        if !self.production_permitted() {
+            return None;
+        }
+        self.peer_tls.enforcement_epoch().map(|enforcement_epoch| {
+            SnapshotConfirmationProvenance {
+                kind: "peer-mtls".to_owned(),
+                enforcement_epoch,
+            }
+        })
+    }
+
+    /// Static (fixture/test-gate) permission, as opposed to the production
+    /// path. The fixture path keeps today's plaintext probes and has no
+    /// fleet test (§11.1); it never creates production evidence (T-10).
+    fn is_fixture_permission(&self) -> bool {
         self.snapshots_permitted.load(Ordering::SeqCst)
     }
 
+    /// §11.1 / T-10 receive permission for one stream: the fixture path
+    /// permits as today; the production path requires an authorized `Tls`
+    /// stream record and `production_permitted()`. A permitted node answers
+    /// capability `0` on a stream that could not carry a snapshot to it.
+    fn snapshot_receive_permitted_for(&self, auth: &StreamAuth) -> bool {
+        if self.is_fixture_permission() {
+            return true;
+        }
+        matches!(auth, StreamAuth::Tls(_)) && self.production_permitted()
+    }
+
+    fn snapshots_permitted(&self) -> bool {
+        // Static permission first (fixture builds, legacy test gates), then
+        // the §11.1 production path evaluated at runtime.
+        self.is_fixture_permission() || self.production_permitted()
+    }
+
+    /// §11.1 `build_armed`: the operator arm alone, no longer ANDed with
+    /// permission — an armed node is built with `LogsSinceLast(N)` and its
+    /// byte threshold whether or not it is permitted yet.
     fn snapshot_build_configured(&self) -> bool {
-        self.snapshots_permitted() && self.build_configured.load(Ordering::SeqCst)
+        self.build_armed.load(Ordering::SeqCst)
+    }
+
+    /// §11.1 fleet term refresh: called by the snapshot forwarder with the
+    /// live `peer_fleet_enforced()` value. Returns true when the value
+    /// changed so the caller can wake the watchdog and reconstruct pending
+    /// work (including a fleet resumption).
+    fn set_fleet_enforced(&self, enforced: bool) -> bool {
+        let changed = self.fleet_enforced.swap(enforced, Ordering::SeqCst) != enforced;
+        if changed {
+            let permitted = self.snapshots_permitted();
+            let configured = self.snapshot_build_configured();
+            let mut st = self.lock_cluster();
+            st.fleet_enforced = enforced;
+            st.recompute_build_eligible(permitted, configured);
+        }
+        changed
+    }
+
+    fn fleet_enforced(&self) -> bool {
+        self.fleet_enforced.load(Ordering::SeqCst)
     }
 
     fn snapshot_build_enabled(&self) -> bool {
@@ -1314,7 +1477,9 @@ impl SnapshotRuntimePolicy {
             membership_log_id: log_id,
             confirmed_voters: BTreeSet::from([0]),
             revoked_voters: BTreeSet::new(),
+            confirmation_provenance: None,
         });
+        st.latch_provenance_ok = true;
         st.update_pending = false;
         st.latch_error = None;
         st.d3_incapable_voters.clear();
@@ -1326,11 +1491,12 @@ impl SnapshotRuntimePolicy {
         let build = gates.snapshots_permitted && gates.snapshot_build_enabled;
         self.snapshots_permitted
             .store(gates.snapshots_permitted, Ordering::SeqCst);
-        self.build_configured.store(build, Ordering::SeqCst);
+        self.build_armed.store(build, Ordering::SeqCst);
         self.fixture_build_override.store(build, Ordering::SeqCst);
         self.fixture_one_shot_build_permit
             .store(false, Ordering::SeqCst);
         let mut st = self.lock_cluster();
+        st.fixture_permission = gates.snapshots_permitted;
         if build {
             self.set_test_finalized_cluster_state(&mut st);
         }
@@ -1345,9 +1511,10 @@ impl SnapshotRuntimePolicy {
         let armed = snapshots_permitted && build_configured;
         self.snapshots_permitted
             .store(snapshots_permitted, Ordering::SeqCst);
-        self.build_configured.store(armed, Ordering::SeqCst);
+        self.build_armed.store(armed, Ordering::SeqCst);
         self.fixture_build_override.store(false, Ordering::SeqCst);
         let mut st = self.lock_cluster();
+        st.fixture_permission = snapshots_permitted;
         st.recompute_build_eligible(snapshots_permitted, armed);
     }
 
@@ -1680,7 +1847,7 @@ impl RootRangeRaftHarness {
         peer_tls: Arc<PeerTlsRuntime>,
     ) -> OpenDbResult<Self> {
         snapshot_config.validate()?;
-        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&snapshot_config));
+        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&snapshot_config, Arc::clone(&peer_tls)));
         Self::new_with_policy_config_and_prober(
             node_id,
             false,
@@ -1724,7 +1891,7 @@ impl RootRangeRaftHarness {
         peer_tls: Arc<PeerTlsRuntime>,
     ) -> OpenDbResult<Self> {
         snapshot_config.validate()?;
-        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&snapshot_config));
+        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&snapshot_config, Arc::clone(&peer_tls)));
         Self::new_with_policy_config_and_prober(
             node_id,
             true,
@@ -1792,7 +1959,10 @@ impl RootRangeRaftHarness {
         prober_config: SnapshotProberConfig,
     ) -> OpenDbResult<Self> {
         snapshot_config.validate()?;
-        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&snapshot_config));
+        let policy = Arc::new(SnapshotRuntimePolicy::from_config(
+            &snapshot_config,
+            PeerTlsRuntime::off(node_id),
+        ));
         Self::new_with_policy_config_and_prober(
             node_id,
             false,
@@ -3093,7 +3263,11 @@ impl RootRangeRaftHarness {
                 (crate::peer_tls::PeerStream::plaintext(stream), Some(guard))
             }
             PeerFirstByteClass::BinarySnapshot => {
-                if !self.policy.snapshots_permitted() {
+                // T-10 / §11.1: a binary snapshot first byte on a plaintext
+                // connection is permitted only through the fixture switch;
+                // the production path requires an authorized `Tls` stream
+                // (which arrives through the `0x16` handshake path).
+                if !self.policy.is_fixture_permission() {
                     return Err(PeerListenerError::Rejected(
                         "root range raft binary snapshot dispatch is disabled".to_owned(),
                     ));
@@ -3220,7 +3394,10 @@ impl RootRangeRaftHarness {
         }
         match classify_peer_first_byte(first[0]) {
             PeerFirstByteClass::BinarySnapshot => {
-                if !self.policy.snapshots_permitted() {
+                // §11.1 / T-10: receive permission is a property of the
+                // stream — fixture permission as today, or an authorized
+                // `Tls` record under `production_permitted()`.
+                if !self.policy.snapshot_receive_permitted_for(&auth) {
                     // Gated-off mode (§§9.2, 10.1): do not serve binary
                     // snapshot dispatch; close immediately as an old binary
                     // reading a huge frame length does.
@@ -3636,7 +3813,7 @@ impl RootRangeRaftHarness {
                         "plaintext SnapshotCapability quiesced by cutover".to_owned(),
                     ));
                 }
-                let response = self.policy.local_capability_response();
+                let response = self.policy.local_capability_response(&auth);
                 drop(frame_bytes_permit);
                 if let Some(ep) = plaintext_epoch {
                     let reply = RootRangeRaftRpcResponse::SnapshotCapability(response);
@@ -4506,8 +4683,9 @@ impl RootRangeRaftHarness {
         // and once admitted (`install_permitted == true`), the handle carries
         // that decision into `RaftStateMachine::install_snapshot` so a gate
         // flip between this check and SM execution can never surface an `Err`
-        // (Fatal::StorageError) to openraft (Rule S-8).
-        let install_permitted = self.policy.snapshots_permitted();
+        // (Fatal::StorageError) to openraft (Rule S-8). §11.1 / T-10: the
+        // decision is a property of the stream record.
+        let install_permitted = self.policy.snapshot_receive_permitted_for(&auth);
         if !install_permitted {
             drop(install_gate);
             drop(file);
@@ -5015,14 +5193,13 @@ fn map_client_write_error(
 }
 
 fn root_range_raft_config(snapshot_config: &SnapshotConfig) -> OpenDbResult<Config> {
-    // Design §12 (09f-2): the operator arm (`build_configured`) arms
-    // `SnapshotPolicy::LogsSinceLast(log_threshold)`; without it the policy
-    // stays `Never`. Build admission still gates spawning through the
-    // §10.1 effective predicate at Case 3 — openraft's policy trigger only
-    // reaches `try_create_snapshot_builder(false)`, which defers while
-    // inactive (§6.3 Case 3).
-    let snapshot_policy = if snapshot_config.snapshots_permitted && snapshot_config.build_configured
-    {
+    // Design §11.1 (11h): the operator arm (`build_armed`) arms
+    // `SnapshotPolicy::LogsSinceLast(log_threshold)` whether or not the node
+    // is permitted yet — the arm survives a pending start. Build admission
+    // still gates spawning through the §11.1 effective predicate at Case 3 —
+    // openraft's policy trigger only reaches `try_create_snapshot_builder(false)`,
+    // which defers while inactive (§6.3 Case 3).
+    let snapshot_policy = if snapshot_config.build_armed {
         SnapshotPolicy::LogsSinceLast(snapshot_config.log_threshold)
     } else {
         SnapshotPolicy::Never
@@ -9933,6 +10110,22 @@ async fn snapshot_forwarder_loop(
         if shutdown_flag.load(Ordering::SeqCst) {
             return;
         }
+        // §11.1 (11h): refresh the fleet term of the build predicate from
+        // live openraft metrics. When it flips, the predicate edge below
+        // reconstructs pending work and the watchdog Notify wakes this
+        // loop — including a fleet resumption after a suspension.
+        {
+            let m = raft.metrics().borrow_watched().clone();
+            let eff = stored_membership_to_record(&m.membership_config);
+            let comm = stored_membership_to_record(&m.committed_membership_config);
+            let fleet_ok = store
+                .policy
+                .peer_tls
+                .peer_fleet_enforced_for(eff.as_ref(), comm.as_ref());
+            if store.policy.set_fleet_enforced(fleet_ok) {
+                store.watchdog_notify.notify_waiters();
+            }
+        }
         // §9.2 Activation (09f-2): sync the store-cached watchdog
         // thresholds from the policy on every pass so a runtime
         // arm/disarm (test/fixture gate setters) is reflected within
@@ -10914,8 +11107,18 @@ enum RootRangeRaftRpcResponse {
     PeerHello(PeerHelloPayload),
 }
 
+/// §11.1 evidence binding: which enforcement history confirmed this record.
+/// `kind` is `"peer-mtls"` today; unknown kinds are refused at decode.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SnapshotConfirmationProvenance {
+    pub kind: String,
+    pub enforcement_epoch: String,
+}
+
 /// Durable monotonic finalization latch stored at
-/// `<data_dir>/root-range/snapshot-cluster-version.json` (design §9.2, D-9).
+/// `<data_dir>/root-range/snapshot-cluster-version.json` (design §9.2, D-9;
+/// §11.1 evidence binding, lot 11h).
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 pub(crate) struct SnapshotClusterVersionLatch {
     pub finalized: bool,
@@ -10923,6 +11126,10 @@ pub(crate) struct SnapshotClusterVersionLatch {
     pub membership_log_id: RootRangeLogId,
     pub confirmed_voters: BTreeSet<OpenDbRaftNodeId>,
     pub revoked_voters: BTreeSet<OpenDbRaftNodeId>,
+    /// §11.1: present only on records written under peer-mTLS enforcement;
+    /// the fixture path never writes production evidence (T-10).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confirmation_provenance: Option<SnapshotConfirmationProvenance>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -10933,6 +11140,8 @@ struct RawSnapshotClusterVersionLatch {
     membership_log_id: RootRangeLogId,
     confirmed_voters: Vec<OpenDbRaftNodeId>,
     revoked_voters: Vec<OpenDbRaftNodeId>,
+    #[serde(default)]
+    confirmation_provenance: Option<SnapshotConfirmationProvenance>,
 }
 
 impl SnapshotClusterVersionLatch {
@@ -10947,6 +11156,23 @@ impl SnapshotClusterVersionLatch {
                 "invalid snapshot-cluster-version.json: unsupported receive_version {}",
                 raw.receive_version
             )));
+        }
+        // §11.1: unknown provenance kinds are refused.
+        if let Some(prov) = &raw.confirmation_provenance {
+            if prov.kind != "peer-mtls" {
+                return Err(OpenDbError::Storage(format!(
+                    "invalid snapshot-cluster-version.json: unknown confirmation_provenance kind {:?}",
+                    prov.kind
+                )));
+            }
+            if prov.enforcement_epoch.is_empty()
+                || prov.enforcement_epoch.len() > crate::peer_tls::MAX_ENFORCEMENT_EPOCH_LEN
+            {
+                return Err(OpenDbError::Storage(
+                    "invalid snapshot-cluster-version.json: confirmation_provenance.enforcement_epoch is empty or oversized"
+                        .to_owned(),
+                ));
+            }
         }
         let mut confirmed_voters = BTreeSet::new();
         for id in raw.confirmed_voters {
@@ -10981,6 +11207,7 @@ impl SnapshotClusterVersionLatch {
             membership_log_id: raw.membership_log_id,
             confirmed_voters,
             revoked_voters,
+            confirmation_provenance: raw.confirmation_provenance,
         })
     }
 }
@@ -11084,6 +11311,11 @@ async fn persist_snapshot_cluster_latch(
         || latch.receive_version != SNAPSHOT_CAPABILITY_RECEIVE_VERSION
         || latch.confirmed_voters.is_empty()
         || !latch.revoked_voters.is_subset(&latch.confirmed_voters)
+        || latch.confirmation_provenance.as_ref().is_some_and(|p| {
+            p.kind != "peer-mtls"
+                || p.enforcement_epoch.is_empty()
+                || p.enforcement_epoch.len() > crate::peer_tls::MAX_ENFORCEMENT_EPOCH_LEN
+        })
     {
         return Err(LatchPersistError {
             error: OpenDbError::Storage(
@@ -11813,6 +12045,10 @@ fn plan_snapshot_cluster_latch_update(
     if !permitted {
         return None;
     }
+    // §11.1: a record written under peer-mTLS enforcement carries the
+    // current enforcement epoch; the fixture path writes no production
+    // evidence (T-10).
+    let provenance = policy.current_confirmation_provenance();
 
     let mut st = policy.lock_cluster();
     if st.effective_membership_log_id != Some(curr_id) || st.effective_voters.is_empty() {
@@ -11849,25 +12085,35 @@ fn plan_snapshot_cluster_latch_update(
         }
     }
 
-    let desired = match &st.latch {
-        None => {
-            // Initial latch requires operator arm (`build_configured`),
-            // permission, non-empty `V`, and a fresh explicit `1` from EVERY
-            // voter in `V`.
-            if configured && freshly_confirmed == voters && explicit_zeros.is_empty() {
-                st.update_pending = true;
-                Some(SnapshotClusterVersionLatch {
-                    finalized: true,
-                    receive_version: SNAPSHOT_CAPABILITY_RECEIVE_VERSION,
-                    membership_log_id: curr_id,
-                    confirmed_voters: voters,
-                    revoked_voters: BTreeSet::new(),
-                })
-            } else {
-                st.update_pending = false;
-                None
-            }
+    // §11.1: a record whose provenance does not match the current
+    // enforcement epoch does not count; it takes the initial path even when
+    // its membership log ID is unchanged. Revocations from the old record
+    // are kept apart (`carried_revocations`) until fresh positives clear
+    // them; they are never merged into the new latch without a fresh `1`.
+    let initial_path = st.latch.is_none() || !st.latch_provenance_ok;
+
+    let desired = if initial_path {
+        // Initial latch requires operator arm (`build_armed`),
+        // permission, non-empty `V`, and a fresh explicit `1` from EVERY
+        // voter in `V` — including voters carried as revoked from a
+        // non-counting record (fresh positives clear them).
+        if configured && freshly_confirmed == voters && explicit_zeros.is_empty() {
+            st.update_pending = true;
+            st.carried_revocations.clear();
+            Some(SnapshotClusterVersionLatch {
+                finalized: true,
+                receive_version: SNAPSHOT_CAPABILITY_RECEIVE_VERSION,
+                membership_log_id: curr_id,
+                confirmed_voters: voters,
+                revoked_voters: BTreeSet::new(),
+                confirmation_provenance: provenance.clone(),
+            })
+        } else {
+            st.update_pending = st.latch.is_some();
+            None
         }
+    } else {
+        match &st.latch {
         Some(cur) if cur.membership_log_id == curr_id => {
             // Same membership: retain confirmed/revoked sets across silence
             // and expiry; fresh `1` adds or clears revocation; fresh `0` on
@@ -11913,6 +12159,7 @@ fn plan_snapshot_cluster_latch_update(
                     membership_log_id: curr_id,
                     confirmed_voters: new_confirmed,
                     revoked_voters: new_revoked,
+                    confirmation_provenance: provenance.clone(),
                 })
             } else {
                 st.pending_revocations.clear();
@@ -11956,6 +12203,7 @@ fn plan_snapshot_cluster_latch_update(
                             membership_log_id: curr_id,
                             confirmed_voters: voters,
                             revoked_voters: BTreeSet::new(),
+                            confirmation_provenance: provenance.clone(),
                         })
                     } else {
                         None
@@ -11981,10 +12229,13 @@ fn plan_snapshot_cluster_latch_update(
                             membership_log_id: curr_id,
                             confirmed_voters: next_confirmed,
                             revoked_voters: next_revoked,
+                            confirmation_provenance: provenance.clone(),
                         })
                     }
                 }
             }
+        }
+        None => unreachable!("initial_path covers None"),
         }
     };
     st.recompute_build_eligible(permitted, configured);
@@ -12020,6 +12271,9 @@ async fn commit_snapshot_cluster_latch_update(
             let mut st = policy.lock_cluster();
             let had_latch_error = st.latch_error.is_some();
             st.latch = Some(candidate.clone());
+            // §11.1: the freshly committed record is stamped with the current
+            // provenance by the planner; it counts from this commit on.
+            st.latch_provenance_ok = true;
             st.latch_error = None;
             st.consecutive_latch_failures = 0;
             st.pending_revocations.clear();
@@ -22077,6 +22331,7 @@ mod tests {
             membership_log_id: m1,
             confirmed_voters: BTreeSet::from([0, 1, 2]),
             revoked_voters: BTreeSet::new(),
+            confirmation_provenance: None,
         };
         let latch_v2 = SnapshotClusterVersionLatch {
             finalized: true,
@@ -22084,6 +22339,7 @@ mod tests {
             membership_log_id: m2,
             confirmed_voters: BTreeSet::from([0, 1, 2]),
             revoked_voters: BTreeSet::from([2]),
+            confirmation_provenance: None,
         };
 
         // --- First write (old = absent) ---
@@ -22261,8 +22517,8 @@ mod tests {
 
         let mut cfg = SnapshotConfig::default_for_build();
         cfg.snapshots_permitted = true;
-        cfg.build_configured = true;
-        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg));
+        cfg.build_armed = true;
+        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg, PeerTlsRuntime::off(0)));
         let root_range = RootRange::new_with_authority_and_bootstrap_replicas(
             dir.path(),
             crate::root_range::RootRangeAuthority::Standalone,
@@ -22421,8 +22677,8 @@ mod tests {
         let snap_dir = dir.path().join("root-range");
         let mut cfg = SnapshotConfig::default_for_build();
         cfg.snapshots_permitted = true;
-        cfg.build_configured = true;
-        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg));
+        cfg.build_armed = true;
+        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg, PeerTlsRuntime::off(0)));
         let root_range = RootRange::new_with_authority_and_bootstrap_replicas(
             dir.path(),
             crate::root_range::RootRangeAuthority::Standalone,
@@ -22545,8 +22801,8 @@ mod tests {
         let snap_dir = dir.path().join("root-range");
         let mut cfg = SnapshotConfig::default_for_build();
         cfg.snapshots_permitted = true;
-        cfg.build_configured = true;
-        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg));
+        cfg.build_armed = true;
+        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg, PeerTlsRuntime::off(0)));
         let root_range = RootRange::new_with_authority_and_bootstrap_replicas(
             dir.path(),
             crate::root_range::RootRangeAuthority::Standalone,
@@ -22669,8 +22925,8 @@ mod tests {
         let snap_dir = dir.path().join("root-range");
         let mut cfg = SnapshotConfig::default_for_build();
         cfg.snapshots_permitted = true;
-        cfg.build_configured = true;
-        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg));
+        cfg.build_armed = true;
+        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg, PeerTlsRuntime::off(0)));
         let clock = ManualProberClock::new(1_000);
         let prober_cfg = SnapshotProberConfig::default();
         let write_lock = tokio::sync::Mutex::new(());
@@ -22824,7 +23080,7 @@ mod tests {
         let loaded = load_and_validate_snapshot_cluster_latch(&snap_dir)
             .await
             .unwrap();
-        let restarted = SnapshotRuntimePolicy::from_config(&cfg);
+        let restarted = SnapshotRuntimePolicy::from_config(&cfg, PeerTlsRuntime::off(0));
         let m5 = test_log_id(1, 0, 5);
         restarted.initialize_from_startup(loaded, Some(m5));
         let mem5 = test_stored_membership(Some(m5), &[0, 1, 2, 3], &[], &[]);
@@ -22849,8 +23105,8 @@ mod tests {
         let snap_dir = dir.path().join("root-range");
         let mut cfg = SnapshotConfig::default_for_build();
         cfg.snapshots_permitted = true;
-        cfg.build_configured = true;
-        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg));
+        cfg.build_armed = true;
+        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg, PeerTlsRuntime::off(0)));
         let clock = ManualProberClock::new(10_000);
         let prober_cfg = SnapshotProberConfig {
             freshness_window: std::time::Duration::from_secs(30),
@@ -23060,8 +23316,8 @@ mod tests {
         let snap_dir = dir.path().join("root-range");
         let mut cfg = SnapshotConfig::default_for_build();
         cfg.snapshots_permitted = true;
-        cfg.build_configured = true;
-        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg));
+        cfg.build_armed = true;
+        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg, PeerTlsRuntime::off(0)));
         let clock = ManualProberClock::new(5_000);
         let prober_cfg = SnapshotProberConfig {
             freshness_window: std::time::Duration::from_secs(30),
@@ -23192,7 +23448,7 @@ mod tests {
             .unwrap()
             .expect("revoked latch persisted");
         assert_eq!(loaded.revoked_voters, BTreeSet::from([1]));
-        let restarted = SnapshotRuntimePolicy::from_config(&cfg);
+        let restarted = SnapshotRuntimePolicy::from_config(&cfg, PeerTlsRuntime::off(0));
         restarted.initialize_from_startup(Some(loaded), Some(m1));
         observe_effective_membership(&restarted, &mem1, clock.now());
         assert!(!restarted.build_eligible());
@@ -23241,8 +23497,8 @@ mod tests {
         let snap_dir = dir.path().join("root-range");
         let mut cfg = SnapshotConfig::default_for_build();
         cfg.snapshots_permitted = true;
-        cfg.build_configured = true;
-        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg));
+        cfg.build_armed = true;
+        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg, PeerTlsRuntime::off(0)));
         let clock = ManualProberClock::new(10_000);
         let prober_cfg = SnapshotProberConfig {
             freshness_window: std::time::Duration::from_secs(30),
@@ -23444,8 +23700,8 @@ mod tests {
         let snap_dir = dir.path().join("root-range");
         let mut cfg = SnapshotConfig::default_for_build();
         cfg.snapshots_permitted = true;
-        cfg.build_configured = true;
-        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg));
+        cfg.build_armed = true;
+        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg, PeerTlsRuntime::off(0)));
         let root_range = RootRange::new_with_authority_and_bootstrap_replicas(
             dir.path(),
             crate::root_range::RootRangeAuthority::Standalone,
@@ -23609,7 +23865,7 @@ mod tests {
     async fn three_node_mixed_cluster_blocks_until_third_voter_advertises_one_then_activates_09f2()
     {
         // Real 3-node cluster on real TCP peer listeners:
-        // - Nodes 0 and 1: permitted + armed (`build_configured = true`) via SnapshotConfig
+        // - Nodes 0 and 1: permitted + armed (`build_armed = true`) via SnapshotConfig
         // - Node 2: gated off (`snapshots_permitted = false, build_configured = false`),
         //   answering `SnapshotCapability` with `0`.
         let dir = tempfile::tempdir().expect("3-node mixed cluster tempdir");
@@ -23627,10 +23883,10 @@ mod tests {
 
         let mut armed_cfg = SnapshotConfig::default_for_build();
         armed_cfg.snapshots_permitted = true;
-        armed_cfg.build_configured = true;
+        armed_cfg.build_armed = true;
         let mut gated_cfg = SnapshotConfig::default_for_build();
         gated_cfg.snapshots_permitted = false;
-        gated_cfg.build_configured = false;
+        gated_cfg.build_armed = false;
 
         let mut nodes = Vec::with_capacity(3);
         let mut servers = Vec::with_capacity(3);
@@ -23849,8 +24105,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("d3 classifier tempdir");
         let mut cfg = SnapshotConfig::default_for_build();
         cfg.snapshots_permitted = true;
-        cfg.build_configured = true;
-        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg));
+        cfg.build_armed = true;
+        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg, PeerTlsRuntime::off(0)));
         let clock = ManualProberClock::new(1_000);
         let prober_cfg = SnapshotProberConfig::default();
 
@@ -23866,7 +24122,9 @@ mod tests {
                 membership_log_id: m1,
                 confirmed_voters: BTreeSet::from([0, 1]),
                 revoked_voters: BTreeSet::new(),
+                confirmation_provenance: None,
             });
+            st.latch_provenance_ok = true;
             st.recompute_build_eligible(true, true);
         }
         assert!(policy.build_eligible());
@@ -24027,8 +24285,8 @@ mod tests {
         let make_finalized_policy = |send_enabled: bool| {
             let mut cfg = SnapshotConfig::default_for_build();
             cfg.snapshots_permitted = true;
-            cfg.build_configured = true;
-            let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg));
+            cfg.build_armed = true;
+            let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg, PeerTlsRuntime::off(0)));
             if send_enabled {
                 policy.set_gates(SnapshotGates::enabled());
             }
@@ -24042,7 +24300,9 @@ mod tests {
                     membership_log_id: m1,
                     confirmed_voters: BTreeSet::from([0, 1]),
                     revoked_voters: BTreeSet::new(),
+                    confirmation_provenance: None,
                 });
+                st.latch_provenance_ok = true;
                 st.recompute_build_eligible(true, true);
             }
             assert!(policy.build_eligible());
@@ -24141,8 +24401,8 @@ mod tests {
 
         let mut cfg = SnapshotConfig::default_for_build();
         cfg.snapshots_permitted = true;
-        cfg.build_configured = true;
-        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg));
+        cfg.build_armed = true;
+        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg, PeerTlsRuntime::off(0)));
         observe_effective_membership(&policy, &mem1, now);
         policy.set_applied_membership_id(Some(m1));
         {
@@ -24153,7 +24413,9 @@ mod tests {
                 membership_log_id: m1,
                 confirmed_voters: BTreeSet::from([0, 1]),
                 revoked_voters: BTreeSet::new(),
+                confirmation_provenance: None,
             });
+            st.latch_provenance_ok = true;
             st.recompute_build_eligible(true, true);
         }
         assert!(policy.build_eligible());
@@ -24435,8 +24697,8 @@ mod tests {
 
         let mut cfg = SnapshotConfig::default_for_build();
         cfg.snapshots_permitted = true;
-        cfg.build_configured = true;
-        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg));
+        cfg.build_armed = true;
+        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg, PeerTlsRuntime::off(0)));
         policy.set_gates(SnapshotGates::enabled());
         observe_effective_membership(&policy, &mem1, std::time::Duration::from_secs(1));
         policy.set_applied_membership_id(Some(m1));
@@ -24448,7 +24710,9 @@ mod tests {
                 membership_log_id: m1,
                 confirmed_voters: BTreeSet::from([0, 1]),
                 revoked_voters: BTreeSet::new(),
+                confirmation_provenance: None,
             });
+            st.latch_provenance_ok = true;
             st.recompute_build_eligible(true, true);
         }
         assert!(policy.build_eligible());
@@ -24538,8 +24802,8 @@ mod tests {
 
         let mut cfg = SnapshotConfig::default_for_build();
         cfg.snapshots_permitted = true;
-        cfg.build_configured = true;
-        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg));
+        cfg.build_armed = true;
+        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg, PeerTlsRuntime::off(0)));
         policy.set_gates(SnapshotGates::enabled());
         observe_effective_membership(&policy, &mem1, std::time::Duration::from_secs(1));
         policy.set_applied_membership_id(Some(m1));
@@ -24551,7 +24815,9 @@ mod tests {
                 membership_log_id: m1,
                 confirmed_voters: BTreeSet::from([0, 1]),
                 revoked_voters: BTreeSet::new(),
+                confirmation_provenance: None,
             });
+            st.latch_provenance_ok = true;
             st.recompute_build_eligible(true, true);
         }
         assert!(policy.build_eligible());
@@ -24600,11 +24866,17 @@ mod tests {
             membership_log_id: m1,
             confirmed_voters: BTreeSet::from([0, 1, 2]),
             revoked_voters: BTreeSet::new(),
+            confirmation_provenance: None,
         };
 
         // 1. Not permitted -> gate-not-permitted (highest precedence).
+        // Fixture-path matrix: `fixture_permission` set so the §11.1 fleet
+        // term does not gate this pre-11h predicate matrix; case 11 below
+        // covers the production-path fleet reason.
         let mut st = SnapshotClusterPolicyState {
             latch: Some(full_latch.clone()),
+            latch_provenance_ok: true,
+            fixture_permission: true,
             applied_membership_id: Some(m1),
             effective_membership_log_id: Some(m1),
             effective_voters: BTreeSet::from([0, 1, 2]),
@@ -24623,9 +24895,11 @@ mod tests {
             Some("build-switch-off")
         );
 
-        // 3. Permitted + configured, no latch -> awaiting-voter-confirmation.
+        // 3. Permitted + configured, no latch -> awaiting-voter-confirmation
+        // (fixture path: no fleet term).
         let no_latch = SnapshotClusterPolicyState {
             latch: None,
+            fixture_permission: true,
             applied_membership_id: Some(m1),
             effective_membership_log_id: Some(m1),
             effective_voters: BTreeSet::from([0, 1, 2]),
@@ -24711,6 +24985,32 @@ mod tests {
         assert!(st.build_eligible);
         assert!(st.effective_snapshot_build_enabled(true, true, Some(m1)));
         assert_eq!(st.build_inactive_reason(true, true, Some(m1)), None);
+
+        // 11. §11.1 production path: no fixture permission and the fleet
+        // term not enforced -> fleet-not-confirmed (between build-switch-off
+        // and awaiting-voter-confirmation in §10.3 reason precedence).
+        let mut prod = SnapshotClusterPolicyState {
+            latch: Some(full_latch.clone()),
+            latch_provenance_ok: true,
+            applied_membership_id: Some(m1),
+            effective_membership_log_id: Some(m1),
+            effective_voters: BTreeSet::from([0, 1, 2]),
+            ..SnapshotClusterPolicyState::default()
+        };
+        assert!(prod.snapshot_finalized());
+        prod.recompute_build_eligible(true, true);
+        assert!(!prod.build_eligible);
+        assert!(!prod.effective_snapshot_build_enabled(true, true, Some(m1)));
+        assert_eq!(
+            prod.build_inactive_reason(true, true, Some(m1)),
+            Some("fleet-not-confirmed")
+        );
+        // Fleet resumption reconstructs eligibility on the production path.
+        prod.fleet_enforced = true;
+        prod.recompute_build_eligible(true, true);
+        assert!(prod.build_eligible);
+        assert!(prod.effective_snapshot_build_enabled(true, true, Some(m1)));
+        assert_eq!(prod.build_inactive_reason(true, true, Some(m1)), None);
     }
 
     #[test]
@@ -25019,7 +25319,7 @@ mod tests {
 
         let mut cfg = SnapshotConfig::default_for_build();
         cfg.snapshots_permitted = true;
-        cfg.build_configured = true;
+        cfg.build_armed = true;
 
         let clock = Arc::new(ManualProberClock::new(10_000));
         let prober_cfg = SnapshotProberConfig {
@@ -25160,7 +25460,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("09f-2 periodic tempdir");
         let mut cfg = SnapshotConfig::default_for_build();
         cfg.snapshots_permitted = true;
-        cfg.build_configured = true;
+        cfg.build_armed = true;
         cfg.log_threshold = 10;
         let harness = RootRangeRaftHarness::new_with_snapshot_config(
             0,
@@ -25255,7 +25555,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("09f-2 watchdog tempdir");
         let mut cfg = SnapshotConfig::default_for_build();
         cfg.snapshots_permitted = true;
-        cfg.build_configured = true;
+        cfg.build_armed = true;
         // Byte threshold below a single large entry; log threshold high
         // enough that count-only policy would not fire.
         cfg.byte_threshold = 1024 * 1024; // 1 MiB
@@ -25372,7 +25672,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("09f-2 watchdog re-arm tempdir");
         let mut cfg = SnapshotConfig::default_for_build();
         cfg.snapshots_permitted = true;
-        cfg.build_configured = true;
+        cfg.build_armed = true;
         cfg.byte_threshold = 512 * 1024; // 512 KiB
         cfg.log_threshold = 100_000;
         let harness = RootRangeRaftHarness::new_with_snapshot_config(
@@ -25591,7 +25891,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("09f-2 B5-cover tempdir");
         let mut cfg = SnapshotConfig::default_for_build();
         cfg.snapshots_permitted = true;
-        cfg.build_configured = true;
+        cfg.build_armed = true;
         cfg.byte_threshold = 200 * 1024; // 200 KiB
         cfg.log_threshold = 100_000;
         let harness = RootRangeRaftHarness::new_with_snapshot_config(
@@ -25714,11 +26014,11 @@ mod tests {
 
         let mut armed_cfg = SnapshotConfig::default_for_build();
         armed_cfg.snapshots_permitted = true;
-        armed_cfg.build_configured = true;
+        armed_cfg.build_armed = true;
         armed_cfg.log_threshold = 5;
         let mut gated_cfg = SnapshotConfig::default_for_build();
         gated_cfg.snapshots_permitted = false;
-        gated_cfg.build_configured = false;
+        gated_cfg.build_armed = false;
 
         // Phase 1: nodes 0,1 armed; node 2 gated off.
         let mut nodes = Vec::with_capacity(3);
@@ -25899,7 +26199,7 @@ mod tests {
 
         let mut cfg = SnapshotConfig::default_for_build();
         cfg.snapshots_permitted = true;
-        cfg.build_configured = true;
+        cfg.build_armed = true;
         cfg.log_threshold = 10;
 
         let mut nodes = Vec::with_capacity(3);
@@ -26073,7 +26373,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("09f-2 re-derive tempdir");
         let mut cfg = SnapshotConfig::default_for_build();
         cfg.snapshots_permitted = true;
-        cfg.build_configured = true;
+        cfg.build_armed = true;
         cfg.log_threshold = 10;
 
         // Phase 1: single node finalizes and writes its latch.
@@ -26164,7 +26464,7 @@ mod tests {
 
         let mut cfg = SnapshotConfig::default_for_build();
         cfg.snapshots_permitted = true;
-        cfg.build_configured = true;
+        cfg.build_armed = true;
         cfg.log_threshold = 5;
         cfg.keep_logs = 0;
 
@@ -26447,7 +26747,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("09f-2 golden status tempdir");
         let mut cfg = SnapshotConfig::default_for_build();
         cfg.snapshots_permitted = true;
-        cfg.build_configured = true;
+        cfg.build_armed = true;
         cfg.log_threshold = 5;
         cfg.keep_logs = 0;
         let harness = RootRangeRaftHarness::new_with_snapshot_config(
@@ -26661,9 +26961,9 @@ mod tests {
         let prober_cfg = SnapshotProberConfig::default(); // freshness_window = 30s
         let mut p_cfg = SnapshotConfig::default_for_build();
         p_cfg.snapshots_permitted = true;
-        p_cfg.build_configured = true;
+        p_cfg.build_armed = true;
         p_cfg.binary_version = "0.9.9".to_owned();
-        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&p_cfg));
+        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&p_cfg, PeerTlsRuntime::off(0)));
 
         // 3a. Empty voter set: both `confirmedVoters` and `peers` are `[]`.
         assert_eq!(
@@ -26837,7 +27137,9 @@ mod tests {
                 membership_log_id: m1,
                 confirmed_voters: BTreeSet::from([0, 1, 2, 3]),
                 revoked_voters: BTreeSet::new(),
+                confirmation_provenance: None,
             });
+            st.latch_provenance_ok = true;
             st.update_pending = false;
             st.d3_incapable_voters.insert(2);
             st.applied_membership_id = Some(m0); // mismatch
@@ -26903,12 +27205,12 @@ mod tests {
 
             let mut armed_cfg = SnapshotConfig::default_for_build();
             armed_cfg.snapshots_permitted = true;
-            armed_cfg.build_configured = true;
+            armed_cfg.build_armed = true;
             armed_cfg.log_threshold = log_threshold;
             armed_cfg.byte_threshold = byte_threshold;
             let mut gated_cfg = SnapshotConfig::default_for_build();
             gated_cfg.snapshots_permitted = false;
-            gated_cfg.build_configured = false;
+            gated_cfg.build_armed = false;
 
             let mut nodes = Vec::with_capacity(3);
             let mut servers = Vec::with_capacity(3);
@@ -27141,7 +27443,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("activation resumption+lag tempdir");
         let mut cfg = SnapshotConfig::default_for_build();
         cfg.snapshots_permitted = true;
-        cfg.build_configured = true;
+        cfg.build_armed = true;
         cfg.log_threshold = 5;
         cfg.byte_threshold = 0;
         let harness = Arc::new(
@@ -27357,7 +27659,7 @@ mod tests {
             let dir = tempfile::tempdir().expect("restart finalized tempdir");
             let mut armed_cfg = SnapshotConfig::default_for_build();
             armed_cfg.snapshots_permitted = true;
-            armed_cfg.build_configured = true;
+            armed_cfg.build_armed = true;
             armed_cfg.log_threshold = log_threshold;
             armed_cfg.byte_threshold = byte_threshold;
 
@@ -27395,7 +27697,7 @@ mod tests {
             // Phase 2: reopen with builds off (preserving the latch on disk)
             // and apply work past the target threshold without building.
             let mut off_cfg = armed_cfg.clone();
-            off_cfg.build_configured = false;
+            off_cfg.build_armed = false;
             let h2 = RootRangeRaftHarness::new_with_snapshot_config(
                 0,
                 dir.path(),
@@ -27506,7 +27808,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("09f-2 admission mismatch tempdir");
         let mut cfg = SnapshotConfig::default_for_build();
         cfg.snapshots_permitted = true;
-        cfg.build_configured = true;
+        cfg.build_armed = true;
         cfg.log_threshold = 100_000;
         cfg.byte_threshold = 0;
         let harness = RootRangeRaftHarness::new_with_snapshot_config(
@@ -27586,7 +27888,9 @@ mod tests {
                 membership_log_id: m2,
                 confirmed_voters: BTreeSet::from([0, 1]),
                 revoked_voters: BTreeSet::new(),
+                confirmation_provenance: None,
             });
+            st.latch_provenance_ok = true;
             st.update_pending = false;
             st.recompute_build_eligible(true, true);
         }
@@ -27889,10 +28193,10 @@ mod tests {
             let case_dir = dir.path().join(case.name);
             let mut cfg = SnapshotConfig::default_for_build();
             cfg.snapshots_permitted = case.permitted;
-            cfg.build_configured = case.configured;
+            cfg.build_armed = case.configured;
             cfg.byte_threshold = 1;
             cfg.log_threshold = 100_000;
-            let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg));
+            let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg, PeerTlsRuntime::off(0)));
             let root_range = RootRange::new_with_authority_and_bootstrap_replicas(
                 &case_dir,
                 crate::root_range::RootRangeAuthority::Standalone,
@@ -27940,6 +28244,7 @@ mod tests {
                             BTreeSet::from([0])
                         },
                         revoked_voters: BTreeSet::new(),
+                        confirmation_provenance: None,
                     })
                 } else {
                     None
@@ -28069,7 +28374,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("09f-2 min_free build tempdir");
         let mut cfg = SnapshotConfig::default_for_build();
         cfg.snapshots_permitted = true;
-        cfg.build_configured = true;
+        cfg.build_armed = true;
         cfg.byte_threshold = 128 * 1024; // 128 KiB
         cfg.log_threshold = 100_000;
         cfg.min_free_bytes = u64::MAX; // guaranteed above real `statvfs` free space
@@ -28176,7 +28481,7 @@ mod tests {
 
         let mut follower_cfg = SnapshotConfig::default_for_build();
         follower_cfg.snapshots_permitted = true;
-        follower_cfg.build_configured = false;
+        follower_cfg.build_armed = false;
         follower_cfg.min_free_bytes = u64::MAX; // guaranteed above real free space
         let follower = Arc::new(
             RootRangeRaftHarness::new_with_snapshot_config(
@@ -28268,8 +28573,8 @@ mod tests {
 
         let mut cfg = SnapshotConfig::default_for_build();
         cfg.snapshots_permitted = true;
-        cfg.build_configured = true;
-        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg));
+        cfg.build_armed = true;
+        let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg, PeerTlsRuntime::off(0)));
         let clock = ManualProberClock::new(1_000);
         let prober_cfg = SnapshotProberConfig {
             probe_interval: std::time::Duration::from_millis(50),
@@ -28292,6 +28597,7 @@ mod tests {
             membership_log_id: m1,
             confirmed_voters: BTreeSet::from([0]),
             revoked_voters: BTreeSet::new(),
+            confirmation_provenance: None,
         };
 
         let expected_ms = [100_u64, 200, 400, 800, 800];
@@ -28384,8 +28690,8 @@ mod tests {
 
             let mut cfg = SnapshotConfig::default_for_build();
             cfg.snapshots_permitted = true;
-            cfg.build_configured = true;
-            let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg));
+            cfg.build_armed = true;
+            let policy = Arc::new(SnapshotRuntimePolicy::from_config(&cfg, PeerTlsRuntime::off(0)));
             observe_effective_membership(&policy, &mem1, std::time::Duration::from_secs(1));
             policy.set_applied_membership_id(Some(m1));
             {
@@ -28396,7 +28702,9 @@ mod tests {
                     membership_log_id: m1,
                     confirmed_voters: BTreeSet::from([0, 1]),
                     revoked_voters: BTreeSet::new(),
+                    confirmation_provenance: None,
                 });
+                st.latch_provenance_ok = true;
                 st.update_pending = false;
                 st.recompute_build_eligible(true, true);
             }
@@ -28599,7 +28907,7 @@ mod tests {
 
         let mut cfg = SnapshotConfig::default_for_build();
         cfg.snapshots_permitted = true;
-        cfg.build_configured = true;
+        cfg.build_armed = true;
         cfg.log_threshold = log_threshold;
         cfg.keep_logs = keep_logs;
         cfg.min_free_bytes = 0;
@@ -28739,7 +29047,7 @@ mod tests {
         // and the default OPENDB_RAFT_SNAPSHOTS=off (install-capable, builds off).
         let mut learner_cfg = SnapshotConfig::default_for_build();
         learner_cfg.snapshots_permitted = true;
-        learner_cfg.build_configured = false;
+        learner_cfg.build_armed = false;
         learner_cfg.min_free_bytes = 0;
 
         let learner_dir_1 = dir.path().join("n3_first");
@@ -29172,7 +29480,7 @@ mod tests {
         // Start learner 3 with snapshots_permitted = false -> advertises capability 0.
         let mut cap0_cfg = SnapshotConfig::default_for_build();
         cap0_cfg.snapshots_permitted = false;
-        cap0_cfg.build_configured = false;
+        cap0_cfg.build_armed = false;
         cap0_cfg.min_free_bytes = 0;
 
         let learner_dir = dir.path().join("n3_cap0");
@@ -29355,7 +29663,7 @@ mod tests {
 
         let mut armed_cfg = SnapshotConfig::default_for_build();
         armed_cfg.snapshots_permitted = true;
-        armed_cfg.build_configured = true;
+        armed_cfg.build_armed = true;
         armed_cfg.min_free_bytes = 0;
 
         // Case A: empty armed joiner pointing at the live, finalized 3-voter cluster.
@@ -29406,6 +29714,7 @@ mod tests {
             membership_log_id: test_log_id(1, 0, 1),
             confirmed_voters: BTreeSet::from([0, 1, 2]),
             revoked_voters: BTreeSet::new(),
+            confirmation_provenance: None,
         };
         persist_snapshot_cluster_latch(&latch_dir, &pre_latch, LATCH_CRASH_NONE)
             .await
@@ -29464,7 +29773,7 @@ mod tests {
 
         let mut learner_cfg = SnapshotConfig::default_for_build();
         learner_cfg.snapshots_permitted = true;
-        learner_cfg.build_configured = false;
+        learner_cfg.build_armed = false;
         learner_cfg.min_free_bytes = 0;
 
         // Wrong peer set {0, 1, 99}.
@@ -29567,7 +29876,7 @@ mod tests {
             .collect();
         let mut cfg_b = SnapshotConfig::default_for_build();
         cfg_b.snapshots_permitted = true;
-        cfg_b.build_configured = true;
+        cfg_b.build_armed = true;
         cfg_b.log_threshold = 4;
         cfg_b.keep_logs = 2;
         cfg_b.min_free_bytes = 0;
@@ -29777,17 +30086,17 @@ mod tests {
         // answering `SnapshotCapability` with `0` (`not-capable`).
         let mut gate_off_cfg = SnapshotConfig::default_for_build();
         gate_off_cfg.snapshots_permitted = false;
-        gate_off_cfg.build_configured = false;
+        gate_off_cfg.build_armed = false;
         gate_off_cfg.min_free_bytes = 0;
 
         let mut phase1_cfg = SnapshotConfig::default_for_build();
         phase1_cfg.snapshots_permitted = true;
-        phase1_cfg.build_configured = false;
+        phase1_cfg.build_armed = false;
         phase1_cfg.min_free_bytes = 0;
 
         let mut armed_cfg = SnapshotConfig::default_for_build();
         armed_cfg.snapshots_permitted = true;
-        armed_cfg.build_configured = true;
+        armed_cfg.build_armed = true;
         armed_cfg.log_threshold = 4;
         armed_cfg.keep_logs = 2;
         armed_cfg.min_free_bytes = 0;
@@ -33251,7 +33560,7 @@ mod peer_tls_11c_tests {
             let id = i as u64;
             let mut snap_cfg = SnapshotConfig::default_for_build();
             snap_cfg.snapshots_permitted = true;
-            snap_cfg.build_configured = true;
+            snap_cfg.build_armed = true;
             snap_cfg.log_threshold = 5;
             snap_cfg.keep_logs = 2;
             let harness = Arc::new(

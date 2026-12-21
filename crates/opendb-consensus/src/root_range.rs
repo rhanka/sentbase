@@ -2580,7 +2580,7 @@ mod tests {
         let temp_armed = tempfile::tempdir().expect("armed constructor dir");
         let mut armed_cfg = SnapshotConfig::default_for_build();
         armed_cfg.snapshots_permitted = true;
-        armed_cfg.build_configured = true;
+        armed_cfg.build_armed = true;
         let (_root2, server2) = RootRange::new_raft_backed_with_commit_delay(
             temp_armed.path(),
             0,
