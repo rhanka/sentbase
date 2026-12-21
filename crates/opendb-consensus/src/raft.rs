@@ -1559,6 +1559,8 @@ pub(crate) struct RootRangeRaftHarness {
     #[cfg(test)]
     install_pre_core_entered: Arc<Notify>,
     #[cfg(test)]
+    install_task_done: Arc<Notify>,
+    #[cfg(test)]
     append_entries_gate_overflow_drops: Arc<AtomicU64>,
     #[cfg(test)]
     append_entries_gate_timeout_drops: Arc<AtomicU64>,
@@ -1953,6 +1955,8 @@ impl RootRangeRaftHarness {
             install_pre_core_pause: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(test)]
             install_pre_core_entered: Arc::new(Notify::new()),
+            #[cfg(test)]
+            install_task_done: Arc::new(Notify::new()),
             #[cfg(test)]
             append_entries_gate_overflow_drops: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
@@ -4560,6 +4564,8 @@ impl RootRangeRaftHarness {
             let meta = header.meta;
             let install_epoch = Arc::clone(&self.snapshot_install_epoch);
             let store = self.store.clone();
+            #[cfg(test)]
+            let install_task_done = Arc::clone(&self.install_task_done);
             let task = tokio::spawn(async move {
                 let res = raft
                     .install_full_snapshot(
@@ -4596,6 +4602,8 @@ impl RootRangeRaftHarness {
                 if res.is_err() {
                     store.state.0.lock().await.apply_failed = true;
                 }
+                #[cfg(test)]
+                install_task_done.notify_waiters();
                 res
             });
             tokio::select! {
@@ -34826,6 +34834,45 @@ mod peer_tls_11g_tests {
             .collect()
     }
 
+    async fn wait_for_any_leader(
+        nodes: &[Arc<RootRangeRaftHarness>],
+        deadline: Instant,
+    ) -> Option<u64> {
+        let rxs: Vec<_> = nodes.iter().map(|n| n.raft.metrics()).collect();
+        loop {
+            if let Some(id) = nodes
+                .iter()
+                .find_map(|n| n.as_leader_id().ok().map(|l| l.node_id))
+            {
+                return Some(id);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            let change_notify = Arc::new(Notify::new());
+            let mut watchers = Vec::with_capacity(rxs.len());
+            for rx in &rxs {
+                let mut rx_clone = rx.clone();
+                let n = Arc::clone(&change_notify);
+                watchers.push(tokio::spawn(async move {
+                    let _ = rx_clone.changed().await;
+                    n.notify_one();
+                }));
+            }
+            let notified = change_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let waited = tokio::time::timeout(remaining, notified).await;
+            for w in watchers {
+                w.abort();
+            }
+            if waited.is_err() {
+                return None;
+            }
+        }
+    }
+
     async fn write_cmd_with_retry(
         nodes: &[Arc<RootRangeRaftHarness>],
         cmd: RootRangeCommand,
@@ -34833,13 +34880,16 @@ mod peer_tls_11g_tests {
     ) {
         let deadline = Instant::now() + timeout;
         loop {
+            let mut forwarded = false;
             for n in nodes {
                 if n.as_leader_id().is_err() {
                     continue;
                 }
                 match n.raft.client_write(cmd.clone()).await {
                     Ok(_) => return,
-                    Err(RaftError::APIError(ClientWriteError::ForwardToLeader(_))) => {}
+                    Err(RaftError::APIError(ClientWriteError::ForwardToLeader(_))) => {
+                        forwarded = true;
+                    }
                     Err(err) => panic!("write failed unexpectedly: {err}"),
                 }
             }
@@ -34848,7 +34898,11 @@ mod peer_tls_11g_tests {
                 "timed out writing command across {} nodes",
                 nodes.len()
             );
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            if !forwarded {
+                let _ = wait_for_any_leader(nodes, deadline).await;
+            } else {
+                tokio::task::yield_now().await;
+            }
         }
     }
 
@@ -35272,6 +35326,10 @@ mod peer_tls_11g_tests {
         entered.as_mut().enable();
 
         let (mut _client, mut server) = tokio::io::duplex(4096);
+        let staging_path_check = staging_path.clone();
+        let install_done = n1.install_task_done.notified();
+        tokio::pin!(install_done);
+        install_done.as_mut().enable();
         let n1_t = Arc::clone(&n1);
         let task = tokio::spawn(async move {
             n1_t.validate_and_install_staged_snapshot(
@@ -35298,26 +35356,40 @@ mod peer_tls_11g_tests {
             "lost ack after admission must not send a plaintext ack"
         );
 
-        // Even though the socket ack was lost, the admitted install completes on node 1!
-        let deadline = Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            let applied = n1
-                .raft
-                .metrics()
-                .borrow_watched()
-                .last_applied
-                .map(|id| id.index)
-                .unwrap_or(0);
-            if applied >= snap_log_id.index {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "admitted install did not finish after lost ack (applied={applied}, want>={})",
-                snap_log_id.index
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+        // Even though the socket ack was lost, the admitted install and purge complete on node 1!
+        tokio::time::timeout(std::time::Duration::from_secs(5), install_done)
+            .await
+            .expect("admitted install task did not complete after lost ack");
+        let applied = n1
+            .raft
+            .metrics()
+            .borrow_watched()
+            .last_applied
+            .map(|id| id.index)
+            .unwrap_or(0);
+        assert!(
+            applied >= snap_log_id.index,
+            "admitted install did not advance last_applied (applied={applied}, want>={})",
+            snap_log_id.index
+        );
+        assert!(
+            !staging_path_check.exists(),
+            "staging snapshot file must be removed after admitted install completes"
+        );
+        let purged_index = n1
+            .store
+            .state
+            .0
+            .lock()
+            .await
+            .last_purged_log_id
+            .map(|id| id.index)
+            .unwrap_or(0);
+        assert!(
+            purged_index >= snap_log_id.index,
+            "admitted install must purge through snapshot index (purged={purged_index}, want>={})",
+            snap_log_id.index
+        );
         s0.abort();
         s1.abort();
         let _ = n0.shutdown().await;
@@ -35360,19 +35432,9 @@ mod peer_tls_11g_tests {
             nodes.push(n);
         }
         nodes[0].initialize_cluster().await.unwrap();
-        let leader_id = {
-            let deadline = Instant::now() + std::time::Duration::from_secs(10);
-            loop {
-                if let Some(id) = nodes
-                    .iter()
-                    .find_map(|n| n.as_leader_id().ok().map(|l| l.node_id))
-                {
-                    break id;
-                }
-                assert!(Instant::now() < deadline, "timed out waiting for leader");
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
-        };
+        let leader_id = wait_for_any_leader(&nodes, Instant::now() + std::time::Duration::from_secs(10))
+            .await
+            .expect("timed out waiting for leader");
         bootstrap_11g_cluster(&nodes, vec![0, 1, 2]).await;
         write_with_retry(&nodes, 1, "k1", std::time::Duration::from_secs(10)).await;
 
@@ -35685,14 +35747,12 @@ mod peer_tls_11g_tests {
         let s0 = tokio::spawn(Arc::clone(&n0).serve_peer_rpc_with_listener(l0));
         let s3 = tokio::spawn(Arc::clone(&n3).serve_peer_rpc_with_listener(l3));
         n0.initialize_cluster().await.unwrap();
-        let deadline_leader = Instant::now() + std::time::Duration::from_secs(5);
-        while n0.as_leader_id().is_err() {
-            assert!(
-                Instant::now() < deadline_leader,
-                "timed out waiting for leader n0"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+        wait_for_any_leader(
+            std::slice::from_ref(&n0),
+            Instant::now() + std::time::Duration::from_secs(5),
+        )
+        .await
+        .expect("timed out waiting for leader n0");
 
         // 1. Failing reverse path: bogus/unreachable address -> add_learner refused.
         let bad = n0.add_learner(3, "127.0.0.1:1".to_owned(), false).await;
@@ -35700,14 +35760,25 @@ mod peer_tls_11g_tests {
 
         // 2. First call initiates outbound PeerHello (triggers reverse probe from joiner),
         //    so once both halves are present, add_learner succeeds!
+        let cand_notify = rt0.candidate_evidence_notify();
+        let cand_wait = cand_notify.notified();
+        tokio::pin!(cand_wait);
+        cand_wait.as_mut().enable();
         let _ = n0.probe_candidate_hello(3, &a3.to_string()).await.unwrap();
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
         while !rt0.has_fresh_candidate_evidence(3, &a3.to_string(), Instant::now()) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
             assert!(
-                Instant::now() < deadline,
+                !remaining.is_zero(),
                 "timed out waiting for D-22 reverse PeerHello from joiner"
             );
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            tokio::time::timeout(remaining, &mut cand_wait)
+                .await
+                .expect("timed out waiting for D-22 reverse PeerHello from joiner");
+            if !rt0.has_fresh_candidate_evidence(3, &a3.to_string(), Instant::now()) {
+                cand_wait.set(cand_notify.notified());
+                cand_wait.as_mut().enable();
+            }
         }
         // Candidate evidence grants NO fleet authority for node 3 (missing member evidence).
         let m_with_3 = crate::peer_tls::canonical_membership_record(

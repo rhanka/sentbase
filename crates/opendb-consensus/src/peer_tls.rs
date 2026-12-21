@@ -3202,6 +3202,8 @@ pub struct PeerTlsRuntime {
     pre_retry_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
     test_hooks: tokio::sync::Mutex<PeerTlsTestHooks>,
+    #[cfg(test)]
+    candidate_evidence_notify: Arc<Notify>,
 }
 
 impl fmt::Debug for PeerTlsRuntime {
@@ -3266,6 +3268,8 @@ impl PeerTlsRuntime {
             pre_retry_hook: Mutex::new(None),
             #[cfg(test)]
             test_hooks: tokio::sync::Mutex::new(PeerTlsTestHooks::default()),
+            #[cfg(test)]
+            candidate_evidence_notify: Arc::new(Notify::new()),
         })
     }
 
@@ -3385,6 +3389,8 @@ impl PeerTlsRuntime {
             pre_retry_hook: Mutex::new(None),
             #[cfg(test)]
             test_hooks: tokio::sync::Mutex::new(PeerTlsTestHooks::default()),
+            #[cfg(test)]
+            candidate_evidence_notify: Arc::new(Notify::new()),
         }))
     }
 
@@ -3521,6 +3527,8 @@ impl PeerTlsRuntime {
             pre_retry_hook: Mutex::new(None),
             #[cfg(test)]
             test_hooks: tokio::sync::Mutex::new(PeerTlsTestHooks::default()),
+            #[cfg(test)]
+            candidate_evidence_notify: Arc::new(Notify::new()),
         }))
     }
 
@@ -3670,6 +3678,8 @@ impl PeerTlsRuntime {
             pre_retry_hook: Mutex::new(None),
             #[cfg(test)]
             test_hooks: tokio::sync::Mutex::new(PeerTlsTestHooks::default()),
+            #[cfg(test)]
+            candidate_evidence_notify: Arc::new(Notify::new()),
         }))
     }
 
@@ -5433,6 +5443,14 @@ impl PeerTlsRuntime {
             process_generation: payload.process_generation,
             material_generation: payload.material_generation,
         });
+        drop(ce);
+        #[cfg(test)]
+        self.candidate_evidence_notify.notify_waiters();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn candidate_evidence_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.candidate_evidence_notify)
     }
 
     /// True iff fresh bidirectional D-22 candidate evidence exists for `(node_id, addr)`
