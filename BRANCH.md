@@ -69,10 +69,10 @@ Implement lot 11i of `docs/specs/2026-12-19-raft-peer-mtls-design.md` (ODB-RAFT-
   - [x] Add `forward_client_config` and `forward_server_config` (`PeerChannel::Forward`) to `ActiveMaterialSnapshot` and select by `PeerChannel` in `accept_tls` / `dial_peer`.
   - [x] Add `DialOptions::forward()` with `allow_plaintext_retry: false`.
   - [x] Commit atomically.
-- [ ] **Lot 2 — Clock contract & suspend guard (`not_leader_retry.rs`)**
-  - [ ] Add `MonotonicClock`, `SystemMonotonicClock`, `ClockRateBound`, `SuspendGuard`, `ForwardBudgetsAnchor`, `compute_forwarded_remaining_budgets`, and `poll_enqueue_with_clock`.
-  - [ ] Add separate virtual-clock unit tests (no transport, no wall-clock sleeps): skewed clocks, slow transit, suspend between `HelloAck` and enqueue, no submission poll after `S'`, cancellation before handoff, `08007` outcome semantics.
-  - [ ] Commit atomically.
+- [x] **Lot 2 — Clock contract & suspend guard (`not_leader_retry.rs`)**
+  - [x] Add `MonotonicClock`, `SystemMonotonicClock`, `ClockRateBound`, `SuspendGuard`, `ForwardBudgetsAnchor`, `compute_forwarded_remaining_budgets`, and `poll_enqueue_with_clock`.
+  - [x] Add separate virtual-clock unit tests (no transport, no wall-clock sleeps): skewed clocks, slow transit, suspend between `HelloAck` and enqueue, no submission poll after `S'`, cancellation before handoff, `08007` outcome semantics.
+  - [x] Commit atomically.
 - [ ] **Lot 3 — Production TLS forwarding transport (`lib.rs`, `forward.rs`)**
   - [ ] Expose `pub mod forward;` unconditionally in `lib.rs`; keep fixture plaintext `ForwardServer` / `forward_unit` behind `#[cfg(feature = "test-forward-auth")]`.
   - [ ] Make framing generic over `AsyncRead + AsyncWrite + Unpin`; treat write-including-flush failures as `AfterSend`.
