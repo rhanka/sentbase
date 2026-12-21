@@ -29,6 +29,7 @@ Implement lot 11i of `docs/specs/2026-12-19-raft-peer-mtls-design.md` (ODB-RAFT-
   - `crates/opendb-node/src/main.rs`
   - `crates/opendb-node/src/health.rs`
   - `docs/notes/raft-not-leader-forwarding-v2-2026-12-11.md`
+  - `docs/specs/2026-12-19-raft-peer-mtls-design.md`
   - `Makefile` (via `BR11i-EX3`)
   - `.h2a/RAFT11I-REPORT.md`
 - **Forbidden Paths (must not change in this branch)**:
@@ -64,7 +65,7 @@ Implement lot 11i of `docs/specs/2026-12-19-raft-peer-mtls-design.md` (ODB-RAFT-
   - Reason: Review r1 P0-2 requires distinguishing provably pre-dispatch `57P03` rejections from post-prepare `57P03` rejections without relying on fragile message matching or changing client-visible SQLSTATE.
   - Impact: Adds `#[serde(default)] pub pre_dispatch: bool` to `ForwardOutcome::Rejected` (defaults to `false`, fail-closed on legacy JSON and untouched fixture paths).
   - Rollback: revert the commit adding `pre_dispatch`.
-- `deferred` — OQ-11 / `UNVERIFIED-8`: Real-platform empirical evidence for monotonic clock-rate bound `r` and OS suspend behavior across supported platforms cannot be proven inside a single Linux worktree lot. The clock contract, scaling (`r`), zero rejection, and suspend-guard enforcement are implemented and tested deterministically with virtual clocks; production enablement remains gated behind lot 11k and OQ-11.
+- `deferred` — `UNVERIFIED-8` (OQ-11 decided 2026-12-21): OQ-11 specifies Linux x86_64/arm64 only, `r = 0.999`, and Linux suspend detection via `CLOCK_BOOTTIME - CLOCK_MONOTONIC` (`libc::clock_gettime`). Implementation and unit/injection tests land in Lot 9; empirical Kubernetes lab evidence remains owned by lot 11k before enablement.
 
 ## Plan / Todo (lot-based)
 - [x] **Lot 0 — Baseline & constraints**
@@ -108,3 +109,10 @@ Implement lot 11i of `docs/specs/2026-12-19-raft-peer-mtls-design.md` (ODB-RAFT-
   - [x] P0-2: wire `SingleForwardGuard` into `Session::dispatch_unit`, preserve freshest leader hint on `NotSent`, and distinguish retryable pre-dispatch `57P03` rejections (`pre_dispatch: bool`).
   - [x] P0-1, P1-1 & P2-3: add in-process node TLS forwarding tests exercising `build_tls_forward_server`/`configure_tls_forwarding`/`forward_to_leader_tls`/`execute_tls_forward_unit`/`execute_leader_unit_with_guard`, real-path `08007` single-effect test with `pause_apply`, and pending-then-suspend `poll_submit_with_guard` test.
   - [x] P1-6 & final gates: ran full `make check` (exit 0), standalone `make vitest` (84/84 files, 1,534/1,534 tests in 20.97s — no hang), `make test-test-forward` sequential (1,227/1,227), `make test-release-snapshot-path` (30/30 + refusals), `make test-release-forward-gates`, `make lint`, `make check-no-python`, `make scope-check`, and `make check-attribution`; appended `Review r1 fixes` to `.h2a/RAFT11I-REPORT.md`; ran `make clean-target`.
+- [ ] **Lot 9 — OQ-11 implementation (`OQ-11-decision.md`, 2026-12-21)**
+  - [x] Implement Linux `CLOCK_BOOTTIME - CLOCK_MONOTONIC` suspend detector in `SystemMonotonicClock::suspend_epoch` via `libc::clock_gettime` with justified tolerance and injectable offset-sampler test.
+  - [x] Define single `ClockRateBound::FORWARD_RATE_BOUND` (`r = 0.999`) citing OQ-11, use it in `forward_unit_tls`, and add scaling, rounding, and zero-rejection tests.
+  - [x] Add `cfg(target_os = "linux")` platform gate refusing non-Linux production forwarding (fail closed) with a clear startup reason.
+  - [ ] Replace every `PENDING OQ-11` comment across consensus and node crates with accurate wording.
+  - [ ] Update `docs/specs/2026-12-19-raft-peer-mtls-design.md` (§14 11k P1-5, §16 `UNVERIFIED-8`, §18 OQ-11 decision) and `docs/notes/raft-not-leader-forwarding-v2-2026-12-11.md` §8.
+  - [ ] Run required gates inside locks, append `OQ-11 implementation` to `.h2a/RAFT11I-REPORT.md`, and run `make clean-target`.
