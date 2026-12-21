@@ -56,6 +56,7 @@
  */
 
 import { execFile, spawn } from "node:child_process";
+import { createConnection } from "node:net";
 import {
   chmodSync,
   mkdirSync,
@@ -721,6 +722,51 @@ async function waitForPort(port: number, timeoutMs: number): Promise<void> {
   throw new Error(`port ${port} did not open within ${timeoutMs}ms`);
 }
 
+/**
+ * Wait for a TCP listener on a local port (used for the pgwire port-forward,
+ * which speaks the PostgreSQL wire protocol, not HTTP — the HTTP /live check
+ * in waitForPort cannot work there).
+ */
+async function waitForTcpPort(port: number, timeoutMs: number): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  let lastError: unknown;
+  while (Date.now() < deadline) {
+    try {
+      await new Promise<void>((resolvePromise, rejectPromise) => {
+        const socket = createConnection({ host: "127.0.0.1", port });
+        const cleanup = () => {
+          socket.off("connect", onConnect);
+          socket.off("error", onError);
+          socket.off("timeout", onTimeout);
+        };
+        const onConnect = () => {
+          cleanup();
+          socket.end();
+          resolvePromise();
+        };
+        const onError = (error: Error) => {
+          cleanup();
+          rejectPromise(error);
+        };
+        const onTimeout = () => {
+          cleanup();
+          socket.destroy();
+          rejectPromise(new Error(`tcp connection timed out on port ${port}`));
+        };
+        socket.setTimeout(500);
+        socket.once("connect", onConnect);
+        socket.once("error", onError);
+        socket.once("timeout", onTimeout);
+      });
+      return;
+    } catch (error) {
+      lastError = error;
+    }
+    await delay(200);
+  }
+  throw new Error(`port ${port} did not accept TCP within ${timeoutMs}ms: ${formatError(lastError)}`);
+}
+
 // ----- Pod state reading ---------------------------------------------------
 
 interface ContainerState {
@@ -818,7 +864,7 @@ async function startWriteLoad(tableName: string): Promise<WriteLoad> {
     { stdio: ["ignore", "pipe", "pipe"] }
   );
 
-  await waitForPort(localPort, 15_000);
+  await waitForTcpPort(localPort, 15_000);
 
   const run = preparePgwireRun({ label: "peer-tls-lab-load" });
   const tsxBin = join(repoRoot, "node_modules", ".bin", process.platform === "win32" ? "tsx.cmd" : "tsx");
