@@ -549,11 +549,41 @@ pub struct InitialPeer {
     pub addr: String,
 }
 
-/// Replaces the port component of a Raft peer address (`host:port` or
-/// `[ipv6]:port`) with `forward_port` (§11.2).
+/// Replaces the port component of a Raft peer address (`host:port`,
+/// `[ipv6]:port`, bare `host`, `[ipv6]`, or bare IPv6/IPv4 literal) with
+/// `forward_port` (§11.2).
+///
+/// Uses `std::net::SocketAddr` / `std::net::IpAddr` so bare IPv6 addresses
+/// (including `::1` and `::1:7000`, which is a valid RFC 3986 IPv6 literal)
+/// are bracketed instead of silently split at their last colon.
 pub fn forward_peer_host_with_port(addr: &str, forward_port: u16) -> String {
-    let host = addr.rsplit_once(':').map(|(host, _)| host).unwrap_or(addr);
-    format!("{host}:{forward_port}")
+    if let Ok(mut sock) = addr.parse::<std::net::SocketAddr>() {
+        sock.set_port(forward_port);
+        return sock.to_string();
+    }
+    if let Ok(ip) = addr.parse::<std::net::IpAddr>() {
+        return std::net::SocketAddr::new(ip, forward_port).to_string();
+    }
+    if let Some((inner, rest)) = addr.strip_prefix('[').and_then(|s| s.split_once(']'))
+        && (rest.is_empty()
+            || (rest.starts_with(':') && rest[1..].bytes().all(|b| b.is_ascii_digit())))
+    {
+        if let Ok(ip) = inner.parse::<std::net::IpAddr>() {
+            return std::net::SocketAddr::new(ip, forward_port).to_string();
+        }
+        return format!("[{inner}]:{forward_port}");
+    }
+    if let Some((host, _)) = addr.split_once(':')
+        && !host.contains(':')
+        && !addr[host.len() + 1..].contains(':')
+    {
+        return format!("{host}:{forward_port}");
+    }
+    if addr.contains(':') {
+        format!("[{addr}]:{forward_port}")
+    } else {
+        format!("{addr}:{forward_port}")
+    }
 }
 
 /// Resolves the leader's forward ingress address (§11.2):
@@ -1494,6 +1524,30 @@ pub(crate) mod tests {
         assert_eq!(
             resolve_forward_peer_addr(2, Some("[::1]:7000"), 7401, &explicit),
             Some("[::1]:7401".to_string())
+        );
+        assert_eq!(
+            resolve_forward_peer_addr(4, Some("::1"), 7401, &explicit),
+            Some("[::1]:7401".to_string())
+        );
+        assert_eq!(
+            resolve_forward_peer_addr(5, Some("::1:7000"), 7401, &explicit),
+            Some("[::1:7000]:7401".to_string())
+        );
+        assert_eq!(
+            resolve_forward_peer_addr(6, Some("[::1]"), 7401, &explicit),
+            Some("[::1]:7401".to_string())
+        );
+        assert_eq!(
+            resolve_forward_peer_addr(7, Some("127.0.0.1:7000"), 7401, &explicit),
+            Some("127.0.0.1:7401".to_string())
+        );
+        assert_eq!(
+            resolve_forward_peer_addr(8, Some("127.0.0.1"), 7401, &explicit),
+            Some("127.0.0.1:7401".to_string())
+        );
+        assert_eq!(
+            resolve_forward_peer_addr(9, Some("member-c"), 7401, &explicit),
+            Some("member-c:7401".to_string())
         );
         assert_eq!(resolve_forward_peer_addr(3, None, 7401, &explicit), None);
     }

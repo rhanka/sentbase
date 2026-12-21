@@ -108,6 +108,11 @@ pub trait MonotonicClock: Send + Sync {
     /// Monotonically incremented whenever a suspend/resume is detected.
     /// Callers snapshot this value at `HelloAck` and verify it has not
     /// changed before any handoff or enqueue poll (§11.2).
+    ///
+    /// PENDING OQ-11 / `UNVERIFIED-8`: this default always returns `0`, and
+    /// [`SystemMonotonicClock`] does not override it. Real-platform suspend
+    /// detection is NOT yet implemented; today this check is a no-op on the
+    /// system clock and is exercised only by injectable virtual clocks in tests.
     fn suspend_epoch(&self) -> u64 {
         0
     }
@@ -115,9 +120,12 @@ pub trait MonotonicClock: Send + Sync {
 
 /// Production monotonic clock backed by `std::time::Instant`.
 ///
-/// NOTE (OQ-11 / `UNVERIFIED-8`): platform-specific suspend detection and
-/// empirical clock-rate bounds `r` are deferred to OQ-11 / lot 11k. Until
-/// then, shipping builds still refuse `OPENDB_FORWARD_WRITES=on`.
+/// PENDING OQ-11 / `UNVERIFIED-8`: [`Self::suspend_epoch`] inherits the
+/// default `0` forever (no OS suspend detection yet), and empirical
+/// cross-platform clock-rate bounds `r` are not yet collected. Every
+/// [`SuspendGuard::has_suspended`] check on this clock is therefore a no-op
+/// until OQ-11 lands; shipping builds continue to refuse
+/// `OPENDB_FORWARD_WRITES=on`.
 #[derive(Debug)]
 pub struct SystemMonotonicClock {
     origin: std::time::Instant,
@@ -247,6 +255,11 @@ impl SuspendGuard {
         self.epoch
     }
 
+    /// Returns `true` if `clock`'s suspend epoch changed since capture.
+    ///
+    /// PENDING OQ-11 / `UNVERIFIED-8`: on [`SystemMonotonicClock`] the epoch
+    /// is always `0`, so this check is currently a no-op in production builds
+    /// and is proven only against injectable virtual clocks in tests.
     pub fn has_suspended(self, clock: &dyn MonotonicClock) -> bool {
         clock.suspend_epoch() != self.epoch
     }

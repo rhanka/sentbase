@@ -503,6 +503,8 @@ impl TlsForwardServer {
         drop(handshake);
 
         // Anchor t_h and suspend epoch immediately before writing HelloAck (§11.2).
+        // PENDING OQ-11: on SystemMonotonicClock, suspend_epoch() is always 0,
+        // so SuspendGuard checks below are no-ops until platform suspend detection lands.
         let hello_anchor = self.clock.now();
         let suspend_guard = SuspendGuard::capture(&*self.clock);
         let hello_instant = Instant::now();
@@ -599,6 +601,8 @@ impl TlsForwardServer {
 
         // §6.2 & §11.2: re-check fleet enforcement, leadership, membership, suspend,
         // and submission cutoff immediately before dispatch.
+        // PENDING OQ-11: anchor.check_before_handoff's suspend check is a no-op on
+        // SystemMonotonicClock (suspend_epoch always 0); enforced on virtual clocks only.
         let outcome = if !self.auth_gate.peer_fleet_enforced() {
             rejected("57P03", "peer fleet is not enforced")
         } else if !self.auth_gate.is_leader() {
@@ -686,6 +690,8 @@ pub async fn forward_unit_tls_with_clock(
     clock: &dyn MonotonicClock,
     rate_bound: ClockRateBound,
 ) -> Result<ForwardOutcome, ForwardClientError> {
+    // PENDING OQ-11: on SystemMonotonicClock, suspend_epoch() is always 0,
+    // so this guard is a no-op in production builds until OQ-11 lands.
     let suspend_guard = SuspendGuard::capture(clock);
     if !peer_tls.peer_fleet_enforced() {
         return Err(ForwardClientError::NotSent(

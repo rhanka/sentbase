@@ -23,6 +23,7 @@ Implement lot 11i of `docs/specs/2026-12-19-raft-peer-mtls-design.md` (ODB-RAFT-
   - `crates/opendb-consensus/src/root_range.rs`
   - `crates/opendb-consensus/src/peer_tls.rs` (via `BR11i-EX1`)
   - `crates/opendb-consensus/src/raft.rs` (via `BR11i-EX2`)
+  - `crates/opendb-consensus/src/write_unit.rs` (via `BR11i-EX4`)
   - `crates/opendb-node/src/database.rs`
   - `crates/opendb-node/src/config.rs`
   - `crates/opendb-node/src/main.rs`
@@ -59,6 +60,10 @@ Implement lot 11i of `docs/specs/2026-12-19-raft-peer-mtls-design.md` (ODB-RAFT-
   - Reason: Run the 11i release-profile real-TLS forwarding tests under `OPENDB_SHIPPING_BUILD=1` with no `test-forward-auth` feature by extending `test-release-snapshot-path`, and expose `measure-forward-tls` so repeated release-profile forward measurements run strictly via `make`.
   - Impact: Appends `clock_tests`, `tls_transport_tests`, and `peer_tls_11i_tests` execution to `test-release-snapshot-path` and adds `measure-forward-tls` beside `measure-peer-tls`. No change to existing checks or gates.
   - Rollback: revert the `Makefile` edit.
+- `BR11i-EX4` (`crates/opendb-consensus/src/write_unit.rs`):
+  - Reason: Review r1 P0-2 requires distinguishing provably pre-dispatch `57P03` rejections from post-prepare `57P03` rejections without relying on fragile message matching or changing client-visible SQLSTATE.
+  - Impact: Adds `#[serde(default)] pub pre_dispatch: bool` to `ForwardOutcome::Rejected` (defaults to `false`, fail-closed on legacy JSON and untouched fixture paths).
+  - Rollback: revert the commit adding `pre_dispatch`.
 - `deferred` — OQ-11 / `UNVERIFIED-8`: Real-platform empirical evidence for monotonic clock-rate bound `r` and OS suspend behavior across supported platforms cannot be proven inside a single Linux worktree lot. The clock contract, scaling (`r`), zero rejection, and suspend-guard enforcement are implemented and tested deterministically with virtual clocks; production enablement remains gated behind lot 11k and OQ-11.
 
 ## Plan / Todo (lot-based)
@@ -96,3 +101,10 @@ Implement lot 11i of `docs/specs/2026-12-19-raft-peer-mtls-design.md` (ODB-RAFT-
   - [x] Ran `make lint`, `make test-test-forward` (seq `--test-threads=1`: 1223/1223), `make test-release-forward-gates`, `make test-release-fixture-rejection`, `make test-release-snapshot-path` (29/29 + binary refusal), `make measure-forward-tls` (3 runs), `make check-ts`, `make check-no-python`, `make check-manifests`, `make test-recovery`, `make test-image-receipt`, `make test-attribution`, `make test-workflow`, `make check-license`, `make check-image-inputs`, `make test-image-inputs`, `make check-admission`, `make check-ci`, `make scope-check`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`. Noted: `make test` (parallel) hit host CPU load flakes in untouched Raft/root_range tests (all 11i tests passed in every run); `make vitest` hung after `snapshot-join.test.ts` and was cancelled after 13m.
   - [x] Write `.h2a/RAFT11I-REPORT.md` (untracked via `.git/info/exclude`).
   - [x] Run `make clean-target`.
+- [ ] **Lot 8 — Review r1 fixes (`.h2a/REVIEW-raft11i-mistral.md`)**
+  - [x] P1-3: parse IPv6 addresses via `std::net::SocketAddr`/`IpAddr` in `forward_peer_host_with_port` with tests for `::1`, `::1:7000`, `[::1]`.
+  - [x] P1-2: document at `SystemMonotonicClock` and each production `SuspendGuard` check site that suspend detection is pending OQ-11.
+  - [ ] P2-2 & P0-3: single server deadline computation from `ForwardBudgetsAnchor`, unified clock domain, and check fleet/suspend/`S'` before `begin_proposal_until`.
+  - [ ] P0-2: wire `SingleForwardGuard` into `Session::dispatch_unit`, preserve freshest leader hint on `NotSent`, and distinguish retryable pre-dispatch `57P03` rejections (`pre_dispatch: bool`).
+  - [ ] P0-1, P1-1 & P2-3: add in-process node TLS forwarding tests exercising `build_tls_forward_server`/`configure_tls_forwarding`/`forward_to_leader_tls`/`execute_tls_forward_unit`/`execute_leader_unit_with_guard`, real-path `08007` single-effect test with `pause_apply`, and pending-then-suspend `poll_submit_with_guard` test.
+  - [ ] P1-6 & final gates: run full gates including `make check` and `make vitest`, investigate any vitest hang against `origin/main`, append `Review r1 fixes` to `.h2a/RAFT11I-REPORT.md`, and run `make clean-target`.

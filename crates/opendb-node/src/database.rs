@@ -596,6 +596,8 @@ impl SharedDatabase {
         {
             return rejected_outcome("57P03", "forward TLS stream admission refused", None);
         }
+        // PENDING OQ-11: on SystemMonotonicClock, suspend_epoch() is always 0,
+        // so has_suspended() is a no-op in production builds until OQ-11 lands.
         if envelope.suspend_guard.has_suspended(&*envelope.clock) {
             return rejected_outcome("57P03", "monotonic clock suspend detected", None);
         }
@@ -703,6 +705,8 @@ impl SharedDatabase {
                 if guard.require_fleet_enforced && !self.root_range.peer_fleet_enforced() {
                     return rejected_outcome("57P03", "peer fleet is not enforced", None);
                 }
+                // PENDING OQ-11: on SystemMonotonicClock, suspend_epoch() is always 0,
+                // so has_suspended() is a no-op in production builds until OQ-11 lands.
                 if guard.suspend_guard.has_suspended(&*guard.clock) {
                     return rejected_outcome(
                         "57P03",
