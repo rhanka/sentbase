@@ -76,3 +76,10 @@ path (11h), no forwarding (11i), and no k8s changes (11j).
 - [x] **Lot 7 — Final gates & report**
   - [x] `make lint`, `make test`, `make test-test-forward`, `make check`, `make scope-check`, `make check-no-python`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`.
   - [x] Write `.h2a/RAFT11G-REPORT.md` and run `make clean-target`.
+- [x] **Lot 8 — Review r1 fixes (`.h2a/REVIEW-raft11g-mistral.md`)**
+  - [x] P1-1: inbound `PeerHello` staleness/ordering guard, per-half membership log ID & local material generation, `(None, Some(_))` clear in `sync_membership_record`, and rejection tests.
+  - [x] P1-2: split inbound barrier tests, exact `Rejected` message + `inbound_core_submissions == 0`, local mutation check verified and restored.
+  - [x] P2-1 / P2-2: `fleetWriteError` on rollback write failure (re-reading fault hook) and clear stale `fleet_write_dirty` on `Confirmed`.
+  - [x] P2-3: enforce D-22 `add_learner` gate unconditionally when `mode != off` and run its test in both `make test` and `make test-test-forward`.
+  - [x] P2-4 / P2-5 / P2-7: real quorum loss under `immediate`, fresh-follower lost-ack install+purge assertions with `Notify`, notification-based leader/candidate waits.
+  - [x] P2-6: small atomic commits, full gates rerun, report updated, `make clean-target`.
