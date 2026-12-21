@@ -1,10 +1,12 @@
 import { execFile } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, test } from "vitest";
+
+import { labKubectlArgs } from "../../tools/peer-tls-lab/lab.js";
 
 const execFileAsync = promisify(execFile);
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -51,6 +53,18 @@ async function runLabStatus(env: Record<string, string>): Promise<{ code: number
 }
 
 describe("peer TLS lab KUBECONFIG safety guards", () => {
+  test("every kubectl invocation carries --kubeconfig and --context (R2-P2-3)", () => {
+    // All four kubectl call sites route through labKubectlArgs; deleting
+    // either flag from that one prefix must fail here.
+    const args = labKubectlArgs(["get", "pods"]);
+    expect(args.slice(0, 4)).toEqual([
+      "--kubeconfig",
+      join(repoRoot, "tmp", "peer-tls-lab", "kubeconfig"),
+      "--context",
+      "k3d-opendb-peer-tls-lab"
+    ]);
+    expect(args.slice(4)).toEqual(["get", "pods"]);
+  });
   test("refuses when KUBECONFIG is unset", async () => {
     const env = { ...process.env };
     delete env.KUBECONFIG;
@@ -137,7 +151,7 @@ describe("peer TLS lab KUBECONFIG safety guards", () => {
     expect(result.stdout + result.stderr).toContain("current context");
   });
 
-  test("refuses to run 'up' when KUBECONFIG is unset", async () => {
+  test("refuses to run 'run' when KUBECONFIG is unset", async () => {
     const env = { ...process.env };
     delete env.KUBECONFIG;
     try {
@@ -156,6 +170,76 @@ describe("peer TLS lab KUBECONFIG safety guards", () => {
       expect(execError.code).not.toBe(0);
       const output = (execError.stdout ?? "") + (execError.stderr ?? "");
       expect(output).toContain("KUBECONFIG is unset");
+    }
+  });
+
+  test("refuses the 'up' path when KUBECONFIG names an unrelated in-worktree file, before any k3d call (R2-P2-3)", async () => {
+    // Exercises clusterUp itself (not just `run`): an unrelated
+    // in-worktree KUBECONFIG must be refused before the k3d create and
+    // before the kubeconfig write. Deleting the clusterUp preset check
+    // would let the run proceed to those calls and fail these asserts.
+    const dir = makeTempDir("opendb-lab-up-refuse-");
+    const unrelated = join(dir, "other-kubeconfig");
+    writeFileSync(unrelated, "apiVersion: v1\n");
+
+    let code = 0;
+    let output = "";
+    try {
+      const result = await execFileAsync(
+        tsxBin,
+        ["--conditions=@sentropic/source", labPath, "up"],
+        { cwd: repoRoot, env: { ...process.env, KUBECONFIG: unrelated }, timeout: 20_000 }
+      );
+      output = result.stdout + result.stderr;
+    } catch (error) {
+      const execError = error as { code?: number; stdout?: string; stderr?: string };
+      code = execError.code ?? 1;
+      output = (execError.stdout ?? "") + (execError.stderr ?? "");
+    }
+    expect(code).not.toBe(0);
+    expect(output).toContain("only runs against its own kubeconfig");
+    expect(output).not.toContain("creating disposable k3d cluster");
+    expect(output).not.toContain("writing kubeconfig");
+  });
+
+  test("refuses 'up' when the lab directory is a symlink outside the worktree and touches nothing there (R2-P1-4)", async () => {
+    // The canonical containment check must run before any rmSync/k3d/
+    // write: a canary file reachable only through the symlinked lab dir
+    // must survive the refused run untouched.
+    const outsideDir = mkdtempSync(join(tmpdir(), "opendb-lab-symlink-target-"));
+    tempDirs.push(outsideDir);
+    const canary = join(outsideDir, "pki", "sentinel.txt");
+    mkdirSync(join(outsideDir, "pki"), { recursive: true });
+    writeFileSync(canary, "do not delete\n");
+
+    const labDir = join(repoRoot, "tmp", "peer-tls-lab");
+    rmSync(labDir, { recursive: true, force: true });
+    symlinkSync(outsideDir, labDir, "dir");
+    const env = { ...process.env } as Record<string, string>;
+    delete env.KUBECONFIG;
+    try {
+      let code = 0;
+      let output = "";
+      try {
+        const result = await execFileAsync(
+          tsxBin,
+          ["--conditions=@sentropic/source", labPath, "up"],
+          { cwd: repoRoot, env, timeout: 20_000 }
+        );
+        output = result.stdout + result.stderr;
+      } catch (error) {
+        const execError = error as { code?: number; stdout?: string; stderr?: string };
+        code = execError.code ?? 1;
+        output = (execError.stdout ?? "") + (execError.stderr ?? "");
+      }
+      expect(code).not.toBe(0);
+      expect(output).toContain("outside this worktree");
+      expect(output).not.toContain("creating disposable k3d cluster");
+      expect(existsSync(canary)).toBe(true);
+      expect(readFileSync(canary, "utf8")).toBe("do not delete\n");
+    } finally {
+      rmSync(labDir, { force: true });
+      mkdirSync(labDir, { recursive: true });
     }
   });
 });
