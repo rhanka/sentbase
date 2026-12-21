@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -10,10 +10,14 @@ const execFileAsync = promisify(execFile);
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const labPath = join(repoRoot, "tools", "peer-tls-lab", "lab.ts");
 const tsxBin = join(repoRoot, "node_modules", ".bin", process.platform === "win32" ? "tsx.cmd" : "tsx");
+// Review P2-6: scratch directories live under the worktree's own gitignored
+// tmp/, never the shared OS /tmp.
+const scratchRoot = join(repoRoot, "tmp", "peer-tls-lab-test");
 const tempDirs: string[] = [];
 
 function makeTempDir(prefix: string): string {
-  const dir = mkdtempSync(join(tmpdir(), prefix));
+  mkdirSync(scratchRoot, { recursive: true });
+  const dir = mkdtempSync(join(scratchRoot, prefix));
   tempDirs.push(dir);
   return dir;
 }
@@ -61,6 +65,29 @@ describe("peer TLS lab KUBECONFIG safety guards", () => {
     writeFileSync(outsideKubeconfig, "apiVersion: v1\n");
 
     const result = await runLabStatus({ KUBECONFIG: outsideKubeconfig });
+    expect(result.code).not.toBe(0);
+    expect(result.stdout + result.stderr).toContain("outside this worktree");
+  });
+
+  test("refuses a symlink inside the worktree that points outside it (P2-1)", async () => {
+    // resolve() alone would pass the containment check on the symlink's
+    // own path; realpathSync must resolve the chain and refuse. The target
+    // must genuinely live outside the worktree — this one fixture uses the
+    // OS temp dir by necessity (a guard test for outside-worktree paths
+    // needs an outside-worktree path); it is test fixture data, not lab
+    // scratch or log output (P2-6 concerns the latter).
+    const outsideDir = mkdtempSync(join(tmpdir(), "opendb-lab-outside-target-"));
+    tempDirs.push(outsideDir);
+    const outsideKubeconfig = join(outsideDir, "kubeconfig");
+    writeFileSync(outsideKubeconfig, "apiVersion: v1\n");
+    const insideDir = join(repoRoot, "tmp", "peer-tls-lab");
+    mkdirSync(insideDir, { recursive: true });
+    const linkPath = join(insideDir, "symlink-kubeconfig");
+    rmSync(linkPath, { force: true });
+    symlinkSync(outsideKubeconfig, linkPath);
+    tempDirs.push(linkPath);
+
+    const result = await runLabStatus({ KUBECONFIG: linkPath });
     expect(result.code).not.toBe(0);
     expect(result.stdout + result.stderr).toContain("outside this worktree");
   });

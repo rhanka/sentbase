@@ -12,7 +12,6 @@ import {
   symlinkSync,
   writeFileSync
 } from "node:fs";
-import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -21,6 +20,9 @@ import { afterEach, describe, expect, test } from "vitest";
 const execFileAsync = promisify(execFile);
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const stagerPath = join(repoRoot, "tools", "peer-tls-lab", "peer-tls-stager.sh");
+// Review P2-6: scratch directories live under the worktree's own gitignored
+// tmp/, never the shared OS /tmp.
+const scratchRoot = join(repoRoot, "tmp", "peer-tls-stager-test");
 const tempDirs: string[] = [];
 
 // The stager must run under a non-root UID, exactly like the pod's
@@ -30,7 +32,8 @@ const tempDirs: string[] = [];
 const euid = typeof process.geteuid === "function" ? process.geteuid() : -1;
 
 function makeTempDir(prefix: string): string {
-  const dir = mkdtempSync(join(tmpdir(), prefix));
+  mkdirSync(scratchRoot, { recursive: true });
+  const dir = mkdtempSync(join(scratchRoot, prefix));
   tempDirs.push(dir);
   return dir;
 }

@@ -58,6 +58,7 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   symlinkSync,
@@ -104,7 +105,9 @@ class KubeSafetyError extends Error {}
  *
  * Guards (each refuses with a clear error):
  *   1. KUBECONFIG must be set.
- *   2. KUBECONFIG must point inside this worktree.
+ *   2. KUBECONFIG must point inside this worktree — canonicalized with
+ *      realpathSync so a symlink inside the worktree pointing outside is
+ *      refused too (review P2-1).
  *   3. The kubeconfig file must exist (the lab created it).
  *   4. The current context name must match the lab's own cluster name.
  */
@@ -119,35 +122,44 @@ async function verifyKubeSafety(): Promise<{ kubeconfig: string; context: string
   }
 
   const kubeconfig = resolve(kubeconfigEnv);
-  const rel = relative(repoRoot, kubeconfig);
-  if (rel.startsWith("..") || isAbsolute(rel)) {
-    throw new KubeSafetyError(
-      `KUBECONFIG points outside this worktree: ${kubeconfig}. ` +
-        `The lab only runs against a kubeconfig it created itself inside ${repoRoot} ` +
-        `(expected: ${LAB_KUBECONFIG}). Refusing to touch any other cluster.`
-    );
-  }
-
-  if (!existsSync(kubeconfig)) {
+  // Canonicalize before the containment check: resolve() alone lets a
+  // symlink placed inside tmp/peer-tls-lab/ that points outside the
+  // worktree pass the relative() test (review P2-1). The file must exist
+  // (guard 3 below), so realpathSync resolves the whole chain.
+  let canonical: string;
+  try {
+    canonical = realpathSync(kubeconfig);
+  } catch {
     throw new KubeSafetyError(
       `KUBECONFIG file does not exist: ${kubeconfig}. ` +
         "Run the lab with 'up' first so it creates its own isolated cluster and kubeconfig."
     );
   }
+  const rel = relative(repoRoot, canonical);
+  if (rel.startsWith("..") || isAbsolute(rel)) {
+    throw new KubeSafetyError(
+      `KUBECONFIG points outside this worktree: ${kubeconfig} (resolves to ${canonical}). ` +
+        `The lab only runs against a kubeconfig it created itself inside ${repoRoot} ` +
+        `(expected: ${LAB_KUBECONFIG}). Refusing to touch any other cluster.`
+    );
+  }
 
   // Read the current context from the lab's own kubeconfig only. We never
-  // invoke kubectl without --kubeconfig pointing at this file.
+  // invoke kubectl without --kubeconfig pointing at this file and
+  // --context naming the lab's own context (review P2-1: the explicit
+  // --context closes the TOCTOU window if the file changes after this
+  // check).
   let context: string;
   try {
     const { stdout } = await execFileAsync(
       "kubectl",
-      ["--kubeconfig", kubeconfig, "config", "current-context"],
+      ["--kubeconfig", canonical, "--context", LAB_CONTEXT_NAME, "config", "current-context"],
       { timeout: 10_000 }
     );
     context = stdout.trim();
   } catch (error) {
     throw new KubeSafetyError(
-      `cannot read the current context from ${kubeconfig}: ${formatError(error)}`
+      `cannot read the current context from ${canonical}: ${formatError(error)}`
     );
   }
 
@@ -158,7 +170,7 @@ async function verifyKubeSafety(): Promise<{ kubeconfig: string; context: string
     );
   }
 
-  return { kubeconfig, context };
+  return { kubeconfig: canonical, context };
 }
 
 // ----- Result recording ---------------------------------------------------
@@ -200,16 +212,18 @@ async function clusterExists(): Promise<boolean> {
 }
 
 async function clusterUp(): Promise<void> {
-  // If KUBECONFIG is set, it must already point inside this worktree: the
-  // lab never silently overrides a pointer at another cluster.
+  // If KUBECONFIG is set, it must already point at the lab's own
+  // kubeconfig path (review P2-2): silently accepting an unrelated
+  // kubeconfig inside the worktree (another lab's cluster) would surprise
+  // callers by overwriting LAB_KUBECONFIG and reassigning the env var.
   const kubeconfigEnv = process.env.KUBECONFIG;
   if (kubeconfigEnv !== undefined && kubeconfigEnv.trim() !== "") {
     const pointed = resolve(kubeconfigEnv);
-    const rel = relative(repoRoot, pointed);
-    if (rel.startsWith("..") || isAbsolute(rel)) {
+    if (pointed !== LAB_KUBECONFIG) {
       throw new KubeSafetyError(
-        `KUBECONFIG points outside this worktree: ${pointed}. ` +
-          "Refusing to create the lab cluster while KUBECONFIG names another tree."
+        `KUBECONFIG is set to ${pointed}, but the lab only runs against its own ` +
+          `kubeconfig ${LAB_KUBECONFIG}. Unset KUBECONFIG or point it at the lab's ` +
+          "own file; refusing to create the lab cluster while KUBECONFIG names another one."
       );
     }
   }
@@ -465,23 +479,24 @@ function publishSourceGeneration(generation: string): void {
     writeFileSync(join(genDir, "tls.key"), readFileSync(join(PKI_PRIVATE, `node-${nodeId}.key`)), { mode: 0o644 });
     writeFileSync(join(genDir, "ca.crt"), readFileSync(join(PKI_PRIVATE, "ca.crt")), { mode: 0o644 });
     // Switch the pointer by rename: create the new symlink beside the old
-    // one, then rename it over. A reader sees either pointer, never a mix.
+    // one, then rename it over. POSIX rename(2) replaces an existing
+    // symlink atomically — removing the old one first (the pre-review
+    // code) opened a window where `current` did not exist at all (P1-7).
     const tmp = join(podDir, `.current.tmp.${process.pid}`);
     rmSync(tmp, { force: true });
     symlinkSync(generation, tmp);
-    rmSync(join(podDir, "current"), { force: true });
     renameSync(tmp, join(podDir, "current"));
   }
 }
 
-// ----- kubectl helpers (always with the lab kubeconfig) -------------------
+// ----- kubectl helpers (always with the lab kubeconfig and context) -------
 
 let labKubeconfig: string = LAB_KUBECONFIG;
 
 async function kubectl(args: string[], options: { timeout?: number } = {}): Promise<string> {
   const { stdout } = await execFileAsync(
     "kubectl",
-    ["--kubeconfig", labKubeconfig, ...args],
+    ["--kubeconfig", labKubeconfig, "--context", LAB_CONTEXT_NAME, ...args],
     { timeout: options.timeout ?? 30_000, maxBuffer: 16 * 1024 * 1024 }
   );
   return stdout;
@@ -499,9 +514,13 @@ async function kubectlWithStdin(
   options: { timeout?: number } = {}
 ): Promise<string> {
   return await new Promise<string>((resolvePromise, reject) => {
-    const child = spawn("kubectl", ["--kubeconfig", labKubeconfig, ...args], {
-      stdio: ["pipe", "pipe", "pipe"]
-    });
+    const child = spawn(
+      "kubectl",
+      ["--kubeconfig", labKubeconfig, "--context", LAB_CONTEXT_NAME, ...args],
+      {
+        stdio: ["pipe", "pipe", "pipe"]
+      }
+    );
     const timeoutMs = options.timeout ?? 30_000;
     let stdout = "";
     let stderr = "";
@@ -597,7 +616,11 @@ async function readPodStatus(podName: string): Promise<PodStatus> {
   const localPort = nextLocalPort++;
   const pf = spawn(
     "kubectl",
-    ["--kubeconfig", labKubeconfig, "-n", LAB_NAMESPACE, "port-forward", `pod/${podName}`, `${localPort}:8080`],
+    [
+      "--kubeconfig", labKubeconfig,
+      "--context", LAB_CONTEXT_NAME,
+      "-n", LAB_NAMESPACE, "port-forward", `pod/${podName}`, `${localPort}:8080`
+    ],
     { stdio: ["ignore", "pipe", "pipe"] }
   );
 
