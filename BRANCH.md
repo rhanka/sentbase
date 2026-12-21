@@ -82,11 +82,11 @@ Implement lot 11i of `docs/specs/2026-12-19-raft-peer-mtls-design.md` (ODB-RAFT-
   - [x] Add `is_effective_member`, `effective_member_addr`, `is_current_leader`, `peer_tls`, and `forward_auth_gate` on `RootRangeRaftHarness` / `RootRange`.
   - [x] Thread optional `SubmissionGuard` (`MonotonicClock` + `suspend_epoch` + `submission_deadline`) through `Proposal` to `submit_expect` final poll.
   - [x] Commit atomically.
-- [ ] **Lot 5 — Node wiring, addressing & gates (`config.rs`, `database.rs`, `main.rs`, `health.rs`)**
-  - [ ] Add `resolve_forward_peer_addr` (explicit map precedence over membership address + forward port).
-  - [ ] Unify `execute_forward_unit` / `forward_to_leader` with TLS path gated on `peer_fleet_enforced()` while keeping `validate_forwarding_gates()` refusing `OPENDB_FORWARD_WRITES=on` in shipping builds and fixture behavior intact.
-  - [ ] Update `docs/notes/raft-not-leader-forwarding-v2-2026-12-11.md` with §8 (11i status).
-  - [ ] Commit atomically.
+- [x] **Lot 5 — Node wiring, addressing & gates (`config.rs`, `database.rs`, `main.rs`, `health.rs`)**
+  - [x] Add `resolve_forward_peer_addr` (explicit map precedence over membership address + forward port).
+  - [x] Unify `execute_forward_unit` / `forward_to_leader` with TLS path gated on `peer_fleet_enforced()` while keeping `validate_forwarding_gates()` refusing `OPENDB_FORWARD_WRITES=on` in shipping builds and fixture behavior intact.
+  - [x] Update `docs/notes/raft-not-leader-forwarding-v2-2026-12-11.md` with §8 (11i status).
+  - [x] Commit atomically.
 - [ ] **Lot 6 — Deterministic transport tests, release tests & measurements**
   - [ ] Add deterministic TLS forwarding transport tests in `forward.rs` and `raft.rs` (`peer_tls_11i_tests`): suspend through final poll, `Hello` mismatch, foreign origin (shipping silent close & fixture `57P03`), non-member, member removed / leadership change between `Hello` and dispatch, plaintext refused, `0A000`, `NotSent` before write, flush counted as write, forwarding-note items over TLS.
   - [ ] Repeat forward measurements (release profile) and record numbers in report.

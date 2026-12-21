@@ -249,6 +249,32 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Constructs the production TLS-only forward ingress (ODB-RAFT-11i, spec §11.2).
+/// Not called from `main()` while `validate_forwarding_gates()` still refuses
+/// `OPENDB_FORWARD_WRITES=on` in shipping builds (enablement belongs to lot 11k
+/// pending OQ-11).
+#[allow(dead_code)]
+fn build_tls_forward_server(
+    config: &NodeConfig,
+    shared: Arc<SharedDatabase>,
+) -> Option<Arc<opendb_consensus::forward::TlsForwardServer>> {
+    use opendb_consensus::forward::{TlsForwardHandler, TlsForwardServer};
+    let peer_tls = shared.root_range().peer_tls()?;
+    let auth_gate = shared.root_range().forward_auth_gate()?;
+    let handler_shared = Arc::clone(&shared);
+    let handler: TlsForwardHandler = Arc::new(move |envelope| {
+        let shared = Arc::clone(&handler_shared);
+        Box::pin(async move { shared.execute_tls_forward_unit(envelope).await })
+    });
+    Some(Arc::new(TlsForwardServer::new(
+        config.node_id,
+        peer_tls,
+        auth_gate,
+        handler,
+        std::time::Duration::from_millis(config.write_deadline_ms),
+    )))
+}
+
 /// Retries `ensure_bootstrapped` while the local WAL has no root descriptor.
 ///
 /// In OpenRaft mode, the initial call at open time can race with leader
