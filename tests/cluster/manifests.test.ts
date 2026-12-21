@@ -350,7 +350,12 @@ test("the inline peer-TLS stager command runs and stages a flat Secret source", 
   const script = command[2] ?? "";
   expect(script).toContain("peer-tls-secret");
 
-  const root = mkdtempSync(join(tmpdir(), "opendb-inline-stager-"));
+  // Review R2-P2-6: scratch under the worktree's gitignored tmp/, never
+  // the shared OS temp dir (the pre-existing tmpdir() fixtures above
+  // predate this branch; this one does not).
+  const inlineScratchRoot = join(repoRoot, "tmp", "peer-tls-stager-inline-test");
+  mkdirSync(inlineScratchRoot, { recursive: true });
+  const root = mkdtempSync(join(inlineScratchRoot, "opendb-inline-stager-"));
   tempDirs.push(root);
   // Rewrite the hardcoded mount paths to the scratch directories.
   const src = join(root, "src");
