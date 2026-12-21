@@ -98,8 +98,8 @@ Implement lot 11j of `docs/specs/2026-12-19-raft-peer-mtls-design.md` (§14 "11j
   - [x] Guard tests (`tests/tools/peer-tls-lab-guards.test.ts`): unset KUBECONFIG, outside worktree, non-existent file, context mismatch, run refusal.
   - [x] Render tests (`tests/tools/peer-tls-lab-render.test.ts`): the lab transform of the base StatefulSet (image tag, per-pod subPathExpr, hostPath source volume, OnDelete) and the invariants that stay byte-identical to the base (node env, stager command, startup probe, read-only staging mount).
   - [x] Commit atomically; lot gate: `make check-ts` + guard tests + render tests.
-- [ ] **Lot 5 — Final validation**
-  - [ ] Gates one at a time: `make lint`, `make test`, `make check`, `make scope-check`, `make check-no-python`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`, then the lab target.
-  - [ ] Lab transcript summary in `.h2a/RAFT11J-REPORT.md` with the KUBECONFIG path and context name used.
-  - [ ] Tear down the lab cluster; `make clean-target`.
+- [x] **Lot 5 — Final validation**
+  - [x] Gates one at a time: `make lint`, `make test`, `make check`, `make scope-check`, `make check-no-python`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`, then the lab target.
+  - [x] Lab transcript summary in `.h2a/RAFT11J-REPORT.md` with the KUBECONFIG path and context name used.
+  - [x] Tear down the lab cluster; `make clean-target`.
   - [ ] Owner sign-off; remove `BRANCH.md` in the last commit before merge.
