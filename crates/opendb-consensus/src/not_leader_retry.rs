@@ -95,6 +95,128 @@ pub fn clamp_remote_budgets(
     (submission, deadline)
 }
 
+/// Tolerance for increases in `CLOCK_BOOTTIME - CLOCK_MONOTONIC` before
+/// treating the jump as a host suspend (OQ-11 owner decision, 2026-12-21).
+///
+/// Reading `CLOCK_BOOTTIME` immediately before `CLOCK_MONOTONIC` means
+/// scheduling preemption between the two calls can only shrink the measured
+/// difference, never inflate it. On Linux both clocks share the same NTP
+/// slewing and clocksource, so non-suspend jitter (vDSO/hypervisor noise)
+/// stays well below 1 ms; 10 ms provides >10x headroom against false
+/// positives while still catching brief VM pauses and host suspends that
+/// could invalidate forwarding deadlines.
+pub const SUSPEND_OFFSET_TOLERANCE: Duration = Duration::from_millis(10);
+
+/// Error returned on targets outside the OQ-11 supported platform matrix.
+pub const UNSUPPORTED_FORWARD_PLATFORM_REASON: &str =
+    "production forwarding is supported only on Linux x86_64 and arm64 (OQ-11)";
+
+/// Fails closed on targets outside the OQ-11 supported platform matrix
+/// (owner decision 2026-12-21: Linux x86_64 and arm64 only).
+pub fn validate_forwarding_platform() -> Result<(), &'static str> {
+    #[cfg(target_os = "linux")]
+    {
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            Ok(())
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            Err(UNSUPPORTED_FORWARD_PLATFORM_REASON)
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(UNSUPPORTED_FORWARD_PLATFORM_REASON)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_clock(clock_id: libc::clockid_t) -> Option<Duration> {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid, properly aligned writable pointer.
+    let rc = unsafe { libc::clock_gettime(clock_id, &mut ts) };
+    if rc != 0 || ts.tv_sec < 0 || ts.tv_nsec < 0 {
+        return None;
+    }
+    let secs = u64::try_from(ts.tv_sec).ok()?;
+    let nanos = u32::try_from(ts.tv_nsec).ok()?;
+    if nanos >= 1_000_000_000 {
+        return None;
+    }
+    Some(Duration::new(secs, nanos))
+}
+
+/// Reads `(CLOCK_BOOTTIME - CLOCK_MONOTONIC)` on Linux via `libc::clock_gettime`.
+///
+/// `CLOCK_BOOTTIME` is read immediately before `CLOCK_MONOTONIC` so a
+/// scheduling preemption between the two calls can only shrink the measured
+/// difference rather than inflate it and cause a false suspend trip.
+#[cfg(target_os = "linux")]
+fn sample_boottime_monotonic_offset() -> Option<Duration> {
+    let boottime = read_linux_clock(libc::CLOCK_BOOTTIME)?;
+    let monotonic = read_linux_clock(libc::CLOCK_MONOTONIC)?;
+    Some(boottime.saturating_sub(monotonic))
+}
+
+type OffsetSampler = dyn Fn() -> Option<Duration> + Send + Sync;
+
+#[derive(Debug)]
+struct SuspendDetectorState {
+    baseline_offset: Option<Duration>,
+    epoch: u64,
+}
+
+#[derive(Debug)]
+struct SuspendDetector {
+    tolerance: Duration,
+    state: std::sync::Mutex<SuspendDetectorState>,
+}
+
+impl SuspendDetector {
+    fn new(initial_offset: Option<Duration>, tolerance: Duration) -> Self {
+        Self {
+            tolerance,
+            state: std::sync::Mutex::new(SuspendDetectorState {
+                baseline_offset: initial_offset,
+                epoch: 0,
+            }),
+        }
+    }
+
+    fn observe(&self, sample: Option<Duration>) -> u64 {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match sample {
+            Some(delta) => match state.baseline_offset {
+                None => {
+                    state.baseline_offset = Some(delta);
+                }
+                Some(baseline) if delta > baseline.saturating_add(self.tolerance) => {
+                    state.epoch = state.epoch.saturating_add(1);
+                    state.baseline_offset = Some(delta);
+                }
+                Some(_) => {
+                    // Do not lower baseline on smaller readings (e.g. preemption
+                    // between CLOCK_BOOTTIME and CLOCK_MONOTONIC), and do not
+                    // drift baseline upward on sub-tolerance increases so
+                    // cumulative jumps exceeding tolerance still trip.
+                }
+            },
+            None => {
+                // Fail closed if reading CLOCK_BOOTTIME/CLOCK_MONOTONIC fails.
+                state.epoch = state.epoch.saturating_add(1);
+            }
+        }
+        state.epoch
+    }
+}
+
 /// Injectable monotonic clock for forwarding budget and suspend enforcement
 /// (ODB-RAFT-11i, spec §11.2 / D-18).
 ///
@@ -109,32 +231,66 @@ pub trait MonotonicClock: Send + Sync {
     /// Callers snapshot this value at `HelloAck` and verify it has not
     /// changed before any handoff or enqueue poll (§11.2).
     ///
-    /// PENDING OQ-11 / `UNVERIFIED-8`: this default always returns `0`, and
-    /// [`SystemMonotonicClock`] does not override it. Real-platform suspend
-    /// detection is NOT yet implemented; today this check is a no-op on the
-    /// system clock and is exercised only by injectable virtual clocks in tests.
+    /// [`SystemMonotonicClock`] overrides this on Linux by comparing
+    /// `CLOCK_BOOTTIME` and `CLOCK_MONOTONIC` (OQ-11, 2026-12-21); on
+    /// non-Linux targets production forwarding is refused at startup and
+    /// transport boundaries via [`validate_forwarding_platform`].
     fn suspend_epoch(&self) -> u64 {
         0
     }
 }
 
-/// Production monotonic clock backed by `std::time::Instant`.
+/// Production monotonic clock backed by `std::time::Instant` and, on Linux,
+/// suspend detection from `CLOCK_BOOTTIME - CLOCK_MONOTONIC` via
+/// `libc::clock_gettime` (OQ-11 owner decision, 2026-12-21).
 ///
-/// PENDING OQ-11 / `UNVERIFIED-8`: [`Self::suspend_epoch`] inherits the
-/// default `0` forever (no OS suspend detection yet), and empirical
-/// cross-platform clock-rate bounds `r` are not yet collected. Every
-/// [`SuspendGuard::has_suspended`] check on this clock is therefore a no-op
-/// until OQ-11 lands; shipping builds continue to refuse
-/// `OPENDB_FORWARD_WRITES=on`.
-#[derive(Debug)]
+/// The epoch advances whenever `CLOCK_BOOTTIME - CLOCK_MONOTONIC` grows by
+/// more than [`SUSPEND_OFFSET_TOLERANCE`] (or if a clock read fails). On
+/// non-Linux targets production forwarding is refused (fail closed) by
+/// [`validate_forwarding_platform`]. Empirical Kubernetes lab evidence for
+/// this detector and [`ClockRateBound::FORWARD_RATE_BOUND`] belongs to lot
+/// 11k (`UNVERIFIED-8`).
 pub struct SystemMonotonicClock {
     origin: std::time::Instant,
+    detector: SuspendDetector,
+    sampler: Option<Arc<OffsetSampler>>,
+}
+
+impl std::fmt::Debug for SystemMonotonicClock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SystemMonotonicClock")
+            .field("origin", &self.origin)
+            .field("detector", &self.detector)
+            .field("has_custom_sampler", &self.sampler.is_some())
+            .finish()
+    }
 }
 
 impl SystemMonotonicClock {
     pub fn new() -> Self {
+        #[cfg(target_os = "linux")]
+        let initial_offset = sample_boottime_monotonic_offset();
+        #[cfg(not(target_os = "linux"))]
+        let initial_offset = None;
         Self {
             origin: std::time::Instant::now(),
+            detector: SuspendDetector::new(initial_offset, SUSPEND_OFFSET_TOLERANCE),
+            sampler: None,
+        }
+    }
+
+    /// Constructs a clock whose suspend detector reads from `sampler` instead
+    /// of `libc::clock_gettime`, allowing tests to inject a
+    /// `CLOCK_BOOTTIME - CLOCK_MONOTONIC` jump deterministically.
+    #[cfg(test)]
+    pub(crate) fn with_offset_sampler(
+        sampler: impl Fn() -> Option<Duration> + Send + Sync + 'static,
+    ) -> Self {
+        let initial_offset = sampler();
+        Self {
+            origin: std::time::Instant::now(),
+            detector: SuspendDetector::new(initial_offset, SUSPEND_OFFSET_TOLERANCE),
+            sampler: Some(Arc::new(sampler)),
         }
     }
 }
@@ -148,6 +304,24 @@ impl Default for SystemMonotonicClock {
 impl MonotonicClock for SystemMonotonicClock {
     fn now(&self) -> Duration {
         self.origin.elapsed()
+    }
+
+    fn suspend_epoch(&self) -> u64 {
+        match &self.sampler {
+            Some(sampler) => self.detector.observe(sampler()),
+            None => {
+                #[cfg(target_os = "linux")]
+                {
+                    self.detector.observe(sample_boottime_monotonic_offset())
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    // Non-Linux targets have no OQ-11 suspend detector and are
+                    // refused (fail closed) by `validate_forwarding_platform`.
+                    0
+                }
+            }
+        }
     }
 }
 
@@ -169,6 +343,20 @@ impl ClockRateBound {
     pub const UNIT: Self = Self {
         numerator: 1,
         denominator: 1,
+    };
+
+    /// Conservative lower bound `r = 0.999` (`999 / 1000`, 1000 ppm — 10x
+    /// typical crystal drift) on the leader-to-follower monotonic clock-rate
+    /// ratio on Linux x86_64/arm64 hosts (OQ-11 owner decision, 2026-12-21;
+    /// spec §11.2, §18).
+    ///
+    /// The follower scales both remaining budgets once by this bound after
+    /// `HelloAck`, rounding down, and rejects a zero result. Empirical
+    /// Kubernetes lab evidence confirming this premise belongs to lot 11k
+    /// (`UNVERIFIED-8`).
+    pub const FORWARD_RATE_BOUND: Self = Self {
+        numerator: 999,
+        denominator: 1000,
     };
 
     /// Constructs a bound `numerator / denominator` with `0 < numerator <= denominator`.
@@ -210,7 +398,7 @@ impl ClockRateBound {
 
 impl Default for ClockRateBound {
     fn default() -> Self {
-        Self::UNIT
+        Self::FORWARD_RATE_BOUND
     }
 }
 
@@ -257,9 +445,11 @@ impl SuspendGuard {
 
     /// Returns `true` if `clock`'s suspend epoch changed since capture.
     ///
-    /// PENDING OQ-11 / `UNVERIFIED-8`: on [`SystemMonotonicClock`] the epoch
-    /// is always `0`, so this check is currently a no-op in production builds
-    /// and is proven only against injectable virtual clocks in tests.
+    /// On Linux, [`SystemMonotonicClock`] advances the epoch whenever
+    /// `CLOCK_BOOTTIME - CLOCK_MONOTONIC` grows beyond
+    /// [`SUSPEND_OFFSET_TOLERANCE`] (OQ-11, 2026-12-21) or if reading the
+    /// clocks fails. Non-Linux targets are refused at startup and transport
+    /// boundaries by [`validate_forwarding_platform`].
     pub fn has_suspended(self, clock: &dyn MonotonicClock) -> bool {
         clock.suspend_epoch() != self.epoch
     }
@@ -1075,6 +1265,140 @@ mod clock_tests {
             Poll::Ready(Err(EnqueueAbort::DeadlineExpired))
         );
         assert_eq!(polls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn oq11_forward_rate_bound_scales_rounds_down_and_rejects_zero() {
+        let r = ClockRateBound::FORWARD_RATE_BOUND;
+        assert_eq!(r.numerator(), 999);
+        assert_eq!(r.denominator(), 1000);
+        assert_eq!(ClockRateBound::default(), r);
+
+        // Exact scaling: 10_000 ms -> 9_990 ms, 8_000 ms -> 7_992 ms.
+        assert_eq!(
+            compute_forwarded_remaining_budgets(
+                Duration::from_millis(8_000),
+                Duration::from_millis(10_000),
+                r,
+            ),
+            Some((7_992, 9_990))
+        );
+
+        // Rounding down at nanosecond and millisecond boundaries:
+        // 1_001 ns * 999 / 1000 = 999.999 ns -> 999 ns.
+        assert_eq!(
+            r.scale_down(Duration::from_nanos(1_001)),
+            Duration::from_nanos(999)
+        );
+        // 1_001 ms * 999 / 1000 = 999.999 ms -> 999 ms.
+        assert_eq!(
+            compute_forwarded_remaining_budgets(
+                Duration::from_millis(1_001),
+                Duration::from_millis(2_001),
+                r,
+            ),
+            Some((999, 1_998))
+        );
+        // 1_002 us * 999 / 1000 = 1_000.998 us -> 1 ms (smallest non-zero ms).
+        assert_eq!(
+            compute_forwarded_remaining_budgets(
+                Duration::from_micros(1_002),
+                Duration::from_micros(1_002),
+                r,
+            ),
+            Some((1, 1))
+        );
+
+        // Zero rejection: 1_000 us * 999 / 1000 = 999 us -> 0 ms.
+        assert_eq!(
+            compute_forwarded_remaining_budgets(
+                Duration::from_micros(1_000),
+                Duration::from_secs(1),
+                r,
+            ),
+            None
+        );
+        // 1_001 us * 999 / 1000 = 999.999 us -> 0 ms.
+        assert_eq!(
+            compute_forwarded_remaining_budgets(
+                Duration::from_micros(1_001),
+                Duration::from_secs(1),
+                r,
+            ),
+            None
+        );
+        // Outcome scaling to 0 ms is also rejected.
+        assert_eq!(
+            compute_forwarded_remaining_budgets(
+                Duration::from_micros(1_000),
+                Duration::from_micros(1_001),
+                r,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn system_monotonic_clock_detects_injected_boottime_monotonic_jump() {
+        let offset_ns = Arc::new(std::sync::Mutex::new(Some(Duration::from_secs(500))));
+        let sampler_offset = Arc::clone(&offset_ns);
+        let clock = SystemMonotonicClock::with_offset_sampler(move || {
+            *sampler_offset.lock().expect("offset mutex")
+        });
+        let guard = SuspendGuard::capture(&clock);
+        assert_eq!(guard.epoch(), 0);
+        assert!(!guard.has_suspended(&clock));
+
+        // Sub-tolerance jitter does not advance the epoch.
+        *offset_ns.lock().expect("offset mutex") =
+            Some(Duration::from_secs(500) + Duration::from_millis(6));
+        assert!(!guard.has_suspended(&clock));
+        assert_eq!(clock.suspend_epoch(), 0);
+
+        // A shrinking reading (e.g. preemption between BOOTTIME and MONOTONIC)
+        // does not trip or lower the baseline.
+        *offset_ns.lock().expect("offset mutex") =
+            Some(Duration::from_secs(500) - Duration::from_millis(50));
+        assert!(!guard.has_suspended(&clock));
+        *offset_ns.lock().expect("offset mutex") = Some(Duration::from_secs(500));
+        assert!(!guard.has_suspended(&clock));
+
+        // Cumulative increase from baseline beyond tolerance (6 + 5 = 11 ms > 10 ms)
+        // advances the epoch and trips SuspendGuard.
+        *offset_ns.lock().expect("offset mutex") =
+            Some(Duration::from_secs(500) + Duration::from_millis(11));
+        assert!(guard.has_suspended(&clock));
+        let epoch_after_jump = clock.suspend_epoch();
+        assert_eq!(epoch_after_jump, 1);
+
+        // A fresh guard captured after the jump stays clean at the new baseline.
+        let guard2 = SuspendGuard::capture(&clock);
+        assert_eq!(guard2.epoch(), 1);
+        assert!(!guard2.has_suspended(&clock));
+
+        // A large host suspend jump (e.g. 30 s) trips guard2 immediately.
+        *offset_ns.lock().expect("offset mutex") =
+            Some(Duration::from_secs(530) + Duration::from_millis(11));
+        assert!(guard2.has_suspended(&clock));
+        assert_eq!(clock.suspend_epoch(), 2);
+
+        // A clock read failure (None) fails closed by advancing the epoch.
+        let guard3 = SuspendGuard::capture(&clock);
+        *offset_ns.lock().expect("offset mutex") = None;
+        assert!(guard3.has_suspended(&clock));
+        assert_eq!(clock.suspend_epoch(), 4);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_system_monotonic_clock_reads_boottime_and_monotonic() {
+        assert!(sample_boottime_monotonic_offset().is_some());
+        let clock = SystemMonotonicClock::new();
+        let guard = SuspendGuard::capture(&clock);
+        assert!(!guard.has_suspended(&clock));
+        assert_eq!(clock.suspend_epoch(), 0);
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        assert!(validate_forwarding_platform().is_ok());
     }
 
     // NOTE (Review r1 P1-1): the real-path 08007 single-effect / no-replay test
