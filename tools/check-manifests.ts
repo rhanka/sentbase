@@ -617,44 +617,73 @@ function containerEnvironments(manifest: Manifest): Array<Record<string, unknown
 
 // ODB-RAFT-11j (§12.2 Isolation): the base ships a NetworkPolicy
 // restricting the peer and forward ports to the cluster's own pods.
+// The forward port is 7400 (the OPENDB_FORWARD_ADDR default,
+// crates/opendb-node/src/config.rs); the admin port 7300 binds loopback by
+// default and is deliberately not opened (review P1-4).
+const PEER_PORT = 7000;
+const FORWARD_PORT = 7400;
+
 function assertNetworkPolicy(policy: Manifest): void {
   const key = "NetworkPolicy/opendb-peer-isolation";
   const spec = requireRecordField(policy, "spec", key);
   const podSelector = requireRecordField(spec, "podSelector", `${key}.spec`);
   const matchLabels = requireRecordField(podSelector, "matchLabels", `${key}.spec.podSelector`);
+  // Both labels scope the policy to this cluster's own pods (review P2-5:
+  // the instance label, not only the app name).
   expectEqual(matchLabels[APP_LABEL_KEY], APP_LABEL_VALUE, `${key}.spec.podSelector.matchLabels`);
+  expectEqual(matchLabels[INSTANCE_LABEL_KEY], expectedClusterName, `${key}.spec.podSelector.matchLabels`);
 
   const policyTypes = requireStringArrayField(spec, "policyTypes", `${key}.spec`);
   expectIncludes(policyTypes, "Ingress", `${key}.spec.policyTypes`);
 
   const ingress = requireArrayField(spec, "ingress", `${key}.spec`);
-  // Find the rule that restricts the peer and forward ports to the
-  // cluster's own pods. Port numbers are YAML integers.
+  // Every ingress rule is inspected (review P2-5): no rule may open the
+  // peer or forward port broadly — a rule without `from`, or without
+  // `ports`, or whose `from[]` entries are not all the cluster's own pods.
   let peerRule: Record<string, unknown> | undefined;
-  for (const rule of ingress) {
-    const record = requireRecord(rule, `${key}.spec.ingress[]`);
-    const ports = requireArrayField(record, "ports", `${key}.spec.ingress[].ports`);
-    const portNumbers = ports.map((p) => {
-      const portRecord = requireRecord(p, `${key}.spec.ingress[].ports[]`);
+  for (const [index, rule] of ingress.entries()) {
+    const ruleContext = `${key}.spec.ingress[${index}]`;
+    const record = requireRecord(rule, ruleContext);
+    const ports = record.ports === undefined
+      ? undefined
+      : requireArrayField(record, "ports", `${ruleContext}.ports`);
+    const portNumbers = (ports ?? []).map((p) => {
+      const portRecord = requireRecord(p, `${ruleContext}.ports[]`);
       return portRecord.port;
     });
-    if (portNumbers.includes(7000) && portNumbers.includes(7300)) {
+    const opensPeerOrForward =
+      ports === undefined ||
+      portNumbers.includes(PEER_PORT) ||
+      portNumbers.includes(FORWARD_PORT);
+    if (!opensPeerOrForward) {
+      continue;
+    }
+    // A rule that reaches the peer or forward port (or all ports) must
+    // restrict every `from[]` entry to the cluster's own pods.
+    const from = requireArrayField(record, "from", `${ruleContext}.from`);
+    if (from.length === 0) {
+      fail(`${ruleContext} opens port(s) ${portNumbers.join(",") || "all"} with an empty ` +
+        "`from`: the peer and forward ports must stay inside the cluster's own pods");
+    }
+    for (const [fromIndex, entry] of from.entries()) {
+      const fromContext = `${ruleContext}.from[${fromIndex}]`;
+      const entryRecord = requireRecord(entry, fromContext);
+      const fromPodSelector = requireRecordField(entryRecord, "podSelector", fromContext);
+      const fromMatchLabels = requireRecordField(fromPodSelector, "matchLabels", `${fromContext}.podSelector`);
+      expectEqual(fromMatchLabels[APP_LABEL_KEY], APP_LABEL_VALUE, `${fromContext}.podSelector.matchLabels`);
+      expectEqual(fromMatchLabels[INSTANCE_LABEL_KEY], expectedClusterName, `${fromContext}.podSelector.matchLabels`);
+    }
+    if (portNumbers.includes(PEER_PORT) && portNumbers.includes(FORWARD_PORT)) {
       peerRule = record;
-      break;
     }
   }
   if (peerRule === undefined) {
-    fail(`${key}.spec.ingress must have a rule covering ports 7000 and 7300`);
+    fail(`${key}.spec.ingress must have a rule covering ports ${PEER_PORT} and ${FORWARD_PORT} ` +
+      "restricted to the cluster's own pods");
   }
-  const from = requireArrayField(peerRule, "from", `${key}.spec.ingress[peer].from`);
-  const podSelectorFrom = requireRecord(from[0], `${key}.spec.ingress[peer].from[0]`);
-  const fromPodSelector = requireRecordField(podSelectorFrom, "podSelector", `${key}.spec.ingress[peer].from[0]`);
-  const fromMatchLabels = requireRecordField(fromPodSelector, "matchLabels", `${key}.spec.ingress[peer].from[0].podSelector`);
-  expectEqual(fromMatchLabels[APP_LABEL_KEY], APP_LABEL_VALUE, `${key}.spec.ingress[peer].from[0].podSelector.matchLabels`);
-  expectEqual(fromMatchLabels[INSTANCE_LABEL_KEY], expectedClusterName, `${key}.spec.ingress[peer].from[0].podSelector.matchLabels`);
 }
 
-// ODB-RAFT-11j (§12.2 Staging): the peer-TLS stager init container, the
+// ODB-RAFT-11j (§12.2 Staging): the peer-TLS stager native sidecar, the
 // startup probe that gates the node on first publication, the read-only
 // node mount, and the features-off mode default.
 function assertPeerTlsStaging(): void {
@@ -664,16 +693,27 @@ function assertPeerTlsStaging(): void {
   const templateSpec = requireRecordField(template, "spec", "StatefulSet/opendb.spec.template.spec");
   const podContext = "StatefulSet/opendb.spec.template.spec";
 
-  // The stager init container.
+  // The stager init container, running as a native sidecar (review P1-2:
+  // restartPolicy Always keeps it watching rotations without a pod restart).
   const initContainers = requireArrayField(templateSpec, "initContainers", podContext);
   const stager = requireNamedRecord(initContainers, "peer-tls-stager", `${podContext}.initContainers`);
   const stagerContext = `${podContext}.initContainers[name=peer-tls-stager]`;
+  expectEqual(stager.restartPolicy, "Always", `${stagerContext}.restartPolicy`);
   const stagerSecurity = requireRecordField(stager, "securityContext", stagerContext);
   expectEqual(stagerSecurity.runAsUser, runtimeUid, `${stagerContext}.securityContext.runAsUser`);
   expectEqual(stagerSecurity.runAsGroup, runtimeUid, `${stagerContext}.securityContext.runAsGroup`);
   expectEqual(stagerSecurity.runAsNonRoot, true, `${stagerContext}.securityContext.runAsNonRoot`);
   expectEqual(stagerSecurity.allowPrivilegeEscalation, false, `${stagerContext}.securityContext.allowPrivilegeEscalation`);
   expectEqual(stagerSecurity.readOnlyRootFilesystem, true, `${stagerContext}.securityContext.readOnlyRootFilesystem`);
+  // Review P2-5: capabilities drop ALL and the seccomp profile are asserted
+  // on the stager, not only on the node container.
+  const capabilities = requireRecordField(stagerSecurity, "capabilities", `${stagerContext}.securityContext`);
+  const drop = requireArrayField(capabilities, "drop", `${stagerContext}.securityContext.capabilities`);
+  if (!drop.map(String).includes("ALL")) {
+    fail(`${stagerContext}.securityContext.capabilities.drop must include "ALL"`);
+  }
+  const seccomp = requireRecordField(stagerSecurity, "seccompProfile", `${stagerContext}.securityContext`);
+  expectEqual(seccomp.type, "RuntimeDefault", `${stagerContext}.securityContext.seccompProfile.type`);
 
   const stagerMounts = requireArrayField(stager, "volumeMounts", stagerContext);
   const secretMount = requireNamedRecord(stagerMounts, "peer-tls-secret", `${stagerContext}.volumeMounts`);
@@ -704,13 +744,34 @@ function assertPeerTlsStaging(): void {
   assertValueEnv(env, "OPENDB_PEER_TLS_KEY", "/run/opendb/peer-tls/current/tls.key", `${nodeContext}.env`);
   assertValueEnv(env, "OPENDB_PEER_TLS_CA", "/run/opendb/peer-tls/current/ca.crt", `${nodeContext}.env`);
 
-  // The volumes: the Secret (provisioned out of band) and the memory-backed
+  // Review P1-4: the forward container port is 7400 (the OPENDB_FORWARD_ADDR
+  // default); the admin port 7300 binds loopback and is not exposed.
+  const ports = requireArrayField(nodeContainer, "ports", nodeContext);
+  const portNumbers = ports.map((p) => requireRecord(p, `${nodeContext}.ports[]`).containerPort);
+  if (!portNumbers.includes(FORWARD_PORT)) {
+    fail(`${nodeContext}.ports must include the forward port ${FORWARD_PORT}`);
+  }
+  if (portNumbers.includes(7300)) {
+    fail(`${nodeContext}.ports must not expose the loopback admin port 7300`);
+  }
+
+  // The volumes: the Secret (provisioned out of band, three FLAT keys — a
+  // Secret volume cannot carry symlinks, review P1-3) and the memory-backed
   // staging volume.
   const volumes = requireArrayField(templateSpec, "volumes", podContext);
   const volumeContext = `${podContext}.volumes`;
   const secretVolume = requireNamedRecord(volumes, "peer-tls-secret", volumeContext);
   const secretSpec = requireRecordField(secretVolume, "secret", `${volumeContext}[name=peer-tls-secret]`);
   expectEqual(secretSpec.secretName, "opendb-peer-tls", `${volumeContext}[name=peer-tls-secret].secret.secretName`);
+  const items = requireArrayField(secretSpec, "items", `${volumeContext}[name=peer-tls-secret].secret.items`);
+  const itemKeys = items
+    .map((item) => requireRecord(item, `${volumeContext}[name=peer-tls-secret].secret.items[]`).key)
+    .sort();
+  expectEqual(
+    JSON.stringify(itemKeys),
+    JSON.stringify(["ca.crt", "tls.crt", "tls.key"]),
+    `${volumeContext}[name=peer-tls-secret].secret.items keys (flat layout; no symlink keys)`
+  );
   const stagingVolume = requireNamedRecord(volumes, "peer-tls-staging", volumeContext);
   const emptyDir = requireRecordField(stagingVolume, "emptyDir", `${volumeContext}[name=peer-tls-staging]`);
   expectEqual(emptyDir.medium, "Memory", `${volumeContext}[name=peer-tls-staging].emptyDir.medium`);

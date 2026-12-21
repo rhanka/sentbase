@@ -178,26 +178,31 @@ of §6.3; per node a new EC P-256 key and a certificate with
 Issuers should backdate `notBefore` by the supported skew (60 s) and renew at
 two thirds of the lifetime, with a new key at each renewal.
 
-The Secret `opendb-peer-tls` carries a `current` symlink pointing at a
-generation directory that holds three files: `tls.crt` (leaf first),
-`tls.key` (one unencrypted PEM block) and `ca.crt` (the trust bundle, 1 to 16
-anchors). The three files live in one directory reached through the single
-`current` pointer (§12.1 one atomic source); replacing three paths by
-independent renames is not supported.
+The Secret `opendb-peer-tls` carries three **flat keys** — `tls.crt` (leaf
+first), `tls.key` (one unencrypted PEM block) and `ca.crt` (the trust
+bundle, 1 to 16 anchors). A Secret volume cannot carry symlinks: the
+kubelet materializes every key as a regular file and switches the whole
+projection atomically through its own `..data` symlink, so the documented
+`current -> gen-N` symlink layout of §12.3 cannot live inside a Secret
+(review P1-3). The `peer-tls-stager` sidecar therefore builds the
+generation directories and the `current` pointer **itself** in the
+memory-backed staging volume, deriving a zero-padded generation name
+(`gen-0001`, `gen-0002`, …) from the projected content (`..data` target,
+falling back to a content hash).
 
 ```sh
-# Layout inside the Secret (illustrative; the lab tool builds this):
-#   current -> gen-1
-#   gen-1/tls.crt, gen-1/tls.key, gen-1/ca.crt
-#
-# Publish it as the Secret the StatefulSet mounts:
+# Publish the three flat keys as the Secret the StatefulSet mounts:
 kubectl create secret generic opendb-peer-tls \
   --namespace opendb-system \
-  --from-file=current=<symlink-target-name> \
-  --from-file=gen-1/tls.crt=<leaf-chain.pem> \
-  --from-file=gen-1/tls.key=<key.pem> \
-  --from-file=gen-1/ca.crt=<ca-bundle.pem>
+  --from-file=tls.crt=<leaf-chain.pem> \
+  --from-file=tls.key=<key.pem> \
+  --from-file=ca.crt=<ca-bundle.pem>
 ```
+
+On a plain host (no Kubernetes), the §12.3 layout applies directly: one
+directory per generation and a `current` symlink switched by rename; the
+stager script (`tools/peer-tls-lab/peer-tls-stager.sh`) also supports that
+pointer layout.
 
 Inspection is `opendb-node --peer-tls-check`, which validates settings and
 material, prints the identity, the leaf and bundle fingerprints and the
@@ -205,16 +210,21 @@ validity dates, and exits without binding any socket (§7, §12.3).
 
 ### Staging
 
-The `peer-tls-stager` init container runs as the pod's own UID 10001 with no
-privilege escalation, no capabilities and a read-only root filesystem. It
-copies each complete mounted generation into a new directory of the
-memory-backed `peer-tls-staging` volume with `install -m 0400`, pins the
-source generation while copying (it re-checks the source pointer afterwards
-and discards on change), switches the `current` pointer by atomic rename, and
-keeps at most two generations. The node container mounts the staging volume
-read-only and reads the three files through `current`; its startup probe
-holds the container until the stager writes the `published` marker, so the
-first publication gates node start.
+The `peer-tls-stager` init container runs as a **native sidecar**
+(`restartPolicy: Always`, Kubernetes 1.29+) as the pod's own UID 10001 with
+no privilege escalation, no capabilities, a read-only root filesystem and
+the runtime-default seccomp profile. It copies each complete source
+generation into a unique temp directory of the memory-backed
+`peer-tls-staging` volume with `install -m 0400`, re-checks the source
+afterwards and discards the attempt on change (a failed attempt never
+touches the active generation), moves the temp directory into place, and
+switches the `current` pointer by a single atomic rename. It keeps at most
+two generations (zero-padded names, so name sort is numeric) and then keeps
+**watching** the source: a rotation propagates into the pod without a pod
+restart. The node container mounts the staging volume read-only and reads
+the three files through `current`; its startup probe holds the container
+until the stager writes the `published` marker, so the first publication
+gates node start.
 
 The base alternative — one Secret with a pair per ordinal mounted only in the
 stager — is a shared compromise domain and is documented as such (§12.2
@@ -225,9 +235,11 @@ policy binds each pod to its own identity.
 ### Rotation
 
 CA rotation is three reloads (§12.1): add the new CA everywhere; reissue every
-leaf; remove the old CA. Each step publishes a new generation under the
-Secret's `current` pointer; the stager copies it and switches its own pointer
-by atomic rename. The node polls the staged directory
+leaf; remove the old CA. Each step updates the Secret's three flat keys (one
+`kubectl create secret ... --dry-run=client -o yaml | kubectl apply -f -`
+per step); the kubelet re-projects the Secret atomically, the stager sidecar
+copies the new content into a new generation and switches its own `current`
+pointer by atomic rename, and the node polls the staged directory
 (`OPENDB_PEER_TLS_RELOAD_SECS`, default 30 s) and reloads without a pod
 restart. A rotation step is not finished until `/status` on every node shows
 the expected fingerprints.
@@ -235,8 +247,10 @@ the expected fingerprints.
 ### Isolation
 
 The base ships `networkpolicy.yaml`, a NetworkPolicy restricting the peer
-(7000) and forward (7300) ports to the cluster's own pods (§12.2 Isolation).
-It supplies the D-15 precondition only where the network plugin enforces
-policies (`UNVERIFIED-5`); it restricts reachability only, and keeping
-observers off the peer network is a separate operator requirement that no
-status endpoint can attest.
+(7000) and forward (7400, the `OPENDB_FORWARD_ADDR` default) ports to the
+cluster's own pods (§12.2 Isolation). The admin port (7300) binds loopback
+by default and is deliberately not exposed. The policy supplies the D-15
+precondition only where the network plugin enforces policies
+(`UNVERIFIED-5`); it restricts reachability only, and keeping observers off
+the peer network is a separate operator requirement that no status endpoint
+can attest.
