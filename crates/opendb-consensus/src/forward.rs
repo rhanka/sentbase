@@ -25,12 +25,12 @@
 //! own bound so a stalled or saturating forward cannot starve raft
 //! replication, which uses a separate ingress.
 
+#[cfg(feature = "test-forward-auth")]
+use crate::not_leader_retry::clamp_remote_budgets;
 use crate::not_leader_retry::{
     ClockRateBound, ForwardBudgetsAnchor, MonotonicClock, SuspendGuard, SystemMonotonicClock,
     compute_forwarded_remaining_budgets,
 };
-#[cfg(feature = "test-forward-auth")]
-use crate::not_leader_retry::clamp_remote_budgets;
 use crate::peer_tls::{
     DialOptions, PeerChannel, PeerExchangeBudget, PeerFirstByteClass, PeerTlsRuntime, StreamAuth,
     TlsStreamAuth, classify_peer_first_byte, peek_first_byte_bounded,
