@@ -19,9 +19,11 @@ spec:
   policyTypes:
     - Ingress
   ingress:
-    # Peer port (7000) and forward port (7300): only from the cluster's own
-    # pods. The peer network carries Raft traffic and, once enabled, forwarded
-    # writes; both must stay inside the cluster.
+    # Peer port (7000) and forward port (7400, the OPENDB_FORWARD_ADDR
+    # default): only from the cluster's own pods. The peer network carries
+    # Raft traffic and, once enabled, forwarded writes; both must stay
+    # inside the cluster. (The admin port 7300 binds loopback by default
+    # and is deliberately not opened here — review P1-4.)
     - from:
         - podSelector:
             matchLabels:
@@ -31,7 +33,7 @@ spec:
         - protocol: TCP
           port: 7000
         - protocol: TCP
-          port: 7300
+          port: 7400
     # Pgwire port (5432): from any pod in the namespace (SQL clients).
     - ports:
         - protocol: TCP

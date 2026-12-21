@@ -1,9 +1,20 @@
 import { execFile } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  lstatSync,
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  readlinkSync,
+  rmSync,
+  writeFileSync
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { parseDocument } from "yaml";
 import { afterEach, expect, test } from "vitest";
 
 const execFileAsync = promisify(execFile);
@@ -208,22 +219,27 @@ test("manifest checker rejects an inline credential environment value", async ()
 test("base ships a NetworkPolicy restricting peer and forward ports to the cluster's own pods", () => {
   // §12.2 Isolation (ODB-RAFT-11j): the base ships a NetworkPolicy. This
   // pins that the file exists and carries the peer/forward port rule.
+  // The forward port is 7400 (the OPENDB_FORWARD_ADDR default); the admin
+  // port 7300 binds loopback and is not opened (review P1-4).
   const yaml = readFileSync(join(repoRoot, "deploy", "k8s", "base", "networkpolicy.yaml"), "utf8");
 
   expect(yaml).toContain("kind: NetworkPolicy");
   expect(yaml).toContain("name: opendb-peer-isolation");
   expect(yaml).toContain("port: 7000");
-  expect(yaml).toContain("port: 7300");
+  expect(yaml).toContain("port: 7400");
+  expect(yaml).not.toContain("port: 7300");
   expect(yaml).toContain("app.kubernetes.io/name: opendb");
 });
 
-test("base StatefulSet carries the peer-TLS stager with features off", () => {
-  // §12.2 Staging (ODB-RAFT-11j): the stager init container, the startup
-  // probe gating the node on first publication, the read-only node mount,
-  // and the mode defaulting to `off` (OQ-3).
+test("base StatefulSet carries the peer-TLS stager sidecar with features off", () => {
+  // §12.2 Staging (ODB-RAFT-11j): the stager init container running as a
+  // native sidecar (restartPolicy Always, review P1-2), the startup probe
+  // gating the node on first publication, the read-only node mount, and
+  // the mode defaulting to `off` (OQ-3).
   const yaml = readFileSync(join(repoRoot, "deploy", "k8s", "base", "statefulset.yaml"), "utf8");
 
   expect(yaml).toContain("name: peer-tls-stager");
+  expect(yaml).toContain("restartPolicy: Always");
   expect(yaml).toContain("name: peer-tls-secret");
   expect(yaml).toContain("secretName: opendb-peer-tls");
   expect(yaml).toContain("name: peer-tls-staging");
@@ -235,19 +251,100 @@ test("base StatefulSet carries the peer-TLS stager with features off", () => {
   expect(yaml).toContain("OPENDB_PEER_TLS_CA");
   expect(yaml).toContain("/run/opendb/peer-tls/current/tls.crt");
   expect(yaml).toContain("published");
+  // Review P1-4: the forward port is 7400; the loopback admin port 7300 is
+  // not exposed as a container port.
+  expect(yaml).toContain("containerPort: 7400");
+  expect(yaml).not.toContain("containerPort: 7300");
+  // Review P1-3: the Secret carries three flat keys (no symlink keys).
+  expect(yaml).toContain("- key: tls.crt");
+  expect(yaml).toContain("- key: tls.key");
+  expect(yaml).toContain("- key: ca.crt");
 });
 
-test("the inline peer-TLS stager pruning loop guards the current symlink", () => {
-  // Regression (found by the 11j lab): the pruning loop iterates
-  // `"$DST"/*/`, and the shell glob matches the `current` symlink (it points
-  // at a directory). The `keep` list holds the readlink *target* (the
-  // generation name), not the literal name `current`, so without an explicit
-  // guard the loop ran `rm -rf` on the `current` symlink itself — the node
-  // then could not resolve /run/opendb/peer-tls/current in any mode that
-  // reads the material. The standalone tools/peer-tls-lab/peer-tls-stager.sh
-  // carries the same guard; the inline command must match it.
+test("the inline peer-TLS stager command runs and stages a flat Secret source", async () => {
+  // Review P2-4: the inline stager is executed, not string-matched. The
+  // command is extracted from the base StatefulSet and run under the same
+  // shell the node image carries (busybox sh when available, else sh),
+  // as a non-root UID, against a flat Secret-style source (three regular
+  // files, no symlinks — the layout a Kubernetes Secret volume projects).
   const yaml = readFileSync(join(repoRoot, "deploy", "k8s", "base", "statefulset.yaml"), "utf8");
-  expect(yaml).toContain('case "$n" in current|published) continue;; esac;');
+  const doc = parseDocument(yaml).toJS() as {
+    spec?: {
+      template?: {
+        spec?: {
+          initContainers?: Array<{ name?: string; command?: string[] }>;
+        };
+      };
+    };
+  };
+  const stager = doc.spec?.template?.spec?.initContainers?.find((c) => c.name === "peer-tls-stager");
+  expect(stager).toBeDefined();
+  const command = stager?.command ?? [];
+  expect(command[0]).toBe("/bin/sh");
+  expect(command[1]).toBe("-ec");
+  const script = command[2] ?? "";
+  expect(script).toContain("peer-tls-secret");
+
+  const root = mkdtempSync(join(tmpdir(), "opendb-inline-stager-"));
+  tempDirs.push(root);
+  // Rewrite the hardcoded mount paths to the scratch directories.
+  const src = join(root, "src");
+  const dst = join(root, "dst");
+  mkdirSync(src, { recursive: true });
+  mkdirSync(dst, { recursive: true });
+  const rewritten = script
+    .replaceAll("/run/opendb/peer-tls-secret", src)
+    .replaceAll("/run/opendb/peer-tls\"", `${dst}\"`)
+    .replaceAll("/run/opendb/peer-tls;", `${dst};`);
+  expect(rewritten).not.toContain("/run/opendb");
+
+  // Flat Secret-style source: three regular files.
+  writeFileSync(join(src, "tls.crt"), "CERT-one\n");
+  writeFileSync(join(src, "tls.key"), "KEY-one\n");
+  writeFileSync(join(src, "ca.crt"), "CA-one\n");
+
+  const shell = existsSync("/usr/bin/busybox") ? "/usr/bin/busybox" : "/bin/sh";
+  const shellArgs = shell.endsWith("busybox") ? ["sh", "-ec", rewritten, "sh", "--once"] : ["-ec", rewritten, "sh", "--once"];
+  await execFileAsync(shell, shellArgs, {
+    timeout: 30_000,
+    env: { ...process.env, PEER_TLS_STAGER_MAX_ATTEMPTS: "3" }
+  });
+
+  // The sidecar built the generation directory and the current pointer
+  // itself (a Secret volume cannot carry symlinks).
+  expect(readlinkSync(join(dst, "current"))).toBe("gen-0001");
+  expect(readFileSync(join(dst, "gen-0001", "tls.crt"), "utf8")).toBe("CERT-one\n");
+  expect(readFileSync(join(dst, "gen-0001", "tls.key"), "utf8")).toBe("KEY-one\n");
+  expect(readFileSync(join(dst, "gen-0001", "ca.crt"), "utf8")).toBe("CA-one\n");
+  expect(existsSync(join(dst, "published"))).toBe(true);
+  // Owner-only modes on the staged copies.
+  expect(lstatSync(join(dst, "gen-0001", "tls.key")).mode & 0o777).toBe(0o400);
+
+  // Rotation: new content in the same flat files stages a new generation
+  // and moves the pointer, keeping at most two generations.
+  writeFileSync(join(src, "tls.crt"), "CERT-two\n");
+  writeFileSync(join(src, "tls.key"), "KEY-two\n");
+  writeFileSync(join(src, "ca.crt"), "CA-two\n");
+  await execFileAsync(shell, shellArgs, {
+    timeout: 30_000,
+    env: { ...process.env, PEER_TLS_STAGER_MAX_ATTEMPTS: "3" }
+  });
+  expect(readlinkSync(join(dst, "current"))).toBe("gen-0002");
+  expect(readFileSync(join(dst, "gen-0002", "tls.crt"), "utf8")).toBe("CERT-two\n");
+
+  // A third rotation prunes the oldest: at most two generations remain.
+  writeFileSync(join(src, "tls.crt"), "CERT-three\n");
+  writeFileSync(join(src, "tls.key"), "KEY-three\n");
+  writeFileSync(join(src, "ca.crt"), "CA-three\n");
+  await execFileAsync(shell, shellArgs, {
+    timeout: 30_000,
+    env: { ...process.env, PEER_TLS_STAGER_MAX_ATTEMPTS: "3" }
+  });
+  expect(readlinkSync(join(dst, "current"))).toBe("gen-0003");
+  const remaining = readdirSync(dst)
+    .filter((name) => /^gen-[0-9]+$/.test(name))
+    .sort();
+  expect(remaining).toEqual(["gen-0002", "gen-0003"]);
 });
 
 afterEach(() => {
@@ -282,7 +379,7 @@ spec:
         - protocol: TCP
           port: 7000
         - protocol: TCP
-          port: 7300
+          port: 7400
     - ports:
         - protocol: TCP
           port: 5432
@@ -298,20 +395,37 @@ spec:
 const peerTlsInitContainer = `        - name: peer-tls-stager
           image: opendb-node:dev
           imagePullPolicy: IfNotPresent
+          restartPolicy: Always
           command:
             - /bin/sh
             - -ec
             - >-
               SRC=/run/opendb/peer-tls-secret;
               DST=/run/opendb/peer-tls;
-              gen=$(readlink "$SRC/current") || exit 1;
-              mkdir -p "$DST/$gen";
+              token() {
+              if [ -L "$SRC/..data" ]; then readlink "$SRC/..data";
+              else cksum "$SRC/tls.crt" "$SRC/tls.key" "$SRC/ca.crt" 2>/dev/null | cksum | cut -d' ' -f1;
+              fi;
+              };
+              stage_once() {
+              t=$(token) || return 1;
+              [ -n "$t" ] || return 1;
+              if [ -f "$DST/.token" ] && [ "$(cat "$DST/.token")" = "$t" ]; then return 0; fi;
+              gen=gen-0001;
+              tmp="$DST/.tmp.$gen.$$";
+              rm -rf "$tmp"; mkdir -p "$tmp" || return 1;
               for f in tls.crt tls.key ca.crt; do
-              install -m 0400 "$SRC/$gen/$f" "$DST/$gen/$f";
+              [ -f "$SRC/$f" ] || { rm -rf "$tmp"; return 1; };
+              install -m 0400 "$SRC/$f" "$tmp/$f" || { rm -rf "$tmp"; return 1; };
               done;
-              ln -sfn "$gen" "$DST/.current.tmp";
-              mv -T "$DST/.current.tmp" "$DST/current";
-              : > "$DST/published"
+              mv -T "$tmp" "$DST/$gen";
+              ln -s "$gen" "$DST/.current.tmp.$$";
+              mv -T "$DST/.current.tmp.$$" "$DST/current";
+              [ -f "$DST/published" ] || : > "$DST/published";
+              printf '%s' "$t" > "$DST/.token";
+              return 0;
+              };
+              stage_once
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
@@ -320,6 +434,8 @@ const peerTlsInitContainer = `        - name: peer-tls-stager
             runAsGroup: 10001
             runAsNonRoot: true
             runAsUser: 10001
+            seccompProfile:
+              type: RuntimeDefault
           volumeMounts:
             - name: peer-tls-secret
               mountPath: /run/opendb/peer-tls-secret
@@ -357,6 +473,13 @@ const peerTlsVolumes = `        - name: peer-tls-secret
           secret:
             secretName: opendb-peer-tls
             defaultMode: 256
+            items:
+              - key: tls.crt
+                path: tls.crt
+              - key: tls.key
+                path: tls.key
+              - key: ca.crt
+                path: ca.crt
         - name: peer-tls-staging
           emptyDir:
             medium: Memory
@@ -556,6 +679,8 @@ spec:
               containerPort: 8080
             - name: internal
               containerPort: 7000
+            - name: forward
+              containerPort: 7400
           readinessProbe:
             httpGet:
               path: /ready
@@ -653,7 +778,7 @@ spec:
         - protocol: TCP
           port: 7000
         - protocol: TCP
-          port: 7300
+          port: 7400
     - ports:
         - protocol: TCP
           port: 5432

@@ -70,15 +70,31 @@ spec:
               readOnly: true
             - name: pgwire-verifier
               mountPath: /run/opendb/pgwire
-        # Peer TLS stager (ODB-RAFT-11j, spec §12.2 Staging). Copies each
-        # complete mounted generation (tls.crt, tls.key, ca.crt) from the
-        # Secret volume into a new directory of the memory-backed staging
-        # volume, pins the source generation while copying (re-checks the
-        # source pointer afterwards, discards on change), switches one
-        # pointer by atomic rename, and keeps at most two generations.
+        # Peer TLS stager (ODB-RAFT-11j, spec §12.2 Staging). A Kubernetes
+        # native sidecar (init container with restartPolicy: Always): it
+        # stages the first generation, then keeps watching the source so a
+        # rotation (CA overlap, leaf renewal) propagates into the pod's
+        # memory-backed staging volume WITHOUT a pod restart.
+        #
+        # Source layout (review P1-3): a Secret volume cannot carry
+        # symlinks — the kubelet materializes Secret keys as regular files —
+        # so the Secret `opendb-peer-tls` holds three FLAT keys (tls.crt,
+        # tls.key, ca.crt) and THIS stager builds the generation directories
+        # and the `current` pointer itself in the staging volume. The
+        # kubelet switches the whole Secret projection atomically through
+        # its own `..data` symlink; the stager detects a rotation by the
+        # `..data` target changing (content hash when `..data` is absent)
+        # and derives zero-padded generation names (gen-0001, ...) so name
+        # sort stays numeric. The copy goes to a unique temp directory and
+        # is moved into place only after the source re-check, so a failed
+        # attempt never deletes the active generation (review P1-6); the
+        # pointer switch is a single atomic rename (review P1-7).
+        #
         # The node mounts the staging volume read-only and reads the three
-        # files through the `current` symlink. The node's startup probe
-        # holds the container until the `published` marker exists.
+        # files through `current`; its startup probe holds the container
+        # until the `published` marker exists. The inline command mirrors
+        # tools/peer-tls-lab/peer-tls-stager.sh (flat layout); the script
+        # also supports the real-symlink source layout of §12.3 plain hosts.
         #
         # The peer TLS mode defaults to `off` (OQ-3): the node ignores the
         # staged material until the operator sets OPENDB_PEER_TLS_MODE.
@@ -88,33 +104,77 @@ spec:
         - name: peer-tls-stager
           image: opendb-node:dev
           imagePullPolicy: IfNotPresent
+          # Native sidecar: restartPolicy Always on an init container keeps
+          # it running beside the node container (Kubernetes 1.29+). The
+          # node's startup probe still gates the first publication.
+          restartPolicy: Always
           command:
             - /bin/sh
             - -ec
             - >-
               SRC=/run/opendb/peer-tls-secret;
               DST=/run/opendb/peer-tls;
-              gen=$(readlink "$SRC/current") || exit 1;
-              case "$gen" in /*|*..*|"") exit 1;; esac;
-              [ -d "$SRC/$gen" ] || exit 1;
-              mkdir -p "$DST/$gen";
-              for f in tls.crt tls.key ca.crt; do
-              [ -f "$SRC/$gen/$f" ] || { rm -rf "$DST/$gen"; exit 1; };
-              install -m 0400 "$SRC/$gen/$f" "$DST/$gen/$f" || { rm -rf "$DST/$gen"; exit 1; };
+              FILES="tls.crt tls.key ca.crt";
+              token() {
+              if [ -L "$SRC/..data" ]; then readlink "$SRC/..data";
+              else cksum "$SRC/tls.crt" "$SRC/tls.key" "$SRC/ca.crt" 2>/dev/null | cksum | cut -d' ' -f1;
+              fi;
+              };
+              next_gen() {
+              newest=$(ls -1 "$DST" 2>/dev/null | grep '^gen-[0-9]*$' | sort | tail -1 || true);
+              if [ -z "$newest" ]; then printf 'gen-0001'; return; fi;
+              n=$(printf '%s' "$newest" | sed 's/^gen-0*//');
+              printf 'gen-%04d' $((n + 1));
+              };
+              stage_once() {
+              t=$(token) || return 1;
+              [ -n "$t" ] || return 1;
+              if [ -f "$DST/.token" ] && [ "$(cat "$DST/.token")" = "$t" ]; then return 0; fi;
+              gen=$(next_gen);
+              tmp="$DST/.tmp.$gen.$$";
+              rm -rf "$tmp"; mkdir -p "$tmp" || return 1;
+              for f in $FILES; do
+              [ -f "$SRC/$f" ] || { rm -rf "$tmp"; return 1; };
+              install -m 0400 "$SRC/$f" "$tmp/$f" || { rm -rf "$tmp"; return 1; };
               done;
-              gen2=$(readlink "$SRC/current") || { rm -rf "$DST/$gen"; exit 1; };
-              [ "$gen2" = "$gen" ] || { rm -rf "$DST/$gen"; exit 1; };
-              ln -sfn "$gen" "$DST/.current.tmp";
-              mv -T "$DST/.current.tmp" "$DST/current";
+              t2=$(token) || { rm -rf "$tmp"; return 1; };
+              [ "$t2" = "$t" ] || { rm -rf "$tmp"; return 1; };
+              final="$DST/$gen";
+              if [ -d "$final" ]; then
+              if [ "$(readlink "$DST/current" 2>/dev/null || true)" = "$gen" ]; then rm -rf "$tmp"; return 0; fi;
+              rm -rf "$final";
+              fi;
+              mv -T "$tmp" "$final";
+              ln -s "$gen" "$DST/.current.tmp.$$";
+              mv -T "$DST/.current.tmp.$$" "$DST/current";
               [ -f "$DST/published" ] || : > "$DST/published";
+              printf '%s' "$t" > "$DST/.token";
               cur=$(readlink "$DST/current");
-              keep="$cur $(ls -1 "$DST" | grep -v '^current$' | grep -v '^published$' | grep -v '^\.' | sort -r | head -1)";
+              keep="";
+              count=0;
+              for name in $(ls -1 "$DST" | grep '^gen-[0-9]*$' | sort -r); do
+              if [ "$name" = "$cur" ]; then keep="$keep $name"; continue; fi;
+              count=$((count + 1));
+              if [ $count -le 1 ]; then keep="$keep $name"; fi;
+              done;
+              if [ -z "$cur" ]; then keep=$(ls -1 "$DST" | grep '^gen-[0-9]*$' | sort -r | head -2); fi;
               for d in "$DST"/*/; do
               n=$(basename "$d");
               case "$n" in current|published) continue;; esac;
               case " $keep " in *" $n "*) continue;; esac;
               rm -rf "$d";
-              done
+              done;
+              return 0;
+              };
+              if [ "${1:-}" = "--once" ]; then
+              max=${PEER_TLS_STAGER_MAX_ATTEMPTS:-60}; i=0;
+              while [ $i -lt "$max" ]; do
+              if stage_once; then exit 0; fi;
+              i=$((i + 1)); sleep 1;
+              done;
+              exit 1;
+              fi;
+              while true; do stage_once || true; sleep "${PEER_TLS_STAGER_POLL_SECS:-5}"; done
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
@@ -123,6 +183,8 @@ spec:
             runAsGroup: 10001
             runAsNonRoot: true
             runAsUser: 10001
+            seccompProfile:
+              type: RuntimeDefault
           volumeMounts:
             - name: peer-tls-secret
               mountPath: /run/opendb/peer-tls-secret
@@ -238,8 +300,12 @@ spec:
               containerPort: 8080
             - name: internal
               containerPort: 7000
+            # Forward ingress (OPENDB_FORWARD_ADDR defaults to 0.0.0.0:7400,
+            # crates/opendb-node/src/config.rs). The admin address defaults
+            # to 127.0.0.1:7300 — loopback only, deliberately NOT exposed
+            # as a container port (review P1-4).
             - name: forward
-              containerPort: 7300
+              containerPort: 7400
           # Startup probe (ODB-RAFT-11j, §12.2 Staging): holds the node
           # container until the peer-TLS stager has published the first
           # generation. The probe reads the marker file the stager writes;
@@ -297,14 +363,26 @@ spec:
             medium: Memory
             sizeLimit: 1Mi
         # Peer TLS Secret and its staging volume (ODB-RAFT-11j). The Secret
-        # is provisioned out of band: it holds a `current` symlink pointing
-        # at a generation directory that carries tls.crt (leaf first),
-        # tls.key (one unencrypted PEM block) and ca.crt (the trust bundle).
-        # See deploy/k8s/README.md for the issuance commands (§12.3).
+        # is provisioned out of band with three FLAT keys — tls.crt (leaf
+        # first), tls.key (one unencrypted PEM block) and ca.crt (the trust
+        # bundle) — because a Secret volume cannot carry symlinks: the
+        # kubelet materializes keys as regular files and switches the whole
+        # projection atomically through its own `..data` symlink. The
+        # peer-tls-stager sidecar reads the flat keys, builds the generation
+        # directories and the `current` pointer itself in the staging
+        # volume, and keeps them updated across rotations. See
+        # deploy/k8s/README.md for the issuance commands (§12.3).
         - name: peer-tls-secret
           secret:
             secretName: opendb-peer-tls
             defaultMode: 256
+            items:
+              - key: tls.crt
+                path: tls.crt
+              - key: tls.key
+                path: tls.key
+              - key: ca.crt
+                path: ca.crt
         - name: peer-tls-staging
           emptyDir:
             medium: Memory
