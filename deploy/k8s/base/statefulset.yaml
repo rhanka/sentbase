@@ -91,8 +91,10 @@ spec:
         # pointer switch is a single atomic rename (review P1-7).
         #
         # The node mounts the staging volume read-only and reads the three
-        # files through `current`; its startup probe holds the container
-        # until the `published` marker exists. The inline command mirrors
+        # files through `current`; the startup probe ON THIS SIDECAR
+        # holds the node container in PodInitializing until the
+        # `published` marker exists (§12.2 Staging, review r2 P1-B).
+        # The inline command mirrors
         # tools/peer-tls-lab/peer-tls-stager.sh (flat layout); the script
         # also supports the real-symlink source layout of §12.3 plain hosts.
         #
@@ -105,8 +107,10 @@ spec:
           image: opendb-node:dev
           imagePullPolicy: IfNotPresent
           # Native sidecar: restartPolicy Always on an init container keeps
-          # it running beside the node container (Kubernetes 1.29+). The
-          # node's startup probe still gates the first publication.
+          # it running beside the node container (Kubernetes 1.29+).
+          # The sidecar's own startup probe (below) gates the first
+          # publication: the kubelet holds opendb-node in
+          # PodInitializing until this probe passes.
           restartPolicy: Always
           command:
             - /bin/sh
@@ -121,7 +125,7 @@ spec:
               fi;
               };
               next_gen() {
-              newest=$(ls -1 "$DST" 2>/dev/null | grep '^gen-[0-9]*$' | sort | tail -1 || true);
+              newest=$(ls -1 "$DST" 2>/dev/null | grep '^gen-[0-9]*$' | sort -t- -k2 -n | tail -1 || true);
               if [ -z "$newest" ]; then printf 'gen-0001'; return; fi;
               n=$(printf '%s' "$newest" | sed 's/^gen-0*//');
               printf 'gen-%04d' $((n + 1));
@@ -145,6 +149,7 @@ spec:
               rm -rf "$final";
               fi;
               mv -T "$tmp" "$final";
+              rm -f "$DST/.current.tmp.$$";
               ln -s "$gen" "$DST/.current.tmp.$$";
               mv -T "$DST/.current.tmp.$$" "$DST/current";
               [ -f "$DST/published" ] || : > "$DST/published";
@@ -152,12 +157,12 @@ spec:
               cur=$(readlink "$DST/current");
               keep="";
               count=0;
-              for name in $(ls -1 "$DST" | grep '^gen-[0-9]*$' | sort -r); do
+              for name in $(ls -1 "$DST" | grep '^gen-[0-9]*$' | sort -t- -k2 -nr); do
               if [ "$name" = "$cur" ]; then keep="$keep $name"; continue; fi;
               count=$((count + 1));
               if [ $count -le 1 ]; then keep="$keep $name"; fi;
               done;
-              if [ -z "$cur" ]; then keep=$(ls -1 "$DST" | grep '^gen-[0-9]*$' | sort -r | head -2); fi;
+              if [ -z "$cur" ]; then keep=$(ls -1 "$DST" | grep '^gen-[0-9]*$' | sort -t- -k2 -nr | head -2); fi;
               for d in "$DST"/*/; do
               n=$(basename "$d");
               case "$n" in current|published) continue;; esac;
@@ -175,6 +180,21 @@ spec:
               exit 1;
               fi;
               while true; do stage_once || true; sleep "${PEER_TLS_STAGER_POLL_SECS:-5}"; done
+          # The stager's own startup probe (ODB-RAFT-11j, §12.2 Staging): a native
+          # sidecar init container stays in its startup phase until its
+          # startup probe passes, and the kubelet holds every regular
+          # container (opendb-node) in PodInitializing until all sidecar
+          # init containers have started. The probe reads the marker file
+          # the stager itself writes, so the node cannot start before the
+          # first publication gates it.
+          startupProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -ec
+                - test -f /run/opendb/peer-tls/published
+            periodSeconds: 1
+            failureThreshold: 60
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
@@ -306,18 +326,12 @@ spec:
             # as a container port (review P1-4).
             - name: forward
               containerPort: 7400
-          # Startup probe (ODB-RAFT-11j, §12.2 Staging): holds the node
-          # container until the peer-TLS stager has published the first
-          # generation. The probe reads the marker file the stager writes;
-          # the node cannot start before the first publication gates it.
-          startupProbe:
-            exec:
-              command:
-                - /bin/sh
-                - -ec
-                - test -f /run/opendb/peer-tls/published
-            periodSeconds: 1
-            failureThreshold: 60
+          # First-publication gate (ODB-RAFT-11j, §12.2 Staging): the startup probe
+          # sits on the peer-tls-stager native sidecar, not on this
+          # container. The kubelet holds opendb-node in PodInitializing
+          # until the sidecar's startup probe passes (the `published`
+          # marker exists), so the node process never starts without
+          # staged material.
           readinessProbe:
             httpGet:
               path: /ready

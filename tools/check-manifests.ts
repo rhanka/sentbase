@@ -713,7 +713,14 @@ function assertNetworkPolicy(policy: Manifest): void {
     }
     const covers = (value: number): boolean => ranges.some((r) => r.lo <= value && value <= r.hi);
     const rangeText = ranges.map((r) => (r.lo === r.hi ? `${r.lo}` : `${r.lo}-${r.hi}`)).join(",");
-    const opensPeerOrForward = ports === undefined || covers(PEER_PORT) || covers(FORWARD_PORT);
+    // Review r2 P2-3: `ports: []` (empty array) opens ALL ports exactly like
+    // an omitted `ports` key — Kubernetes treats both as "no port
+    // restriction".
+    const opensPeerOrForward =
+      ports === undefined ||
+      ports.length === 0 ||
+      covers(PEER_PORT) ||
+      covers(FORWARD_PORT);
     if (!opensPeerOrForward) {
       continue;
     }
@@ -727,6 +734,26 @@ function assertNetworkPolicy(policy: Manifest): void {
     for (const [fromIndex, entry] of from.entries()) {
       const fromContext = `${ruleContext}.from[${fromIndex}]`;
       const entryRecord = requireRecord(entry, fromContext);
+      // Review r2 P2-3: a `from[]` entry that combines `podSelector`
+      // with `namespaceSelector` or `ipBlock` widens the match beyond
+      // this namespace's own pods (namespaceSelector can match pods in
+      // other namespaces; ipBlock matches arbitrary IPs). Both keys are
+      // rejected alongside podSelector on rules touching the peer or
+      // forward ports (or all ports).
+      if (entryRecord.namespaceSelector !== undefined) {
+        fail(
+          `${fromContext} must not combine podSelector with namespaceSelector on a rule ` +
+            "touching the peer/forward ports: namespaceSelector can match pods outside " +
+            "this cluster's namespace"
+        );
+      }
+      if (entryRecord.ipBlock !== undefined) {
+        fail(
+          `${fromContext} must not combine podSelector with ipBlock on a rule ` +
+            "touching the peer/forward ports: ipBlock matches arbitrary IPs, not just " +
+            "this cluster's own pods"
+        );
+      }
       const fromPodSelector = requireRecordField(entryRecord, "podSelector", fromContext);
       const fromMatchLabels = requireRecordField(fromPodSelector, "matchLabels", `${fromContext}.podSelector`);
       expectEqual(fromMatchLabels[APP_LABEL_KEY], APP_LABEL_VALUE, `${fromContext}.podSelector.matchLabels`);
@@ -743,8 +770,10 @@ function assertNetworkPolicy(policy: Manifest): void {
 }
 
 // ODB-RAFT-11j (§12.2 Staging): the peer-TLS stager native sidecar, the
-// startup probe that gates the node on first publication, the read-only
-// node mount, and the features-off mode default.
+// startup probe ON THE STAGER that gates the node on first publication
+// (review r2 P1-B: the probe holds opendb-node in PodInitializing until
+// the sidecar has started, which requires the `published` marker), the
+// read-only node mount, and the features-off mode default.
 function assertPeerTlsStaging(): void {
   const statefulSet = requireManifest("StatefulSet", "opendb");
   const spec = requireRecordField(statefulSet, "spec", "StatefulSet/opendb.spec");
@@ -779,18 +808,34 @@ function assertPeerTlsStaging(): void {
   expectEqual(secretMount.readOnly, true, `${stagerContext}.volumeMounts[name=peer-tls-secret].readOnly`);
   const stagingMount = requireNamedRecord(stagerMounts, "peer-tls-staging", `${stagerContext}.volumeMounts`);
 
-  // The node container: startup probe gating on the published marker,
-  // read-only staging mount, features-off mode default.
+  // Review r2 P1-B (§12.2 Staging): the startup probe sits ON THE STAGER
+  // native sidecar. A sidecar init container stays in its startup phase
+  // until its startup probe passes, and the kubelet holds every regular
+  // container in PodInitializing until all sidecars have started — so
+  // this probe is what holds opendb-node until the first generation is
+  // published.
+  const stagerStartupProbe = requireRecordField(stager, "startupProbe", stagerContext);
+  const stagerProbeExec = requireRecordField(stagerStartupProbe, "exec", `${stagerContext}.startupProbe`);
+  const stagerProbeCommand = requireStringArrayField(stagerProbeExec, "command", `${stagerContext}.startupProbe.exec`);
+  const stagerProbeText = stagerProbeCommand.join(" ");
+  if (!stagerProbeText.includes("published")) {
+    fail(`${stagerContext}.startupProbe must check for the published marker`);
+  }
+
+  // The node container: read-only staging mount, features-off mode
+  // default. The node must NOT carry the startup probe instead (review
+  // r2 P1-B): a node-side probe lets the node process start executing
+  // before the first publication instead of being held in
+  // PodInitializing by the kubelet.
   const containers = requireArrayField(templateSpec, "containers", podContext);
   const nodeContainer = requireNamedRecord(containers, "opendb-node", `${podContext}.containers`);
   const nodeContext = `${podContext}.containers[name=opendb-node]`;
-
-  const startupProbe = requireRecordField(nodeContainer, "startupProbe", nodeContext);
-  const exec = requireRecordField(startupProbe, "exec", `${nodeContext}.startupProbe`);
-  const command = requireStringArrayField(exec, "command", `${nodeContext}.startupProbe.exec`);
-  const commandText = command.join(" ");
-  if (!commandText.includes("published")) {
-    fail(`${nodeContext}.startupProbe must check for the published marker`);
+  if (nodeContainer.startupProbe !== undefined) {
+    fail(
+      `${nodeContext} must not carry a startupProbe: §12.2 places the first-publication ` +
+        "startup probe on the peer-tls-stager native sidecar, which holds the node " +
+        "container in PodInitializing until the first generation is published"
+    );
   }
 
   const nodeMounts = requireArrayField(nodeContainer, "volumeMounts", nodeContext);

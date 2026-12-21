@@ -13,8 +13,9 @@
 # volume cannot carry symlinks: the kubelet materializes Secret keys as
 # regular files, so the projected layout is flat keys and this stager builds
 # the generation directories and the `current` pointer itself). A startup
-# probe on the node container holds it until this stager has published the
-# first generation (the `published` marker file exists).
+# probe ON THIS STAGER (native sidecar) holds the node container in
+# PodInitializing until the first generation is published (the `published`
+# marker file exists) — §12.2 Staging, review r2 P1-B.
 #
 # Two source shapes are supported (§12.3):
 #
@@ -114,9 +115,10 @@ flat_source_token() {
 
 # The generation directory name for a flat source: the next monotonically
 # increasing zero-padded number after the newest generation already staged
-# (zero padding keeps name sort numeric, review P2-3). Prints the name.
+# (zero padding keeps name sort numeric, review P2-3; the sort is numeric
+# on the suffix regardless of padding, review r2 P2-2). Prints the name.
 next_generation_name() {
-    newest=$(ls -1 "$STAGING_DIR" 2>/dev/null | grep '^gen-[0-9]*$' | sort | tail -1 || true)
+    newest=$(ls -1 "$STAGING_DIR" 2>/dev/null | grep '^gen-[0-9]*$' | sort -t- -k2 -n | tail -1 || true)
     if [ -z "$newest" ]; then
         printf 'gen-0001'
         return 0
@@ -160,11 +162,12 @@ switch_pointer() {
 }
 
 # Remove generation directories beyond the two newest, always keeping the
-# generation `current` points at. Generation names are zero-padded
-# (gen-0001, ...), so plain name sort is numeric (review P2-3).
+# generation `current` points at. The sort is numeric on the generation
+# suffix (review r2 P2-2): unpadded names (gen-9, gen-10) rank correctly
+# even though the flat layout derives zero-padded names (gen-0001, ...).
 prune_generations() {
     current_target=$(readlink "$STAGING_DIR/current" 2>/dev/null || true)
-    all=$(ls -1 "$STAGING_DIR" | grep '^gen-[0-9]*$' | sort -r)
+    all=$(ls -1 "$STAGING_DIR" | grep '^gen-[0-9]*$' | sort -t- -k2 -nr)
     keep=""
     count=0
     for name in $all; do
@@ -213,7 +216,8 @@ publish_staged() {
     fi
     mv -T "$tmp" "$final"
     switch_pointer "$gen"
-    # Mark the first publication: the node startup probe waits for this.
+    # Mark the first publication: the stager's own startup probe waits for
+    # this marker (review r2 P1-B, §12.2).
     if [ ! -f "$STAGING_DIR/published" ]; then
         : > "$STAGING_DIR/published"
         log "first generation $gen published"
@@ -309,8 +313,9 @@ mkdir -p "$STAGING_DIR"
 
 if [ "$MODE" = "--once" ]; then
     # Init-container mode: try until the first generation is published,
-    # then exit. The startup probe on the node container reads the same
-    # marker, so the node cannot start before the first publication.
+    # then exit. The startup probe on THIS stager (native sidecar) reads
+    # the same marker; the kubelet holds the node container in
+    # PodInitializing until it passes (review r2 P1-B, §12.2).
     # PEER_TLS_STAGER_MAX_ATTEMPTS bounds the wait (default 60, one per
     # second); tests lower it to keep the failure path fast.
     max_attempts=${PEER_TLS_STAGER_MAX_ATTEMPTS:-60}

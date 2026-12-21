@@ -863,9 +863,10 @@ async function readPodState(podName: string): Promise<PodState> {
 
 /**
  * The node container has successfully started: it is in the running state
- * AND the kubelet has marked it started (the startup probe passed). With a
- * native sidecar stager, the node container can briefly show a running
- * state before the startup probe kills it — the `started` flag is the
+ * AND the kubelet has marked it started. With the startup probe on the
+ * peer-tls-stager native sidecar (review r2 P1-B, §12.2), the kubelet
+ * holds opendb-node in PodInitializing until the sidecar's probe passes;
+ * once the node container exists and is running, `started: true` is the
  * authoritative signal that the first-publication gate opened.
  */
 function nodeContainerStarted(state: PodState): boolean {
@@ -1113,34 +1114,36 @@ async function applyLabManifests(): Promise<void> {
 /**
  * Step 5a (gate closed): with the per-pod source directories empty, the
  * sidecar stager cannot stage any generation, so the `published` marker
- * never exists and the node container's startup probe keeps failing. The
- * node container never reaches `started: true`. This is the
- * first-publication gate of §12.2 holding node start.
+ * never exists and the STAGER's startup probe keeps failing. Because the
+ * stager is a native sidecar (restartPolicy: Always), the kubelet holds
+ * every regular container — opendb-node included — in PodInitializing
+ * until all sidecar init containers have started (§12.2 Staging, review
+ * r2 P1-B). The node container never reaches `started: true` and the pod
+ * phase stays Pending/PodInitializing.
  *
- * With a native sidecar (restartPolicy: Always) the stager does NOT crash
- * on an empty source — its watch loop keeps retrying (`stage_once ||
- * true; sleep`). The gate is the node container's startup probe, not the
- * stager's exit code.
+ * With a native sidecar the stager does NOT crash on an empty source —
+ * its watch loop keeps retrying (`stage_once || true; sleep`). The gate
+ * is the stager's startup probe, not the stager's exit code.
  */
 async function verifyGateClosed(): Promise<void> {
   console.log("lab: phase A — source directories empty, the gate must hold node start");
   await applyLabManifests();
 
-  // Wait for the pods to be scheduled and the node container to attempt
-  // starting (and fail its startup probe). The node container must never
-  // reach started=true while the source is empty.
+  // Wait for the pods to be scheduled and the stager sidecar to attempt
+  // starting (and fail its startup probe). The node container must stay
+  // in PodInitializing — never created, never started — while the source
+  // is empty.
   await waitForPodCondition(
-    "pods scheduled with node container attempting start",
+    "pods scheduled with the stager sidecar attempting start",
     POD_NAMES,
     (state) => {
-      const node = (state.containerStatuses ?? []).find((c) => c.name === "opendb-node");
-      // The node container exists in some state (waiting, running, or
-      // terminated) — the kubelet has tried to start it.
-      return node !== undefined && node.state !== undefined;
+      const stager = (state.initContainerStatuses ?? []).find((c) => c.name === "peer-tls-stager");
+      // The stager exists in some state — the kubelet has tried to start it.
+      return stager !== undefined && stager.state !== undefined;
     },
     120_000
   ).catch((error) => {
-    record("gate closed: node container attempts start on empty source", "failed", formatError(error));
+    record("gate closed: stager sidecar attempts start on empty source", "failed", formatError(error));
     throw error;
   });
 
@@ -1156,24 +1159,32 @@ async function verifyGateClosed(): Promise<void> {
       const stager = initContainerState(s, "peer-tls-stager");
       return (
         `${POD_NAMES[i]} phase=${s.phase ?? "?"} ` +
-        `node=${node?.state?.running ? "running" : node?.state?.waiting?.reason ?? node?.state?.terminated?.reason ?? "?"} ` +
-        `started=${node?.started ?? false} restarts=${node?.restartCount ?? 0} ` +
+        `node=${node === undefined ? "absent(PodInitializing)" : node.state?.running ? "running" : node.state?.waiting?.reason ?? node.state?.terminated?.reason ?? "?"}` +
+        ` started=${node?.started ?? false} restarts=${node?.restartCount ?? 0} ` +
         `stager=${stager?.running ? "running(sidecar)" : stager?.waiting?.reason ?? stager?.terminated?.exitCode ?? "?"}`
       );
     })
     .join("; ");
 
-  if (anyNodeStarted) {
-    record("gate closed: node container absent while source is empty", "failed", details);
-    throw new Error("a node container started while the peer-TLS source was empty; the gate did not hold");
+  // Review r2 P1-B: the node container must stay ABSENT (PodInitializing)
+  // while the source is empty — the stager's startup probe holds it there.
+  // A node container that exists at all (running, waiting, or terminated)
+  // means the gate did not hold.
+  const anyNodePresent = states.some(
+    (s) => (s.containerStatuses ?? []).some((c) => c.name === "opendb-node")
+  );
+  if (anyNodeStarted || anyNodePresent) {
+    record("gate closed: node container held in PodInitializing while source is empty", "failed", details);
+    throw new Error("a node container exists while the peer-TLS source was empty; the gate did not hold");
   }
-  record("gate closed: node container absent while source is empty", "ok", details);
+  record("gate closed: node container held in PodInitializing while source is empty", "ok", details);
 }
 
 /**
  * Step 5b (gate open): publish the first generation into every pod's source
  * directory, recreate the pods (OnDelete semantics), and verify the stager
- * publishes, the startup probe passes and the node containers start.
+ * publishes, the STAGER's startup probe passes (releasing opendb-node from
+ * PodInitializing) and the node containers start.
  */
 async function verifyGateOpen(): Promise<void> {
   console.log("lab: phase B — publish the first flat generation, recreate the pods");

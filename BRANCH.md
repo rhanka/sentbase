@@ -130,3 +130,8 @@ Implement lot 11j of `docs/specs/2026-12-19-raft-peer-mtls-design.md` (§14 "11j
   - [x] R2-P2-4: `assertNetworkPolicy` resolves named ports against the StatefulSet container ports and flags `endPort` ranges overlapping 7000/7400; negative checker fixtures for port-less, named-port, ranged, and second-`from`-entry-broad rules.
   - [x] R2-P2-3: guard tests exercise the real `up` path and the `--kubeconfig`/`--context` argv of every kubectl helper; the vacuous race test is renamed to what it proves; a watch-mode stager test rotates the source without a process restart.
   - [x] R2-P2-6: inline-stager test scratch under the worktree `tmp/`; BRANCH.md stale Lot 4 / exception lines corrected.
+  - [x] R2-P1-B: startup probe moved from `opendb-node` onto the `peer-tls-stager` native sidecar (§12.2); `check-manifests.ts` asserts the probe is on the stager and NOT on the node; `verifyGateClosed()` asserts the node container stays absent (PodInitializing) while the source is empty; test fixtures updated.
+  - [x] R2-P2-1 (r2 numbering): inline sidecar adds `rm -f "$DST/.current.tmp.$$"` before `ln -s`, matching `peer-tls-stager.sh`.
+  - [x] R2-P2-2 (r2 numbering): `prune_generations()` and `next_generation_name()` sort numerically on the generation suffix (`sort -t- -k2 -n`), correct for unpadded names (gen-9 vs gen-10); verified against the busybox in the shipping image.
+  - [x] R2-P2-3 (r2 numbering): `assertNetworkPolicy` treats `ports: []` as opening all ports and rejects `namespaceSelector`/`ipBlock` keys alongside `podSelector` on `from[]` entries of rules touching 7000/7400.
+  - [x] R2-P2-6 (r2 numbering): `deploy/k8s/README.md` stale "one Secret with a pair per ordinal" sentence updated to the current single Secret with three flat keys.
