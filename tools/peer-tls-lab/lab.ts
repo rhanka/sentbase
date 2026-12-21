@@ -738,7 +738,11 @@ export function renderLabStatefulset(): string {
 
   spec.updateStrategy = { type: "OnDelete" };
 
-  return stringify(docBody);
+  // QUOTE_DOUBLE on string values: the yaml library otherwise emits strings
+  // like "off" unquoted, and Kubernetes' YAML 1.1 parser reads `off` as the
+  // boolean false — which the API server rejects for EnvVar.value (a string
+  // field). Quoting every string value keeps the round-trip lossless.
+  return stringify(docBody, { defaultStringType: "QUOTE_DOUBLE", defaultKeyType: "PLAIN" });
 }
 
 // ----- Deploy ---------------------------------------------------------------

@@ -113,4 +113,16 @@ describe("peer TLS lab statefulset render", () => {
     const stagingMount = renderedNode.volumeMounts?.find((m) => m.name === "peer-tls-staging");
     expect(stagingMount?.readOnly).toBe(true);
   });
+
+  test("string env values stay quoted in the raw YAML (Kubernetes reads YAML 1.1 booleans)", () => {
+    // Regression: the yaml library's default stringify emits the string
+    // "off" unquoted, and the Kubernetes API server parses YAML 1.1, where
+    // `off` is the boolean false — rejected for EnvVar.value (a string
+    // field). The render must quote string values.
+    const raw = renderLabStatefulset();
+    // The mode env entry must appear as a quoted string, not a bare `off`.
+    expect(raw).toContain('value: "off"');
+    // No bare YAML 1.1 boolean words as env values.
+    expect(raw).not.toMatch(/value: (off|on|yes|no)\n/);
+  });
 });
