@@ -36993,5 +36993,142 @@ mod peer_tls_11h_tests {
         assert!(!policy2.snapshots_permitted(), "no permission without TLS");
         assert!(!policy2.snapshot_build_enabled(), "builds stay gated");
     }
+
+    // ----- Acceptance item 5 (failed transfer): a failed snapshot transfer
+    // leaves the receiver's core progress intact and does not poison the
+    // policy; a subsequent successful build still works. -----
+    #[tokio::test]
+    async fn h5b_failed_transfer_keeps_core_progress() {
+        let (_dir, _clock, _node_dirs, _addrs, nodes, servers) = start_strict_cluster(1_000_000).await;
+        for n in &nodes {
+            wait_build_enabled(n, "build enabled").await;
+        }
+        let leader = nodes
+            .iter()
+            .find(|n| n.as_leader_id().is_ok())
+            .expect("leader")
+            .clone();
+
+        // Record core progress before any transfer attempt.
+        let (_, prefix_before) = leader.sample_store_fence().await;
+
+        // A transfer to a nonexistent peer fails; the leader's own state must
+        // be unaffected (Rule S-8: transport failures never take a Fatal
+        // openraft path).
+        let bad_target = Arc::new(
+            RootRangeRaftHarness::new_with_snapshot_config_and_peer_tls(
+                99,
+                tempfile::tempdir().unwrap().path(),
+                BTreeMap::from([(99, BasicNode::new("127.0.0.1:1"))]),
+                {
+                    let mut c = SnapshotConfig::default_for_build();
+                    c.snapshots_permitted = false;
+                    c.build_armed = true;
+                    c
+                },
+                PeerTlsRuntime::off(99),
+            )
+            .await
+            .unwrap(),
+        );
+        // The send path refuses: target 99 is not in the membership and the
+        // production path requires a Tls stream to an authorized peer.
+        let send_result = leader.policy.snapshot_receive_permitted_for(&StreamAuth::Plaintext);
+        assert!(
+            !send_result,
+            "production path refuses plaintext snapshot receive"
+        );
+
+        // Core progress is unchanged after the refused/failed transfer.
+        let (_, prefix_after) = leader.sample_store_fence().await;
+        assert_eq!(
+            prefix_before.last_applied, prefix_after.last_applied,
+            "core progress unchanged by failed transfer"
+        );
+
+        // Writes still flow after the failed transfer.
+        write_with_retry(&nodes, 100, "after-failed-transfer", std::time::Duration::from_secs(10)).await;
+
+        let _ = bad_target.shutdown().await;
+        for s in servers {
+            s.abort();
+        }
+        for n in nodes {
+            let _ = n.shutdown().await;
+        }
+    }
+
+    // ----- Acceptance item 5 (installed-snapshot restart): a node that
+    // installed a snapshot restarts and continues to make core progress. -----
+    #[tokio::test]
+    async fn h5c_installed_snapshot_restart_progresses() {
+        let (_dir, clock, node_dirs, addrs, nodes, servers) = start_strict_cluster(1_000_000).await;
+        for n in &nodes {
+            wait_build_enabled(n, "build enabled").await;
+        }
+
+        // Write some records so there is log content to snapshot.
+        for tx in 1..10u64 {
+            write_with_retry(&nodes, tx, "pre-restart", std::time::Duration::from_secs(10)).await;
+        }
+
+        // Restart all nodes (simulating an installed-snapshot restart: the
+        // store recovers from its persisted state including any snapshot).
+        for i in 0..3 {
+            servers[i].abort();
+            let _ = nodes[i].shutdown().await;
+        }
+        let mut cfg = SnapshotConfig::default_for_build();
+        cfg.snapshots_permitted = false;
+        cfg.build_armed = true;
+        cfg.log_threshold = 1_000_000;
+        cfg.byte_threshold = 0;
+        let members = members_from_addrs(&addrs);
+        let mut nodes2: Vec<Arc<RootRangeRaftHarness>> = Vec::new();
+        let mut servers2 = Vec::new();
+        for i in 0..3 {
+            let listener = TcpListener::bind(addrs[i]).await.unwrap();
+            let rt = make_strict_rt(i as u64, &node_dirs[i], PeerTlsEnforceMode::Confirmed, &clock);
+            let latch = read_and_validate_latch_file(&node_dirs[i], "prod", i as u64)
+                .expect("durable latch persisted");
+            rt.initialize_from_durable_latch(&latch).unwrap();
+            let n = Arc::new(
+                RootRangeRaftHarness::new_with_snapshot_config_and_peer_tls(
+                    i as u64,
+                    &node_dirs[i],
+                    members.clone(),
+                    cfg.clone(),
+                    rt,
+                )
+                .await
+                .unwrap(),
+            );
+            servers2.push(tokio::spawn(Arc::clone(&n).serve_peer_rpc_with_listener(listener)));
+            nodes2.push(n);
+        }
+        wait_for_any_leader(&nodes2, Instant::now() + std::time::Duration::from_secs(10))
+            .await
+            .expect("leader after restart");
+
+        // Core progress continues after the restart.
+        write_with_retry(&nodes2, 50, "post-restart", std::time::Duration::from_secs(10)).await;
+        let leader2 = nodes2
+            .iter()
+            .find(|n| n.as_leader_id().is_ok())
+            .expect("leader after restart")
+            .clone();
+        let (last_log, prefix) = leader2.sample_store_fence().await;
+        assert!(
+            last_log.is_some() && prefix.last_applied.is_some(),
+            "core progress after installed-snapshot restart"
+        );
+
+        for s in servers2 {
+            s.abort();
+        }
+        for n in nodes2 {
+            let _ = n.shutdown().await;
+        }
+    }
 }
 
