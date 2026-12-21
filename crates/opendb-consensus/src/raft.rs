@@ -34915,10 +34915,7 @@ mod peer_tls_11g_tests {
         write_cmd_with_retry(nodes, mk_cmd(tx, tag), timeout).await;
     }
 
-    async fn run_paused_after_check_case(
-        req: RootRangeRaftRpcRequest,
-        expected_msg: &str,
-    ) {
+    async fn run_paused_after_check_case(req: RootRangeRaftRpcRequest, expected_msg: &str) {
         let dir = tempfile::tempdir().expect("tempdir");
         let clock = AdjustableTimeProvider::new(T0);
         let rt = make_strict_rt(0, dir.path(), PeerTlsEnforceMode::Confirmed, &clock);
@@ -35432,9 +35429,10 @@ mod peer_tls_11g_tests {
             nodes.push(n);
         }
         nodes[0].initialize_cluster().await.unwrap();
-        let leader_id = wait_for_any_leader(&nodes, Instant::now() + std::time::Duration::from_secs(10))
-            .await
-            .expect("timed out waiting for leader");
+        let leader_id =
+            wait_for_any_leader(&nodes, Instant::now() + std::time::Duration::from_secs(10))
+                .await
+                .expect("timed out waiting for leader");
         bootstrap_11g_cluster(&nodes, vec![0, 1, 2]).await;
         write_with_retry(&nodes, 1, "k1", std::time::Duration::from_secs(10)).await;
 
@@ -35634,8 +35632,8 @@ mod peer_tls_11g_tests {
 
         // Drive both running nodes to attempt elections: neither can obtain a 2-of-3 quorum
         // because node 0 refuses plaintext from node 1 and never downgrades outbound dials.
-        let _ = n0.raft.trigger().elect().await;
-        let _ = n1.raft.trigger().elect().await;
+        let _ = n0.raft.trigger().elect(false).await;
+        let _ = n1.raft.trigger().elect(false).await;
         let elected = wait_for_any_leader(
             &[Arc::clone(&n0), Arc::clone(&n1)],
             Instant::now() + std::time::Duration::from_secs(2),
