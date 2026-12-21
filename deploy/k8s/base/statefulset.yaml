@@ -70,6 +70,64 @@ spec:
               readOnly: true
             - name: pgwire-verifier
               mountPath: /run/opendb/pgwire
+        # Peer TLS stager (ODB-RAFT-11j, spec §12.2 Staging). Copies each
+        # complete mounted generation (tls.crt, tls.key, ca.crt) from the
+        # Secret volume into a new directory of the memory-backed staging
+        # volume, pins the source generation while copying (re-checks the
+        # source pointer afterwards, discards on change), switches one
+        # pointer by atomic rename, and keeps at most two generations.
+        # The node mounts the staging volume read-only and reads the three
+        # files through the `current` symlink. The node's startup probe
+        # holds the container until the `published` marker exists.
+        #
+        # The peer TLS mode defaults to `off` (OQ-3): the node ignores the
+        # staged material until the operator sets OPENDB_PEER_TLS_MODE.
+        # The Secret `opendb-peer-tls` is provisioned out of band (see
+        # deploy/k8s/README.md); without it the pods stay in Init rather
+        # than starting a node without staged material.
+        - name: peer-tls-stager
+          image: opendb-node:dev
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -ec
+            - >-
+              SRC=/run/opendb/peer-tls-secret;
+              DST=/run/opendb/peer-tls;
+              gen=$(readlink "$SRC/current") || exit 1;
+              case "$gen" in /*|*..*|"") exit 1;; esac;
+              [ -d "$SRC/$gen" ] || exit 1;
+              mkdir -p "$DST/$gen";
+              for f in tls.crt tls.key ca.crt; do
+              [ -f "$SRC/$gen/$f" ] || { rm -rf "$DST/$gen"; exit 1; };
+              install -m 0400 "$SRC/$gen/$f" "$DST/$gen/$f" || { rm -rf "$DST/$gen"; exit 1; };
+              done;
+              gen2=$(readlink "$SRC/current") || { rm -rf "$DST/$gen"; exit 1; };
+              [ "$gen2" = "$gen" ] || { rm -rf "$DST/$gen"; exit 1; };
+              ln -sfn "$gen" "$DST/.current.tmp";
+              mv -T "$DST/.current.tmp" "$DST/current";
+              [ -f "$DST/published" ] || : > "$DST/published";
+              cur=$(readlink "$DST/current");
+              keep="$cur $(ls -1 "$DST" | grep -v '^current$' | grep -v '^published$' | grep -v '^\.' | sort -r | head -1)";
+              for d in "$DST"/*/; do
+              n=$(basename "$d");
+              case " $keep " in *" $n "*) continue;; esac;
+              rm -rf "$d";
+              done
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            readOnlyRootFilesystem: true
+            runAsGroup: 10001
+            runAsNonRoot: true
+            runAsUser: 10001
+          volumeMounts:
+            - name: peer-tls-secret
+              mountPath: /run/opendb/peer-tls-secret
+              readOnly: true
+            - name: peer-tls-staging
+              mountPath: /run/opendb/peer-tls
         # Optional TLS pair staging, commented out with the rest of the TLS
         # stanza below: uncomment it together with the commented env, mount
         # and volumes, and create the Secret (keys tls.crt and tls.key)
@@ -144,6 +202,21 @@ spec:
             # The stager's 0400 copy; the node refuses to bind without it.
             - name: OPENDB_PGWIRE_VERIFIER_FILE
               value: /run/opendb/pgwire/verifiers.json
+            # Peer TLS (ODB-RAFT-11j). Mode defaults to `off` (OQ-3): the
+            # node ignores the staged material until the operator sets the
+            # mode. The three files resolve through the stager's `current`
+            # symlink; the node canonicalizes the directory once and reads
+            # all three from the resolved generation (§12.1 one atomic
+            # source). OPENDB_CLUSTER_NAME is required when the mode is not
+            # `off`; set it together with the mode.
+            - name: OPENDB_PEER_TLS_MODE
+              value: "off"
+            - name: OPENDB_PEER_TLS_CERT
+              value: /run/opendb/peer-tls/current/tls.crt
+            - name: OPENDB_PEER_TLS_KEY
+              value: /run/opendb/peer-tls/current/tls.key
+            - name: OPENDB_PEER_TLS_CA
+              value: /run/opendb/peer-tls/current/ca.crt
             # TLS selection, commented out: this base runs the node default
             # mode `allow`, which admits plaintext pgwire, so SQL traffic can
             # be read by an on-path attacker. `require` is the recommended
@@ -164,6 +237,20 @@ spec:
               containerPort: 8080
             - name: internal
               containerPort: 7000
+            - name: forward
+              containerPort: 7300
+          # Startup probe (ODB-RAFT-11j, §12.2 Staging): holds the node
+          # container until the peer-TLS stager has published the first
+          # generation. The probe reads the marker file the stager writes;
+          # the node cannot start before the first publication gates it.
+          startupProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -ec
+                - test -f /run/opendb/peer-tls/published
+            periodSeconds: 1
+            failureThreshold: 60
           readinessProbe:
             httpGet:
               path: /ready
@@ -183,6 +270,11 @@ spec:
             - name: pgwire-verifier
               mountPath: /run/opendb/pgwire
               readOnly: true
+            # The staged peer TLS generations, mounted read-only. The node
+            # reads through the `current` symlink the stager switches.
+            - name: peer-tls-staging
+              mountPath: /run/opendb/peer-tls
+              readOnly: true
             # The staged TLS pair, commented out with the rest of the stanza:
             # uncomment it to present the certificate the pair staging wrote.
             # - name: pgwire-tls
@@ -200,6 +292,19 @@ spec:
               - key: verifiers.json
                 path: verifiers.json
         - name: pgwire-verifier
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        # Peer TLS Secret and its staging volume (ODB-RAFT-11j). The Secret
+        # is provisioned out of band: it holds a `current` symlink pointing
+        # at a generation directory that carries tls.crt (leaf first),
+        # tls.key (one unencrypted PEM block) and ca.crt (the trust bundle).
+        # See deploy/k8s/README.md for the issuance commands (§12.3).
+        - name: peer-tls-secret
+          secret:
+            secretName: opendb-peer-tls
+            defaultMode: 256
+        - name: peer-tls-staging
           emptyDir:
             medium: Memory
             sizeLimit: 1Mi

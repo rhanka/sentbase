@@ -160,3 +160,83 @@ existing clusters stay valid without an edit. The operator serves status only;
 the StatefulSet in `base/` is the object that carries the volume, so a cluster
 that renames the Secret edits both that field and the StatefulSet's
 `secretName`.
+
+## Peer TLS (ODB-RAFT-11j)
+
+The base ships the peer-TLS staging infrastructure with the mode defaulting to
+`off` (OQ-3): the node ignores the staged material until the operator sets
+`OPENDB_PEER_TLS_MODE`. The migration procedure is spec §10.5; enablement of
+the snapshot and forwarding switches is a later, separate lot (11k, §11.3).
+
+### Issuance
+
+One certificate per node, at most 90 days (owner decision, §12.1 D-9). The
+README carries the `openssl` commands (§12.3): an EC P-256 CA with the profile
+of §6.3; per node a new EC P-256 key and a certificate with
+`subjectAltName = URI:opendb://<cluster>/node/<id>`,
+`extendedKeyUsage = serverAuth, clientAuth`, `keyUsage = digitalSignature`.
+Issuers should backdate `notBefore` by the supported skew (60 s) and renew at
+two thirds of the lifetime, with a new key at each renewal.
+
+The Secret `opendb-peer-tls` carries a `current` symlink pointing at a
+generation directory that holds three files: `tls.crt` (leaf first),
+`tls.key` (one unencrypted PEM block) and `ca.crt` (the trust bundle, 1 to 16
+anchors). The three files live in one directory reached through the single
+`current` pointer (§12.1 one atomic source); replacing three paths by
+independent renames is not supported.
+
+```sh
+# Layout inside the Secret (illustrative; the lab tool builds this):
+#   current -> gen-1
+#   gen-1/tls.crt, gen-1/tls.key, gen-1/ca.crt
+#
+# Publish it as the Secret the StatefulSet mounts:
+kubectl create secret generic opendb-peer-tls \
+  --namespace opendb-system \
+  --from-file=current=<symlink-target-name> \
+  --from-file=gen-1/tls.crt=<leaf-chain.pem> \
+  --from-file=gen-1/tls.key=<key.pem> \
+  --from-file=gen-1/ca.crt=<ca-bundle.pem>
+```
+
+Inspection is `opendb-node --peer-tls-check`, which validates settings and
+material, prints the identity, the leaf and bundle fingerprints and the
+validity dates, and exits without binding any socket (§7, §12.3).
+
+### Staging
+
+The `peer-tls-stager` init container runs as the pod's own UID 10001 with no
+privilege escalation, no capabilities and a read-only root filesystem. It
+copies each complete mounted generation into a new directory of the
+memory-backed `peer-tls-staging` volume with `install -m 0400`, pins the
+source generation while copying (it re-checks the source pointer afterwards
+and discards on change), switches the `current` pointer by atomic rename, and
+keeps at most two generations. The node container mounts the staging volume
+read-only and reads the three files through `current`; its startup probe
+holds the container until the stager writes the `published` marker, so the
+first publication gates node start.
+
+The base alternative — one Secret with a pair per ordinal mounted only in the
+stager — is a shared compromise domain and is documented as such (§12.2
+Per-pod identity). Production uses per-workload key issuance (for example the
+cert-manager CSI driver with an `Issuer` dedicated to the cluster), whose
+policy binds each pod to its own identity.
+
+### Rotation
+
+CA rotation is three reloads (§12.1): add the new CA everywhere; reissue every
+leaf; remove the old CA. Each step publishes a new generation under the
+Secret's `current` pointer; the stager copies it and switches its own pointer
+by atomic rename. The node polls the staged directory
+(`OPENDB_PEER_TLS_RELOAD_SECS`, default 30 s) and reloads without a pod
+restart. A rotation step is not finished until `/status` on every node shows
+the expected fingerprints.
+
+### Isolation
+
+The base ships `networkpolicy.yaml`, a NetworkPolicy restricting the peer
+(7000) and forward (7300) ports to the cluster's own pods (§12.2 Isolation).
+It supplies the D-15 precondition only where the network plugin enforces
+policies (`UNVERIFIED-5`); it restricts reachability only, and keeping
+observers off the peer network is a separate operator requirement that no
+status endpoint can attest.

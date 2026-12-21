@@ -24,6 +24,12 @@ const verifierFileName = PGWIRE_VERIFIER_SECRET.key;
 const verifierMountPath = `${PGWIRE_VERIFIER_MOUNT}/${verifierFileName}`;
 // 0400 in decimal: the mode bits are a number, not an octal spelling.
 const ownerReadOnlyMode = 256;
+
+// The app labels that scope every opendb resource to its cluster instance.
+const APP_LABEL_KEY = "app.kubernetes.io/name";
+const APP_LABEL_VALUE = "opendb";
+const INSTANCE_LABEL_KEY = "app.kubernetes.io/instance";
+
 // An inline credential is the one thing a base manifest may never carry.
 const credentialEnvPattern = /(?:^|_)(?:password|passwd|pgpassword|secret|token)(?:$|_)/iu;
 
@@ -505,7 +511,9 @@ function assertPgwireVerifier(
   const initContext = `${podContext}.initContainers`;
   const stager = requireNamedRecord(initContainers, "pgwire-verifier", initContext);
   const stagerContext = `${initContext}[name=pgwire-verifier]`;
-  expectEqual(initContainers.length, 1, initContext);
+  // Two init containers: the pgwire-verifier stager and the peer-TLS
+  // stager (ODB-RAFT-11j). Both are asserted separately.
+  expectEqual(initContainers.length, 2, initContext);
   const command = requireStringArrayField(stager, "command", stagerContext);
   expectEqual(command[0], "/bin/sh", `${stagerContext}.command[0]`);
   const staging = command[command.length - 1] ?? "";
@@ -607,6 +615,107 @@ function containerEnvironments(manifest: Manifest): Array<Record<string, unknown
   return entries;
 }
 
+// ODB-RAFT-11j (§12.2 Isolation): the base ships a NetworkPolicy
+// restricting the peer and forward ports to the cluster's own pods.
+function assertNetworkPolicy(policy: Manifest): void {
+  const key = "NetworkPolicy/opendb-peer-isolation";
+  const spec = requireRecordField(policy, "spec", key);
+  const podSelector = requireRecordField(spec, "podSelector", `${key}.spec`);
+  const matchLabels = requireRecordField(podSelector, "matchLabels", `${key}.spec.podSelector`);
+  expectEqual(matchLabels[APP_LABEL_KEY], APP_LABEL_VALUE, `${key}.spec.podSelector.matchLabels`);
+
+  const policyTypes = requireStringArrayField(spec, "policyTypes", `${key}.spec`);
+  expectIncludes(policyTypes, "Ingress", `${key}.spec.policyTypes`);
+
+  const ingress = requireArrayField(spec, "ingress", `${key}.spec`);
+  // Find the rule that restricts the peer and forward ports to the
+  // cluster's own pods. Port numbers are YAML integers.
+  let peerRule: Record<string, unknown> | undefined;
+  for (const rule of ingress) {
+    const record = requireRecord(rule, `${key}.spec.ingress[]`);
+    const ports = requireArrayField(record, "ports", `${key}.spec.ingress[].ports`);
+    const portNumbers = ports.map((p) => {
+      const portRecord = requireRecord(p, `${key}.spec.ingress[].ports[]`);
+      return portRecord.port;
+    });
+    if (portNumbers.includes(7000) && portNumbers.includes(7300)) {
+      peerRule = record;
+      break;
+    }
+  }
+  if (peerRule === undefined) {
+    fail(`${key}.spec.ingress must have a rule covering ports 7000 and 7300`);
+  }
+  const from = requireArrayField(peerRule, "from", `${key}.spec.ingress[peer].from`);
+  const podSelectorFrom = requireRecord(from[0], `${key}.spec.ingress[peer].from[0]`);
+  const fromPodSelector = requireRecordField(podSelectorFrom, "podSelector", `${key}.spec.ingress[peer].from[0]`);
+  const fromMatchLabels = requireRecordField(fromPodSelector, "matchLabels", `${key}.spec.ingress[peer].from[0].podSelector`);
+  expectEqual(fromMatchLabels[APP_LABEL_KEY], APP_LABEL_VALUE, `${key}.spec.ingress[peer].from[0].podSelector.matchLabels`);
+  expectEqual(fromMatchLabels[INSTANCE_LABEL_KEY], expectedClusterName, `${key}.spec.ingress[peer].from[0].podSelector.matchLabels`);
+}
+
+// ODB-RAFT-11j (§12.2 Staging): the peer-TLS stager init container, the
+// startup probe that gates the node on first publication, the read-only
+// node mount, and the features-off mode default.
+function assertPeerTlsStaging(): void {
+  const statefulSet = requireManifest("StatefulSet", "opendb");
+  const spec = requireRecordField(statefulSet, "spec", "StatefulSet/opendb.spec");
+  const template = requireRecordField(spec, "template", "StatefulSet/opendb.spec.template");
+  const templateSpec = requireRecordField(template, "spec", "StatefulSet/opendb.spec.template.spec");
+  const podContext = "StatefulSet/opendb.spec.template.spec";
+
+  // The stager init container.
+  const initContainers = requireArrayField(templateSpec, "initContainers", podContext);
+  const stager = requireNamedRecord(initContainers, "peer-tls-stager", `${podContext}.initContainers`);
+  const stagerContext = `${podContext}.initContainers[name=peer-tls-stager]`;
+  const stagerSecurity = requireRecordField(stager, "securityContext", stagerContext);
+  expectEqual(stagerSecurity.runAsUser, runtimeUid, `${stagerContext}.securityContext.runAsUser`);
+  expectEqual(stagerSecurity.runAsGroup, runtimeUid, `${stagerContext}.securityContext.runAsGroup`);
+  expectEqual(stagerSecurity.runAsNonRoot, true, `${stagerContext}.securityContext.runAsNonRoot`);
+  expectEqual(stagerSecurity.allowPrivilegeEscalation, false, `${stagerContext}.securityContext.allowPrivilegeEscalation`);
+  expectEqual(stagerSecurity.readOnlyRootFilesystem, true, `${stagerContext}.securityContext.readOnlyRootFilesystem`);
+
+  const stagerMounts = requireArrayField(stager, "volumeMounts", stagerContext);
+  const secretMount = requireNamedRecord(stagerMounts, "peer-tls-secret", `${stagerContext}.volumeMounts`);
+  expectEqual(secretMount.readOnly, true, `${stagerContext}.volumeMounts[name=peer-tls-secret].readOnly`);
+  const stagingMount = requireNamedRecord(stagerMounts, "peer-tls-staging", `${stagerContext}.volumeMounts`);
+
+  // The node container: startup probe gating on the published marker,
+  // read-only staging mount, features-off mode default.
+  const containers = requireArrayField(templateSpec, "containers", podContext);
+  const nodeContainer = requireNamedRecord(containers, "opendb-node", `${podContext}.containers`);
+  const nodeContext = `${podContext}.containers[name=opendb-node]`;
+
+  const startupProbe = requireRecordField(nodeContainer, "startupProbe", nodeContext);
+  const exec = requireRecordField(startupProbe, "exec", `${nodeContext}.startupProbe`);
+  const command = requireStringArrayField(exec, "command", `${nodeContext}.startupProbe.exec`);
+  const commandText = command.join(" ");
+  if (!commandText.includes("published")) {
+    fail(`${nodeContext}.startupProbe must check for the published marker`);
+  }
+
+  const nodeMounts = requireArrayField(nodeContainer, "volumeMounts", nodeContext);
+  const nodeStagingMount = requireNamedRecord(nodeMounts, "peer-tls-staging", `${nodeContext}.volumeMounts`);
+  expectEqual(nodeStagingMount.readOnly, true, `${nodeContext}.volumeMounts[name=peer-tls-staging].readOnly`);
+
+  const env = requireArrayField(nodeContainer, "env", nodeContext);
+  assertValueEnv(env, "OPENDB_PEER_TLS_MODE", "off", `${nodeContext}.env`);
+  assertValueEnv(env, "OPENDB_PEER_TLS_CERT", "/run/opendb/peer-tls/current/tls.crt", `${nodeContext}.env`);
+  assertValueEnv(env, "OPENDB_PEER_TLS_KEY", "/run/opendb/peer-tls/current/tls.key", `${nodeContext}.env`);
+  assertValueEnv(env, "OPENDB_PEER_TLS_CA", "/run/opendb/peer-tls/current/ca.crt", `${nodeContext}.env`);
+
+  // The volumes: the Secret (provisioned out of band) and the memory-backed
+  // staging volume.
+  const volumes = requireArrayField(templateSpec, "volumes", podContext);
+  const volumeContext = `${podContext}.volumes`;
+  const secretVolume = requireNamedRecord(volumes, "peer-tls-secret", volumeContext);
+  const secretSpec = requireRecordField(secretVolume, "secret", `${volumeContext}[name=peer-tls-secret]`);
+  expectEqual(secretSpec.secretName, "opendb-peer-tls", `${volumeContext}[name=peer-tls-secret].secret.secretName`);
+  const stagingVolume = requireNamedRecord(volumes, "peer-tls-staging", volumeContext);
+  const emptyDir = requireRecordField(stagingVolume, "emptyDir", `${volumeContext}[name=peer-tls-staging]`);
+  expectEqual(emptyDir.medium, "Memory", `${volumeContext}[name=peer-tls-staging].emptyDir.medium`);
+}
+
 const requiredResources: Array<[kind: string, name: string]> = [
   ["OpenDbCluster", "opendb"],
   ["Service", "opendb-peer"],
@@ -615,7 +724,8 @@ const requiredResources: Array<[kind: string, name: string]> = [
   ["ServiceAccount", "opendb-operator"],
   ["Role", "opendb-operator"],
   ["RoleBinding", "opendb-operator"],
-  ["Deployment", "opendb-operator"]
+  ["Deployment", "opendb-operator"],
+  ["NetworkPolicy", "opendb-peer-isolation"]
 ];
 
 assertNoCredentialLiterals();
@@ -630,5 +740,7 @@ assertOperatorDeployment();
 assertService("opendb-peer", "internal", 7000, 7000, { headless: true });
 assertService("opendb-pgwire", "pgwire", 5432, 5432, { exactAppSelector: true });
 assertStatefulSet();
+assertNetworkPolicy(requireManifest("NetworkPolicy", "opendb-peer-isolation"));
+assertPeerTlsStaging();
 
 console.log("Kubernetes manifests passed static checks.");
