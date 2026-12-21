@@ -938,7 +938,7 @@ interface WriteLoad {
   inserted: () => number;
 }
 
-/** Ready pod names behind the pgwire service, best first (leader last). */
+/** Ready pod names behind the pgwire service, best first (leader first). */
 async function readyPgwirePods(): Promise<string[]> {
   const output = await kubectlOrFail([
     "-n", LAB_NAMESPACE, "get", "pods",
@@ -954,12 +954,14 @@ async function readyPgwirePods(): Promise<string[]> {
       return POD_NAMES.includes(name) && nodeContainerStarted(item.status ?? {});
     })
     .map((item) => item.metadata?.name ?? "");
-  // Prefer non-leaders: the leader can step down at any replacement, and a
-  // follower backend keeps serving writes through Raft forwarding.
+  // Writes must land on the leader: a follower's pgwire layer refuses them
+  // (57P03 with a "leader at ..." hint), it does not proxy them. Prefer the
+  // current leader; on any write failure the load drops the forward and
+  // re-resolves, which tracks leader changes across the roll.
   const leaderId = await readLeaderId().catch(() => null);
   return ready.sort((a, b) => {
-    const la = leaderId !== null && nodeIdForPodName(a) === leaderId ? 1 : 0;
-    const lb = leaderId !== null && nodeIdForPodName(b) === leaderId ? 1 : 0;
+    const la = leaderId !== null && nodeIdForPodName(a) === leaderId ? 0 : 1;
+    const lb = leaderId !== null && nodeIdForPodName(b) === leaderId ? 0 : 1;
     return la - lb;
   });
 }
@@ -976,9 +978,12 @@ async function startWriteLoad(tableName: string): Promise<WriteLoad> {
     }
   };
 
-  // (Re-)establish the port-forward to a currently-ready pod. Throws when
-  // no pod can take the forward right now; the caller retries.
-  const connect = async (): Promise<void> => {
+  // (Re-)establish the port-forward to a backend that actually accepts
+  // writes. A TCP listener is not enough: a follower's pgwire layer opens
+  // the port but refuses writes (57P03, "leader at ..." hint), and a
+  // starting-up leader refuses them too. Probe each candidate with a real
+  // statement and keep the first that answers; throws when none does.
+  const connect = async (probeSql: string): Promise<void> => {
     stopPortForward();
     const candidates = await readyPgwirePods();
     let lastError: unknown = null;
@@ -993,14 +998,15 @@ async function startWriteLoad(tableName: string): Promise<WriteLoad> {
         await waitForTcpPort(localPort, 15_000);
         pf = child;
         pfPort = localPort;
+        await execSql(probeSql);
         return;
       } catch (error) {
         lastError = error;
-        child.kill("SIGTERM");
+        stopPortForward();
       }
     }
     throw new Error(
-      `no ready pgwire backend to port-forward to (candidates=${candidates.join(",") || "none"}): ` +
+      `no pgwire backend accepted a write (candidates=${candidates.join(",") || "none"}): ` +
         formatError(lastError)
     );
   };
@@ -1027,16 +1033,15 @@ async function startWriteLoad(tableName: string): Promise<WriteLoad> {
   let reconnects = 0;
 
   // Create the table first; a failure here is a lab bug, not a load outcome.
-  // Retry across pod replacements: the first ready backend may still be
-  // starting up ("the database system is starting up", 57P03).
+  // The CREATE TABLE itself is the probe: connect() tries each ready backend
+  // until one accepts it (the leader, once it has finished starting up).
   {
     const deadline = Date.now() + 120_000;
     let created = false;
     let lastError: unknown = null;
     while (Date.now() < deadline && !created) {
       try {
-        await connect();
-        await execSql(`CREATE TABLE IF NOT EXISTS ${tableName} (id INT PRIMARY KEY, note TEXT)`);
+        await connect(`CREATE TABLE IF NOT EXISTS ${tableName} (id INT PRIMARY KEY, note TEXT)`);
         created = true;
       } catch (error) {
         lastError = error;
@@ -1054,8 +1059,15 @@ async function startWriteLoad(tableName: string): Promise<WriteLoad> {
     while (!stopped) {
       try {
         if (pf === null) {
-          await connect();
+          // The probe is the next INSERT itself: connect() tries each ready
+          // backend until one accepts the write (tracks leader changes).
+          await connect(
+            `INSERT INTO ${tableName} VALUES (${count}, 'load-${count}') ON CONFLICT (id) DO NOTHING`
+          );
           reconnects++;
+          count++;
+          await delay(200);
+          continue;
         }
         await execSql(
           `INSERT INTO ${tableName} VALUES (${count}, 'load-${count}') ON CONFLICT (id) DO NOTHING`
