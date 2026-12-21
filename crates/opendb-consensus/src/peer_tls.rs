@@ -5150,6 +5150,16 @@ impl PeerTlsRuntime {
         }
         // Only downgrade states are flushed here; confirmations go through `attempt_fleet_confirm`.
         if matches!(fleet, PeerFleetState::Confirmed { .. }) {
+            let mut st = self.strict_state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.fleet_write_seq == seq && matches!(st.fleet, PeerFleetState::Confirmed { .. }) {
+                st.fleet_write_dirty = false;
+            }
+            tracing::debug!(
+                event = "peer_tls.fleet.flush_skipped_confirmed",
+                node_id = self.node_id,
+                seq,
+                "cleared stale fleet_write_dirty flag while fleet state is Confirmed"
+            );
             return FleetRewriteOutcome::NoChange;
         }
         let latch = PeerEnforcedLatchFile {
@@ -5317,18 +5327,29 @@ impl PeerTlsRuntime {
                     };
                     let rollback_seq = st.fleet_write_seq;
                     drop(st);
-                    if rewrite_peer_enforced_latch_durable(
+                    match rewrite_peer_enforced_latch_durable(
                         &data_dir,
                         &rollback_latch,
                         &epoch,
                         dir_sync_failure,
-                    )
-                    .is_ok()
-                    {
-                        let mut st = self.strict_state.lock().unwrap_or_else(|e| e.into_inner());
-                        if st.fleet_write_seq == rollback_seq {
-                            st.fleet_write_dirty = false;
-                            st.fleet_write_error = None;
+                    ) {
+                        Ok(_) => {
+                            let mut st = self.strict_state.lock().unwrap_or_else(|e| e.into_inner());
+                            if st.fleet_write_seq == rollback_seq {
+                                st.fleet_write_dirty = false;
+                                st.fleet_write_error = None;
+                            }
+                        }
+                        Err(err) => {
+                            let mut st = self.strict_state.lock().unwrap_or_else(|e| e.into_inner());
+                            st.fleet_write_error = Some(err.clone());
+                            st.fleet_write_dirty = true;
+                            tracing::error!(
+                                event = "peer_tls.fleet.rollback_write_failed",
+                                node_id = self.node_id,
+                                error = %err,
+                                "failed to roll back stale fleet confirmation; keeping downgraded state in memory"
+                            );
                         }
                     }
                     return FleetRewriteOutcome::DiscardedStale;
@@ -12932,5 +12953,86 @@ mod peer_tls_11g_tests {
         }
         assert_eq!(rt.missing_cutover_evidence(&m, now), vec![1]);
         assert_eq!(rt.missing_fleet_evidence(&m, now), vec![1]);
+    }
+
+    #[tokio::test]
+    async fn fleet_failed_rollback_write_sets_fleet_write_error_and_retries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let clock = AdjustableTimeProvider::new(T0);
+        let rt = make_strict_runtime(0, dir.path(), None, &clock);
+        let m = sample_membership("1:0:1", &[0, 1], &[]);
+        rt.observe_membership(Some(m.clone()), Some(m.clone()));
+        record_both_halves(&rt, 1, "1:0:1", "strict", true, 10, 1, Instant::now());
+        let CutoverOutcome::Latched { enforcement_epoch } =
+            rt.attempt_cutover(|| Some(m.clone())).await
+        else {
+            panic!("expected Latched");
+        };
+
+        // Confirm sync succeeds, then post-sync hook changes membership AND injects a sync
+        // failure so the rollback rewrite fails; fleetWriteError must be surfaced (§10.4).
+        let rt_hook = Arc::clone(&rt);
+        let m2 = sample_membership("1:0:2", &[0, 1], &[]);
+        rt.set_post_fleet_sync_hook(Some(Arc::new(move || {
+            let rt_hook = Arc::clone(&rt_hook);
+            let m2_hook = m2.clone();
+            Box::pin(async move {
+                rt_hook.set_fleet_dir_sync_failure(DirSyncFailure::FailDataDirSync);
+                rt_hook.observe_membership(Some(m2_hook.clone()), Some(m2_hook));
+            })
+        })))
+        .await;
+        let out = rt
+            .attempt_fleet_confirm(|| (Some(m.clone()), Some(m.clone())))
+            .await;
+        assert_eq!(out, FleetRewriteOutcome::DiscardedStale);
+        assert!(!rt.peer_fleet_enforced());
+        assert_eq!(rt.fleet_state_snapshot(), PeerFleetState::Unconfirmed {});
+        assert!(rt.fleet_write_error().is_some());
+        let status = rt.build_status(
+            PeerAdmissionSnapshot::default(),
+            &[(0, "voter"), (1, "voter")],
+            Some("1:0:2"),
+            Instant::now(),
+        );
+        assert!(status.fleet_write_error.is_some());
+
+        // Clearing the fault lets flush_pending_fleet_write persist Unconfirmed and clear error.
+        rt.set_fleet_dir_sync_failure(DirSyncFailure::None);
+        assert_eq!(
+            rt.flush_pending_fleet_write().await,
+            FleetRewriteOutcome::DowngradePersisted
+        );
+        assert!(rt.fleet_write_error().is_none());
+        let disk = read_and_validate_latch_file(dir.path(), "prod", 0).expect("latch on disk");
+        assert_eq!(disk.fleet, PeerFleetState::Unconfirmed {});
+        assert_eq!(disk.enforcement_epoch, enforcement_epoch);
+    }
+
+    #[tokio::test]
+    async fn flush_pending_fleet_write_clears_stale_dirty_flag_when_confirmed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let clock = AdjustableTimeProvider::new(T0);
+        let rt = make_strict_runtime(0, dir.path(), None, &clock);
+        let m = sample_membership("1:0:1", &[0, 1], &[]);
+        latch_and_confirm(&rt, &m, &[(1, 10)]).await;
+
+        {
+            let mut st = rt.strict_state.lock().unwrap_or_else(|e| e.into_inner());
+            st.fleet_write_dirty = true;
+        }
+        assert_eq!(
+            rt.flush_pending_fleet_write().await,
+            FleetRewriteOutcome::NoChange
+        );
+        let dirty_after = rt
+            .strict_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .fleet_write_dirty;
+        assert!(
+            !dirty_after,
+            "stale fleet_write_dirty flag must be cleared when fleet state is Confirmed"
+        );
     }
 }
