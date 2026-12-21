@@ -73,6 +73,6 @@ path (11h), no forwarding (11i), and no k8s changes (11j).
   - [x] Barrier suite (deterministic interleavings with gates/pauses, no sleeps).
   - [x] Evidence and fleet suite (joint configs, reload, regression, continuity, `fleetWriteError`, epoch stability).
   - [x] Procedure and D-22 suite (§10.5 in-process, failed startup, rollback before latch, stopped-cluster drill, `immediate` quorum loss, D-22).
-- [ ] **Lot 7 — Final gates & report**
-  - [ ] `make lint`, `make test`, `make test-test-forward`, `make check`, `make scope-check`, `make check-no-python`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`.
-  - [ ] Write `.h2a/RAFT11G-REPORT.md` and run `make clean-target`.
+- [x] **Lot 7 — Final gates & report**
+  - [x] `make lint`, `make test`, `make test-test-forward`, `make check`, `make scope-check`, `make check-no-python`, `make check-attribution ATTRIBUTION_RANGE=origin/main..HEAD`.
+  - [x] Write `.h2a/RAFT11G-REPORT.md` and run `make clean-target`.
