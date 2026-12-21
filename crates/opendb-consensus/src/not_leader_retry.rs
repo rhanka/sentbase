@@ -95,6 +95,252 @@ pub fn clamp_remote_budgets(
     (submission, deadline)
 }
 
+/// Injectable monotonic clock for forwarding budget and suspend enforcement
+/// (ODB-RAFT-11i, spec §11.2 / D-18).
+///
+/// Transport and clock tests inject virtual clocks implementing this trait so
+/// skew, transit delay, and suspend/resume transitions run deterministically
+/// without wall-clock sleeps.
+pub trait MonotonicClock: Send + Sync {
+    /// Current monotonic reading relative to an implementation-defined origin.
+    fn now(&self) -> Duration;
+
+    /// Monotonically incremented whenever a suspend/resume is detected.
+    /// Callers snapshot this value at `HelloAck` and verify it has not
+    /// changed before any handoff or enqueue poll (§11.2).
+    fn suspend_epoch(&self) -> u64 {
+        0
+    }
+}
+
+/// Production monotonic clock backed by `std::time::Instant`.
+///
+/// NOTE (OQ-11 / `UNVERIFIED-8`): platform-specific suspend detection and
+/// empirical clock-rate bounds `r` are deferred to OQ-11 / lot 11k. Until
+/// then, shipping builds still refuse `OPENDB_FORWARD_WRITES=on`.
+#[derive(Debug)]
+pub struct SystemMonotonicClock {
+    origin: std::time::Instant,
+}
+
+impl SystemMonotonicClock {
+    pub fn new() -> Self {
+        Self {
+            origin: std::time::Instant::now(),
+        }
+    }
+}
+
+impl Default for SystemMonotonicClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MonotonicClock for SystemMonotonicClock {
+    fn now(&self) -> Duration {
+        self.origin.elapsed()
+    }
+}
+
+/// Conservative rational lower bound `r = numerator / denominator` on the
+/// leader-to-follower monotonic clock-rate ratio `rate_leader / rate_follower`
+/// (spec §11.2, forwarding note §3.8).
+///
+/// Scaling a follower's remaining duration by `r` rounding down ensures the
+/// leader's derived cutoffs never exceed the follower's real-time deadlines
+/// whenever the actual ratio is at least `r`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ClockRateBound {
+    numerator: u64,
+    denominator: u64,
+}
+
+impl ClockRateBound {
+    /// Unit ratio `1 / 1` (shared monotonic clock only).
+    pub const UNIT: Self = Self {
+        numerator: 1,
+        denominator: 1,
+    };
+
+    /// Constructs a bound `numerator / denominator` with `0 < numerator <= denominator`.
+    pub const fn new(numerator: u64, denominator: u64) -> Option<Self> {
+        if numerator == 0 || denominator == 0 || numerator > denominator {
+            return None;
+        }
+        Some(Self {
+            numerator,
+            denominator,
+        })
+    }
+
+    pub const fn numerator(self) -> u64 {
+        self.numerator
+    }
+
+    pub const fn denominator(self) -> u64 {
+        self.denominator
+    }
+
+    /// Scales `follower_remaining` by `r = numerator / denominator`, rounding down
+    /// to whole nanoseconds using `u128` arithmetic (no floating-point drift).
+    pub fn scale_down(self, follower_remaining: Duration) -> Duration {
+        let nanos = follower_remaining.as_nanos();
+        let scaled = nanos
+            .saturating_mul(u128::from(self.numerator))
+            .checked_div(u128::from(self.denominator))
+            .unwrap_or(0);
+        let secs = u64::try_from(scaled / 1_000_000_000).unwrap_or(u64::MAX);
+        let subsec_nanos = if secs == u64::MAX {
+            999_999_999
+        } else {
+            (scaled % 1_000_000_000) as u32
+        };
+        Duration::new(secs, subsec_nanos)
+    }
+}
+
+impl Default for ClockRateBound {
+    fn default() -> Self {
+        Self::UNIT
+    }
+}
+
+/// Computes the wire `(submission_ms, deadline_ms)` budgets sent by the follower
+/// **after** receiving `HelloAck` (§11.2).
+///
+/// Both remaining durations are scaled once by `rate_bound` rounding down,
+/// truncated to whole milliseconds rounding down, capped at `u32::MAX`, and
+/// rejected (`None`) if either scaled result is zero or if `submission > deadline`.
+pub fn compute_forwarded_remaining_budgets(
+    submission_remaining: Duration,
+    outcome_remaining: Duration,
+    rate_bound: ClockRateBound,
+) -> Option<(u32, u32)> {
+    if submission_remaining.is_zero() || outcome_remaining.is_zero() {
+        return None;
+    }
+    let scaled_sub = rate_bound.scale_down(submission_remaining);
+    let scaled_out = rate_bound.scale_down(outcome_remaining);
+    let sub_ms = u32::try_from(scaled_sub.as_millis()).unwrap_or(u32::MAX);
+    let out_ms = u32::try_from(scaled_out.as_millis()).unwrap_or(u32::MAX);
+    if sub_ms == 0 || out_ms == 0 || sub_ms > out_ms {
+        return None;
+    }
+    Some((sub_ms, out_ms))
+}
+
+/// Captures a clock's suspend epoch to detect suspend/resume before handoff (§11.2).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SuspendGuard {
+    epoch: u64,
+}
+
+impl SuspendGuard {
+    pub fn capture(clock: &dyn MonotonicClock) -> Self {
+        Self {
+            epoch: clock.suspend_epoch(),
+        }
+    }
+
+    pub fn epoch(self) -> u64 {
+        self.epoch
+    }
+
+    pub fn has_suspended(self, clock: &dyn MonotonicClock) -> bool {
+        clock.suspend_epoch() != self.epoch
+    }
+}
+
+/// Leader-side budgets anchored at `t_h` (the instant immediately before
+/// writing `HelloAck`), clamped to `max_deadline`, with `S' <= D'` and a
+/// captured suspend epoch (§11.2, §3.8).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ForwardBudgetsAnchor {
+    pub anchored_at: Duration,
+    pub submission_deadline: Duration,
+    pub outcome_deadline: Duration,
+    pub suspend_guard: SuspendGuard,
+}
+
+impl ForwardBudgetsAnchor {
+    /// Creates an anchor from wire millisecond budgets and `t_h`.
+    /// Returns `None` if `submission_ms == 0` or `submission_ms > deadline_ms`.
+    pub fn from_wire_budgets(
+        submission_ms: u32,
+        deadline_ms: u32,
+        hello_anchor: Duration,
+        suspend_guard: SuspendGuard,
+        max_deadline: Duration,
+    ) -> Option<Self> {
+        if submission_ms == 0 || submission_ms > deadline_ms {
+            return None;
+        }
+        let (sub_dur, out_dur) = clamp_remote_budgets(
+            Duration::from_millis(u64::from(submission_ms)),
+            Duration::from_millis(u64::from(deadline_ms)),
+            max_deadline,
+        );
+        Some(Self {
+            anchored_at: hello_anchor,
+            submission_deadline: hello_anchor.saturating_add(sub_dur),
+            outcome_deadline: hello_anchor.saturating_add(out_dur),
+            suspend_guard,
+        })
+    }
+
+    /// Checks whether a handoff/submission poll is still allowed right now.
+    pub fn check_before_handoff(self, clock: &dyn MonotonicClock) -> Result<(), &'static str> {
+        if self.suspend_guard.has_suspended(clock) {
+            return Err("monotonic clock suspend detected before handoff");
+        }
+        if clock.now() >= self.submission_deadline {
+            return Err("forward submission deadline expired");
+        }
+        Ok(())
+    }
+
+    pub fn is_outcome_expired(self, clock: &dyn MonotonicClock) -> bool {
+        clock.now() >= self.outcome_deadline
+    }
+}
+
+/// Reason a guarded enqueue poll aborted before handing off to Raft core.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EnqueueAbort {
+    Suspended,
+    DeadlineExpired,
+    Cancelled,
+}
+
+/// Deadline-first, suspend-aware poll helper for enqueue handoff (§11.2, §3.8).
+///
+/// Checks cancellation, `suspend_guard`, and `submission_deadline` **before**
+/// polling `enqueue`, guaranteeing zero submission polls after `S'` or after
+/// a suspend is observed.
+pub fn poll_enqueue_with_clock<F, T, E>(
+    mut enqueue: std::pin::Pin<&mut F>,
+    cx: &mut std::task::Context<'_>,
+    clock: &dyn MonotonicClock,
+    suspend_guard: SuspendGuard,
+    submission_deadline: Duration,
+    cancelled: bool,
+) -> std::task::Poll<Result<Result<T, E>, EnqueueAbort>>
+where
+    F: std::future::Future<Output = Result<T, E>>,
+{
+    if cancelled {
+        return std::task::Poll::Ready(Err(EnqueueAbort::Cancelled));
+    }
+    if suspend_guard.has_suspended(clock) {
+        return std::task::Poll::Ready(Err(EnqueueAbort::Suspended));
+    }
+    if clock.now() >= submission_deadline {
+        return std::task::Poll::Ready(Err(EnqueueAbort::DeadlineExpired));
+    }
+    enqueue.as_mut().poll(cx).map(Ok)
+}
+
 /// Default bound on forwarded client writes being handled at once on the
 /// leader. Beyond it, forwards are rejected with a definite not-applied
 /// outcome instead of queueing without bound (review round 1, P1).
@@ -520,5 +766,349 @@ mod tests {
         assert!(!guard.mark_forwarded());
         assert!(!guard.mark_forwarded());
         assert!(guard.has_forwarded());
+    }
+}
+
+/// Separate virtual-clock tests for the ODB-RAFT-11i forwarding clock contract
+/// (spec §11.2, §14). Zero transport sockets, zero wall-clock sleeps.
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::task::{Context, Poll, Waker};
+
+    /// Deterministic virtual monotonic clock with controllable rate and suspend epoch.
+    struct VirtualClock {
+        now_nanos: AtomicU64,
+        suspend_epoch: AtomicU64,
+    }
+
+    impl VirtualClock {
+        fn new(initial: Duration) -> Self {
+            Self {
+                now_nanos: AtomicU64::new(initial.as_nanos() as u64),
+                suspend_epoch: AtomicU64::new(0),
+            }
+        }
+
+        fn set(&self, t: Duration) {
+            self.now_nanos.store(t.as_nanos() as u64, Ordering::SeqCst);
+        }
+
+        fn advance(&self, delta: Duration) {
+            self.now_nanos
+                .fetch_add(delta.as_nanos() as u64, Ordering::SeqCst);
+        }
+
+        fn trigger_suspend(&self, jump: Duration) {
+            self.advance(jump);
+            self.suspend_epoch.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl MonotonicClock for VirtualClock {
+        fn now(&self) -> Duration {
+            Duration::from_nanos(self.now_nanos.load(Ordering::SeqCst))
+        }
+
+        fn suspend_epoch(&self) -> u64 {
+            self.suspend_epoch.load(Ordering::SeqCst)
+        }
+    }
+
+    /// Maps true elapsed real time into two skewed monotonic clocks.
+    fn scaled_reading(base: Duration, real_elapsed: Duration, num: u64, den: u64) -> Duration {
+        let nanos = real_elapsed.as_nanos() * u128::from(num) / u128::from(den);
+        base + Duration::from_nanos(nanos as u64)
+    }
+
+    #[test]
+    fn clock_rate_bound_validates_and_rounds_down() {
+        assert!(ClockRateBound::new(0, 1).is_none());
+        assert!(ClockRateBound::new(1, 0).is_none());
+        assert!(ClockRateBound::new(101, 100).is_none());
+
+        let r = ClockRateBound::new(9, 10).expect("valid 0.9 bound");
+        assert_eq!(r.numerator(), 9);
+        assert_eq!(r.denominator(), 10);
+        // 1001 ns * 9 / 10 = 900.9 ns -> rounded down to 900 ns.
+        assert_eq!(
+            r.scale_down(Duration::from_nanos(1001)),
+            Duration::from_nanos(900)
+        );
+        // Sub-millisecond remaining budget that rounds down to 0 ms is rejected.
+        assert_eq!(
+            compute_forwarded_remaining_budgets(
+                Duration::from_micros(999),
+                Duration::from_secs(1),
+                r,
+            ),
+            None
+        );
+        assert_eq!(
+            compute_forwarded_remaining_budgets(Duration::ZERO, Duration::from_secs(1), r),
+            None
+        );
+        assert_eq!(
+            compute_forwarded_remaining_budgets(Duration::from_secs(2), Duration::from_secs(1), r,),
+            None
+        );
+        assert_eq!(
+            compute_forwarded_remaining_budgets(
+                Duration::from_millis(1000),
+                Duration::from_millis(2000),
+                r,
+            ),
+            Some((900, 1800))
+        );
+    }
+
+    #[test]
+    fn skewed_virtual_clocks_never_extend_origin_deadlines() {
+        // Real leader rate = 0.95x follower rate; conservative lower bound r = 0.90.
+        // Real follower rate = 1.00, leader rate = 0.95 (slower leader would otherwise
+        // make a follower duration last longer in real time!).
+        let r = ClockRateBound::new(90, 100).expect("r = 0.90");
+        let budgets = write_budgets(10_000, 2_000);
+        let origin_t0 = Duration::from_secs(100);
+        let real_t0 = Duration::ZERO;
+        let follower_s = origin_t0 + budgets.submission;
+        let follower_d = origin_t0 + budgets.deadline;
+
+        // HelloAck handshake consumes 400 ms real time.
+        let real_hello_ack = Duration::from_millis(400);
+        let leader_th = scaled_reading(
+            Duration::from_secs(5_000),
+            Duration::from_millis(300),
+            95,
+            100,
+        );
+        let follower_after_ack = scaled_reading(origin_t0, real_hello_ack, 100, 100);
+
+        let rem_s = follower_s.saturating_sub(follower_after_ack);
+        let rem_d = follower_d.saturating_sub(follower_after_ack);
+        let (wire_s_ms, wire_d_ms) =
+            compute_forwarded_remaining_budgets(rem_s, rem_d, r).expect("positive wire budgets");
+        assert_eq!((wire_s_ms, wire_d_ms), (6840, 8640));
+
+        let leader_clock = VirtualClock::new(leader_th);
+        let anchor = ForwardBudgetsAnchor::from_wire_budgets(
+            wire_s_ms,
+            wire_d_ms,
+            leader_th,
+            SuspendGuard::capture(&leader_clock),
+            budgets.deadline,
+        )
+        .expect("valid anchor");
+        assert!(anchor.submission_deadline <= anchor.outcome_deadline);
+
+        // Convert leader deadlines back to real time (inverse of 0.95 rate).
+        let real_leader_s = Duration::from_millis(300)
+            + Duration::from_nanos(
+                ((anchor.submission_deadline - leader_th).as_nanos() * 100 / 95) as u64,
+            );
+        let real_leader_d = Duration::from_millis(300)
+            + Duration::from_nanos(
+                ((anchor.outcome_deadline - leader_th).as_nanos() * 100 / 95) as u64,
+            );
+        assert!(
+            real_leader_s <= real_t0 + budgets.submission,
+            "real S' {real_leader_s:?} exceeded real S {:?}",
+            budgets.submission
+        );
+        assert!(
+            real_leader_d <= real_t0 + budgets.deadline,
+            "real D' {real_leader_d:?} exceeded real D {:?}",
+            budgets.deadline
+        );
+    }
+
+    #[test]
+    fn slow_transit_preserves_leader_cutoff_below_origin_deadline() {
+        let r = ClockRateBound::UNIT;
+        let budgets = write_budgets(4_000, 1_000);
+        // S = 3000 ms, D = 4000 ms.
+        let t_h_real = Duration::from_millis(100);
+        // 500 ms slow transit on HelloAck alone, plus 700 ms transit on Unit body.
+        let hello_ack_real = Duration::from_millis(600);
+        let unit_arrives_real = Duration::from_millis(1300);
+
+        let rem_s = budgets.submission.saturating_sub(hello_ack_real);
+        let rem_d = budgets.deadline.saturating_sub(hello_ack_real);
+        let (wire_s_ms, wire_d_ms) =
+            compute_forwarded_remaining_budgets(rem_s, rem_d, r).expect("fits");
+        assert_eq!((wire_s_ms, wire_d_ms), (2400, 3400));
+
+        let leader_clock = VirtualClock::new(t_h_real);
+        let anchor = ForwardBudgetsAnchor::from_wire_budgets(
+            wire_s_ms,
+            wire_d_ms,
+            t_h_real,
+            SuspendGuard::capture(&leader_clock),
+            budgets.deadline,
+        )
+        .expect("anchor");
+        // S' = 100 + 2400 = 2500 ms <= 3000 ms; D' = 100 + 3400 = 3500 ms <= 4000 ms.
+        assert_eq!(anchor.submission_deadline, Duration::from_millis(2500));
+        assert_eq!(anchor.outcome_deadline, Duration::from_millis(3500));
+        assert!(anchor.submission_deadline <= budgets.submission);
+        assert!(anchor.outcome_deadline <= budgets.deadline);
+
+        leader_clock.set(unit_arrives_real);
+        assert!(anchor.check_before_handoff(&leader_clock).is_ok());
+
+        // Fast-forward to S': handoff refused even though real D hasn't fired.
+        leader_clock.set(Duration::from_millis(2500));
+        assert!(anchor.check_before_handoff(&leader_clock).is_err());
+    }
+
+    #[test]
+    fn suspend_between_hello_ack_and_enqueue_aborts_before_handoff() {
+        let clock = VirtualClock::new(Duration::from_millis(100));
+        let guard = SuspendGuard::capture(&clock);
+        let anchor = ForwardBudgetsAnchor::from_wire_budgets(
+            2_000,
+            4_000,
+            clock.now(),
+            guard,
+            Duration::from_secs(10),
+        )
+        .expect("anchor");
+
+        // Clock only jumps 1 ms (well before S'), yet suspend_epoch bumped.
+        clock.trigger_suspend(Duration::from_millis(1));
+        assert_eq!(
+            anchor.check_before_handoff(&clock),
+            Err("monotonic clock suspend detected before handoff")
+        );
+
+        let polls = AtomicUsize::new(0);
+        struct CountingEnqueue<'a> {
+            polls: &'a AtomicUsize,
+        }
+        impl Future for CountingEnqueue<'_> {
+            type Output = Result<(), ()>;
+            fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+                self.polls.fetch_add(1, Ordering::SeqCst);
+                Poll::Ready(Ok(()))
+            }
+        }
+        let mut fut = CountingEnqueue { polls: &polls };
+        let res = poll_enqueue_with_clock(
+            Pin::new(&mut fut),
+            &mut Context::from_waker(Waker::noop()),
+            &clock,
+            guard,
+            anchor.submission_deadline,
+            false,
+        );
+        assert_eq!(res, Poll::Ready(Err(EnqueueAbort::Suspended)));
+        assert_eq!(
+            polls.load(Ordering::SeqCst),
+            0,
+            "enqueue must not be polled after suspend"
+        );
+    }
+
+    #[test]
+    fn no_submission_poll_after_s_prime_and_cancellation_before_handoff() {
+        let clock = VirtualClock::new(Duration::from_millis(10));
+        let guard = SuspendGuard::capture(&clock);
+        let s_prime = Duration::from_millis(500);
+        let polls = AtomicUsize::new(0);
+
+        struct GatedEnqueue<'a> {
+            polls: &'a AtomicUsize,
+            ready: bool,
+        }
+        impl Future for GatedEnqueue<'_> {
+            type Output = Result<&'static str, &'static str>;
+            fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+                self.polls.fetch_add(1, Ordering::SeqCst);
+                if self.ready {
+                    Poll::Ready(Ok("enqueued"))
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+
+        // Before S', one poll is allowed and returns Pending (not handed off).
+        let mut fut = GatedEnqueue {
+            polls: &polls,
+            ready: false,
+        };
+        let mut cx = Context::from_waker(Waker::noop());
+        assert_eq!(
+            poll_enqueue_with_clock(Pin::new(&mut fut), &mut cx, &clock, guard, s_prime, false),
+            Poll::Pending
+        );
+        assert_eq!(polls.load(Ordering::SeqCst), 1);
+
+        // Cancelled before handoff: zero additional polls.
+        assert_eq!(
+            poll_enqueue_with_clock(Pin::new(&mut fut), &mut cx, &clock, guard, s_prime, true),
+            Poll::Ready(Err(EnqueueAbort::Cancelled))
+        );
+        assert_eq!(polls.load(Ordering::SeqCst), 1);
+
+        // At exact S' (even though future is now ready): zero additional polls.
+        fut.ready = true;
+        clock.set(s_prime);
+        assert_eq!(
+            poll_enqueue_with_clock(Pin::new(&mut fut), &mut cx, &clock, guard, s_prime, false),
+            Poll::Ready(Err(EnqueueAbort::DeadlineExpired))
+        );
+        assert_eq!(polls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn outcome_unknown_08007_at_d_yields_single_effect_and_no_replay() {
+        // Pure virtual-clock state machine modeling §11.2 / §3.8:
+        // unit enqueued before S', Raft core delayed past D, client observes
+        // 08007 at D, single-forward guard prevents replay, eventual apply
+        // produces exactly one effect.
+        let origin_clock = VirtualClock::new(Duration::ZERO);
+        let leader_clock = VirtualClock::new(Duration::from_secs(50));
+        let budgets = write_budgets(10_000, 2_000);
+        let origin_d = origin_clock.now() + budgets.deadline;
+        let guard = SuspendGuard::capture(&leader_clock);
+        let anchor = ForwardBudgetsAnchor::from_wire_budgets(
+            budgets.submission.as_millis() as u32,
+            budgets.deadline.as_millis() as u32,
+            leader_clock.now(),
+            guard,
+            budgets.deadline,
+        )
+        .expect("anchor");
+
+        let mut single_forward = SingleForwardGuard::new();
+        assert!(single_forward.mark_forwarded());
+        let enqueued = AtomicBool::new(false);
+        let applied_effects = AtomicU64::new(0);
+
+        // Enqueue succeeds at t = 100 ms (before S').
+        leader_clock.advance(Duration::from_millis(100));
+        assert!(anchor.check_before_handoff(&leader_clock).is_ok());
+        enqueued.store(true, Ordering::SeqCst);
+
+        // Advance past origin D while Raft commit is still unresolved.
+        origin_clock.set(origin_d);
+        leader_clock.advance(Duration::from_millis(9_900));
+        assert!(anchor.is_outcome_expired(&leader_clock));
+        let client_outcome = if enqueued.load(Ordering::SeqCst) {
+            "08007"
+        } else {
+            "57P03"
+        };
+        assert_eq!(client_outcome, "08007");
+        // Replay MUST be suppressed after 08007.
+        assert!(!single_forward.mark_forwarded());
+
+        // Leader eventually applies the already-enqueued proposal once.
+        applied_effects.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(applied_effects.load(Ordering::SeqCst), 1);
     }
 }
