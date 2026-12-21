@@ -1,4 +1,5 @@
 use crate::peer_tls::PeerTlsRuntime;
+pub use crate::raft::ForwardSubmissionGuard;
 pub use crate::raft::{
     DEFAULT_SNAPSHOT_BYTE_THRESHOLD, DEFAULT_SNAPSHOT_CHUNK_BYTES, DEFAULT_SNAPSHOT_KEEP_LOGS,
     DEFAULT_SNAPSHOT_LOG_THRESHOLD, DEFAULT_SNAPSHOT_MAX_BYTES, DEFAULT_SNAPSHOT_MIN_FREE_BYTES,
@@ -901,6 +902,50 @@ impl RootRange {
         match &self.proposal_path {
             RootRangeProposalPath::OpenRaft(raft) => raft.peer_fleet_enforced(),
             RootRangeProposalPath::Local(_) => false,
+        }
+    }
+
+    /// Returns the node's [`PeerTlsRuntime`] in OpenRaft mode, or `None` in standalone mode.
+    pub fn peer_tls(&self) -> Option<Arc<PeerTlsRuntime>> {
+        match &self.proposal_path {
+            RootRangeProposalPath::OpenRaft(raft) => Some(Arc::clone(raft.peer_tls())),
+            RootRangeProposalPath::Local(_) => None,
+        }
+    }
+
+    /// True iff this node currently holds Raft leadership according to OpenRaft.
+    pub fn is_current_leader_sync(&self) -> bool {
+        match &self.proposal_path {
+            RootRangeProposalPath::OpenRaft(raft) => raft.is_current_leader_sync(),
+            RootRangeProposalPath::Local(_) => false,
+        }
+    }
+
+    /// True iff `node_id` is present in the current effective membership (§6.2).
+    pub fn is_effective_member(&self, node_id: OpenDbRaftNodeId) -> bool {
+        match &self.proposal_path {
+            RootRangeProposalPath::OpenRaft(raft) => raft.is_effective_member(node_id),
+            RootRangeProposalPath::Local(_) => false,
+        }
+    }
+
+    /// Returns the advertised Raft peer address for `node_id` in the current
+    /// effective membership, if known (§11.2).
+    pub fn effective_member_addr(&self, node_id: OpenDbRaftNodeId) -> Option<String> {
+        match &self.proposal_path {
+            RootRangeProposalPath::OpenRaft(raft) => raft.effective_member_addr(node_id),
+            RootRangeProposalPath::Local(_) => None,
+        }
+    }
+
+    /// Returns a [`crate::forward::ForwardAuthGate`] backed by this node's live
+    /// OpenRaft metrics and `PeerTlsRuntime` (§6.2, §11.2).
+    pub fn forward_auth_gate(&self) -> Option<Arc<dyn crate::forward::ForwardAuthGate>> {
+        match &self.proposal_path {
+            RootRangeProposalPath::OpenRaft(raft) => Some(Arc::new(RootRangeForwardAuthGate {
+                raft: Arc::clone(raft),
+            })),
+            RootRangeProposalPath::Local(_) => None,
         }
     }
 
@@ -1825,6 +1870,24 @@ impl Drop for ProposalWaiter<'_> {
     }
 }
 
+struct RootRangeForwardAuthGate {
+    raft: Arc<RootRangeRaftHarness>,
+}
+
+impl crate::forward::ForwardAuthGate for RootRangeForwardAuthGate {
+    fn peer_fleet_enforced(&self) -> bool {
+        self.raft.peer_fleet_enforced()
+    }
+
+    fn is_leader(&self) -> bool {
+        self.raft.is_current_leader_sync()
+    }
+
+    fn is_effective_member(&self, node_id: u64) -> bool {
+        self.raft.is_effective_member(node_id)
+    }
+}
+
 /// A reserved leader proposal (design §3.1): the lane reservation plus
 /// the immutable applied snapshot pinned at base `B` (full last log ID),
 /// its record count and WAL boundary. Execution happens on a private
@@ -1839,6 +1902,7 @@ pub struct Proposal {
     submission_deadline: Instant,
     expected_leader: Option<RootRangeCommittedLeaderId>,
     expected_last_log_id: Option<RootRangeLogId>,
+    submission_guard: Option<ForwardSubmissionGuard>,
 }
 
 /// Stamp a prepared group with IDs from the pinned tail (design §3.3):
@@ -1986,6 +2050,7 @@ impl RootRange {
                 submission_deadline: deadline,
                 expected_leader,
                 expected_last_log_id,
+                submission_guard: None,
             })
         };
         tokio::time::timeout_at(deadline, prepare)
@@ -2006,6 +2071,13 @@ impl Proposal {
 
     pub fn base_records(&self) -> u64 {
         self.snapshot.replay.count as u64
+    }
+
+    /// Attaches a clock/suspend/fleet guard checked on every poll through
+    /// the final enqueue handoff poll (ODB-RAFT-11i, spec §11.2 / §14).
+    pub fn with_submission_guard(mut self, guard: ForwardSubmissionGuard) -> Self {
+        self.submission_guard = Some(guard);
+        self
     }
 
     pub fn snapshot_wal_len(&self) -> u64 {
@@ -2113,6 +2185,7 @@ impl Proposal {
                             base,
                             submission: self.submission_deadline,
                             outcome: outcome_deadline,
+                            clock_guard: self.submission_guard,
                         },
                         self.root_range.write_deadline(),
                         self._guard,

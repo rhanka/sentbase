@@ -1729,11 +1729,34 @@ pub(crate) struct SelectedSnapshotWalBase {
     pub wal_base_log_id: Option<RootRangeLogId>,
 }
 
+/// Optional clock, suspend-epoch, and fleet-enforcement guard checked on every
+/// poll of `submit_expect` through the final poll before Raft enqueue
+/// (ODB-RAFT-11i, spec §11.2 / §14).
+#[derive(Clone)]
+pub struct ForwardSubmissionGuard {
+    pub clock: Arc<dyn crate::not_leader_retry::MonotonicClock>,
+    pub suspend_guard: crate::not_leader_retry::SuspendGuard,
+    pub submission_cutoff: std::time::Duration,
+    pub require_fleet_enforced: bool,
+}
+
+impl std::fmt::Debug for ForwardSubmissionGuard {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ForwardSubmissionGuard")
+            .field("suspend_epoch", &self.suspend_guard.epoch())
+            .field("submission_cutoff", &self.submission_cutoff)
+            .field("require_fleet_enforced", &self.require_fleet_enforced)
+            .finish()
+    }
+}
+
 pub(crate) struct RaftWriteFence {
     pub leader: RootRangeCommittedLeaderId,
     pub base: RootRangeLogId,
     pub submission: Instant,
     pub outcome: Instant,
+    pub clock_guard: Option<ForwardSubmissionGuard>,
 }
 
 pub(crate) struct RootRangeRaftHarness {
@@ -2396,6 +2419,34 @@ impl RootRangeRaftHarness {
             .peer_fleet_enforced_for(eff.as_ref(), comm.as_ref())
     }
 
+    /// True iff this node currently holds Raft leadership according to OpenRaft.
+    pub fn is_current_leader_sync(&self) -> bool {
+        self.raft.as_leader().is_ok()
+    }
+
+    /// True iff `node_id` is present in the current effective membership (§6.2).
+    pub fn is_effective_member(&self, node_id: OpenDbRaftNodeId) -> bool {
+        self.raft
+            .metrics()
+            .borrow_watched()
+            .membership_config
+            .membership()
+            .get_node(&node_id)
+            .is_some()
+    }
+
+    /// Returns the advertised Raft peer address for `node_id` in the current
+    /// effective membership, if known (§11.2).
+    pub fn effective_member_addr(&self, node_id: OpenDbRaftNodeId) -> Option<String> {
+        self.raft
+            .metrics()
+            .borrow_watched()
+            .membership_config
+            .membership()
+            .get_node(&node_id)
+            .map(|node| node.addr.clone())
+    }
+
     /// Triggers one D-22 outbound candidate `PeerHello` probe (tests).
     #[cfg(test)]
     pub(crate) async fn probe_candidate_hello(
@@ -2657,6 +2708,21 @@ impl RootRangeRaftHarness {
         tokio::pin!(enqueue);
         let expired = || OpenDbError::Busy("proposal deadline expired before enqueue".to_owned());
         let send = std::future::poll_fn(|cx| {
+            if let Some(guard) = fence.clock_guard.as_ref() {
+                if guard.suspend_guard.has_suspended(&*guard.clock) {
+                    return std::task::Poll::Ready(Err(OpenDbError::Busy(
+                        "monotonic clock suspend detected before enqueue".to_owned(),
+                    )));
+                }
+                if guard.clock.now() >= guard.submission_cutoff {
+                    return std::task::Poll::Ready(Err(expired()));
+                }
+                if guard.require_fleet_enforced && !self.peer_fleet_enforced() {
+                    return std::task::Poll::Ready(Err(OpenDbError::Busy(
+                        "peer fleet ceased to be enforced before enqueue".to_owned(),
+                    )));
+                }
+            }
             if Instant::now() >= fence.submission {
                 return std::task::Poll::Ready(Err(expired()));
             }
@@ -3300,7 +3366,6 @@ impl RootRangeRaftHarness {
         &self.peer_admission
     }
 
-    #[cfg(test)]
     pub(crate) fn peer_tls(&self) -> &Arc<PeerTlsRuntime> {
         &self.peer_tls
     }

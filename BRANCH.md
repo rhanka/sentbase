@@ -78,10 +78,10 @@ Implement lot 11i of `docs/specs/2026-12-19-raft-peer-mtls-design.md` (ODB-RAFT-
   - [x] Make framing generic over `AsyncRead + AsyncWrite + Unpin`; treat write-including-flush failures as `AfterSend`.
   - [x] Implement `ForwardAuthGate`, `TlsForwardServer`, `forward_unit_tls` / `forward_unit_tls_with_clock` (TLS-only, ALPN `opendb-forward/1`, T-4 `Hello` & `origin_node_id`, foreign origin closes silently in shipping builds / `57P03` in fixture builds, `peer_fleet_enforced` + leadership + membership re-checked at `Hello` and before dispatch, stream expiry/gen admission check, suspend check, `0A000` on version mismatch, `NotSent` before write, flush counted as write).
   - [x] Commit atomically.
-- [ ] **Lot 4 — Raft/RootRange auth gate & final-poll suspend check (`raft.rs`, `root_range.rs`)**
-  - [ ] Add `is_effective_member`, `effective_member_addr`, `is_current_leader`, `peer_tls`, and `forward_auth_gate` on `RootRangeRaftHarness` / `RootRange`.
-  - [ ] Thread optional `SubmissionGuard` (`MonotonicClock` + `suspend_epoch` + `submission_deadline`) through `Proposal` to `submit_expect` final poll.
-  - [ ] Commit atomically.
+- [x] **Lot 4 — Raft/RootRange auth gate & final-poll suspend check (`raft.rs`, `root_range.rs`)**
+  - [x] Add `is_effective_member`, `effective_member_addr`, `is_current_leader`, `peer_tls`, and `forward_auth_gate` on `RootRangeRaftHarness` / `RootRange`.
+  - [x] Thread optional `SubmissionGuard` (`MonotonicClock` + `suspend_epoch` + `submission_deadline`) through `Proposal` to `submit_expect` final poll.
+  - [x] Commit atomically.
 - [ ] **Lot 5 — Node wiring, addressing & gates (`config.rs`, `database.rs`, `main.rs`, `health.rs`)**
   - [ ] Add `resolve_forward_peer_addr` (explicit map precedence over membership address + forward port).
   - [ ] Unify `execute_forward_unit` / `forward_to_leader` with TLS path gated on `peer_fleet_enforced()` while keeping `validate_forwarding_gates()` refusing `OPENDB_FORWARD_WRITES=on` in shipping builds and fixture behavior intact.
