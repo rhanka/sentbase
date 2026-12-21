@@ -1536,7 +1536,7 @@ mod tls_transport_tests {
         )
         .expect("strict runtime");
         let mem = canonical_membership_record(
-            "1-0-1".to_owned(),
+            "1:0:1".to_owned(),
             vec![members.to_vec()],
             Vec::new(),
             members

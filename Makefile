@@ -541,6 +541,12 @@ measure-peer-tls: toolchain ## Measure ODB-RAFT-11c peer TLS vs plaintext latenc
 	$(TOOLCHAIN_RUN) env PEER_TLS_SOAK_SECS=$(PEER_TLS_SOAK_SECS) PEER_TLS_SAMPLE_COUNT=$(PEER_TLS_SAMPLE_COUNT) \
 	  $(CARGO) test -p opendb-consensus --release --locked raft::peer_tls_11c_tests::peer_tls_oq4_measurements -- --ignored --exact --nocapture
 
+FORWARD_TLS_SAMPLE_COUNT ?= 200
+.PHONY: measure-forward-tls
+measure-forward-tls: toolchain ## Measure ODB-RAFT-11i TLS 1.3 forward round-trip latency and throughput (repeated, release profile, BR11i-EX3)
+	$(TOOLCHAIN_RUN) env FORWARD_TLS_SAMPLE_COUNT=$(FORWARD_TLS_SAMPLE_COUNT) \
+	  $(CARGO) test -p opendb-consensus --release --locked raft::peer_tls_11i_tests::peer_tls_11i_forward_measurements -- --ignored --exact --nocapture
+
 # ----- DB workflow (local opendb-node for ad-hoc queries) -------------------
 
 OPENDB_PGWIRE_PORT ?= 25432
