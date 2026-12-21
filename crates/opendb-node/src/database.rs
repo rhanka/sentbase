@@ -409,8 +409,8 @@ impl SharedDatabase {
 
     /// Enables production TLS forwarding (ODB-RAFT-11i, spec §11.2).
     /// Startup gates still refuse `OPENDB_FORWARD_WRITES=on` in shipping builds
-    /// until lot 11k / OQ-11. Explicit entries take precedence over current
-    /// effective membership addresses combined with `forward_port`.
+    /// until lot 11k (OQ-11 lab evidence). Explicit entries take precedence over
+    /// current effective membership addresses combined with `forward_port`.
     #[allow(dead_code)]
     pub fn configure_tls_forwarding(
         &self,
@@ -600,8 +600,8 @@ impl SharedDatabase {
         {
             return self.rejected_pre_dispatch("57P03", "forward TLS stream admission refused");
         }
-        // PENDING OQ-11: on SystemMonotonicClock, suspend_epoch() is always 0,
-        // so has_suspended() is a no-op in production builds until OQ-11 lands.
+        // On Linux, SystemMonotonicClock detects host suspend via
+        // CLOCK_BOOTTIME - CLOCK_MONOTONIC (OQ-11, 2026-12-21).
         if envelope.suspend_guard.has_suspended(&*envelope.clock) {
             return self.rejected_pre_dispatch("57P03", "monotonic clock suspend detected");
         }
@@ -734,8 +734,8 @@ impl SharedDatabase {
                 if guard.require_fleet_enforced && !self.root_range.peer_fleet_enforced() {
                     return reject("peer fleet is not enforced");
                 }
-                // PENDING OQ-11: on SystemMonotonicClock, suspend_epoch() is always 0,
-                // so has_suspended() is a no-op in production builds until OQ-11 lands.
+                // On Linux, SystemMonotonicClock detects host suspend via
+                // CLOCK_BOOTTIME - CLOCK_MONOTONIC (OQ-11, 2026-12-21).
                 if guard.suspend_guard.has_suspended(&*guard.clock) {
                     return reject("monotonic clock suspend detected before prepare");
                 }
@@ -760,8 +760,8 @@ impl SharedDatabase {
                 if guard.require_fleet_enforced && !self.root_range.peer_fleet_enforced() {
                     return rejected_outcome("57P03", "peer fleet is not enforced", None);
                 }
-                // PENDING OQ-11: on SystemMonotonicClock, suspend_epoch() is always 0,
-                // so has_suspended() is a no-op in production builds until OQ-11 lands.
+                // On Linux, SystemMonotonicClock detects host suspend via
+                // CLOCK_BOOTTIME - CLOCK_MONOTONIC (OQ-11, 2026-12-21).
                 if guard.suspend_guard.has_suspended(&*guard.clock) {
                     return rejected_outcome(
                         "57P03",

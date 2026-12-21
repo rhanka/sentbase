@@ -251,14 +251,21 @@ async fn main() -> anyhow::Result<()> {
 
 /// Constructs the production TLS-only forward ingress (ODB-RAFT-11i, spec §11.2).
 /// Not called from `main()` while `validate_forwarding_gates()` still refuses
-/// `OPENDB_FORWARD_WRITES=on` in shipping builds (enablement belongs to lot 11k
-/// pending OQ-11); exercised directly by in-process TLS forwarding tests.
+/// `OPENDB_FORWARD_WRITES=on` in shipping builds (enablement and OQ-11 lab
+/// evidence belong to lot 11k); exercised directly by in-process TLS forwarding tests.
 #[allow(dead_code)]
 pub(crate) fn build_tls_forward_server(
     config: &NodeConfig,
     shared: Arc<SharedDatabase>,
 ) -> Option<Arc<opendb_consensus::forward::TlsForwardServer>> {
     use opendb_consensus::forward::{TlsForwardHandler, TlsForwardServer};
+    if let Err(reason) = opendb_consensus::not_leader_retry::validate_forwarding_platform() {
+        tracing::error!(
+            reason,
+            "refusing to construct TLS forward ingress on unsupported platform"
+        );
+        return None;
+    }
     let peer_tls = shared.root_range().peer_tls()?;
     let auth_gate = shared.root_range().forward_auth_gate()?;
     let handler_shared = Arc::clone(&shared);

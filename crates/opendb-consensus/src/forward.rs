@@ -453,6 +453,9 @@ impl TlsForwardServer {
         handshake: tokio::sync::OwnedSemaphorePermit,
     ) -> OpenDbResult<()> {
         let _ = stream.set_nodelay(true);
+        if crate::not_leader_retry::validate_forwarding_platform().is_err() {
+            return Ok(());
+        }
         let hs_deadline = Instant::now() + HANDSHAKE_TIMEOUT;
 
         // TLS-only ingress (§8.2, §11.2): peek the first byte and close anything
@@ -529,8 +532,8 @@ impl TlsForwardServer {
         drop(handshake);
 
         // Anchor t_h and suspend epoch immediately before writing HelloAck (§11.2).
-        // PENDING OQ-11: on SystemMonotonicClock, suspend_epoch() is always 0,
-        // so SuspendGuard checks below are no-ops until platform suspend detection lands.
+        // On Linux, SystemMonotonicClock compares CLOCK_BOOTTIME and
+        // CLOCK_MONOTONIC via libc::clock_gettime (OQ-11, 2026-12-21).
         let hello_anchor = self.clock.now();
         let suspend_guard = SuspendGuard::capture(&*self.clock);
         let hello_instant = Instant::now();
@@ -635,9 +638,8 @@ impl TlsForwardServer {
         }
 
         // §6.2 & §11.2: re-check fleet enforcement, leadership, membership, suspend,
-        // and submission cutoff immediately before dispatch.
-        // PENDING OQ-11: anchor.check_before_handoff's suspend check is a no-op on
-        // SystemMonotonicClock (suspend_epoch always 0); enforced on virtual clocks only.
+        // and submission cutoff immediately before dispatch (OQ-11 Linux suspend
+        // detection via CLOCK_BOOTTIME - CLOCK_MONOTONIC).
         let outcome = if !self.auth_gate.peer_fleet_enforced() {
             rejected("57P03", "peer fleet is not enforced")
         } else if !self.auth_gate.is_leader() {
@@ -681,7 +683,7 @@ impl TlsForwardServer {
 }
 
 /// Forward one unit over mutually authenticated TLS 1.3 (`opendb-forward/1`)
-/// using the system monotonic clock and unit rate bound.
+/// using the system monotonic clock and the OQ-11 rate bound `r = 0.999`.
 #[allow(clippy::too_many_arguments)]
 pub async fn forward_unit_tls(
     peer_tls: &PeerTlsRuntime,
@@ -693,6 +695,9 @@ pub async fn forward_unit_tls(
     deadline: Duration,
     request_id: u64,
 ) -> Result<ForwardOutcome, ForwardClientError> {
+    if let Err(reason) = crate::not_leader_retry::validate_forwarding_platform() {
+        return Err(ForwardClientError::NotSent(reason.to_owned()));
+    }
     let clock = SystemMonotonicClock::new();
     let now = clock.now();
     forward_unit_tls_with_clock(
@@ -705,7 +710,7 @@ pub async fn forward_unit_tls(
         now + deadline,
         request_id,
         &clock,
-        ClockRateBound::UNIT,
+        ClockRateBound::FORWARD_RATE_BOUND,
     )
     .await
 }
@@ -725,8 +730,8 @@ pub async fn forward_unit_tls_with_clock(
     clock: &dyn MonotonicClock,
     rate_bound: ClockRateBound,
 ) -> Result<ForwardOutcome, ForwardClientError> {
-    // PENDING OQ-11: on SystemMonotonicClock, suspend_epoch() is always 0,
-    // so this guard is a no-op in production builds until OQ-11 lands.
+    // On Linux, SystemMonotonicClock compares CLOCK_BOOTTIME and
+    // CLOCK_MONOTONIC via libc::clock_gettime (OQ-11, 2026-12-21).
     let suspend_guard = SuspendGuard::capture(clock);
     if !peer_tls.peer_fleet_enforced() {
         return Err(ForwardClientError::NotSent(
