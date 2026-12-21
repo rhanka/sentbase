@@ -1799,6 +1799,8 @@ pub(crate) struct RootRangeRaftHarness {
     peer_hello_prober_handle: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     peer_hello_prober_shutdown: Arc<AtomicBool>,
     peer_hello_prober_notify: Arc<Notify>,
+    #[cfg(test)]
+    fleet_confirm_paused: Arc<AtomicBool>,
     /// Prober clock and config, available in all builds for the §10.3
     /// `/status` `snapshotCluster` peer age computation (09f-2).
     prober_clock: Arc<dyn ProberClock>,
@@ -2186,6 +2188,8 @@ impl RootRangeRaftHarness {
         );
         let peer_hello_prober_shutdown = Arc::new(AtomicBool::new(false));
         let peer_hello_prober_notify = Arc::new(Notify::new());
+        #[cfg(test)]
+        let fleet_confirm_paused = Arc::new(AtomicBool::new(false));
         let peer_hello_prober_handle = if peer_tls.mode() != PeerTlsMode::Off {
             let advertised_addr = members
                 .get(&node_id)
@@ -2200,6 +2204,8 @@ impl RootRangeRaftHarness {
                 timeout: peer_admission.config().admission_timeout,
                 shutdown_flag: Arc::clone(&peer_hello_prober_shutdown),
                 notify: Arc::clone(&peer_hello_prober_notify),
+                #[cfg(test)]
+                fleet_confirm_paused: Arc::clone(&fleet_confirm_paused),
             })))
         } else {
             None
@@ -2248,6 +2254,8 @@ impl RootRangeRaftHarness {
             peer_hello_prober_handle: std::sync::Mutex::new(peer_hello_prober_handle),
             peer_hello_prober_shutdown,
             peer_hello_prober_notify,
+            #[cfg(test)]
+            fleet_confirm_paused,
             prober_clock,
             prober_config,
             #[cfg(test)]
@@ -11854,6 +11862,8 @@ struct PeerHelloProberArgs {
     timeout: std::time::Duration,
     shutdown_flag: Arc<AtomicBool>,
     notify: Arc<Notify>,
+    #[cfg(test)]
+    fleet_confirm_paused: Arc<AtomicBool>,
 }
 
 async fn peer_hello_prober_loop(args: PeerHelloProberArgs) {
@@ -11924,7 +11934,14 @@ async fn peer_hello_prober_loop(args: PeerHelloProberArgs) {
                     })
                     .await;
             }
-            if args.peer_tls.peer_auth_enforced() && args.peer_tls.should_attempt_fleet_confirm() {
+            #[cfg(test)]
+            let fleet_confirm_allowed = !args.fleet_confirm_paused.load(Ordering::SeqCst);
+            #[cfg(not(test))]
+            let fleet_confirm_allowed = true;
+            if fleet_confirm_allowed
+                && args.peer_tls.peer_auth_enforced()
+                && args.peer_tls.should_attempt_fleet_confirm()
+            {
                 let _ = args
                     .peer_tls
                     .attempt_fleet_confirm(|| {
@@ -36659,6 +36676,21 @@ mod peer_tls_11h_tests {
         Vec<Arc<RootRangeRaftHarness>>,
         Vec<tokio::task::JoinHandle<OpenDbResult<()>>>,
     ) {
+        start_strict_cluster_phase_with_fleet_gate(log_threshold, wait_fleet, false).await
+    }
+
+    async fn start_strict_cluster_phase_with_fleet_gate(
+        log_threshold: u64,
+        wait_fleet: WaitFleet,
+        pause_fleet_confirm: bool,
+    ) -> (
+        tempfile::TempDir,
+        Arc<AdjustableTimeProvider>,
+        Vec<PathBuf>,
+        Vec<std::net::SocketAddr>,
+        Vec<Arc<RootRangeRaftHarness>>,
+        Vec<tokio::task::JoinHandle<OpenDbResult<()>>>,
+    ) {
         let dir = tempfile::tempdir().expect("tempdir");
         let clock = AdjustableTimeProvider::new(T0);
         let node_dirs: Vec<PathBuf> = (0..3).map(|i| dir.path().join(format!("n{i}"))).collect();
@@ -36704,6 +36736,9 @@ mod peer_tls_11h_tests {
                 .await
                 .unwrap(),
             );
+            if pause_fleet_confirm {
+                n.fleet_confirm_paused.store(true, Ordering::SeqCst);
+            }
             servers.push(tokio::spawn(
                 Arc::clone(&n).serve_peer_rpc_with_listener(listeners[i].take().unwrap()),
             ));
@@ -37194,20 +37229,24 @@ mod peer_tls_11h_tests {
         // accumulate while suspended in part 2, so the resumption in part 3
         // can be asserted through a REAL reconstructed snapshot.
         let (_dir, clock, node_dirs, addrs, mut nodes, mut servers) =
-            start_strict_cluster_phase(4, WaitFleet::LatchOnly).await;
+            start_strict_cluster_phase_with_fleet_gate(4, WaitFleet::LatchOnly, true).await;
         let _ = (&clock, &node_dirs, &addrs);
 
         for n in &nodes {
             assert!(n.peer_tls().peer_auth_enforced(), "node latched");
             assert!(
+                !n.peer_fleet_enforced(),
+                "fleet confirmation gated until D-9 finalization completes"
+            );
+            assert!(
                 !n.policy.is_fixture_permission(),
                 "production path: no fixture permission"
             );
         }
-        // Drive D-9 finalization while the fleet term is still unconfirmed:
-        // the snapshot capability prober finalizes the latch independently of
-        // the fleet term; builds must stay gated with reason
-        // `fleet-not-confirmed`.
+        // Drive D-9 finalization while fleet confirmation is deterministically
+        // held back by `fleet_confirm_paused`: the snapshot capability prober
+        // finalizes the latch independently of the fleet term; builds must
+        // stay gated on every node with reason `fleet-not-confirmed`.
         let deadline = Instant::now() + std::time::Duration::from_secs(60);
         loop {
             for n in &nodes {
@@ -37226,28 +37265,36 @@ mod peer_tls_11h_tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        // At least one node must still observe the fleet term as the blocking
-        // prerequisite (fleet confirmation is the last one to turn true).
-        let mut saw_fleet_last = false;
-        for n in &nodes {
-            if !n.peer_fleet_enforced() {
-                let st = n.policy.lock_cluster();
-                if st.latch.as_ref().is_some_and(|l| l.finalized) {
-                    assert_eq!(
-                        st.build_inactive_reason(true, true, st.applied_membership_id),
-                        Some("fleet-not-confirmed"),
-                        "fleet confirmation is the last prerequisite"
-                    );
-                    saw_fleet_last = true;
-                }
-            }
+        // Every node now has every prerequisite EXCEPT fleet confirmation:
+        // prove unconditionally (no disjunction) that fleet confirmation is
+        // the last blocking prerequisite on all 3 nodes.
+        for (i, n) in nodes.iter().enumerate() {
+            assert!(
+                !n.peer_fleet_enforced(),
+                "node {i}: fleet must still be unconfirmed before releasing gate"
+            );
+            assert!(
+                !n.snapshot_build_enabled(),
+                "node {i}: builds must remain disabled before fleet confirmation"
+            );
+            let st = n.policy.lock_cluster();
+            assert!(
+                st.latch.as_ref().is_some_and(|l| l.finalized) && st.latch_provenance_ok,
+                "node {i}: D-9 latch must be finalized with valid provenance"
+            );
+            assert_eq!(
+                st.build_inactive_reason(true, true, st.applied_membership_id),
+                Some("fleet-not-confirmed"),
+                "node {i}: fleet confirmation must be the last prerequisite"
+            );
         }
-        assert!(
-            saw_fleet_last || nodes.iter().all(|n| n.peer_fleet_enforced()),
-            "fleet-last state observed or fleet already confirmed on all nodes"
-        );
-        // The live prober confirms the fleet; builds activate on every node
-        // without any direct policy write from the test.
+        // Release the fleet-confirmation gate; the live PeerHello prober
+        // confirms the fleet and builds activate on every node without any
+        // direct policy write from the test.
+        for n in &nodes {
+            n.fleet_confirm_paused.store(false, Ordering::SeqCst);
+            n.notify_peer_hello_prober();
+        }
         for n in &nodes {
             wait_build_enabled(n, "build enabled once fleet confirmed (live)").await;
             assert!(n.peer_fleet_enforced());
@@ -38495,10 +38542,15 @@ mod peer_tls_11h_tests {
         );
         let members4 = BTreeMap::from([(3u64, BasicNode::new(addr4.to_string()))]);
         let node4 = Arc::new(
-            RootRangeRaftHarness::new_join_with_snapshot_config_and_peer_tls(
+            RootRangeRaftHarness::new_join_with_bootstrap_and_peer_tls(
                 3,
                 &nd4,
                 members4,
+                // Cluster genesis set is [0, 1, 2]; keep it decoupled from
+                // the self-only `members4` map so `validate_bootstrap_records`
+                // accepts `root_bootstrap([0, 1, 2])` when node 3 applies the
+                // replicated log instead of shutting down RaftCore.
+                vec![0, 1, 2],
                 {
                     let mut c = SnapshotConfig::default_for_build();
                     c.snapshots_permitted = false;
@@ -38642,19 +38694,26 @@ mod peer_tls_11h_tests {
                     break;
                 }
                 if Instant::now() >= deadline {
-                    let st = n.policy.lock_cluster();
+                    let (latch, prov_ok, applied_m) = {
+                        let st = n.policy.lock_cluster();
+                        (
+                            st.latch.clone(),
+                            st.latch_provenance_ok,
+                            st.applied_membership_id,
+                        )
+                    };
+                    let running_state = n.raft.metrics().borrow_watched().running_state.clone();
                     panic!(
-                        "timed out waiting for node {ni} to re-finalize under the joint change: latch={:?} provenance_ok={} applied_membership={:?} build_enabled={}",
-                        st.latch,
-                        st.latch_provenance_ok,
-                        st.applied_membership_id,
+                        "timed out waiting for node {ni} to re-finalize under the joint change: latch={latch:?} provenance_ok={prov_ok} applied_membership={applied_m:?} running_state={running_state:?} build_enabled={}",
                         n.snapshot_build_enabled(),
                     );
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
         }
-        // Core progress continues across the joint change.
+        // Core progress continues across the joint change, and node 3 must
+        // actually apply the replicated log (including `root_bootstrap` and
+        // the post-joint write) without shutting down.
         write_with_retry(
             &nodes,
             200,
@@ -38662,6 +38721,30 @@ mod peer_tls_11h_tests {
             std::time::Duration::from_secs(30),
         )
         .await;
+        let target_applied = nodes
+            .iter()
+            .filter_map(|n| n.raft.metrics().borrow_watched().last_applied)
+            .map(|id| id.index)
+            .max()
+            .expect("leader applied index");
+        let apply_deadline = Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            let m = node4.raft.metrics().borrow_watched().clone();
+            assert!(
+                m.running_state.is_ok(),
+                "node4 exited unexpectedly after joint change: {:?}",
+                m.running_state
+            );
+            if m.last_applied.is_some_and(|id| id.index >= target_applied) {
+                break;
+            }
+            assert!(
+                Instant::now() < apply_deadline,
+                "timed out waiting for node4 to apply up to {target_applied}: last_applied={:?}",
+                m.last_applied
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
 
         server4.abort();
         let _ = tokio::time::timeout(std::time::Duration::from_secs(15), server4)
@@ -39374,12 +39457,16 @@ mod peer_tls_11h_tests {
                     break;
                 }
                 if Instant::now() >= deadline {
-                    let st = n.policy.lock_cluster();
+                    let (latch, prov_ok, applied_m) = {
+                        let st = n.policy.lock_cluster();
+                        (
+                            st.latch.clone(),
+                            st.latch_provenance_ok,
+                            st.applied_membership_id,
+                        )
+                    };
                     panic!(
-                        "timed out waiting for node {ni} re-finalization including voter 3: latch={:?} provenance_ok={} applied_membership={:?} build_enabled={} fleet_enforced={} peer_auth_enforced={}",
-                        st.latch,
-                        st.latch_provenance_ok,
-                        st.applied_membership_id,
+                        "timed out waiting for node {ni} re-finalization including voter 3: latch={latch:?} provenance_ok={prov_ok} applied_membership={applied_m:?} build_enabled={} fleet_enforced={} peer_auth_enforced={}",
                         n.snapshot_build_enabled(),
                         n.peer_fleet_enforced(),
                         n.peer_tls().peer_auth_enforced(),
@@ -39403,8 +39490,12 @@ mod peer_tls_11h_tests {
         );
 
         server3.abort();
-        let _ = server3.await;
-        let _ = joiner.shutdown().await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(15), server3)
+            .await
+            .expect("timed out awaiting aborted server3");
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(15), joiner.shutdown())
+            .await
+            .expect("timed out shutting down joiner");
         stop_cluster(&nodes, servers).await;
     }
 }
