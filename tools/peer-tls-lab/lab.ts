@@ -1518,7 +1518,9 @@ async function scenarioLeaderReplacement(): Promise<void> {
   console.log("lab: scenario (b) — leader replacement");
   const leaderId = await readLeaderId();
   if (leaderId === null) {
-    record("leader replacement", "not-run", "no leader id in any /status raft block");
+    // R2-P1-3: a required scenario that cannot execute is a failure, not
+    // a not-run that still lets the lab exit 0.
+    record("leader replacement", "failed", "no leader id in any /status raft block; scenario (b) unverified");
     return;
   }
   const leaderPod = podNameForNodeId(leaderId);
@@ -1835,12 +1837,12 @@ async function scenarioLaggingFollower(): Promise<void> {
 
   const leaderId = await readLeaderId();
   if (leaderId === null) {
-    record("lagging follower scaffolding", "not-run", "no leader id; cannot pick a follower");
+    record("lagging follower scaffolding", "failed", "no leader id; cannot pick a follower; scenario (e) unverified");
     return;
   }
   const followerPod = POD_NAMES.find((p) => nodeIdForPodName(p) !== leaderId);
   if (followerPod === undefined) {
-    record("lagging follower scaffolding", "not-run", "no follower pod found");
+    record("lagging follower scaffolding", "failed", "no follower pod found; scenario (e) unverified");
     return;
   }
   console.log(`lab: leader is node ${leaderId}; lagging follower is ${followerPod}`);
@@ -1935,13 +1937,20 @@ async function runLab(): Promise<void> {
     await scenarioForeignCertificate();
     await scenarioLaggingFollower();
 
+    // R2-P1-3: only a fully verified scenario may record success. A
+    // `not-run` result (or any non-ok step) fails the whole lab run —
+    // "every verification passed" must never print over a scenario that
+    // never executed.
     const failed = results.filter((r) => r.status === "failed");
+    const notRun = results.filter((r) => r.status === "not-run");
+    const ok = results.length - failed.length - notRun.length;
     console.log(
-      failed.length === 0
-        ? "lab: scenario complete; every verification passed"
-        : `lab: scenario complete with ${failed.length} failed verification(s); see ${RESULT_FILE}`
+      failed.length === 0 && notRun.length === 0
+        ? `lab: scenario complete; every verification passed (${ok} ok steps)`
+        : `lab: scenario complete with ${failed.length} failed and ${notRun.length} not-run verification(s) ` +
+          `(${ok} ok steps); see ${RESULT_FILE}`
     );
-    if (failed.length > 0) process.exitCode = 1;
+    if (failed.length > 0 || notRun.length > 0) process.exitCode = 1;
   } finally {
     writeResults();
   }
