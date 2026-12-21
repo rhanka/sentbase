@@ -338,13 +338,18 @@ leaving only the plaintext claim-trusting fixture authenticator (`ForwardServer`
   leadership, effective membership, per-stream expiry/generation (§12.1), and
   monotonic clock suspend both at `Hello` and again immediately before
   dispatch.
-- **Clock contract**: `MonotonicClock`, `ClockRateBound` (rational lower bound
-  `r`, rounded down, zero rejected), `SuspendGuard`, `ForwardBudgetsAnchor`
+- **Clock contract**: `MonotonicClock`, `ClockRateBound::FORWARD_RATE_BOUND`
+  (`r = 0.999`, OQ-11 owner decision 2026-12-21, scaled once after `HelloAck`
+  rounding down, zero rejected), `SuspendGuard` backed on Linux by
+  `CLOCK_BOOTTIME - CLOCK_MONOTONIC` via `libc::clock_gettime` (10 ms
+  tolerance, fail closed on clock-read error), `ForwardBudgetsAnchor`
   (anchored at `t_h` before `HelloAck`), and `ForwardSubmissionGuard` checked
-  through the final poll of `submit_expect` before enqueue.
+  through the final poll of `submit_expect` before enqueue. Non-Linux targets
+  refuse production forwarding (fail closed).
 - **Failure semantics**: pre-write failures map to `NotSent`; version mismatch
   maps to `0A000`; any failure or timeout during unit write including `flush()`
   maps to `AfterSend` (`08007` on `Commit`, no replay; definite on `DryRun`).
 - **Startup gate**: `OPENDB_FORWARD_WRITES=on` remains refused in shipping
-  builds until lot 11k and OQ-11 platform evidence (`UNVERIFIED-8`) for the
-  monotonic clock rate bound `r` and suspend detection.
+  builds until lot 11k, which owns empirical Kubernetes lab evidence for the
+  OQ-11 clock contract (`UNVERIFIED-8`) and the §4 SQL/pgwire matrix over the
+  production TLS path (review P1-5).
