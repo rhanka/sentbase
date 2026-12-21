@@ -1118,8 +1118,11 @@ async function applyLabManifests(): Promise<void> {
  * stager is a native sidecar (restartPolicy: Always), the kubelet holds
  * every regular container — opendb-node included — in PodInitializing
  * until all sidecar init containers have started (§12.2 Staging, review
- * r2 P1-B). The node container never reaches `started: true` and the pod
- * phase stays Pending/PodInitializing.
+ * r2 P1-B). The kubelet reports the node container in
+ * `state.waiting.reason = "PodInitializing"` — the container status entry
+ * exists but the container has not been created or started. The node
+ * container never reaches `running` or `started: true`, and the pod phase
+ * stays Pending.
  *
  * With a native sidecar the stager does NOT crash on an empty source —
  * its watch loop keeps retrying (`stage_once || true; sleep`). The gate
@@ -1166,16 +1169,21 @@ async function verifyGateClosed(): Promise<void> {
     })
     .join("; ");
 
-  // Review r2 P1-B: the node container must stay ABSENT (PodInitializing)
-  // while the source is empty — the stager's startup probe holds it there.
-  // A node container that exists at all (running, waiting, or terminated)
+  // Review r2 P1-B: the node container must stay in PodInitializing while
+  // the source is empty — the stager's startup probe holds it there. The
+  // kubelet reports a containerStatuses entry with state.waiting.reason =
+  // "PodInitializing" (the container status exists but the container has
+  // not been created or started). The gate holds when the node container
+  // is NOT running and NOT started; a running or started node container
   // means the gate did not hold.
-  const anyNodePresent = states.some(
-    (s) => (s.containerStatuses ?? []).some((c) => c.name === "opendb-node")
+  const anyNodeRunning = states.some((s) =>
+    (s.containerStatuses ?? []).some(
+      (c) => c.name === "opendb-node" && c.state?.running !== undefined
+    )
   );
-  if (anyNodeStarted || anyNodePresent) {
+  if (anyNodeStarted || anyNodeRunning) {
     record("gate closed: node container held in PodInitializing while source is empty", "failed", details);
-    throw new Error("a node container exists while the peer-TLS source was empty; the gate did not hold");
+    throw new Error("a node container is running while the peer-TLS source was empty; the gate did not hold");
   }
   record("gate closed: node container held in PodInitializing while source is empty", "ok", details);
 }
@@ -2220,9 +2228,10 @@ async function scenarioLaggingFollower(): Promise<void> {
 
   // Hold the follower down for a measured interval: empty its peer-TLS
   // source, then delete the pod. The recreated pod's stager cannot publish
-  // a generation from an empty source, so the startup probe holds the
-  // node container absent (gate closed) until we republish. The PVC
-  // (volumeClaimTemplates) is retained across the recreation.
+  // a generation from an empty source, so the STAGER's startup probe
+  // holds the node container in PodInitializing (gate closed) until we
+  // republish. The PVC (volumeClaimTemplates) is retained across the
+  // recreation.
   const podDir = join(PKI_MOUNT_HOST, TLS_CLUSTER_NAME, "nodes", followerPod);
   for (const name of ["tls.crt", "tls.key", "ca.crt"]) rmSync(join(podDir, name), { force: true });
   const table = `lag_load_${Date.now()}_${process.pid}`;
