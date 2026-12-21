@@ -214,6 +214,11 @@ async function clusterUp(): Promise<void> {
     }
   }
 
+  // Reset the PKI directories so every `up` starts from a clean slate: a
+  // previous run's published generations would otherwise violate the
+  // gate-closed precondition (empty source) in phase A.
+  rmSync(PKI_MOUNT_HOST, { recursive: true, force: true });
+  rmSync(PKI_PRIVATE, { recursive: true, force: true });
   mkdirSync(PKI_MOUNT_HOST, { recursive: true });
   mkdirSync(PKI_PRIVATE, { recursive: true, mode: 0o700 });
 
