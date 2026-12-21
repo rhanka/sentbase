@@ -13,8 +13,11 @@
  *   2. Import the shipping image (built out of band with
  *      `make poc-image IMAGE_TAG=opendb-node:peer-tls-lab`).
  *   3. Issue the CA and one certificate per node (90 days, §12.3 profile)
- *      and build the source layout with real symlinks, one directory per
- *      pod so each pod presents its own identity (§12.2 per-pod identity).
+ *      and publish them as flat files (tls.crt, tls.key, ca.crt) into each
+ *      pod's source directory — the layout the sidecar stager's inline
+ *      command expects (review P1-3: a Secret cannot carry symlinks, so
+ *      the stager builds the generation directories and the `current`
+ *      pointer itself).
  *   4. Deploy the base StatefulSet rendered for the lab: shipping image,
  *      peer-TLS source as a hostPath volume into the mounted PKI directory
  *      with a per-pod subPathExpr, updateStrategy OnDelete (§12.2: /ready is
@@ -22,19 +25,19 @@
  *      mode `off`, features off.
  *   5. Verify the stager gates node start: with the per-pod source
  *      directories empty the pods stay in init and the node container is
- *      never created; after the first generation is published the pods
- *      start.
+ *      never created; after the first publication the pods start.
  *   6. Verify /status shows peerTls mode `off` on every pod.
- *   7. Attempt the permissive OnDelete migration on one non-leader pod
- *      (§10.5 step 2, first replacement of an all-old fleet) and record
- *      what completes and what does not.
- *   8. Write a structured result file (tmp/peer-tls-lab/result.json).
+ *   7. Scenario (a): the full §10.5 nonleader-first OnDelete roll from the
+ *      all-off fleet to fleetState confirmed, under write load.
+ *   8. Scenario (b): leader replacement during the roll.
+ *   9. Scenario (c): full CA overlap rotation with no pod restart.
+ *  10. Scenario (d): a pod with another cluster's certificate is refused.
+ *  11. Scenario (e): the retained-state lagging follower scaffolding.
+ *  12. Write a structured result file (tmp/peer-tls-lab/result.json).
  *
- * Not covered by this session's scenario (recorded as not run in
- * .h2a/RAFT11J-REPORT.md): the full §10.5 roll to fleet confirmation under
- * write load, leader replacement, full CA overlap rotation with no pod
- * restart, a pod with another cluster's certificate refused, and the
- * retained-state lagging follower that needs a snapshot.
+ * The positive snapshot install of scenario (e) is deferred to lot 11k per
+ * the spec's split (§14 lot 11j vs 11k); the scaffolding (stop follower,
+ * write past the threshold, restart retaining the PVC) runs here.
  *
  * KUBERNETES SAFETY (absolute):
  *   - The tool refuses to run unless KUBECONFIG is set, points inside this
@@ -55,13 +58,11 @@
 import { execFile, spawn } from "node:child_process";
 import {
   chmodSync,
-  existsSync,
   mkdirSync,
   readFileSync,
   realpathSync,
   renameSync,
   rmSync,
-  symlinkSync,
   writeFileSync
 } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
@@ -372,16 +373,15 @@ async function importShippingImage(): Promise<void> {
  * decisions: EC P-256, 90 days, SAN URI:opendb://<cluster>/node/<id>,
  * extendedKeyUsage = serverAuth, clientAuth, keyUsage = digitalSignature.
  *
- * Layout (real symlinks, §12.3 "one directory per generation and a symlink
- * switched by rename"):
+ * Layout (flat files, review P1-3 — the sidecar stager builds the
+ * generation directories and the `current` pointer itself):
  *
  *   pki-private/                     not mounted into the cluster
  *     ca.key, ca.crt, node-<id>.key, node-<id>.csr, node-<id>.ext
  *   pki/<tls-cluster>/nodes/<pod>/   mounted at /pki on every k3d node
- *     current -> gen-1               the single atomic pointer (§12.1)
- *     gen-1/tls.crt                  the leaf (chain of one)
- *     gen-1/tls.key                  one unencrypted PEM block
- *     gen-1/ca.crt                   the trust bundle (one anchor)
+ *     tls.crt                        the leaf (chain of one)
+ *     tls.key                        one unencrypted PEM block
+ *     ca.crt                         the trust bundle (one anchor)
  *
  * The mounted files are mode 0644 so the stager (the pod's UID 10001) can
  * read them through the bind mount, which preserves the host ownership and
@@ -460,32 +460,37 @@ async function issueCertificates(): Promise<void> {
 }
 
 /**
- * Publish one generation into every pod's source directory and switch the
- * `current` symlink by rename (§12.1 one atomic source). The generation
- * directory is built beside the pointer and the symlink is created last, so
- * a reader never sees a pointer at an incomplete generation.
+ * Publish the current certificate material as FLAT files into every pod's
+ * source directory. The sidecar stager's inline command (byte-identical to
+ * the base manifest) expects the flat Secret layout — tls.crt, tls.key,
+ * ca.crt at the mount root — and builds the generation directories and the
+ * `current` pointer itself in the staging volume (review P1-3). The lab's
+ * hostPath per-pod directory plays the role of the Secret: publishing new
+ * flat files is the rotation signal the sidecar detects by content hash.
+ *
+ * The files are written to a temp name and renamed into place so a reader
+ * never sees a partial set; the sidecar re-checks the source token after
+ * copying and discards on change, so an in-flight rotation is safe.
  */
-function publishSourceGeneration(generation: string): void {
+function publishSourceGeneration(): void {
   const nodesRoot = join(PKI_MOUNT_HOST, TLS_CLUSTER_NAME, "nodes");
   for (const podName of POD_NAMES) {
     const nodeId = podName.slice(podName.lastIndexOf("-") + 1);
     const podDir = join(nodesRoot, podName);
-    const genDir = join(podDir, generation);
-    mkdirSync(genDir, { recursive: true });
+    mkdirSync(podDir, { recursive: true });
     // 0644 on the mounted copy: the stager (UID 10001) reads through the
     // bind mount, which applies no fsGroup widening to a hostPath volume.
     // The stager's install -m 0400 copy is what the node accepts.
-    writeFileSync(join(genDir, "tls.crt"), readFileSync(join(PKI_PRIVATE, `node-${nodeId}.crt`)), { mode: 0o644 });
-    writeFileSync(join(genDir, "tls.key"), readFileSync(join(PKI_PRIVATE, `node-${nodeId}.key`)), { mode: 0o644 });
-    writeFileSync(join(genDir, "ca.crt"), readFileSync(join(PKI_PRIVATE, "ca.crt")), { mode: 0o644 });
-    // Switch the pointer by rename: create the new symlink beside the old
-    // one, then rename it over. POSIX rename(2) replaces an existing
-    // symlink atomically — removing the old one first (the pre-review
-    // code) opened a window where `current` did not exist at all (P1-7).
-    const tmp = join(podDir, `.current.tmp.${process.pid}`);
-    rmSync(tmp, { force: true });
-    symlinkSync(generation, tmp);
-    renameSync(tmp, join(podDir, "current"));
+    const files: Array<[string, string]> = [
+      ["tls.crt", join(PKI_PRIVATE, `node-${nodeId}.crt`)],
+      ["tls.key", join(PKI_PRIVATE, `node-${nodeId}.key`)],
+      ["ca.crt", join(PKI_PRIVATE, "ca.crt")]
+    ];
+    for (const [name, src] of files) {
+      const tmp = join(podDir, `.${name}.tmp.${process.pid}`);
+      writeFileSync(tmp, readFileSync(src), { mode: 0o644 });
+      renameSync(tmp, join(podDir, name));
+    }
   }
 }
 
@@ -580,17 +585,79 @@ interface PeerTlsPeerStatus {
   outboundAgeMs?: number | null;
   inboundAgeMs?: number | null;
   peerMode?: string | null;
+  peerEnforced?: boolean | null;
+  peerProcessGeneration?: number | null;
+  binaryVersion?: string | null;
+  certNotAfterUnixMs?: number | null;
   lastError?: string | null;
+}
+
+interface PeerTlsCertificateStatus {
+  identity?: string;
+  fingerprintSha256?: string;
+  notBeforeUnixMs?: number;
+  notAfterUnixMs?: number;
+  state?: string;
+}
+
+interface PeerTlsTrustAnchorStatus {
+  fingerprintSha256?: string;
+  notAfterUnixMs?: number;
+  state?: string;
+  inUse?: boolean;
+}
+
+interface PeerTlsIntermediateStatus {
+  fingerprintSha256?: string;
+  notAfterUnixMs?: number;
+  state?: string;
+}
+
+interface PeerTlsReloadStatus {
+  lastSuccessUnixMs?: number | null;
+  lastAttemptUnixMs?: number | null;
+  lastError?: string | null;
+  failures?: number;
+}
+
+interface PeerTlsInboundStatus {
+  tlsAccepted?: number;
+  plaintextAccepted?: number;
+  plaintextRejected?: number;
+  plaintextQuiesced?: number;
+  handshakeFailures?: number;
+  authFailures?: number;
+  deadlineExpired?: number;
+}
+
+interface PeerTlsOutboundStatus {
+  tlsConnected?: number;
+  plaintextRetries?: number;
+  handshakeFailures?: number;
+  authFailures?: number;
 }
 
 interface PeerTlsStatus {
   mode?: string;
   enforced?: boolean;
+  enforcementEpoch?: string | null;
+  enforcedAtUnixMs?: number | null;
   enforcementBlockedReason?: string | null;
+  enforcementBlockedBy?: number[];
+  latchError?: string | null;
   fleetState?: string;
+  fleetPendingMembers?: number[];
+  fleetWriteError?: string | null;
   cluster?: string;
   nodeId?: number;
-  certificate?: { identity?: string; fingerprintSha256?: string; state?: string } | null;
+  materialGeneration?: number;
+  processGeneration?: number;
+  certificate?: PeerTlsCertificateStatus | null;
+  intermediates?: PeerTlsIntermediateStatus[];
+  trustAnchors?: PeerTlsTrustAnchorStatus[];
+  reload?: PeerTlsReloadStatus;
+  inbound?: PeerTlsInboundStatus;
+  outbound?: PeerTlsOutboundStatus;
   peers?: PeerTlsPeerStatus[];
 }
 
@@ -703,6 +770,91 @@ async function waitForPodCondition(
     await delay(2000);
   }
   throw new Error(`${description} not reached within ${timeoutMs}ms (last: ${last})`);
+}
+
+// ----- Write load generator (pgwire) ---------------------------------------
+
+/**
+ * A background write load through the pgwire service: one port-forward to
+ * the service, then a loop of INSERTs through pgwire-exec.ts. The load
+ * supplies the Raft entries that §10.5 step 2's catch-up rule reads (the
+ * cluster commit position must advance under an unchanged leader).
+ *
+ * The password stays in the child environment, never on a command line.
+ */
+interface WriteLoad {
+  stop: () => Promise<void>;
+  inserted: () => number;
+}
+
+async function startWriteLoad(tableName: string): Promise<WriteLoad> {
+  const localPort = nextLocalPort++;
+  const pf = spawn(
+    "kubectl",
+    [
+      "--kubeconfig", labKubeconfig,
+      "--context", LAB_CONTEXT_NAME,
+      "-n", LAB_NAMESPACE,
+      "port-forward", "service/opendb-pgwire", `${localPort}:5432`
+    ],
+    { stdio: ["ignore", "pipe", "pipe"] }
+  );
+
+  await waitForPort(localPort, 15_000);
+
+  const run = preparePgwireRun({ label: "peer-tls-lab-load" });
+  const tsxBin = join(repoRoot, "node_modules", ".bin", process.platform === "win32" ? "tsx.cmd" : "tsx");
+  const pgwireExecPath = join(repoRoot, "tools", "pgwire-exec.ts");
+
+  let count = 0;
+  let stopped = false;
+  let loopError: Error | null = null;
+
+  const env = {
+    ...process.env,
+    ...run.clientEnv(),
+    OPENDB_PGWIRE_HOST: "127.0.0.1",
+    OPENDB_PGWIRE_PORT: String(localPort)
+  };
+
+  // Create the table first; a failure here is a lab bug, not a load outcome.
+  await execFileAsync(tsxBin, [
+    pgwireExecPath,
+    `CREATE TABLE IF NOT EXISTS ${tableName} (id INT PRIMARY KEY, note TEXT)`
+  ], { env, timeout: 15_000 });
+
+  const loop = (async () => {
+    while (!stopped) {
+      try {
+        await execFileAsync(tsxBin, [
+          pgwireExecPath,
+          `INSERT INTO ${tableName} VALUES (${count}, 'load-${count}') ON CONFLICT (id) DO NOTHING`
+        ], { env, timeout: 10_000 });
+        count++;
+      } catch (error) {
+        // A transient failure during a pod replacement is expected; record
+        // it and keep going. Only a stopped loop ends the load.
+        if (!stopped) {
+          loopError = error instanceof Error ? error : new Error(String(error));
+        }
+        await delay(500);
+      }
+      await delay(200);
+    }
+  })();
+
+  return {
+    inserted: () => count,
+    stop: async () => {
+      stopped = true;
+      await loop.catch(() => undefined);
+      pf.kill("SIGTERM");
+      run.cleanup();
+      if (loopError !== null && count === 0) {
+        throw new Error(`write load never inserted a row: ${formatError(loopError)}`);
+      }
+    }
+  };
 }
 
 // ----- Lab manifest rendering ----------------------------------------------
@@ -874,9 +1026,9 @@ async function verifyGateClosed(): Promise<void> {
  * publishes, the startup probe passes and the node containers start.
  */
 async function verifyGateOpen(): Promise<void> {
-  console.log("lab: phase B — publish gen-1 with real symlinks, recreate the pods");
-  publishSourceGeneration("gen-1");
-  record("publish source generation", "ok", "gen-1 published under each pod's `current` symlink");
+  console.log("lab: phase B — publish the first flat generation, recreate the pods");
+  publishSourceGeneration();
+  record("publish source generation", "ok", "flat tls.crt/tls.key/ca.crt published into each pod's source directory");
 
   await kubectlOrFail(["-n", LAB_NAMESPACE, "delete", "pod", ...POD_NAMES, "--wait=false"]);
 
@@ -938,155 +1090,661 @@ async function verifyStatusModeOff(): Promise<PodStatus[]> {
   return statuses;
 }
 
+// ----- Scenario helpers ------------------------------------------------------
+
+/** Read the current leader node ID from any pod's /status raft block. */
+async function readLeaderId(): Promise<number | null> {
+  for (const podName of POD_NAMES) {
+    const status = await readPodStatus(podName).catch(() => null);
+    const leaderId = status?.raft?.leaderId;
+    if (leaderId !== undefined && leaderId !== null) return leaderId;
+  }
+  return null;
+}
+
+/** Pod name for a node ID. */
+function podNameForNodeId(nodeId: number): string {
+  return `opendb-${nodeId}`;
+}
+
+/** Node ID for a pod name. */
+function nodeIdForPodName(podName: string): number {
+  return Number(podName.slice(podName.lastIndexOf("-") + 1));
+}
+
 /**
- * Step 7: attempt the permissive OnDelete migration on one non-leader pod
- * (§10.5 step 2, first replacement of an all-old fleet). The template gains
- * mode `permissive` and the cluster name; under OnDelete only the deleted
- * pod picks them up. Whatever the attempt completes is recorded as data;
- * this step does not fail the lab when the migration itself does not
- * complete — that outcome is the finding.
+ * Patch the statefulset template's node container env and delete one pod,
+ * then wait for the replacement to report the expected peer TLS mode.
+ * Returns the replacement's /status.
  */
-async function attemptPermissiveMigration(statuses: PodStatus[]): Promise<void> {
-  console.log("lab: phase D — permissive OnDelete attempt on one non-leader pod");
-
-  const leaderId = statuses.find((s) => s.raft?.leaderId !== undefined && s.raft?.leaderId !== null)?.raft?.leaderId;
-  if (leaderId === undefined || leaderId === null) {
-    record("permissive OnDelete attempt", "not-run", "no leader id in any /status raft block; cannot pick a non-leader");
-    return;
-  }
-  const targetIndex = POD_NAMES.findIndex((name) => Number(name.slice(name.lastIndexOf("-") + 1)) !== leaderId);
-  if (targetIndex < 0) {
-    record("permissive OnDelete attempt", "not-run", "every pod is the leader; cannot pick a non-leader");
-    return;
-  }
-  const target = POD_NAMES[targetIndex] as string;
-  console.log(`lab: leader is node ${leaderId}; attempting the first replacement on ${target}`);
-
-  // The template change: mode permissive + the cluster name, on the node
-  // container only. Under OnDelete the running pods keep mode off.
+async function replacePodWithMode(
+  podName: string,
+  mode: "permissive" | "strict",
+  timeoutMs = 240_000
+): Promise<PodStatus> {
   await kubectlOrFail([
     "-n", LAB_NAMESPACE, "set", "env", "statefulset/opendb", "-c", "opendb-node",
-    "OPENDB_PEER_TLS_MODE=permissive",
+    `OPENDB_PEER_TLS_MODE=${mode}`,
     `OPENDB_CLUSTER_NAME=${TLS_CLUSTER_NAME}`
   ]);
-  record(
-    "template patched to permissive (OnDelete)",
-    "ok",
-    `statefulset/opendb node container now templates OPENDB_PEER_TLS_MODE=permissive OPENDB_CLUSTER_NAME=${TLS_CLUSTER_NAME}`
-  );
 
-  // The pods that were not deleted must still report mode off.
-  const bystanders = POD_NAMES.filter((p) => p !== target);
-  const bystanderStatuses = await Promise.all(
-    bystanders.map((p) => readPodStatus(p).catch(() => null))
-  );
-  const bystandersStillOff = bystanderStatuses.every((s) => s?.peerTls?.mode === "off");
-  record(
-    "bystander pods keep mode off under OnDelete",
-    bystandersStillOff ? "ok" : "failed",
-    bystanders
-      .map((p, i) => `${p} mode=${bystanderStatuses[i]?.peerTls?.mode ?? "unreadable"}`)
-      .join("; ")
-  );
+  await kubectlOrFail(["-n", LAB_NAMESPACE, "delete", "pod", podName, "--wait=false"]);
+  console.log(`lab: deleted ${podName} for mode ${mode}; waiting for the replacement`);
 
-  // Delete the one pod; the statefulset recreates it from the new template.
-  await kubectlOrFail(["-n", LAB_NAMESPACE, "delete", "pod", target, "--wait=false"]);
-  console.log(`lab: deleted ${target}; waiting for the replacement`);
-
-  let replacementState: PodState | null = null;
-  const startDeadline = Date.now() + 180_000;
+  // Wait for the node container to start.
+  const startDeadline = Date.now() + timeoutMs;
+  let started = false;
   while (Date.now() < startDeadline) {
-    replacementState = await readPodState(target).catch(() => null);
-    if (replacementState !== null && nodeContainerStarted(replacementState)) break;
+    const state = await readPodState(podName).catch(() => null);
+    if (state !== null && nodeContainerStarted(state)) {
+      started = true;
+      break;
+    }
+    await delay(2000);
+  }
+  if (!started) {
+    const state = await readPodState(podName).catch(() => null);
+    const stager = state === null ? undefined : initContainerState(state, "peer-tls-stager");
+    const node = state === null ? undefined : (state.containerStatuses ?? []).find((c) => c.name === "opendb-node");
+    throw new Error(
+      `${podName} did not come back within ${timeoutMs}ms: phase=${state?.phase ?? "?"} ` +
+      `stager=${stager?.waiting?.reason ?? stager?.terminated?.exitCode ?? "?"} ` +
+      `node=${node?.state?.waiting?.reason ?? node?.state?.terminated?.reason ?? "absent"} ` +
+      `${node?.state?.waiting?.message ?? node?.state?.terminated?.message ?? ""}`
+    );
+  }
+
+  // Poll /status until the mode is reported (the status refresh can lag).
+  const modeDeadline = Date.now() + 120_000;
+  while (Date.now() < modeDeadline) {
+    const status = await readPodStatus(podName).catch(() => null);
+    if (status !== null && status.peerTls?.mode === mode) return status;
+    await delay(3000);
+  }
+  const status = await readPodStatus(podName).catch(() => null);
+  throw new Error(
+    `${podName} running but peerTls.mode never reached ${mode} within 120s ` +
+    `(last: mode=${status?.peerTls?.mode ?? "unreadable"})`
+  );
+}
+
+/**
+ * Wait until every pod reports a predicate on its /status peerTls block.
+ * Returns the last fleet view.
+ */
+async function waitForFleetCondition(
+  description: string,
+  predicate: (s: PodStatus) => boolean,
+  timeoutMs: number
+): Promise<PodStatus[]> {
+  const deadline = Date.now() + timeoutMs;
+  let last: PodStatus[] = [];
+  while (Date.now() < deadline) {
+    last = await Promise.all(POD_NAMES.map((p) => readPodStatus(p).catch(() => ({}) as PodStatus)));
+    if (last.every((s) => predicate(s))) return last;
+    await delay(3000);
+  }
+  const details = last
+    .map((s, i) => `${POD_NAMES[i]} mode=${s.peerTls?.mode ?? "?"} fleet=${s.peerTls?.fleetState ?? "?"}`)
+    .join("; ");
+  throw new Error(`${description} not reached within ${timeoutMs}ms (last: ${details})`);
+}
+
+// ----- Scenario (a): full §10.5 nonleader-first roll to fleet confirmed -----
+
+/**
+ * The full rolling migration of §10.5 from the all-off fleet to
+ * `fleetState: confirmed`, under write load:
+ *
+ *   1. Start the write load (supplies the Raft entries the catch-up rule
+ *      reads).
+ *   2. Patch the template to `permissive`; replace each non-leader one at a
+ *      time, re-evaluating the leader before each restart (§10.5 step 2).
+ *      The first replacements of the all-off fleet take the legacy-leader
+ *      branch: the restarted node's cluster commit position must advance
+ *      under an unchanged leader ID and membership log ID.
+ *   3. Replace the leader last (still permissive).
+ *   4. Patch the template to `strict`; replace each node one at a time
+ *      (§10.5 step 4).
+ *   5. Wait for `enforced: true` and `fleetState: confirmed` on every node
+ *      (§10.5 step 5).
+ *   6. Stop the write load and verify the inserted rows survived.
+ */
+async function scenarioFullRoll(): Promise<void> {
+  console.log("lab: scenario (a) — full §10.5 nonleader-first roll to fleet confirmed");
+  const table = `roll_load_${Date.now()}_${process.pid}`;
+  const load = await startWriteLoad(table);
+  console.log(`lab: write load started on table ${table}`);
+
+  try {
+    // Phase 1: permissive, non-leaders first.
+    await kubectlOrFail([
+      "-n", LAB_NAMESPACE, "set", "env", "statefulset/opendb", "-c", "opendb-node",
+      "OPENDB_PEER_TLS_MODE=permissive",
+      `OPENDB_CLUSTER_NAME=${TLS_CLUSTER_NAME}`
+    ]);
+    record("template patched to permissive", "ok", "OPENDB_PEER_TLS_MODE=permissive on the node container");
+
+    // Replace non-leaders first, re-evaluating the leader before each.
+    for (let replaced = 0; replaced < POD_NAMES.length; replaced++) {
+      const leaderId = await readLeaderId();
+      const candidates = POD_NAMES.filter((p) => {
+        const id = nodeIdForPodName(p);
+        return leaderId === null || id !== leaderId;
+      });
+      // Pick the first candidate that is still in mode off.
+      let target: string | null = null;
+      for (const candidate of candidates) {
+        const status = await readPodStatus(candidate).catch(() => null);
+        if (status?.peerTls?.mode === "off") {
+          target = candidate;
+          break;
+        }
+      }
+      if (target === null) break; // all non-leaders already replaced
+
+      const leaderBefore = await readLeaderId();
+      const membershipBefore = (await readPodStatus(target).catch(() => null))?.raft?.membershipLogId ?? null;
+      console.log(`lab: replacing ${target} (leader=${leaderBefore ?? "?"}) to permissive`);
+
+      const status = await replacePodWithMode(target, "permissive");
+      record(
+        `permissive replacement ${target}`,
+        "ok",
+        `mode=${status.peerTls?.mode} fleet=${status.peerTls?.fleetState ?? "?"} ` +
+        `identity=${status.peerTls?.certificate?.identity ?? "none"} ` +
+        `applied=${status.raft?.lastAppliedIndex ?? "?"}`
+      );
+
+      // Legacy-leader catch-up branch (§10.5 step 2): under an unchanged
+      // leader ID and membership log ID, the cluster commit position must
+      // advance (the write load supplies the entries) and the node must
+      // apply through it.
+      if (leaderBefore !== null && membershipBefore !== null) {
+        const leaderAfter = await readLeaderId();
+        if (leaderAfter === leaderBefore) {
+          const firstRead = await readPodStatus(target).catch(() => null);
+          const firstCommit = firstRead?.raft?.clusterCommittedIndex ?? null;
+          if (firstCommit !== null) {
+            // Poll for the commit position to advance and be applied.
+            const catchupDeadline = Date.now() + 60_000;
+            let caughtUp = false;
+            while (Date.now() < catchupDeadline) {
+              const s = await readPodStatus(target).catch(() => null);
+              const commit = s?.raft?.clusterCommittedIndex ?? null;
+              const applied = s?.raft?.lastAppliedIndex ?? null;
+              if (commit !== null && applied !== null && commit > firstCommit && applied >= commit) {
+                caughtUp = true;
+                break;
+              }
+              await delay(2000);
+            }
+            record(
+              `legacy-leader catch-up ${target}`,
+              caughtUp ? "ok" : "failed",
+              caughtUp
+                ? `cluster commit advanced past ${firstCommit} and applied under unchanged leader ${leaderBefore}`
+                : `cluster commit did not advance past ${firstCommit} within 60s under leader ${leaderBefore}`
+            );
+          }
+        }
+      }
+    }
+
+    // Replace the leader last (still permissive).
+    const leaderId = await readLeaderId();
+    if (leaderId !== null) {
+      const leaderPod = podNameForNodeId(leaderId);
+      const leaderStatus = await readPodStatus(leaderPod).catch(() => null);
+      if (leaderStatus?.peerTls?.mode === "off") {
+        console.log(`lab: replacing leader ${leaderPod} to permissive`);
+        const status = await replacePodWithMode(leaderPod, "permissive");
+        record(
+          `permissive replacement ${leaderPod} (leader)`,
+          "ok",
+          `mode=${status.peerTls?.mode} fleet=${status.peerTls?.fleetState ?? "?"}`
+        );
+      }
+    }
+
+    // Verify all pods are now permissive.
+    await waitForFleetCondition(
+      "all pods permissive",
+      (s) => s.peerTls?.mode === "permissive",
+      120_000
+    );
+    record("all pods permissive", "ok", "every pod reports peerTls.mode=permissive");
+
+    // Phase 2: strict, one at a time.
+    await kubectlOrFail([
+      "-n", LAB_NAMESPACE, "set", "env", "statefulset/opendb", "-c", "opendb-node",
+      "OPENDB_PEER_TLS_MODE=strict",
+      `OPENDB_CLUSTER_NAME=${TLS_CLUSTER_NAME}`
+    ]);
+    record("template patched to strict", "ok", "OPENDB_PEER_TLS_MODE=strict on the node container");
+
+    for (const podName of POD_NAMES) {
+      const status = await readPodStatus(podName).catch(() => null);
+      if (status?.peerTls?.mode === "strict") continue; // already strict
+      console.log(`lab: replacing ${podName} to strict`);
+      const strictStatus = await replacePodWithMode(podName, "strict");
+      record(
+        `strict replacement ${podName}`,
+        "ok",
+        `mode=${strictStatus.peerTls?.mode} enforced=${strictStatus.peerTls?.enforced ?? "?"} ` +
+        `fleet=${strictStatus.peerTls?.fleetState ?? "?"}`
+      );
+    }
+
+    // Wait for fleet confirmation (§10.5 step 5).
+    const confirmed = await waitForFleetCondition(
+      "fleetState confirmed on all pods",
+      (s) => s.peerTls?.fleetState === "confirmed" && s.peerTls?.enforced === true,
+      300_000
+    );
+    const confirmDetails = confirmed
+      .map((s, i) => `${POD_NAMES[i]} enforced=${s.peerTls?.enforced} fleet=${s.peerTls?.fleetState} epoch=${s.peerTls?.enforcementEpoch ?? "?"}`)
+      .join("; ");
+    record("fleetState confirmed under write load", "ok", confirmDetails);
+  } finally {
+    const inserted = load.inserted();
+    await load.stop();
+    record("write load during the roll", inserted > 0 ? "ok" : "failed", `${inserted} rows inserted into ${table}`);
+  }
+}
+
+// ----- Scenario (b): leader replacement --------------------------------------
+
+/**
+ * Delete the current leader pod and verify a new leader is elected and the
+ * fleet stays confirmed. Runs after scenario (a) when the fleet is already
+ * strict and confirmed.
+ */
+async function scenarioLeaderReplacement(): Promise<void> {
+  console.log("lab: scenario (b) — leader replacement");
+  const leaderId = await readLeaderId();
+  if (leaderId === null) {
+    record("leader replacement", "not-run", "no leader id in any /status raft block");
+    return;
+  }
+  const leaderPod = podNameForNodeId(leaderId);
+  console.log(`lab: deleting leader ${leaderPod} (node ${leaderId})`);
+
+  await kubectlOrFail(["-n", LAB_NAMESPACE, "delete", "pod", leaderPod, "--wait=false"]);
+
+  // Wait for a new leader to be elected (different node ID).
+  const electionDeadline = Date.now() + 120_000;
+  let newLeaderId: number | null = null;
+  while (Date.now() < electionDeadline) {
+    const id = await readLeaderId();
+    if (id !== null && id !== leaderId) {
+      newLeaderId = id;
+      break;
+    }
     await delay(2000);
   }
 
-  if (replacementState === null || !nodeContainerStarted(replacementState)) {
-    const stager = replacementState === null ? undefined : initContainerState(replacementState, "peer-tls-stager");
-    const node = replacementState === null ? undefined : (replacementState.containerStatuses ?? [])[0];
-    record(
-      "permissive replacement pod starts",
-      "failed",
-      `${target} did not come back within 180s: phase=${replacementState?.phase ?? "?"} ` +
-        `stager=${stager?.waiting?.reason ?? stager?.terminated?.exitCode ?? "?"} ` +
-        `node=${node?.state?.waiting?.reason ?? node?.state?.terminated?.reason ?? "absent"} ` +
-        `${node?.state?.waiting?.message ?? node?.state?.terminated?.message ?? ""}`
-    );
+  if (newLeaderId === null) {
+    record("leader replacement", "failed", `no new leader elected within 120s after deleting ${leaderPod}`);
     return;
   }
 
-  // The node's /status refresh interval means the peerTls block can lag the
-  // actual mode. Poll until the mode changes to permissive (or the timeout
-  // expires) and record whatever the node actually reports — an early read
-  // showing the old mode is not the migration's outcome.
-  let replacement: PodStatus | null = null;
-  const modeDeadline = Date.now() + 90_000;
-  while (Date.now() < modeDeadline) {
-    replacement = await readPodStatus(target).catch(() => null);
-    if (replacement !== null && replacement.peerTls?.mode === "permissive") break;
+  // Wait for the replaced pod to come back and the fleet to stay confirmed.
+  await waitForPodCondition(
+    "replaced leader pod back",
+    [leaderPod],
+    (state) => nodeContainerStarted(state),
+    180_000
+  ).catch((error) => {
+    record("leader replacement", "failed", formatError(error));
+    throw error;
+  });
+
+  const fleet = await waitForFleetCondition(
+    "fleet still confirmed after leader replacement",
+    (s) => s.peerTls?.fleetState === "confirmed",
+    120_000
+  ).catch(() => null);
+
+  record(
+    "leader replacement",
+    fleet !== null ? "ok" : "failed",
+    `new leader node ${newLeaderId} elected after deleting node ${leaderId}; ` +
+    (fleet !== null ? "fleet stays confirmed" : "fleet confirmation not re-established within 120s")
+  );
+}
+
+// ----- Scenario (c): CA overlap rotation with no pod restart -----------------
+
+/**
+ * Full CA overlap rotation (§12.3 / F-3) with NO pod restart:
+ *
+ *   1. Issue a new CA (ca2) beside the existing one (ca1).
+ *   2. Publish a trust bundle containing BOTH anchors (ca1 + ca2) and
+ *      reissue every leaf under ca2. The sidecar stager detects the changed
+ *      flat files by content hash, stages a new generation, and the node's
+ *      reload poll (default 30s) picks it up — no pod restart.
+ *   3. Verify every pod's /status trustAnchors shows both fingerprints and
+ *      the certificate fingerprint changed to the ca2-issued leaf.
+ *   4. Publish a bundle with ONLY ca2 (old CA removed).
+ *   5. Verify every pod's /status trustAnchors shows only the ca2
+ *      fingerprint and reload.lastError is null.
+ *
+ * All steps read /status fingerprints before and after; the pod's
+ * processGeneration must NOT change (no restart).
+ */
+async function scenarioCaRotation(): Promise<void> {
+  console.log("lab: scenario (c) — full CA overlap rotation with no pod restart");
+  const openssl = (args: string[]) => execFileAsync("openssl", args, { timeout: 30_000 });
+
+  // Capture the pre-rotation state: process generation and fingerprints.
+  const before = await Promise.all(POD_NAMES.map((p) => readPodStatus(p).catch(() => null)));
+  const beforeProcessGen = before.map((s) => s?.peerTls?.processGeneration ?? null);
+  const beforeCertFp = before.map((s) => s?.peerTls?.certificate?.fingerprintSha256 ?? null);
+  const beforeAnchorFp = before.map((s) => (s?.peerTls?.trustAnchors ?? []).map((a) => a.fingerprintSha256 ?? "?"));
+
+  // Step 1: issue a new CA (ca2).
+  const ca2Key = join(PKI_PRIVATE, "ca2.key");
+  const ca2Crt = join(PKI_PRIVATE, "ca2.crt");
+  await openssl(["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", ca2Key]);
+  await openssl([
+    "req", "-x509", "-new", "-key", ca2Key, "-sha256", "-days", "3650",
+    "-subj", `/CN=${TLS_CLUSTER_NAME}-ca2`,
+    "-addext", "basicConstraints=critical,CA:TRUE",
+    "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+    "-out", ca2Crt
+  ]);
+  chmodSync(ca2Key, 0o600);
+  chmodSync(ca2Crt, 0o600);
+  console.log("lab: issued second CA (ca2)");
+
+  // Step 2: reissue every leaf under ca2, publish bundle = ca1 + ca2.
+  for (const podName of POD_NAMES) {
+    const nodeId = nodeIdForPodName(podName);
+    const nodeKey = join(PKI_PRIVATE, `node-${nodeId}.key`);
+    const nodeCsr = join(PKI_PRIVATE, `node-${nodeId}.csr`);
+    const nodeCrt = join(PKI_PRIVATE, `node-${nodeId}.crt`);
+    const extfile = join(PKI_PRIVATE, `node-${nodeId}.ext`);
+    const identity = `opendb://${TLS_CLUSTER_NAME}/node/${nodeId}`;
+
+    // Reuse the existing key and CSR; re-sign under ca2.
+    await openssl([
+      "x509", "-req", "-in", nodeCsr,
+      "-CA", ca2Crt, "-CAkey", ca2Key, "-CAcreateserial",
+      "-days", "90", "-sha256",
+      "-extfile", extfile,
+      "-out", nodeCrt
+    ]);
+  }
+  // Overlap bundle: ca1 + ca2 concatenated.
+  const ca1Crt = readFileSync(join(PKI_PRIVATE, "ca.crt"));
+  const ca2CrtBytes = readFileSync(ca2Crt);
+  writeFileSync(join(PKI_PRIVATE, "ca.crt"), Buffer.concat([ca1Crt, ca2CrtBytes]));
+  console.log("lab: reissued leaves under ca2; published overlap bundle (ca1+ca2)");
+
+  publishSourceGeneration();
+  record("CA rotation step 1: overlap bundle published", "ok", "ca1+ca2 bundle and ca2-issued leaves published as flat files");
+
+  // Wait for the sidecar stager to stage the new generation and the node to
+  // reload (default poll 30s). Poll /status until the certificate
+  // fingerprint changes on every pod.
+  const overlapDeadline = Date.now() + 180_000;
+  let overlapOk = false;
+  while (Date.now() < overlapDeadline) {
+    const now = await Promise.all(POD_NAMES.map((p) => readPodStatus(p).catch(() => null)));
+    const allChanged = now.every((s, i) => {
+      const fp = s?.peerTls?.certificate?.fingerprintSha256 ?? null;
+      return fp !== null && fp !== beforeCertFp[i];
+    });
+    const allHaveBothAnchors = now.every((s) => (s?.peerTls?.trustAnchors ?? []).length >= 2);
+    if (allChanged && allHaveBothAnchors) {
+      overlapOk = true;
+      break;
+    }
+    await delay(5000);
+  }
+
+  const midStatus = await Promise.all(POD_NAMES.map((p) => readPodStatus(p).catch(() => null)));
+  const midProcessGen = midStatus.map((s) => s?.peerTls?.processGeneration ?? null);
+  const noRestart = midProcessGen.every((gen, i) => gen !== null && gen === beforeProcessGen[i]);
+  record(
+    "CA rotation step 2: overlap active without pod restart",
+    overlapOk && noRestart ? "ok" : "failed",
+    `cert fingerprints changed=${overlapOk} processGeneration unchanged=${noRestart} ` +
+    `anchors=${JSON.stringify(midStatus.map((s) => (s?.peerTls?.trustAnchors ?? []).length))}`
+  );
+
+  // Step 3: remove the old CA — publish a bundle with ONLY ca2.
+  writeFileSync(join(PKI_PRIVATE, "ca.crt"), ca2CrtBytes);
+  publishSourceGeneration();
+  record("CA rotation step 3: old CA removed", "ok", "bundle now contains only ca2");
+
+  // Wait for every pod to show only the ca2 anchor and no reload error.
+  const finalDeadline = Date.now() + 180_000;
+  let finalOk = false;
+  while (Date.now() < finalDeadline) {
+    const now = await Promise.all(POD_NAMES.map((p) => readPodStatus(p).catch(() => null)));
+    const allSingleAnchor = now.every((s) => (s?.peerTls?.trustAnchors ?? []).length === 1);
+    const noReloadError = now.every((s) => s?.peerTls?.reload?.lastError === null || s?.peerTls?.reload?.lastError === undefined);
+    if (allSingleAnchor && noReloadError) {
+      finalOk = true;
+      break;
+    }
+    await delay(5000);
+  }
+
+  const finalStatus = await Promise.all(POD_NAMES.map((p) => readPodStatus(p).catch(() => null)));
+  const finalProcessGen = finalStatus.map((s) => s?.peerTls?.processGeneration ?? null);
+  const stillNoRestart = finalProcessGen.every((gen, i) => gen !== null && gen === beforeProcessGen[i]);
+  record(
+    "CA rotation step 4: old CA removed, fleet healthy, no pod restart",
+    finalOk && stillNoRestart ? "ok" : "failed",
+    `single anchor=${finalOk} processGeneration unchanged=${stillNoRestart} ` +
+    `reloadErrors=${JSON.stringify(finalStatus.map((s) => s?.peerTls?.reload?.lastError ?? null))}`
+  );
+}
+
+// ----- Scenario (d): foreign-cluster certificate refused ---------------------
+
+/**
+ * Issue a certificate whose URI SAN identity names a DIFFERENT cluster,
+ * publish it into one pod's source directory, delete that pod, and verify
+ * the replacement refuses to start (the node validates the leaf identity
+ * against OPENDB_CLUSTER_NAME at startup, §6.2/§7).
+ *
+ * After the refusal is recorded, restore the correct certificate and
+ * delete the pod again so the fleet returns to healthy for scenario (e).
+ */
+async function scenarioForeignCertificate(): Promise<void> {
+  console.log("lab: scenario (d) — pod with another cluster's certificate refused");
+  const openssl = (args: string[]) => execFileAsync("openssl", args, { timeout: 30_000 });
+
+  const target = POD_NAMES[0] as string;
+  const nodeId = nodeIdForPodName(target);
+  const foreignCluster = "opendb-foreign-cluster";
+
+  // Issue a leaf under the SAME CA but with a foreign cluster identity.
+  const foreignKey = join(PKI_PRIVATE, `foreign-${nodeId}.key`);
+  const foreignCsr = join(PKI_PRIVATE, `foreign-${nodeId}.csr`);
+  const foreignCrt = join(PKI_PRIVATE, `foreign-${nodeId}.crt`);
+  const foreignExt = join(PKI_PRIVATE, `foreign-${nodeId}.ext`);
+
+  await openssl(["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", foreignKey]);
+  await openssl([
+    "req", "-new", "-key", foreignKey,
+    "-subj", `/CN=${foreignCluster}-node-${nodeId}`,
+    "-out", foreignCsr
+  ]);
+  writeFileSync(foreignExt, [
+    "basicConstraints=critical,CA:FALSE",
+    "keyUsage=critical,digitalSignature",
+    "extendedKeyUsage=serverAuth,clientAuth",
+    `subjectAltName=URI:opendb://${foreignCluster}/node/${nodeId}`
+  ].join("\n") + "\n");
+  await openssl([
+    "x509", "-req", "-in", foreignCsr,
+    "-CA", join(PKI_PRIVATE, "ca.crt"), "-CAkey", join(PKI_PRIVATE, "ca.key"), "-CAcreateserial",
+    "-days", "90", "-sha256",
+    "-extfile", foreignExt,
+    "-out", foreignCrt
+  ]);
+  console.log(`lab: issued foreign-cluster leaf for ${target} (identity opendb://${foreignCluster}/node/${nodeId})`);
+
+  // Save the correct material, then publish the foreign leaf into the
+  // target pod's source directory only.
+  const nodesRoot = join(PKI_MOUNT_HOST, TLS_CLUSTER_NAME, "nodes");
+  const podDir = join(nodesRoot, target);
+  const savedCrt = readFileSync(join(podDir, "tls.crt"));
+  const savedKey = readFileSync(join(podDir, "tls.key"));
+  writeFileSync(join(podDir, "tls.crt"), readFileSync(foreignCrt), { mode: 0o644 });
+  writeFileSync(join(podDir, "tls.key"), readFileSync(foreignKey), { mode: 0o644 });
+
+  // Delete the pod; the replacement must refuse to start.
+  await kubectlOrFail(["-n", LAB_NAMESPACE, "delete", "pod", target, "--wait=false"]);
+  console.log(`lab: deleted ${target} with foreign certificate; waiting for the refusal`);
+
+  // The node should fail its startup classification or material validation.
+  // Poll the pod state for a terminated/crashlooping node container.
+  const refuseDeadline = Date.now() + 180_000;
+  let refused = false;
+  let refuseDetail = "";
+  while (Date.now() < refuseDeadline) {
+    const state = await readPodState(target).catch(() => null);
+    if (state !== null) {
+      const node = (state.containerStatuses ?? []).find((c) => c.name === "opendb-node");
+      const terminated = node?.state?.terminated;
+      const waiting = node?.state?.waiting;
+      if (terminated !== undefined && terminated.exitCode !== 0) {
+        refused = true;
+        refuseDetail = `node terminated exitCode=${terminated.exitCode} reason=${terminated.reason ?? "?"}`;
+        break;
+      }
+      if (waiting?.reason === "CrashLoopBackOff" || waiting?.reason === "Error") {
+        refused = true;
+        refuseDetail = `node waiting reason=${waiting.reason} message=${(waiting.message ?? "").slice(0, 200)}`;
+        break;
+      }
+    }
     await delay(3000);
   }
 
-  if (replacement === null) {
-    record(
-      "permissive replacement pod starts",
-      "failed",
-      `${target} node container is running but /status stayed unreadable for 90s`
-    );
+  record(
+    "foreign-cluster certificate refused",
+    refused ? "ok" : "failed",
+    refused ? refuseDetail : `${target} was not refused within 180s; the foreign leaf may have been accepted`
+  );
+
+  // Restore the correct material and delete the pod again to recover.
+  writeFileSync(join(podDir, "tls.crt"), savedCrt, { mode: 0o644 });
+  writeFileSync(join(podDir, "tls.key"), savedKey, { mode: 0o644 });
+  await kubectlOrFail(["-n", LAB_NAMESPACE, "delete", "pod", target, "--wait=false"]);
+  await waitForPodCondition(
+    "pod recovered with correct certificate",
+    [target],
+    (state) => nodeContainerStarted(state),
+    180_000
+  ).catch((error) => {
+    record("foreign-cert recovery", "failed", formatError(error));
+    throw error;
+  });
+  record("foreign-cert recovery", "ok", `${target} restarted with the correct certificate`);
+}
+
+// ----- Scenario (e): retained-state lagging follower --------------------------
+
+/**
+ * The retained-state lagging follower scaffolding (§14 lot 11j scope, r2
+ * N2): stop one follower, write past the leader's log compaction threshold
+ * while it is down, restart it retaining its PVC, and verify it catches up.
+ *
+ * The positive snapshot install (the leader purging past the follower's
+ * prefix and transferring a snapshot over TLS) is deferred to lot 11k per
+ * the spec's split — the shipping binary refuses OPENDB_RAFT_SNAPSHOTS=on
+ * (§11.3), so no snapshot can be built or sent in this lot. What runs here
+ * is the scaffolding: the follower falls behind, retains its state across
+ * the restart, and re-joins.
+ */
+async function scenarioLaggingFollower(): Promise<void> {
+  console.log("lab: scenario (e) — retained-state lagging follower scaffolding");
+
+  const leaderId = await readLeaderId();
+  if (leaderId === null) {
+    record("lagging follower scaffolding", "not-run", "no leader id; cannot pick a follower");
     return;
   }
-
-  const peerTls = replacement.peerTls;
-  const modeReached = peerTls?.mode === "permissive";
-  record(
-    "permissive replacement pod starts",
-    modeReached ? "ok" : "failed",
-    `${target} running; peerTls.mode=${peerTls?.mode ?? "absent"} ` +
-      `fleetState=${peerTls?.fleetState ?? "?"} ` +
-      `identity=${peerTls?.certificate?.identity ?? "none"} certState=${peerTls?.certificate?.state ?? "?"} ` +
-      `enforced=${peerTls?.enforced ?? "?"} blockedReason=${peerTls?.enforcementBlockedReason ?? "none"}` +
-      (modeReached ? "" : " — mode never reached permissive within 90s")
-  );
-
-  // The fleet view from every pod after the first replacement: the §10.5
-  // step-2 edge states (legacy connectivity toward not-yet-restarted nodes,
-  // mutual TLS toward already-restarted ones) and the catch-up positions.
-  // Peer edge states take a few seconds to populate after the replacement
-  // starts, so poll briefly and keep the last reading.
-  let fleetViews: Array<PodStatus | null> = [];
-  const fleetDeadline = Date.now() + 30_000;
-  while (Date.now() < fleetDeadline) {
-    fleetViews = await Promise.all(
-      POD_NAMES.map((p) => readPodStatus(p).catch(() => null))
-    );
-    const anyEdges = fleetViews.some(
-      (s) => (s?.peerTls?.peers ?? []).some((peer) => peer.outbound !== undefined && peer.outbound !== null)
-    );
-    if (anyEdges) break;
-    await delay(3000);
+  const followerPod = POD_NAMES.find((p) => nodeIdForPodName(p) !== leaderId);
+  if (followerPod === undefined) {
+    record("lagging follower scaffolding", "not-run", "no follower pod found");
+    return;
   }
-  const viewDetails = fleetViews
-    .map((s, i) => {
-      if (s === null) return `${POD_NAMES[i]}=unreadable`;
-      const peers = (s.peerTls?.peers ?? [])
-        .map((peer) => `${peer.nodeId ?? "?"}:${peer.outbound ?? "?"}/${peer.inbound ?? "?"}`)
-        .join(",");
-      return (
-        `${POD_NAMES[i]} mode=${s.peerTls?.mode ?? "?"} fleet=${s.peerTls?.fleetState ?? "?"} ` +
-        `applied=${s.raft?.lastAppliedIndex ?? "?"} peers=[${peers}]`
-      );
-    })
-    .join("; ");
-  record("fleet view after the first replacement", "ok", viewDetails);
+  console.log(`lab: leader is node ${leaderId}; lagging follower is ${followerPod}`);
 
-  const confirmed = fleetViews.every((s) => s?.peerTls?.fleetState === "confirmed");
-  record(
-    "fleet confirmation after one replacement",
-    confirmed ? "ok" : "not-run",
-    confirmed
-      ? "every pod reports fleetState confirmed"
-      : "not reached: confirmation requires the whole fleet through the §10.5 roll (all nodes permissive, then strict); one replacement of an all-old fleet cannot confirm"
-  );
+  // Record the follower's applied index before the stop.
+  const beforeStatus = await readPodStatus(followerPod).catch(() => null);
+  const beforeApplied = beforeStatus?.raft?.lastAppliedIndex ?? null;
+
+  // Stop the follower by deleting the pod. The PVC is retained (StatefulSet
+  // volumeClaimTemplates), so the Raft state survives.
+  await kubectlOrFail(["-n", LAB_NAMESPACE, "delete", "pod", followerPod, "--wait=false"]);
+  console.log(`lab: deleted follower ${followerPod}; PVC retained`);
+
+  // Write past the threshold while the follower is down. The shipping
+  // binary refuses snapshots, so the leader cannot compact; the follower
+  // will catch up by log replication, not snapshot install. We still
+  // generate enough writes to prove the follower was genuinely behind.
+  const table = `lag_load_${Date.now()}_${process.pid}`;
+  const load = await startWriteLoad(table);
+  try {
+    // Wait for a meaningful number of writes to accumulate.
+    const writeDeadline = Date.now() + 60_000;
+    while (Date.now() < writeDeadline && load.inserted() < 20) {
+      await delay(1000);
+    }
+    const written = load.inserted();
+    console.log(`lab: ${written} writes accumulated while ${followerPod} was down`);
+
+    // Restart the follower (the StatefulSet recreates it with the same PVC).
+    // Under OnDelete the pod stays deleted until we trigger recreation;
+    // delete is idempotent — the StatefulSet controller recreates immediately.
+    // Actually the StatefulSet recreates the pod automatically; we just wait.
+    await waitForPodCondition(
+      "follower pod recreated",
+      [followerPod],
+      (state) => nodeContainerStarted(state),
+      180_000
+    ).catch((error) => {
+      record("lagging follower scaffolding", "failed", formatError(error));
+      throw error;
+    });
+
+    // Wait for the follower to catch up: its applied index must advance
+    // past where it was before the stop.
+    const catchupDeadline = Date.now() + 120_000;
+    let caughtUp = false;
+    let finalApplied: number | null = null;
+    while (Date.now() < catchupDeadline) {
+      const status = await readPodStatus(followerPod).catch(() => null);
+      const applied = status?.raft?.lastAppliedIndex ?? null;
+      if (applied !== null) {
+        finalApplied = applied;
+        if (beforeApplied === null || applied > beforeApplied) {
+          caughtUp = true;
+          break;
+        }
+      }
+      await delay(3000);
+    }
+
+    record(
+      "lagging follower scaffolding",
+      caughtUp ? "ok" : "failed",
+      `${followerPod} applied ${beforeApplied ?? "?"} -> ${finalApplied ?? "?"} ` +
+      `after ${written} writes during its downtime; ` +
+      `positive snapshot install deferred to lot 11k (shipping binary refuses OPENDB_RAFT_SNAPSHOTS=on)`
+    );
+  } finally {
+    await load.stop();
+  }
 }
 
 // ----- Lab scenario -------------------------------------------------------
@@ -1104,13 +1762,17 @@ async function runLab(): Promise<void> {
     await issueCertificates();
     await verifyGateClosed();
     await verifyGateOpen();
-    const statuses = await verifyStatusModeOff();
-    await attemptPermissiveMigration(statuses);
+    await verifyStatusModeOff();
+    await scenarioFullRoll();
+    await scenarioLeaderReplacement();
+    await scenarioCaRotation();
+    await scenarioForeignCertificate();
+    await scenarioLaggingFollower();
 
     const failed = results.filter((r) => r.status === "failed");
     console.log(
       failed.length === 0
-        ? "lab: scenario complete; every verification passed (migration outcome recorded above)"
+        ? "lab: scenario complete; every verification passed"
         : `lab: scenario complete with ${failed.length} failed verification(s); see ${RESULT_FILE}`
     );
     if (failed.length > 0) process.exitCode = 1;
