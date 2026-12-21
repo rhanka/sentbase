@@ -127,6 +127,6 @@ Implement lot 11j of `docs/specs/2026-12-19-raft-peer-mtls-design.md` (§14 "11j
   - [x] R2-P2-1: scenario (c) compares ca1/ca2 anchor fingerprint sets by value (openssl), requires a present `reload` block with `lastError === null`, and asserts `fleetState: confirmed` after old-CA removal.
   - [x] R2-P2-2: scenario (d) publishes atomically (temp + rename), requires the identity/cluster refusal text in the node log, and verifies recovery via `/status` (identity, `strict`, fleet confirmed).
   - [x] R2-P2-5: operator requires the leaf identity to match when a certificate block is present (identity-`None` = unusable), with a failing-if-broken unit test.
-  - [ ] R2-P2-4: `assertNetworkPolicy` resolves named ports against the StatefulSet container ports and flags `endPort` ranges overlapping 7000/7400; negative checker fixtures for port-less, named-port, ranged, and second-`from`-entry-broad rules.
+  - [x] R2-P2-4: `assertNetworkPolicy` resolves named ports against the StatefulSet container ports and flags `endPort` ranges overlapping 7000/7400; negative checker fixtures for port-less, named-port, ranged, and second-`from`-entry-broad rules.
   - [ ] R2-P2-3: guard tests exercise the real `up` path and the `--kubeconfig`/`--context` argv of every kubectl helper; the vacuous race test is renamed to what it proves; a watch-mode stager test rotates the source without a process restart.
   - [ ] R2-P2-6: inline-stager test scratch under the worktree `tmp/`; BRANCH.md stale Lot 4 / exception lines corrected.

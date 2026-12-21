@@ -623,7 +623,33 @@ function containerEnvironments(manifest: Manifest): Array<Record<string, unknown
 const PEER_PORT = 7000;
 const FORWARD_PORT = 7400;
 
+/**
+ * Named container ports of the StatefulSet's containers (name -> number),
+ * so a NetworkPolicy rule written as `{port: "internal"}` resolves to
+ * 7000 and cannot slip past the peer-port check (review R2-P2-4).
+ */
+function containerPortNames(): Map<string, number> {
+  const statefulSet = requireManifest("StatefulSet", "opendb");
+  const spec = requireRecordField(statefulSet, "spec", "StatefulSet/opendb.spec");
+  const template = requireRecordField(spec, "template", "StatefulSet/opendb.spec.template");
+  const templateSpec = requireRecordField(template, "spec", "StatefulSet/opendb.spec.template.spec");
+  const names = new Map<string, number>();
+  const containers = requireArrayField(templateSpec, "containers", "StatefulSet/opendb.spec.template.spec");
+  for (const container of containers) {
+    const record = requireRecord(container, "StatefulSet/opendb.spec.template.spec.containers[]");
+    if (!Array.isArray(record.ports)) continue;
+    for (const entry of record.ports) {
+      if (!isRecord(entry)) continue;
+      if (typeof entry.name === "string" && typeof entry.containerPort === "number") {
+        names.set(entry.name, entry.containerPort);
+      }
+    }
+  }
+  return names;
+}
+
 function assertNetworkPolicy(policy: Manifest): void {
+  const namedPorts = containerPortNames();
   const key = "NetworkPolicy/opendb-peer-isolation";
   const spec = requireRecordField(policy, "spec", key);
   const podSelector = requireRecordField(spec, "podSelector", `${key}.spec`);
@@ -647,14 +673,47 @@ function assertNetworkPolicy(policy: Manifest): void {
     const ports = record.ports === undefined
       ? undefined
       : requireArrayField(record, "ports", `${ruleContext}.ports`);
-    const portNumbers = (ports ?? []).map((p) => {
-      const portRecord = requireRecord(p, `${ruleContext}.ports[]`);
-      return portRecord.port;
-    });
-    const opensPeerOrForward =
-      ports === undefined ||
-      portNumbers.includes(PEER_PORT) ||
-      portNumbers.includes(FORWARD_PORT);
+    // Resolve every entry to a numeric range (review R2-P2-4): numeric
+    // ports directly, named ports via the StatefulSet container ports,
+    // `endPort` ranges as [port, endPort]. A port-less entry opens every
+    // port. Anything unresolvable fails closed — an unprovable port
+    // spelling must not pass as "not the peer port".
+    const ranges: Array<{ lo: number; hi: number }> = [];
+    for (const [portIndex, entry] of (ports ?? []).entries()) {
+      const portContext = `${ruleContext}.ports[${portIndex}]`;
+      const portRecord = requireRecord(entry, portContext);
+      const rawPort = portRecord.port;
+      const rawEndPort = portRecord.endPort;
+      let lo: number;
+      if (rawPort === undefined) {
+        lo = 0;
+      } else if (typeof rawPort === "number") {
+        lo = rawPort;
+      } else if (typeof rawPort === "string") {
+        const resolved = namedPorts.get(rawPort);
+        if (resolved === undefined) {
+          fail(`${portContext} port ${formatValue(rawPort)} does not name a container port of ` +
+            "StatefulSet/opendb; cannot prove it is not the peer or forward port");
+        }
+        lo = resolved as number;
+      } else {
+        fail(`${portContext}.port must be a number or a named container port`);
+      }
+      let hi = lo;
+      if (rawEndPort !== undefined) {
+        if (typeof rawPort !== "number" || typeof rawEndPort !== "number") {
+          fail(`${portContext}.endPort range requires numeric port and endPort`);
+        }
+        hi = rawEndPort;
+        if (hi < lo) {
+          fail(`${portContext}.endPort ${hi} is below port ${lo}`);
+        }
+      }
+      ranges.push(rawPort === undefined ? { lo: 0, hi: 65535 } : { lo, hi });
+    }
+    const covers = (value: number): boolean => ranges.some((r) => r.lo <= value && value <= r.hi);
+    const rangeText = ranges.map((r) => (r.lo === r.hi ? `${r.lo}` : `${r.lo}-${r.hi}`)).join(",");
+    const opensPeerOrForward = ports === undefined || covers(PEER_PORT) || covers(FORWARD_PORT);
     if (!opensPeerOrForward) {
       continue;
     }
@@ -662,7 +721,7 @@ function assertNetworkPolicy(policy: Manifest): void {
     // restrict every `from[]` entry to the cluster's own pods.
     const from = requireArrayField(record, "from", `${ruleContext}.from`);
     if (from.length === 0) {
-      fail(`${ruleContext} opens port(s) ${portNumbers.join(",") || "all"} with an empty ` +
+      fail(`${ruleContext} opens port(s) ${ports === undefined ? "all" : rangeText} with an empty ` +
         "`from`: the peer and forward ports must stay inside the cluster's own pods");
     }
     for (const [fromIndex, entry] of from.entries()) {
@@ -673,7 +732,7 @@ function assertNetworkPolicy(policy: Manifest): void {
       expectEqual(fromMatchLabels[APP_LABEL_KEY], APP_LABEL_VALUE, `${fromContext}.podSelector.matchLabels`);
       expectEqual(fromMatchLabels[INSTANCE_LABEL_KEY], expectedClusterName, `${fromContext}.podSelector.matchLabels`);
     }
-    if (portNumbers.includes(PEER_PORT) && portNumbers.includes(FORWARD_PORT)) {
+    if (covers(PEER_PORT) && covers(FORWARD_PORT)) {
       peerRule = record;
     }
   }

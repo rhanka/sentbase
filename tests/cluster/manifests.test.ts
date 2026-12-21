@@ -188,6 +188,71 @@ test("manifest checker rejects a StatefulSet that mounts no verifier volume", as
   });
 });
 
+test("manifest checker rejects a port-less NetworkPolicy rule opening the peer port broadly", async () => {
+  // Review R2-P2-4: a rule with no `ports` opens every port, peer included.
+  const fixtureRoot = mkdtempSync(join(tmpdir(), "opendb-manifests-"));
+  tempDirs.push(fixtureRoot);
+  const baseDir = join(fixtureRoot, "deploy", "k8s", "base");
+  mkdirSync(baseDir, { recursive: true });
+  writeFileSync(join(baseDir, "manifests.yaml"), manifestsWithPortlessBroadPeerRule);
+
+  await expect(execFileAsync(tsxBin, [checkManifestsPath], { cwd: fixtureRoot })).rejects.toMatchObject({
+    stderr: expect.stringContaining('ingress[0].from[0].podSelector.matchLabels must be "opendb"')
+  });
+});
+
+test("manifest checker rejects a named-port NetworkPolicy rule opening the peer port broadly", async () => {
+  // Review R2-P2-4: `port: internal` resolves to containerPort 7000.
+  const fixtureRoot = mkdtempSync(join(tmpdir(), "opendb-manifests-"));
+  tempDirs.push(fixtureRoot);
+  const baseDir = join(fixtureRoot, "deploy", "k8s", "base");
+  mkdirSync(baseDir, { recursive: true });
+  writeFileSync(join(baseDir, "manifests.yaml"), manifestsWithNamedPortBroadPeerRule);
+
+  await expect(execFileAsync(tsxBin, [checkManifestsPath], { cwd: fixtureRoot })).rejects.toMatchObject({
+    stderr: expect.stringContaining('ingress[0].from[0].podSelector.matchLabels must be "opendb"')
+  });
+});
+
+test("manifest checker rejects a ranged NetworkPolicy rule covering the peer and forward ports broadly", async () => {
+  // Review R2-P2-4: [6000, 8000] covers both 7000 and 7400.
+  const fixtureRoot = mkdtempSync(join(tmpdir(), "opendb-manifests-"));
+  tempDirs.push(fixtureRoot);
+  const baseDir = join(fixtureRoot, "deploy", "k8s", "base");
+  mkdirSync(baseDir, { recursive: true });
+  writeFileSync(join(baseDir, "manifests.yaml"), manifestsWithRangedBroadPeerRule);
+
+  await expect(execFileAsync(tsxBin, [checkManifestsPath], { cwd: fixtureRoot })).rejects.toMatchObject({
+    stderr: expect.stringContaining('ingress[0].from[0].podSelector.matchLabels must be "opendb"')
+  });
+});
+
+test("manifest checker rejects a peer rule whose second from entry is broad", async () => {
+  // Review R2-P2-4: every from[] entry is inspected, not only the first.
+  const fixtureRoot = mkdtempSync(join(tmpdir(), "opendb-manifests-"));
+  tempDirs.push(fixtureRoot);
+  const baseDir = join(fixtureRoot, "deploy", "k8s", "base");
+  mkdirSync(baseDir, { recursive: true });
+  writeFileSync(join(baseDir, "manifests.yaml"), manifestsWithSecondFromBroadPeerRule);
+
+  await expect(execFileAsync(tsxBin, [checkManifestsPath], { cwd: fixtureRoot })).rejects.toMatchObject({
+    stderr: expect.stringContaining('ingress[0].from[1].podSelector.matchLabels must be "opendb"')
+  });
+});
+
+test("manifest checker accepts named peer ports restricted to the cluster's own pods", async () => {
+  // Review R2-P2-4 positive arm: internal/forward resolve to 7000/7400
+  // and a correctly restricted rule satisfies the peer-rule requirement.
+  const fixtureRoot = mkdtempSync(join(tmpdir(), "opendb-manifests-"));
+  tempDirs.push(fixtureRoot);
+  const baseDir = join(fixtureRoot, "deploy", "k8s", "base");
+  mkdirSync(baseDir, { recursive: true });
+  writeFileSync(join(baseDir, "manifests.yaml"), manifestsWithNamedPortPeerRule);
+
+  const { stdout } = await execFileAsync(tsxBin, [checkManifestsPath], { cwd: fixtureRoot });
+  expect(stdout).toContain("Kubernetes manifests passed static checks.");
+});
+
 test("manifest checker rejects a committed credential Secret", async () => {
   const fixtureRoot = mkdtempSync(join(tmpdir(), "opendb-manifests-"));
   tempDirs.push(fixtureRoot);
@@ -1043,6 +1108,97 @@ const manifestsWithoutVerifierVolume = manifestsWithFullNodeHandoffAndPeerTls.re
             sizeLimit: 1Mi
 `,
   ""
+);
+
+// ODB-RAFT-11j review R2-P2-4: NetworkPolicy peer-rule variants derived
+// from the passing fixture by replacing its first ingress rule. Each
+// variant must reach assertNetworkPolicy and fail (or, for the named-port
+// positive arm, pass) there — never earlier.
+const peerIngressBlock = `  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: opendb
+              app.kubernetes.io/instance: opendb
+      ports:
+        - protocol: TCP
+          port: 7000
+        - protocol: TCP
+          port: 7400
+`;
+
+const manifestsWithPortlessBroadPeerRule = manifestsWithFullNodeHandoffAndPeerTls.replace(
+  peerIngressBlock,
+  `  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: other-cluster
+`
+);
+
+const manifestsWithNamedPortBroadPeerRule = manifestsWithFullNodeHandoffAndPeerTls.replace(
+  peerIngressBlock,
+  `  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: other-cluster
+      ports:
+        - protocol: TCP
+          port: internal
+        - protocol: TCP
+          port: forward
+`
+);
+
+const manifestsWithRangedBroadPeerRule = manifestsWithFullNodeHandoffAndPeerTls.replace(
+  peerIngressBlock,
+  `  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: other-cluster
+      ports:
+        - protocol: TCP
+          port: 6000
+          endPort: 8000
+`
+);
+
+const manifestsWithSecondFromBroadPeerRule = manifestsWithFullNodeHandoffAndPeerTls.replace(
+  peerIngressBlock,
+  `  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: opendb
+              app.kubernetes.io/instance: opendb
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: other-cluster
+      ports:
+        - protocol: TCP
+          port: 7000
+        - protocol: TCP
+          port: 7400
+`
+);
+
+const manifestsWithNamedPortPeerRule = manifestsWithFullNodeHandoffAndPeerTls.replace(
+  peerIngressBlock,
+  `  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: opendb
+              app.kubernetes.io/instance: opendb
+      ports:
+        - protocol: TCP
+          port: internal
+        - protocol: TCP
+          port: forward
+`
 );
 
 const manifestsWithCredentialSecret = `${shallowPassingManifests}---
