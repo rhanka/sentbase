@@ -579,13 +579,17 @@ impl SharedDatabase {
     /// (ODB-RAFT-11i, spec §11.2, §12.1), re-checking `peer_fleet_enforced()`,
     /// stream admission, and monotonic clock suspend before execution and
     /// through the final enqueue poll.
+    ///
+    /// Not yet called from `main()` while `validate_forwarding_gates()` refuses
+    /// `OPENDB_FORWARD_WRITES=on` in shipping builds (enablement belongs to lot 11k);
+    /// exercised directly by the in-process TLS forwarding tests.
     #[allow(dead_code)]
     pub async fn execute_tls_forward_unit(
         &self,
         envelope: opendb_consensus::forward::TlsForwardEnvelope,
     ) -> ForwardOutcome {
         if !self.root_range.peer_fleet_enforced() {
-            return rejected_outcome("57P03", "peer fleet is not enforced", None);
+            return self.rejected_pre_dispatch("57P03", "peer fleet is not enforced");
         }
         if let Some(peer_tls) = self.root_range.peer_tls()
             && peer_tls
@@ -594,16 +598,18 @@ impl SharedDatabase {
                 ))
                 .is_err()
         {
-            return rejected_outcome("57P03", "forward TLS stream admission refused", None);
+            return self.rejected_pre_dispatch("57P03", "forward TLS stream admission refused");
         }
         // PENDING OQ-11: on SystemMonotonicClock, suspend_epoch() is always 0,
         // so has_suspended() is a no-op in production builds until OQ-11 lands.
         if envelope.suspend_guard.has_suspended(&*envelope.clock) {
-            return rejected_outcome("57P03", "monotonic clock suspend detected", None);
+            return self.rejected_pre_dispatch("57P03", "monotonic clock suspend detected");
         }
-        if envelope.clock.now() >= envelope.submission_cutoff {
-            return rejected_outcome("57P03", "forward submission deadline expired", None);
+        let now_clk = envelope.clock.now();
+        if now_clk >= envelope.submission_cutoff {
+            return self.rejected_pre_dispatch("57P03", "forward submission deadline expired");
         }
+        let now_inst = Instant::now();
         let guard = opendb_consensus::root_range::ForwardSubmissionGuard {
             clock: Arc::clone(&envelope.clock),
             suspend_guard: envelope.suspend_guard,
@@ -630,10 +636,12 @@ impl SharedDatabase {
             implicit: envelope.envelope.implicit,
             limit_results: true,
         };
+        // Derive Tokio Instant deadlines from the single ForwardBudgetsAnchor
+        // carried in `envelope.clock` / `*_cutoff` (P0-3, P2-2).
         let deadlines = UnitDeadlines {
-            started: Instant::now(),
-            submission: envelope.envelope.submission_deadline,
-            outcome: envelope.envelope.outcome_deadline,
+            started: now_inst,
+            submission: now_inst + envelope.submission_cutoff.saturating_sub(now_clk),
+            outcome: now_inst + envelope.outcome_cutoff.saturating_sub(now_clk),
             retry: std::time::Duration::ZERO,
         };
         self.execute_leader_unit_with_guard(&unit, deadlines, Some(guard))
@@ -673,6 +681,23 @@ impl SharedDatabase {
         self.execute_leader_unit(&unit, deadlines).await
     }
 
+    fn rejected_pre_dispatch(&self, sqlstate: &str, message: impl Into<String>) -> ForwardOutcome {
+        let hint = match self.root_range.check_proposal_leader() {
+            Err(OpenDbError::NotLeader {
+                leader_id,
+                leader_addr,
+            }) => leader_hint_from_not_leader(leader_id, leader_addr.as_deref()),
+            _ => None,
+        };
+        ForwardOutcome::Rejected {
+            sqlstate: sqlstate.to_owned(),
+            message: bounded_error_text(message.into()),
+            hint,
+            statement_index: None,
+            pre_dispatch: true,
+        }
+    }
+
     async fn execute_leader_unit(
         &self,
         unit: &LeaderUnit,
@@ -692,15 +717,45 @@ impl SharedDatabase {
             Ok(remaining) => remaining,
             Err(error) => return error_to_rejected(&error, None),
         };
+        let mut ever_prepared = false;
         loop {
+            // P0-3: check fleet, suspend, and submission cutoff BEFORE
+            // begin_proposal_until, deriving the Instant deadline from the
+            // single ForwardBudgetsAnchor clock when present.
+            let submission_deadline = if let Some(ref guard) = submission_guard {
+                let pre = !ever_prepared;
+                let reject = |msg: &str| {
+                    if pre {
+                        self.rejected_pre_dispatch("57P03", msg)
+                    } else {
+                        rejected_outcome("57P03", msg, None)
+                    }
+                };
+                if guard.require_fleet_enforced && !self.root_range.peer_fleet_enforced() {
+                    return reject("peer fleet is not enforced");
+                }
+                // PENDING OQ-11: on SystemMonotonicClock, suspend_epoch() is always 0,
+                // so has_suspended() is a no-op in production builds until OQ-11 lands.
+                if guard.suspend_guard.has_suspended(&*guard.clock) {
+                    return reject("monotonic clock suspend detected before prepare");
+                }
+                let now_clk = guard.clock.now();
+                if now_clk >= guard.submission_cutoff {
+                    return reject("forward submission deadline expired");
+                }
+                Instant::now() + guard.submission_cutoff.saturating_sub(now_clk)
+            } else {
+                deadlines.submission
+            };
             let mut proposal = match self
                 .root_range
-                .begin_proposal_until(deadlines.submission)
+                .begin_proposal_until(submission_deadline)
                 .await
             {
                 Ok(proposal) => proposal,
                 Err(error) => return error_to_rejected(&error, None),
             };
+            ever_prepared = true;
             if let Some(ref guard) = submission_guard {
                 if guard.require_fleet_enforced && !self.root_range.peer_fleet_enforced() {
                     return rejected_outcome("57P03", "peer fleet is not enforced", None);
@@ -710,12 +765,16 @@ impl SharedDatabase {
                 if guard.suspend_guard.has_suspended(&*guard.clock) {
                     return rejected_outcome(
                         "57P03",
-                        "monotonic clock suspend detected before execution",
+                        "monotonic clock suspend detected after prepare",
                         None,
                     );
                 }
                 if guard.clock.now() >= guard.submission_cutoff {
-                    return rejected_outcome("57P03", "forward submission deadline expired", None);
+                    return rejected_outcome(
+                        "57P03",
+                        "forward submission deadline expired after prepare",
+                        None,
+                    );
                 }
                 proposal = proposal.with_submission_guard(guard.clone());
             }
@@ -725,14 +784,14 @@ impl SharedDatabase {
             };
             let snapshot = proposal.shared_snapshot();
             let shared = self.clone();
-            let budget = ExecutionBudget::new(deadlines.submission.into_std());
+            let budget = ExecutionBudget::new(submission_deadline.into_std());
             let _cancel = CancelExecution(budget.clone());
             let work = unit.clone();
             let execute = tokio::task::spawn_blocking(move || {
                 let _worker = worker;
                 work.prepare(shared, &snapshot, budget, remaining)
             });
-            let prepared = match tokio::time::timeout_at(deadlines.submission, execute).await {
+            let prepared = match tokio::time::timeout_at(submission_deadline, execute).await {
                 Ok(Ok(prepared)) => prepared,
                 Ok(Err(error)) => return rejected_outcome("XX000", error.to_string(), None),
                 Err(_) => {
@@ -772,9 +831,7 @@ impl SharedDatabase {
                 prepared => {
                     match proposal
                         .confirm_read_index(
-                            deadlines
-                                .submission
-                                .saturating_duration_since(Instant::now()),
+                            submission_deadline.saturating_duration_since(Instant::now()),
                         )
                         .await
                     {
@@ -1839,17 +1896,27 @@ fn clean_error_message(error: &OpenDbError) -> String {
         .to_owned()
 }
 
+fn leader_hint_from_not_leader(
+    leader_id: Option<u64>,
+    leader_addr: Option<&str>,
+) -> Option<String> {
+    match (leader_addr, leader_id) {
+        (Some(addr), _) => Some(format!("leader at {addr}")),
+        (None, Some(id)) => Some(format!("leader node {id}")),
+        (None, None) => None,
+    }
+}
+
 fn error_to_rejected(error: &OpenDbError, statement_index: Option<usize>) -> ForwardOutcome {
-    let hint = match error {
+    let (hint, pre_dispatch) = match error {
         OpenDbError::NotLeader {
             leader_id,
             leader_addr,
-        } => match (leader_addr, leader_id) {
-            (Some(addr), _) => Some(format!("leader at {addr}")),
-            (None, Some(id)) => Some(format!("leader node {id}")),
-            (None, None) => None,
-        },
-        _ => None,
+        } => (
+            leader_hint_from_not_leader(*leader_id, leader_addr.as_deref()),
+            true,
+        ),
+        _ => (None, false),
     };
     ForwardOutcome::Rejected {
         sqlstate: embedded_sqlstate(error)
@@ -1858,6 +1925,7 @@ fn error_to_rejected(error: &OpenDbError, statement_index: Option<usize>) -> For
         message: bounded_error_text(clean_error_message(error)),
         hint,
         statement_index,
+        pre_dispatch,
     }
 }
 
@@ -1879,6 +1947,7 @@ fn rejected_outcome(
         message: bounded_error_text(message.into()),
         hint: None,
         statement_index,
+        pre_dispatch: false,
     }
 }
 
@@ -2502,19 +2571,32 @@ impl Session {
         unit: &LeaderUnit,
         deadlines: UnitDeadlines,
     ) -> OpenDbResult<ForwardOutcome> {
-        use opendb_consensus::not_leader_retry::NotLeaderRetryPolicy;
+        use opendb_consensus::not_leader_retry::{NotLeaderRetryPolicy, SingleForwardGuard};
         unit.validate()?;
         let policy = NotLeaderRetryPolicy::new(deadlines.retry);
         let discovery_deadline = deadlines.discovery();
         let mut attempt = 0;
+        let mut single_forward = SingleForwardGuard::new();
+        let freshest_not_leader = |shared: &SharedDatabase, fallback: OpenDbError| {
+            match shared.root_range.check_proposal_leader() {
+                Err(fresh @ OpenDbError::NotLeader { .. }) => fresh,
+                _ => fallback,
+            }
+        };
         loop {
             let shared = &self.database.shared;
             let definite = match shared.root_range.check_proposal_leader() {
                 Ok(()) => {
                     self.wait_for_min_applied(deadlines.submission).await?;
                     let outcome = shared.execute_leader_unit(unit, deadlines).await;
-                    if !matches!(&outcome, ForwardOutcome::Rejected { sqlstate, .. } if sqlstate == "57P03")
-                    {
+                    if !matches!(
+                        &outcome,
+                        ForwardOutcome::Rejected {
+                            sqlstate,
+                            pre_dispatch: true,
+                            ..
+                        } if sqlstate == "57P03"
+                    ) {
                         return Ok(outcome);
                     }
                     Ok(outcome)
@@ -2525,6 +2607,13 @@ impl Session {
                         ..
                     },
                 ) if shared.tls_forwarding_enabled() && shared.root_range.peer_fleet_enforced() => {
+                    // P0-2: enforce at most one forward attempt per write unit.
+                    // Never convert a definite pre-write refusal into a second
+                    // forward without SingleForwardGuard allowing it; preserve
+                    // the freshest leader hint when stopping.
+                    if !single_forward.mark_forwarded() {
+                        return Err(freshest_not_leader(shared, error));
+                    }
                     use opendb_consensus::forward::{
                         ForwardClientError, ForwardStatement, WriteUnit,
                     };
@@ -2557,7 +2646,18 @@ impl Session {
                         )
                         .await
                     {
-                        Ok(outcome) if matches!(&outcome, ForwardOutcome::Rejected { sqlstate, .. } if sqlstate == "57P03") => {
+                        // P0-2: only retry 57P03 when provably pre-dispatch.
+                        // Post-prepare 57P03 is returned immediately as definite.
+                        Ok(outcome)
+                            if matches!(
+                                &outcome,
+                                ForwardOutcome::Rejected {
+                                    sqlstate,
+                                    pre_dispatch: true,
+                                    ..
+                                } if sqlstate == "57P03"
+                            ) =>
+                        {
                             Ok(outcome)
                         }
                         Ok(outcome) => return Ok(outcome),
@@ -2569,7 +2669,7 @@ impl Session {
                         Err(ForwardClientError::IncompatibleVersion(message)) => {
                             return Err(OpenDbError::Sql(format!("0A000: {message}")));
                         }
-                        Err(_) => Err(error),
+                        Err(_) => Err(freshest_not_leader(shared, error)),
                     }
                 }
                 #[cfg(feature = "test-forward-auth")]
@@ -4723,6 +4823,7 @@ mod session_txn {
                             message: "leader busy before discovery cutoff".to_owned(),
                             hint: Some("127.0.0.1:7000".to_owned()),
                             statement_index: None,
+                            pre_dispatch: true,
                         };
                     }
                     after.fetch_add(1, Ordering::SeqCst);
