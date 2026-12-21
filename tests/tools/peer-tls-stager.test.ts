@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readFileSync,
   readlinkSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync
@@ -299,5 +300,178 @@ describe("peer TLS stager", () => {
     const result = await runStager(source, staging);
     expect(result.code).not.toBe(0);
     expect(existsSync(join(staging, "published"))).toBe(false);
+  });
+
+  // ----- Flat layout (Kubernetes Secret volume, review P1-3) --------------
+
+  // A Secret volume materializes its keys as regular files at the mount
+  // root (no user-controlled symlinks); the kubelet switches the whole
+  // projection atomically through its own `..data` symlink. The stager must
+  // build the generation directories and the `current` pointer itself.
+  function makeFlatSource(root: string, marker: string): string {
+    const source = join(root, "source");
+    mkdirSync(source, { recursive: true });
+    const files = completeGeneration(marker);
+    for (const [name, content] of Object.entries(files)) {
+      writeFileSync(join(source, name), content);
+    }
+    return source;
+  }
+
+  test("flat Secret layout: the stager builds the generation directory and current pointer itself", async () => {
+    const root = makeTempDir("opendb-stager-flat-");
+    const source = makeFlatSource(root, "one");
+    const staging = join(root, "staging");
+    mkdirSync(staging, { recursive: true });
+
+    const result = await runStager(source, staging);
+    expect(result.code).toBe(0);
+    expect(existsSync(join(staging, "published"))).toBe(true);
+    // Zero-padded generation name so name sort stays numeric (P2-3).
+    expect(currentTarget(staging)).toBe("gen-0001");
+    expect(readStaged(staging, "gen-0001", "tls.crt")).toBe("CERT-one\n");
+    expect(readStaged(staging, "gen-0001", "tls.key")).toBe("KEY-one\n");
+    expect(readStaged(staging, "gen-0001", "ca.crt")).toBe("CA-one\n");
+  });
+
+  test("flat Secret layout: a content change stages a new generation and rotates the pointer", async () => {
+    const root = makeTempDir("opendb-stager-flatrot-");
+    const source = makeFlatSource(root, "one");
+    const staging = join(root, "staging");
+    mkdirSync(staging, { recursive: true });
+
+    expect((await runStager(source, staging)).code).toBe(0);
+    expect(currentTarget(staging)).toBe("gen-0001");
+
+    // The kubelet re-projects the Secret: same file names, new content.
+    for (const [name, content] of Object.entries(completeGeneration("two"))) {
+      writeFileSync(join(source, name), content);
+    }
+    expect((await runStager(source, staging)).code).toBe(0);
+    expect(currentTarget(staging)).toBe("gen-0002");
+    expect(readStaged(staging, "gen-0002", "tls.crt")).toBe("CERT-two\n");
+    // Retention: at most two generations, the previous one kept alongside.
+    expect(generationDirs(staging)).toEqual(["gen-0001", "gen-0002"]);
+
+    // An unchanged source is not re-staged (same content token).
+    expect((await runStager(source, staging)).code).toBe(0);
+    expect(currentTarget(staging)).toBe("gen-0002");
+    expect(generationDirs(staging)).toEqual(["gen-0001", "gen-0002"]);
+  });
+
+  test("flat Secret layout with a ..data symlink: rotation follows the ..data target", async () => {
+    const root = makeTempDir("opendb-stager-flatdata-");
+    const source = makeFlatSource(root, "one");
+    // Mimic the kubelet projection: ..data -> ..2026_01_01_00_00_00.123
+    // and the three keys as symlinks into it. The stager reads through them.
+    const dataDir = join(source, "..2026_01_01_00_00_00.123");
+    mkdirSync(dataDir);
+    for (const name of ["tls.crt", "tls.key", "ca.crt"]) {
+      renameSync(join(source, name), join(dataDir, name));
+      symlinkSync(join("..data", name), join(source, name));
+    }
+    symlinkSync("..2026_01_01_00_00_00.123", join(source, "..data"));
+    const staging = join(root, "staging");
+    mkdirSync(staging, { recursive: true });
+
+    expect((await runStager(source, staging)).code).toBe(0);
+    expect(currentTarget(staging)).toBe("gen-0001");
+
+    // kubelet rotation: a new timestamped directory, ..data re-pointed.
+    const dataDir2 = join(source, "..2026_01_01_00_01_00.456");
+    mkdirSync(dataDir2);
+    for (const [name, content] of Object.entries(completeGeneration("two"))) {
+      writeFileSync(join(dataDir2, name), content);
+    }
+    const tmpLink = join(source, "..data_tmp");
+    symlinkSync("..2026_01_01_00_01_00.456", tmpLink);
+    renameSync(tmpLink, join(source, "..data"));
+
+    expect((await runStager(source, staging)).code).toBe(0);
+    expect(currentTarget(staging)).toBe("gen-0002");
+    expect(readStaged(staging, "gen-0002", "tls.crt")).toBe("CERT-two\n");
+  });
+
+  // ----- Review P1-6: a failed attempt never deletes the active generation -
+
+  test("a failed re-stage of the ACTIVE generation leaves it intact (P1-6)", async () => {
+    const root = makeTempDir("opendb-stager-active-");
+    const source = makeSource(root, { "gen-1": completeGeneration("one") });
+    pointSourceAt(source, "gen-1");
+    const staging = join(root, "staging");
+    mkdirSync(staging, { recursive: true });
+
+    expect((await runStager(source, staging)).code).toBe(0);
+    expect(currentTarget(staging)).toBe("gen-1");
+
+    // The source generation becomes incomplete while it is still the active
+    // one. The old stager copied straight into $STAGING_DIR/$gen and ran
+    // `rm -rf "$STAGING_DIR/$gen"` on failure — deleting the live directory
+    // the node reads. The copy must go to a temp directory instead.
+    rmSync(join(source, "gen-1", "ca.crt"));
+    const second = await runStager(source, staging);
+    expect(second.code).not.toBe(0);
+    expect(currentTarget(staging)).toBe("gen-1");
+    expect(readStaged(staging, "gen-1", "tls.crt")).toBe("CERT-one\n");
+    expect(readStaged(staging, "gen-1", "tls.key")).toBe("KEY-one\n");
+    expect(readStaged(staging, "gen-1", "ca.crt")).toBe("CA-one\n");
+    // No temp directory is left behind.
+    expect(generationDirs(staging)).toEqual(["gen-1"]);
+    expect(existsSync(join(staging, ".tmp.gen-1." + String(process.pid)))).toBe(false);
+  });
+
+  // ----- Review P2-4: deterministic pointer-move race -----------------------
+
+  test("source pointer moving between the two reads discards the attempt (P2-4)", async () => {
+    const root = makeTempDir("opendb-stager-racemove-");
+    const source = makeSource(root, {
+      "gen-1": completeGeneration("one"),
+      "gen-2": completeGeneration("two")
+    });
+    pointSourceAt(source, "gen-1");
+    const staging = join(root, "staging");
+    mkdirSync(staging, { recursive: true });
+    expect((await runStager(source, staging)).code).toBe(0);
+
+    // Deterministic hook: a `readlink` wrapper earlier on PATH that answers
+    // the source-pointer reads with an alternating gen-2/gen-1/gen-2...
+    // sequence — the pointer "moves" between the pin and the re-check inside
+    // one stage_once. The stager must discard the mixed copy and keep the
+    // previously published generation active.
+    const binDir = join(root, "bin");
+    mkdirSync(binDir);
+    const realReadlink = execFileSync("sh", ["-c", "command -v readlink"], { encoding: "utf8" }).trim();
+    const counterFile = join(root, "readlink-count");
+    writeFileSync(
+      join(binDir, "readlink"),
+      [
+        "#!/bin/sh",
+        `count=$(cat "${counterFile}" 2>/dev/null || echo 0)`,
+        "count=$((count + 1))",
+        `printf '%s' "$count" > "${counterFile}"`,
+        // Only wrap reads of the SOURCE pointer; pass everything else through.
+        `case "$*" in *source/current*)`,
+        // Alternate gen-2, gen-1, gen-2, ... so any two consecutive reads of
+        // the source pointer disagree (pin vs re-check).
+        '  if [ $((count % 2)) -eq 1 ]; then printf "gen-2"; else printf "gen-1"; fi',
+        "  exit 0 ;;",
+        "esac",
+        `exec "${realReadlink}" "$@"`,
+        ""
+      ].join("\n"),
+      { mode: 0o755 }
+    );
+    writeFileSync(counterFile, "0");
+
+    pointSourceAt(source, "gen-2");
+    const second = await runStager(source, staging, ["--once"], {
+      PATH: `${binDir}:${process.env.PATH ?? ""}`
+    });
+    expect(second.code).not.toBe(0);
+    // The attempt was discarded; the previously published generation is
+    // still the live pointer and intact.
+    expect(currentTarget(staging)).toBe("gen-1");
+    expect(readStaged(staging, "gen-1", "tls.crt")).toBe("CERT-one\n");
+    expect(existsSync(join(staging, "gen-2"))).toBe(false);
   });
 });
