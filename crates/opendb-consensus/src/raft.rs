@@ -1043,6 +1043,51 @@ impl SnapshotRuntimePolicy {
         (sending_to, active.receiving_from.clone())
     }
 
+    /// §11.1 evidence binding, evaluated live: a record counts only when its
+    /// `confirmation_provenance.enforcement_epoch` equals the CURRENT
+    /// enforcement epoch. Re-checked on every read (not only at startup) so a
+    /// provenance-less legacy/fixture record loaded in phase 2 cannot keep
+    /// counting after a live cutover publishes a brand-new epoch (§10.5
+    /// rollback / upgrade carrying a legacy record). The fixture path and
+    /// `off` mode have no production epoch to match and keep today's
+    /// behavior. Returns `(provenance_ok, carried_revocations)`; when the
+    /// check flips to not-ok the state transitions to the initial path
+    /// (update pending, revocations kept apart) and
+    /// `durable_latch_finalized` is cleared.
+    fn revalidate_latch_provenance(&self) {
+        let current_epoch = self.peer_tls.enforcement_epoch();
+        let mut st = self.lock_cluster();
+        let ok = match (&st.latch, &current_epoch) {
+            (None, _) => true,
+            (Some(latch), _) => match (&latch.confirmation_provenance, &current_epoch) {
+                (Some(prov), Some(epoch)) => prov.enforcement_epoch == *epoch,
+                // No production enforcement in this process: there is no
+                // epoch to match, so a provenance-less record keeps
+                // today's fixture/off-mode behavior.
+                (None, None) => {
+                    self.is_fixture_permission() || self.peer_tls.mode() == PeerTlsMode::Off
+                }
+                _ => false,
+            },
+        };
+        if ok == st.latch_provenance_ok {
+            return;
+        }
+        st.latch_provenance_ok = ok;
+        if !ok {
+            // Initial path: the prober must re-confirm every voter; the old
+            // record's revocations are kept apart until fresh positives.
+            st.update_pending = true;
+            if let Some(latch) = &st.latch {
+                st.carried_revocations = latch.revoked_voters.clone();
+            }
+            self.durable_latch_finalized.store(false, Ordering::SeqCst);
+        }
+        let permitted = self.snapshots_permitted();
+        let configured = self.snapshot_build_configured();
+        st.recompute_build_eligible(permitted, configured);
+    }
+
     fn initialize_from_startup(
         &self,
         loaded_latch: Option<SnapshotClusterVersionLatch>,
@@ -1057,7 +1102,9 @@ impl SnapshotRuntimePolicy {
         // the initial path: confirmed voters are cleared, revocations are
         // kept apart until fresh positives clear them, and every remote
         // voter must answer `1` on an authorized stream in the current
-        // membership.
+        // membership. The provenance check is re-evaluated live on every
+        // read (`revalidate_latch_provenance`) so a phase-2 start cannot
+        // permanently bypass it after a live cutover.
         let current_epoch = self.peer_tls.enforcement_epoch();
         let (latch, provenance_ok, carried_revocations, finalized) = match loaded_latch {
             Some(latch) => {
@@ -1066,7 +1113,9 @@ impl SnapshotRuntimePolicy {
                     // No production enforcement in this process: there is no
                     // epoch to match, so a provenance-less record keeps
                     // today's fixture/off-mode behavior.
-                    (None, None) => true,
+                    (None, None) => {
+                        self.is_fixture_permission() || self.peer_tls.mode() == PeerTlsMode::Off
+                    }
                     _ => false,
                 };
                 let finalized = ok && latch.finalized;
@@ -1182,7 +1231,7 @@ impl SnapshotRuntimePolicy {
     /// enforces peer mTLS (production path); the fixture path never writes
     /// production evidence (T-10).
     fn current_confirmation_provenance(&self) -> Option<SnapshotConfirmationProvenance> {
-        if !self.production_permitted() {
+        if self.is_fixture_permission() || !self.production_permitted() {
             return None;
         }
         self.peer_tls
@@ -1241,6 +1290,10 @@ impl SnapshotRuntimePolicy {
     }
 
     fn snapshot_build_enabled(&self) -> bool {
+        // §11.1 evidence binding is re-validated live: a provenance-less
+        // record loaded before a live cutover stops counting once a new
+        // enforcement epoch exists (P1-1).
+        self.revalidate_latch_provenance();
         // 09f-2 (spec §10.1): the final AND. The full effective predicate
         // — configured && finalized && !suppressed && latchError none
         // (build_eligible) AND the latch membership log ID matching the
@@ -1273,6 +1326,7 @@ impl SnapshotRuntimePolicy {
         &self,
         applied_membership_id: Option<RootRangeLogId>,
     ) -> bool {
+        self.revalidate_latch_provenance();
         let permitted = self.snapshots_permitted();
         if !permitted {
             return false;
@@ -12047,6 +12101,10 @@ fn plan_snapshot_cluster_latch_update(
     if !permitted {
         return None;
     }
+    // §11.1: re-validate the loaded record's provenance against the CURRENT
+    // enforcement epoch before planning (P1-1): a phase-2 startup with a
+    // legacy/fixture record must not keep counting after a live cutover.
+    policy.revalidate_latch_provenance();
     // §11.1: a record written under peer-mTLS enforcement carries the
     // current enforcement epoch; the fixture path writes no production
     // evidence (T-10).
@@ -12101,7 +12159,6 @@ fn plan_snapshot_cluster_latch_update(
         // non-counting record (fresh positives clear them).
         if configured && freshly_confirmed == voters && explicit_zeros.is_empty() {
             st.update_pending = true;
-            st.carried_revocations.clear();
             Some(SnapshotClusterVersionLatch {
                 finalized: true,
                 receive_version: SNAPSHOT_CAPABILITY_RECEIVE_VERSION,
@@ -12279,6 +12336,10 @@ async fn commit_snapshot_cluster_latch_update(
             st.latch_error = None;
             st.consecutive_latch_failures = 0;
             st.pending_revocations.clear();
+            // P2-1: cleared only on the durable-commit success path, next to
+            // `pending_revocations` — a failed write must not lose the carried
+            // revocations in memory.
+            st.carried_revocations.clear();
             st.update_pending = !still_matching
                 || st.effective_membership_log_id != st.latch.as_ref().map(|l| l.membership_log_id);
             st.prune_removed_peer_probes();

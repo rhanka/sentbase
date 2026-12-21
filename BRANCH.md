@@ -59,6 +59,16 @@ no k8s (11j), no final enablement (11k): the shipping binary still refuses
   BRANCH.md instead of bypassing make". Impact: one additive phony target; no
   existing target changes. Rollback: delete the target block; no other file
   depends on it.
+- **BR11h-EX2** — `crates/opendb-consensus/src/peer_tls.rs`: two additive,
+  review-r1-driven edits. (1) `DialOptions::snapshot_transfer()` gates
+  `allow_plaintext_retry` on `cfg!(feature = "test-forward-auth")` like
+  `authority_probe()` already does (review P2-3, defense in depth; enforcing
+  nodes already block the retry via `is_plaintext_closed()`). (2) test-only
+  helper visibility for the 11h rotation test if needed. Reason: cross-family
+  review r1 (`.h2a/REVIEW-raft11h-helium.md`) requires the fix; the file is a
+  declared Conditional Path. Impact: one const-field expression change in a
+  dial option; no behavior change on enforcing nodes. Rollback: restore
+  `allow_plaintext_retry: true`.
 - subagent/agent: `blocked` / `deferred` / `cancelled` / `attention`
 - conductor/owner: `clarification` / `acknowledge` / `refuse`
 
@@ -91,3 +101,13 @@ no k8s (11j), no final enablement (11k): the shipping binary still refuses
   - [x] Snapshot spec revision note (Part r6) + runbook section 8 for the §11.1 production path.
   - [~] Gates: `make lint` OK, `make test` OK (RUST_TEST_THREADS=2), `make test-test-forward` load flakes (rerun once, noted), `make check` (running), `make scope-check` OK, `make check-no-python` OK, `make check-attribution` OK, `make test-release-snapshot-path` OK (release profile, 7 passed).
   - [ ] Write `.h2a/RAFT11H-REPORT.md`; run `make clean-target`.
+- [~] **Lot 6 — Review r1 fixes (Helium, `.h2a/REVIEW-raft11h-helium.md`)**
+  - [x] P1-1 + P2-1 + P2-2 (`raft.rs`): provenance re-validated live against the current enforcement epoch (`revalidate_latch_provenance` called from `snapshot_build_enabled`, `snapshot_build_enabled_for_applied_membership` and the latch planner); `(None, None)` startup match restricted to the fixture path / `off` mode; `carried_revocations` cleared only on the durable-commit success path; `current_confirmation_provenance` excludes the fixture path.
+  - [x] P2-3 (`peer_tls.rs`, BR11h-EX2): `DialOptions::snapshot_transfer()` gates `allow_plaintext_retry` on `cfg!(feature = "test-forward-auth")`.
+  - [ ] P1-2: h1 pre-activation state, actual compaction assertion, real post-restart assertion.
+  - [ ] P1-3: h2 live fleet-last activation + real suspension/resumption with work reconstruction.
+  - [ ] P1-4: h5b real failing transfer; h5c real build + install + restart.
+  - [ ] P1-5: joint membership change + rotation mid-install tests.
+  - [ ] P1-6: empty joiner under a new ID after leader purge (production path).
+  - [ ] P1-7: root-cause the parallel failures, fix isolation, revert ac84cb8 timeout tripling where unneeded, 3 clean runs at 2 threads.
+  - [ ] P2-4, P2-5, P2-6: fix or justify in the report.
