@@ -919,10 +919,17 @@ function pgwireRun(): ReturnType<typeof preparePgwireRun> {
 // ----- Write load generator (pgwire) ---------------------------------------
 
 /**
- * A background write load through the pgwire service: one port-forward to
- * the service, then a loop of INSERTs through pgwire-exec.ts. The load
- * supplies the Raft entries that §10.5 step 2's catch-up rule reads (the
- * cluster commit position must advance under an unchanged leader).
+ * A background write load through the pgwire service. The load supplies the
+ * Raft entries that §10.5 step 2's catch-up rule reads (the cluster commit
+ * position must advance under an unchanged leader), so it must keep landing
+ * writes across every pod replacement of the roll.
+ *
+ * `kubectl port-forward service/...` pins to ONE backing pod for its whole
+ * lifetime; when that pod is deleted mid-roll every later write fails and
+ * the commit index freezes. The load therefore re-resolves a ready pod and
+ * re-establishes the port-forward whenever a write fails (a replaced pod,
+ * a leader step-down, a starting-up backend are all transient), instead of
+ * pinning one pod for the whole run.
  *
  * The password stays in the child environment, never on a command line.
  */
@@ -931,15 +938,72 @@ interface WriteLoad {
   inserted: () => number;
 }
 
-async function startWriteLoad(tableName: string): Promise<WriteLoad> {
-  const localPort = nextLocalPort++;
-  const pf = spawn(
-    "kubectl",
-    labKubectlArgs(["-n", LAB_NAMESPACE, "port-forward", "service/opendb-pgwire", `${localPort}:5432`]),
-    { stdio: ["ignore", "pipe", "pipe"] }
-  );
+/** Ready pod names behind the pgwire service, best first (leader last). */
+async function readyPgwirePods(): Promise<string[]> {
+  const output = await kubectlOrFail([
+    "-n", LAB_NAMESPACE, "get", "pods",
+    "-l", "app.kubernetes.io/name=opendb,app.kubernetes.io/instance=opendb",
+    "-o", "json"
+  ]);
+  const list = JSON.parse(output) as {
+    items?: { metadata?: { name?: string }; status?: PodState }[];
+  };
+  const ready = (list.items ?? [])
+    .filter((item) => {
+      const name = item.metadata?.name ?? "";
+      return POD_NAMES.includes(name) && nodeContainerStarted(item.status ?? {});
+    })
+    .map((item) => item.metadata?.name ?? "");
+  // Prefer non-leaders: the leader can step down at any replacement, and a
+  // follower backend keeps serving writes through Raft forwarding.
+  const leaderId = await readLeaderId().catch(() => null);
+  return ready.sort((a, b) => {
+    const la = leaderId !== null && nodeIdForPodName(a) === leaderId ? 1 : 0;
+    const lb = leaderId !== null && nodeIdForPodName(b) === leaderId ? 1 : 0;
+    return la - lb;
+  });
+}
 
-  await waitForTcpPort(localPort, 15_000);
+async function startWriteLoad(tableName: string): Promise<WriteLoad> {
+  let pf: ReturnType<typeof spawn> | null = null;
+  let pfPort = 0;
+  let stopped = false;
+
+  const stopPortForward = (): void => {
+    if (pf !== null) {
+      pf.kill("SIGTERM");
+      pf = null;
+    }
+  };
+
+  // (Re-)establish the port-forward to a currently-ready pod. Throws when
+  // no pod can take the forward right now; the caller retries.
+  const connect = async (): Promise<void> => {
+    stopPortForward();
+    const candidates = await readyPgwirePods();
+    let lastError: unknown = null;
+    for (const podName of candidates) {
+      const localPort = nextLocalPort++;
+      const child = spawn(
+        "kubectl",
+        labKubectlArgs(["-n", LAB_NAMESPACE, "port-forward", `pod/${podName}`, `${localPort}:5432`]),
+        { stdio: ["ignore", "pipe", "pipe"] }
+      );
+      try {
+        await waitForTcpPort(localPort, 15_000);
+        pf = child;
+        pfPort = localPort;
+        return;
+      } catch (error) {
+        lastError = error;
+        child.kill("SIGTERM");
+      }
+    }
+    throw new Error(
+      `no ready pgwire backend to port-forward to (candidates=${candidates.join(",") || "none"}): ` +
+        formatError(lastError)
+    );
+  };
 
   // Use the SAME pgwire run that provisioned the verifier Secret — a
   // fresh run would have a different password and authentication would
@@ -948,36 +1012,62 @@ async function startWriteLoad(tableName: string): Promise<WriteLoad> {
   const tsxBin = join(repoRoot, "node_modules", ".bin", process.platform === "win32" ? "tsx.cmd" : "tsx");
   const pgwireExecPath = join(repoRoot, "tools", "pgwire-exec.ts");
 
-  let count = 0;
-  let stopped = false;
-  let loopError: Error | null = null;
-
-  const env = {
+  const env = (): NodeJS.ProcessEnv => ({
     ...process.env,
     ...run.clientEnv(),
     OPENDB_PGWIRE_HOST: "127.0.0.1",
-    OPENDB_PGWIRE_PORT: String(localPort)
-  };
+    OPENDB_PGWIRE_PORT: String(pfPort)
+  });
+
+  const execSql = (sql: string): Promise<void> =>
+    execFileAsync(tsxBin, [pgwireExecPath, sql], { env: env(), timeout: 10_000 }).then(() => undefined);
+
+  let count = 0;
+  let loopError: Error | null = null;
+  let reconnects = 0;
 
   // Create the table first; a failure here is a lab bug, not a load outcome.
-  await execFileAsync(tsxBin, [
-    pgwireExecPath,
-    `CREATE TABLE IF NOT EXISTS ${tableName} (id INT PRIMARY KEY, note TEXT)`
-  ], { env, timeout: 15_000 });
+  // Retry across pod replacements: the first ready backend may still be
+  // starting up ("the database system is starting up", 57P03).
+  {
+    const deadline = Date.now() + 120_000;
+    let created = false;
+    let lastError: unknown = null;
+    while (Date.now() < deadline && !created) {
+      try {
+        await connect();
+        await execSql(`CREATE TABLE IF NOT EXISTS ${tableName} (id INT PRIMARY KEY, note TEXT)`);
+        created = true;
+      } catch (error) {
+        lastError = error;
+        stopPortForward();
+        await delay(1000);
+      }
+    }
+    if (!created) {
+      stopPortForward();
+      throw new Error(`write load could not create ${tableName}: ${formatError(lastError)}`);
+    }
+  }
 
   const loop = (async () => {
     while (!stopped) {
       try {
-        await execFileAsync(tsxBin, [
-          pgwireExecPath,
+        if (pf === null) {
+          await connect();
+          reconnects++;
+        }
+        await execSql(
           `INSERT INTO ${tableName} VALUES (${count}, 'load-${count}') ON CONFLICT (id) DO NOTHING`
-        ], { env, timeout: 10_000 });
+        );
         count++;
       } catch (error) {
-        // A transient failure during a pod replacement is expected; record
-        // it and keep going. Only a stopped loop ends the load.
+        // A transient failure during a pod replacement is expected: drop
+        // the pinned forward, re-resolve a ready backend, and keep going.
+        // Only a stopped loop ends the load.
         if (!stopped) {
           loopError = error instanceof Error ? error : new Error(String(error));
+          stopPortForward();
         }
         await delay(500);
       }
@@ -990,11 +1080,14 @@ async function startWriteLoad(tableName: string): Promise<WriteLoad> {
     stop: async () => {
       stopped = true;
       await loop.catch(() => undefined);
-      pf.kill("SIGTERM");
+      stopPortForward();
       // Do NOT call run.cleanup() here: the run is shared with the
       // verifier Secret and cleaned up on process exit.
       if (loopError !== null && count === 0) {
         throw new Error(`write load never inserted a row: ${formatError(loopError)}`);
+      }
+      if (reconnects > 0) {
+        console.log(`lab: write load re-established its port-forward ${reconnects} time(s) across pod replacements`);
       }
     }
   };
