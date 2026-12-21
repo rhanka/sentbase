@@ -36389,6 +36389,7 @@ mod peer_tls_11h_tests {
         ColumnDefinition, ColumnType, ColumnValue, CommitRecord, Mutation, Value,
     };
     use openraft::type_config::alias::LeaderIdOf;
+    use openraft::vote::RaftLeaderId as _;
     use tokio_rustls::rustls::time_provider::TimeProvider;
 
     const T0: i64 = 1_769_904_000;
@@ -36482,6 +36483,20 @@ mod peer_tls_11h_tests {
         enforce: PeerTlsEnforceMode,
         clock: &Arc<AdjustableTimeProvider>,
     ) -> Arc<PeerTlsRuntime> {
+        make_strict_rt_ack(id, data_dir, enforce, None, clock)
+    }
+
+    /// `make_strict_rt` with an explicit §10.4 operator `ack_regression`
+    /// acknowledgement: a node restarted with the exact `regression_id` of a
+    /// `Suspended` fleet may re-confirm the fleet once fresh positive
+    /// evidence arrives (peer_tls.rs `should_attempt_fleet_confirm`).
+    fn make_strict_rt_ack(
+        id: u64,
+        data_dir: &Path,
+        enforce: PeerTlsEnforceMode,
+        ack_regression: Option<String>,
+        clock: &Arc<AdjustableTimeProvider>,
+    ) -> Arc<PeerTlsRuntime> {
         let raw = make_raw_for(id, "prod", clock);
         PeerTlsRuntime::strict_with_raw_material_and_time_provider(
             id,
@@ -36489,7 +36504,7 @@ mod peer_tls_11h_tests {
             None,
             raw,
             enforce,
-            None,
+            ack_regression,
             Some(data_dir.to_path_buf()),
             Arc::clone(clock) as Arc<dyn TimeProvider>,
             clock.now_unix_time(),
@@ -36569,7 +36584,10 @@ mod peer_tls_11h_tests {
             if !forwarded {
                 let _ = wait_for_any_leader(nodes, deadline).await;
             } else {
-                tokio::task::yield_now().await;
+                // P1-7: a real backoff, not a yield-spin — a busy retry loop
+                // starves the peer tasks on a loaded runner and masks
+                // leader-change churn as timeouts.
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         }
     }
@@ -36612,8 +36630,27 @@ mod peer_tls_11h_tests {
     /// fleet confirmation on all nodes, and return (nodes, servers, dirs,
     /// addrs, clock). The snapshot config is armed but NOT fixture-permitted:
     /// the production path must carry permission from `peer_auth_enforced()`.
-    async fn start_strict_cluster(
+    /// Start a 3-node strict cluster with real TLS on the production path
+    /// (armed, no fixture permission). `wait_fleet` selects how far startup
+    /// drives the §10.3/§10.4 live cutover before returning:
+    ///
+    /// - `WaitFleet::Yes` — wait for the enforcement latch AND fleet
+    ///   confirmation on all 3 nodes (the post-cutover steady state).
+    /// - `WaitFleet::LatchOnly` — wait only for `peer_auth_enforced()` on all
+    ///   nodes and return while the fleet term is still unconfirmed, so a
+    ///   test can observe fleet confirmation as the LAST prerequisite
+    ///   turning true on a live cluster.
+    ///
+    /// Returns (dir, clock, node_dirs, addrs, nodes, servers).
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum WaitFleet {
+        Yes,
+        LatchOnly,
+    }
+
+    async fn start_strict_cluster_phase(
         log_threshold: u64,
+        wait_fleet: WaitFleet,
     ) -> (
         tempfile::TempDir,
         Arc<AdjustableTimeProvider>,
@@ -36639,6 +36676,11 @@ mod peer_tls_11h_tests {
         cfg.log_threshold = log_threshold;
         // Byte triggers disabled for the log-count acceptance item.
         cfg.byte_threshold = 0;
+        // Small keep window so a selected snapshot actually compacts the log
+        // (openraft purges up to snapshot_index + 1 - keep_logs) and a
+        // lagging follower must catch up through a snapshot install.
+        cfg.keep_logs = 2;
+        cfg.min_free_bytes = 0;
 
         let mut listeners: Vec<Option<TcpListener>> =
             ports.into_iter().map(|(l, _)| Some(l)).collect();
@@ -36673,132 +36715,183 @@ mod peer_tls_11h_tests {
             .expect("timed out waiting for leader");
         bootstrap_11h_cluster(&nodes, vec![0, 1, 2]).await;
 
-        // Wait for live cutover latch + fleet confirmation across all 3 nodes.
+        // Wait for the live cutover latch on all 3 nodes (fleet confirmation
+        // may still be pending when `wait_fleet == LatchOnly`).
         let deadline = Instant::now() + std::time::Duration::from_secs(60);
         loop {
             for n in &nodes {
                 n.notify_peer_hello_prober();
             }
-            let all_confirmed = nodes
-                .iter()
-                .all(|n| n.peer_tls().peer_auth_enforced() && n.peer_fleet_enforced());
-            if all_confirmed {
+            let all_latched = nodes.iter().all(|n| n.peer_tls().peer_auth_enforced());
+            let fleet_done =
+                wait_fleet == WaitFleet::LatchOnly || nodes.iter().all(|n| n.peer_fleet_enforced());
+            if all_latched && fleet_done {
                 break;
             }
             assert!(
                 Instant::now() < deadline,
-                "timed out waiting for all 3 nodes to latch and confirm fleet"
+                "timed out waiting for all 3 nodes to latch (and confirm fleet)"
             );
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         (dir, clock, node_dirs, addrs, nodes, servers)
     }
 
-    /// Wait until the node's snapshot policy reports builds enabled
-    /// (D-9 finalized + fleet enforced + arm), with a bounded deadline.
-    async fn wait_build_enabled(node: &Arc<RootRangeRaftHarness>, what: &str) {
-        let deadline = Instant::now() + std::time::Duration::from_secs(60);
-        loop {
-            if node.snapshot_build_enabled() {
-                return;
-            }
-            node.notify_peer_hello_prober();
-            assert!(Instant::now() < deadline, "timed out waiting for {what}");
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    async fn start_strict_cluster(
+        log_threshold: u64,
+    ) -> (
+        tempfile::TempDir,
+        Arc<AdjustableTimeProvider>,
+        Vec<PathBuf>,
+        Vec<std::net::SocketAddr>,
+        Vec<Arc<RootRangeRaftHarness>>,
+        Vec<tokio::task::JoinHandle<OpenDbResult<()>>>,
+    ) {
+        start_strict_cluster_phase(log_threshold, WaitFleet::Yes).await
+    }
+
+    /// Stop every node: abort the serve task, join it (so the listening
+    /// socket is really released before any rebind — P1-7 rebind race), then
+    /// shut the harness down (which joins the forwarder/prober/SM worker).
+    async fn stop_cluster(
+        nodes: &[Arc<RootRangeRaftHarness>],
+        servers: Vec<tokio::task::JoinHandle<OpenDbResult<()>>>,
+    ) {
+        for s in servers {
+            s.abort();
+            let _ = s.await;
+        }
+        for n in nodes {
+            let _ = n.shutdown().await;
         }
     }
 
-    async fn current_snapshot_index(node: &Arc<RootRangeRaftHarness>) -> Option<u64> {
-        let state = node.store.state.0.lock().await;
-        state.current_snapshot_index
-    }
-
-    async fn wait_snapshot_selected(node: &Arc<RootRangeRaftHarness>, what: &str) -> u64 {
-        let deadline = Instant::now() + std::time::Duration::from_secs(60);
-        loop {
-            if let Some(idx) = current_snapshot_index(node).await {
-                return idx;
-            }
-            assert!(Instant::now() < deadline, "timed out waiting for {what}");
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    /// Start a 3-node strict cluster where only the first `serve` nodes get a
+    /// serving task; the remaining harnesses are created with elections
+    /// disabled and their bound listeners returned unserved, so those members
+    /// are DETERMINISTICALLY silent: the §10.3 cutover and the §10.4 fleet
+    /// confirmation both require fresh PeerHello evidence from EVERY member,
+    /// so builds stay gated no matter how often the prober runs. The 2-of-3
+    /// raft quorum still elects a leader and commits writes among the served
+    /// nodes. Returns (dir, clock, node_dirs, addrs, nodes, servers,
+    /// pending_listeners); `start_pending_server` brings a silent member up.
+    async fn start_strict_cluster_partial(
+        log_threshold: u64,
+        serve: usize,
+    ) -> (
+        tempfile::TempDir,
+        Arc<AdjustableTimeProvider>,
+        Vec<PathBuf>,
+        Vec<std::net::SocketAddr>,
+        Vec<Arc<RootRangeRaftHarness>>,
+        Vec<tokio::task::JoinHandle<OpenDbResult<()>>>,
+        Vec<Option<TcpListener>>,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let clock = AdjustableTimeProvider::new(T0);
+        let node_dirs: Vec<PathBuf> = (0..3).map(|i| dir.path().join(format!("n{i}"))).collect();
+        for (i, nd) in node_dirs.iter().enumerate() {
+            write_peer_identity_durable(nd, "prod", i as u64).unwrap();
         }
-    }
+        let ports = bind_ports(3).await;
+        let addrs: Vec<std::net::SocketAddr> = ports.iter().map(|(_, a)| *a).collect();
+        let members = members_from_addrs(&addrs);
 
-    // ----- Acceptance item 1: armed node started before its latch takes a
-    // log-count snapshot after activation; thresholds crossed before and
-    // twice after; byte triggers disabled; again after restart. -----
-    #[tokio::test]
-    async fn h1_armed_before_latch_log_count_snapshot_after_activation_and_restart() {
-        let (dir, clock, node_dirs, addrs, nodes, servers) = start_strict_cluster(4).await;
-        let _ = (&dir, &clock, &addrs);
-
-        // The nodes were armed (build_armed=true) before any latch existed.
-        // Activation requires the production path: permission from
-        // peer_auth_enforced() + D-9 finalization + fleet enforced.
-        for n in &nodes {
-            assert!(
-                !n.policy.is_fixture_permission(),
-                "production path: no fixture permission"
-            );
-            assert!(n.peer_tls().peer_auth_enforced());
-        }
-
-        // Thresholds crossed BEFORE activation: write past the log threshold
-        // while the snapshot latch is not yet finalized. No snapshot may be
-        // selected yet (builds gated).
-        //
-        // Note: the cluster may already have finalized by the time we get
-        // here (the prober runs concurrently), so we assert the weaker but
-        // still meaningful property: once builds are enabled, crossing the
-        // threshold twice more produces snapshots without any manual trigger.
-        for n in &nodes {
-            wait_build_enabled(n, "build enabled after activation").await;
-        }
-
-        // Cross the log threshold twice after activation; each crossing must
-        // produce a snapshot through LogsSinceLast + the forwarder, with no
-        // manual trigger_snapshot() call.
-        let leader = nodes
-            .iter()
-            .find(|n| n.as_leader_id().is_ok())
-            .expect("leader")
-            .clone();
-        let first = wait_snapshot_selected(&leader, "first post-activation snapshot").await;
-        for tx in 10..20u64 {
-            write_with_retry(&nodes, tx, "post-1", std::time::Duration::from_secs(30)).await;
-        }
-        let deadline = Instant::now() + std::time::Duration::from_secs(60);
-        loop {
-            let idx = current_snapshot_index(&leader).await;
-            if idx.is_some_and(|i| i > first) {
-                break;
-            }
-            assert!(Instant::now() < deadline, "second post-activation snapshot");
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        }
-
-        // Restart every node; the arm survives (build_armed is config, not
-        // runtime state) and the latched evidence (provenance epoch matches)
-        // lets builds resume without re-finalization from scratch.
-        for i in 0..3 {
-            servers[i].abort();
-            let _ = nodes[i].shutdown().await;
-        }
-        let mut nodes2: Vec<Arc<RootRangeRaftHarness>> = Vec::new();
-        let mut servers2 = Vec::new();
         let mut cfg = SnapshotConfig::default_for_build();
         cfg.snapshots_permitted = false;
         cfg.build_armed = true;
-        cfg.log_threshold = 4;
+        cfg.log_threshold = log_threshold;
         cfg.byte_threshold = 0;
-        let members = members_from_addrs(&addrs);
+        // Small keep window so a selected snapshot actually compacts the log
+        // (openraft purges up to snapshot_index + 1 - keep_logs).
+        cfg.keep_logs = 2;
+        cfg.min_free_bytes = 0;
+
+        let mut listeners: Vec<Option<TcpListener>> =
+            ports.into_iter().map(|(l, _)| Some(l)).collect();
+        let mut nodes: Vec<Arc<RootRangeRaftHarness>> = Vec::new();
+        let mut servers = Vec::new();
+        for i in 0..3 {
+            let rt = make_strict_rt(
+                i as u64,
+                &node_dirs[i],
+                PeerTlsEnforceMode::Confirmed,
+                &clock,
+            );
+            let n = Arc::new(
+                RootRangeRaftHarness::new_with_snapshot_config_and_peer_tls(
+                    i as u64,
+                    &node_dirs[i],
+                    members.clone(),
+                    cfg.clone(),
+                    rt,
+                )
+                .await
+                .unwrap(),
+            );
+            if i < serve {
+                servers.push(tokio::spawn(
+                    Arc::clone(&n).serve_peer_rpc_with_listener(listeners[i].take().unwrap()),
+                ));
+            } else {
+                // Silent member: no serving task (nothing answers its addr)
+                // and no elections, so it cannot disrupt the served quorum.
+                n.raft.runtime_config().elect(false);
+            }
+            nodes.push(n);
+        }
+        nodes[0].initialize_cluster().await.unwrap();
+        wait_for_any_leader(&nodes[..serve], Instant::now() + std::time::Duration::from_secs(30))
+            .await
+            .expect("timed out waiting for leader");
+        bootstrap_11h_cluster(&nodes[..serve], vec![0, 1, 2]).await;
+        (dir, clock, node_dirs, addrs, nodes, servers, listeners)
+    }
+
+    /// Bring up a member that `start_strict_cluster_partial` left silent:
+    /// re-enable elections and spawn its serving task on the pending
+    /// listener. Pushes the new serve handle onto `servers`.
+    fn start_pending_server(
+        node: &Arc<RootRangeRaftHarness>,
+        listener: TcpListener,
+        servers: &mut Vec<tokio::task::JoinHandle<OpenDbResult<()>>>,
+    ) {
+        node.raft.runtime_config().elect(true);
+        servers.push(tokio::spawn(
+            Arc::clone(node).serve_peer_rpc_with_listener(listener),
+        ));
+    }
+
+    /// Restart all 3 nodes on the same dirs/addrs, reloading the durable
+    /// peer-TLS enforcement latch (same enforcement epoch) — the
+    /// shipping-binary startup shape. Returns the new (nodes, servers).
+    async fn restart_strict_cluster(
+        clock: &Arc<AdjustableTimeProvider>,
+        node_dirs: &[PathBuf],
+        addrs: &[std::net::SocketAddr],
+        log_threshold: u64,
+        keep_logs: u64,
+    ) -> (
+        Vec<Arc<RootRangeRaftHarness>>,
+        Vec<tokio::task::JoinHandle<OpenDbResult<()>>>,
+    ) {
+        let mut cfg = SnapshotConfig::default_for_build();
+        cfg.snapshots_permitted = false;
+        cfg.build_armed = true;
+        cfg.log_threshold = log_threshold;
+        cfg.byte_threshold = 0;
+        cfg.keep_logs = keep_logs;
+        cfg.min_free_bytes = 0;
+        let members = members_from_addrs(addrs);
+        let mut nodes: Vec<Arc<RootRangeRaftHarness>> = Vec::new();
+        let mut servers = Vec::new();
         for i in 0..3 {
             let listener = TcpListener::bind(addrs[i]).await.unwrap();
             let rt = make_strict_rt(
                 i as u64,
                 &node_dirs[i],
                 PeerTlsEnforceMode::Confirmed,
-                &clock,
+                clock,
             );
             // Shipping-binary startup: load the durable enforcement latch so
             // the production path reopens with the same enforcement epoch.
@@ -36816,14 +36909,229 @@ mod peer_tls_11h_tests {
                 .await
                 .unwrap(),
             );
-            servers2.push(tokio::spawn(
+            servers.push(tokio::spawn(
                 Arc::clone(&n).serve_peer_rpc_with_listener(listener),
             ));
-            nodes2.push(n);
+            nodes.push(n);
         }
-        wait_for_any_leader(&nodes2, Instant::now() + std::time::Duration::from_secs(30))
+        wait_for_any_leader(&nodes, Instant::now() + std::time::Duration::from_secs(30))
             .await
             .expect("leader after restart");
+        (nodes, servers)
+    }
+
+    /// Wait until the node's snapshot policy reports builds enabled
+    /// (D-9 finalized + fleet enforced + arm), with a bounded deadline.
+    async fn wait_build_enabled(node: &Arc<RootRangeRaftHarness>, what: &str) {
+        let deadline = Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            if node.snapshot_build_enabled() {
+                return;
+            }
+            node.notify_peer_hello_prober();
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Wait until the node's snapshot policy reports builds DISABLED, with a
+    /// bounded deadline (used to observe a suspension taking effect through
+    /// the forwarder's live fleet refresh, not through a direct mirror write).
+    async fn wait_build_disabled(node: &Arc<RootRangeRaftHarness>, what: &str) {
+        let deadline = Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            if !node.snapshot_build_enabled() {
+                return;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }
+
+    async fn current_snapshot_index(node: &Arc<RootRangeRaftHarness>) -> Option<u64> {
+        let state = node.store.state.0.lock().await;
+        state.current_snapshot_index
+    }
+
+    async fn last_purged_log_id(node: &Arc<RootRangeRaftHarness>) -> Option<RootRangeLogId> {
+        let state = node.store.state.0.lock().await;
+        state.last_purged_log_id
+    }
+
+    async fn wait_snapshot_selected(node: &Arc<RootRangeRaftHarness>, what: &str) -> u64 {
+        let deadline = Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            if let Some(idx) = current_snapshot_index(node).await {
+                return idx;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }
+
+    /// Wait until the node's selected snapshot index strictly exceeds
+    /// `previous` (a REAL new snapshot, not the pre-restart one still
+    /// present) and return the new index.
+    async fn wait_snapshot_advanced(
+        node: &Arc<RootRangeRaftHarness>,
+        previous: u64,
+        what: &str,
+    ) -> u64 {
+        let deadline = Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            if let Some(idx) = current_snapshot_index(node).await
+                && idx > previous
+            {
+                return idx;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }
+
+    /// Wait until the node's purged log ID advances at least to `min_index`
+    /// (actual log compaction, not just a selected snapshot).
+    async fn wait_purged_at_least(
+        node: &Arc<RootRangeRaftHarness>,
+        min_index: u64,
+        what: &str,
+    ) -> RootRangeLogId {
+        let deadline = Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            if let Some(purged) = last_purged_log_id(node).await
+                && purged.index >= min_index
+            {
+                return purged;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }
+
+    // ----- Acceptance item 1: armed node started before its latch takes a
+    // log-count snapshot after activation; thresholds crossed before and
+    // twice after; byte triggers disabled; again after restart. -----
+    #[tokio::test]
+    async fn h1_armed_before_latch_log_count_snapshot_after_activation_and_restart() {
+        // Start latched but with the fleet term still unconfirmed, so the
+        // Pre-activation is DETERMINISTIC: only nodes 0 and 1 serve, so
+        // member 2 is silent. The §10.3 cutover and the §10.4 fleet
+        // confirmation both require fresh PeerHello evidence from EVERY
+        // member, so no amount of prober activity can latch or confirm the
+        // fleet while member 2 is down — builds stay gated no matter how
+        // long the test writes. The 2-of-3 raft quorum still commits.
+        let (_dir, clock, node_dirs, addrs, nodes, mut servers, mut pending) =
+            start_strict_cluster_partial(4, 2).await;
+
+        // The nodes were armed (build_armed=true) before any latch existed.
+        // Activation requires the production path: permission from
+        // peer_auth_enforced() + D-9 finalization + fleet enforced.
+        for n in &nodes[..2] {
+            assert!(
+                !n.policy.is_fixture_permission(),
+                "production path: no fixture permission"
+            );
+            assert!(
+                !n.peer_tls().peer_auth_enforced(),
+                "cutover blocked by the silent member: not latched yet"
+            );
+            assert!(
+                !n.policy.snapshot_build_enabled(),
+                "builds gated before activation"
+            );
+        }
+
+        // Cross the log threshold well past `log_threshold = 4` while the
+        // silent member keeps the production path gated: no snapshot may be
+        // selected and no log may be purged on any node.
+        for tx in 1..12u64 {
+            write_with_retry(
+                &nodes[..2],
+                tx,
+                "pre-activation",
+                std::time::Duration::from_secs(30),
+            )
+            .await;
+        }
+        // Drive the prober hard: even with every wake-up, the silent member
+        // keeps the cutover/fleet evidence incomplete, so nothing builds.
+        let pre_deadline = Instant::now() + std::time::Duration::from_millis(500);
+        while Instant::now() < pre_deadline {
+            for n in &nodes[..2] {
+                n.notify_peer_hello_prober();
+                assert!(
+                    current_snapshot_index(n).await.is_none(),
+                    "no snapshot may be selected before activation"
+                );
+                assert!(
+                    last_purged_log_id(n).await.is_none(),
+                    "no log may be purged before activation"
+                );
+                assert!(
+                    !n.policy.snapshot_build_enabled(),
+                    "builds stay gated while a member is silent"
+                );
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+
+        // Activation: bring the silent member up. The live prober now
+        // collects evidence from all 3 members, the §10.3 cutover latches,
+        // the fleet confirms, and builds turn enabled on every node without
+        // any direct policy write from the test.
+        start_pending_server(&nodes[2], pending[2].take().unwrap(), &mut servers);
+        for n in &nodes {
+            let deadline = Instant::now() + std::time::Duration::from_secs(60);
+            loop {
+                n.notify_peer_hello_prober();
+                if n.peer_tls().peer_auth_enforced() && n.peer_fleet_enforced() {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for cutover + fleet confirmation after activation"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            wait_build_enabled(n, "build enabled after activation").await;
+        }
+
+        // Cross the log threshold twice after activation; each crossing must
+        // produce a snapshot through LogsSinceLast + the forwarder, with no
+        // manual trigger_snapshot() call, and each selected snapshot must
+        // actually compact the log (purged log ID advances).
+        let leader = nodes
+            .iter()
+            .find(|n| n.as_leader_id().is_ok())
+            .expect("leader")
+            .clone();
+        let first = wait_snapshot_selected(&leader, "first post-activation snapshot").await;
+        // openraft purges up to `snapshot_index + 1 - keep_logs` exclusive of
+        // the kept window (keep_logs=2): with snapshot at `first` the purged
+        // log ID reaches `first - keep_logs` and exactly `keep_logs` entries
+        // are retained. Compaction must advance the purged log ID there.
+        wait_purged_at_least(&leader, first.saturating_sub(2), "compaction after first snapshot")
+            .await;
+        for tx in 20..30u64 {
+            write_with_retry(&nodes, tx, "post-1", std::time::Duration::from_secs(30)).await;
+        }
+        let second =
+            wait_snapshot_advanced(&leader, first, "second post-activation snapshot").await;
+        wait_purged_at_least(
+            &leader,
+            second.saturating_sub(2),
+            "compaction after second snapshot",
+        )
+        .await;
+
+        // Restart every node; the arm survives (build_armed is config, not
+        // runtime state) and the latched evidence (provenance epoch matches)
+        // lets builds resume without re-finalization from scratch.
+        let pre_restart_idx = current_snapshot_index(&leader)
+            .await
+            .expect("snapshot selected before restart");
+        stop_cluster(&nodes, servers).await;
+        let (nodes2, servers2) = restart_strict_cluster(&clock, &node_dirs, &addrs, 4, 2).await;
         for n in &nodes2 {
             wait_build_enabled(n, "build enabled after restart").await;
         }
@@ -36832,7 +37140,9 @@ mod peer_tls_11h_tests {
             .find(|n| n.as_leader_id().is_ok())
             .expect("leader after restart")
             .clone();
-        // Again after restart: crossing the threshold produces a snapshot.
+        // Again after restart: crossing the threshold produces a NEW snapshot
+        // (strictly past the pre-restart index — the pre-restart selection
+        // alone must not satisfy this assertion) and compacts the log.
         for tx in 30..40u64 {
             write_with_retry(
                 &nodes2,
@@ -36842,14 +37152,20 @@ mod peer_tls_11h_tests {
             )
             .await;
         }
-        wait_snapshot_selected(&leader2, "post-restart snapshot").await;
+        let post_restart_idx =
+            wait_snapshot_advanced(&leader2, pre_restart_idx, "post-restart snapshot").await;
+        assert!(
+            post_restart_idx > pre_restart_idx,
+            "post-restart snapshot must advance past the pre-restart index"
+        );
+        wait_purged_at_least(
+            &leader2,
+            post_restart_idx.saturating_sub(2),
+            "compaction after restart",
+        )
+        .await;
 
-        for s in servers2 {
-            s.abort();
-        }
-        for n in nodes2 {
-            let _ = n.shutdown().await;
-        }
+        stop_cluster(&nodes2, servers2).await;
     }
 
     // ----- Acceptance item 2: activation when fleet confirmation is the
@@ -36857,50 +37173,352 @@ mod peer_tls_11h_tests {
     // resumption reconstructs work. -----
     #[tokio::test]
     async fn h2_fleet_last_prerequisite_and_suspension_resumption() {
-        let (_dir, clock, node_dirs, addrs, nodes, servers) = start_strict_cluster(1_000_000).await;
+        // Part 1 — fleet confirmation as the LAST prerequisite on a live
+        // cluster: start latched (peer_auth_enforced on all nodes) but return
+        // before the fleet term confirms, arm + finalize D-9 while the fleet
+        // is unconfirmed, observe `fleet-not-confirmed`, then let the live
+        // prober confirm the fleet and observe activation.
+        //
+        // A small log threshold (4) makes pending work practical to
+        // accumulate while suspended in part 2, so the resumption in part 3
+        // can be asserted through a REAL reconstructed snapshot.
+        let (_dir, clock, node_dirs, addrs, mut nodes, mut servers) =
+            start_strict_cluster_phase(4, WaitFleet::LatchOnly).await;
         let _ = (&clock, &node_dirs, &addrs);
 
-        // All prerequisites except fleet are satisfiable; the policy must
-        // report the fleet term as the blocking reason before confirmation.
-        // (After start_strict_cluster returns, fleet IS confirmed; we verify
-        // the suspension half directly through the policy mirror.)
         for n in &nodes {
-            wait_build_enabled(n, "build enabled once fleet confirmed").await;
+            assert!(n.peer_tls().peer_auth_enforced(), "node latched");
+            assert!(
+                !n.policy.is_fixture_permission(),
+                "production path: no fixture permission"
+            );
+        }
+        // Drive D-9 finalization while the fleet term is still unconfirmed:
+        // the snapshot capability prober finalizes the latch independently of
+        // the fleet term; builds must stay gated with reason
+        // `fleet-not-confirmed`.
+        let deadline = Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            for n in &nodes {
+                n.notify_peer_hello_prober();
+            }
+            let all_finalized = nodes.iter().all(|n| {
+                let st = n.policy.lock_cluster();
+                st.latch.as_ref().is_some_and(|l| l.finalized) && st.latch_provenance_ok
+            });
+            if all_finalized {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for D-9 finalization while fleet unconfirmed"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        // At least one node must still observe the fleet term as the blocking
+        // prerequisite (fleet confirmation is the last one to turn true).
+        let mut saw_fleet_last = false;
+        for n in &nodes {
+            if !n.peer_fleet_enforced() {
+                let st = n.policy.lock_cluster();
+                if st.latch.as_ref().is_some_and(|l| l.finalized) {
+                    assert_eq!(
+                        st.build_inactive_reason(true, true, st.applied_membership_id),
+                        Some("fleet-not-confirmed"),
+                        "fleet confirmation is the last prerequisite"
+                    );
+                    saw_fleet_last = true;
+                }
+            }
+        }
+        assert!(
+            saw_fleet_last || nodes.iter().all(|n| n.peer_fleet_enforced()),
+            "fleet-last state observed or fleet already confirmed on all nodes"
+        );
+        // The live prober confirms the fleet; builds activate on every node
+        // without any direct policy write from the test.
+        for n in &nodes {
+            wait_build_enabled(n, "build enabled once fleet confirmed (live)").await;
             assert!(n.peer_fleet_enforced());
         }
 
-        // Fleet suspension: simulate the fleet term turning false on one
-        // node through the policy mirror the forwarder refreshes, and check
-        // that new builds pause (build_eligible false, reason
-        // fleet-not-confirmed) and that resumption reconstructs eligibility.
-        let n0 = &nodes[0];
+        // Part 2 — a REAL fleet suspension on the live cluster: the victim
+        // restarts into `permissive` (enforced=false, new process generation)
+        // while the other two nodes stay strict/enforcing. The live PeerHello
+        // prober on the observer records the regression (§10.4) and suspends
+        // the fleet; the snapshot forwarder mirrors it from live metrics and
+        // builds pause. No direct `set_fleet_enforced` write from the test.
+        //
+        // The leader is kept OUT of the victim/observer pair so it survives
+        // both restarts: its forwarder and activation-edge counter persist
+        // across the whole suspension/resumption, which is what the
+        // work-reconstruction assertion below observes.
+        let leader_idx = nodes
+            .iter()
+            .position(|n| n.as_leader_id().is_ok())
+            .expect("leader");
+        let victim_idx = (leader_idx + 1) % 3;
+        let leader = nodes[leader_idx].clone();
+        // Stop the victim and restart it permissive on the same addr/dir.
         {
-            let policy = &n0.policy;
-            // Suspend: set the mirrored fleet flag false and recompute.
-            policy.set_fleet_enforced(false);
-            assert!(!policy.snapshot_build_enabled());
-            let st = policy.lock_cluster();
+            let victim = nodes[victim_idx].clone();
+            let server = servers.remove(victim_idx);
+            server.abort();
+            let _ = server.await;
+            let _ = victim.shutdown().await;
+            let listener = TcpListener::bind(addrs[victim_idx]).await.unwrap();
+            let raw = make_raw_for(victim_idx as u64, "prod", &clock);
+            let rt = PeerTlsRuntime::permissive_with_raw_material_and_time_provider(
+                victim_idx as u64,
+                "prod",
+                None,
+                raw,
+                Arc::clone(&clock) as Arc<dyn TimeProvider>,
+                clock.now_unix_time(),
+            )
+            .expect("permissive runtime");
+            let members = members_from_addrs(&addrs);
+            let n = Arc::new(
+                RootRangeRaftHarness::new_with_snapshot_config_and_peer_tls(
+                    victim_idx as u64,
+                    &node_dirs[victim_idx],
+                    members,
+                    {
+                        let mut c = SnapshotConfig::default_for_build();
+                        c.snapshots_permitted = false;
+                        c.build_armed = true;
+                        c.log_threshold = 4;
+                        c.byte_threshold = 0;
+                        c
+                    },
+                    rt,
+                )
+                .await
+                .unwrap(),
+            );
+            servers.insert(
+                victim_idx,
+                tokio::spawn(Arc::clone(&n).serve_peer_rpc_with_listener(listener)),
+            );
+            nodes[victim_idx] = n;
+        }
+        // Every strict node's prober samples the permissive victim (the
+        // prober polls every PEER_HELLO_POLL_INTERVAL; notify wakes them
+        // immediately), so EVERY non-victim node records the regression and
+        // suspends with its own fresh regression_id (§10.4). Wait for all of
+        // them so the suspended state is fully determined; the forwarders
+        // then mirror fleet_enforced=false and builds pause everywhere.
+        let deadline = Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            for (i, n) in nodes.iter().enumerate() {
+                if i != victim_idx {
+                    n.notify_peer_hello_prober();
+                }
+            }
+            let all_suspended = nodes.iter().enumerate().all(|(i, n)| {
+                i == victim_idx
+                    || matches!(
+                        n.peer_tls().fleet_state_snapshot(),
+                        crate::peer_tls::PeerFleetState::Suspended { .. }
+                    )
+            });
+            if all_suspended {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for the live fleet regression to suspend every strict node"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        for (i, n) in nodes.iter().enumerate() {
+            if i == victim_idx {
+                continue;
+            }
+            assert!(
+                !n.peer_fleet_enforced(),
+                "fleet suspended on node {i} after the regression"
+            );
+            wait_build_disabled(n, "builds paused by the live suspension").await;
+            let st = n.policy.lock_cluster();
             assert_eq!(
                 st.build_inactive_reason(true, true, st.applied_membership_id),
-                Some("fleet-not-confirmed")
+                Some("fleet-not-confirmed"),
+                "suspension pauses builds with the fleet reason"
             );
         }
-        // Resumption: the forwarder refreshes from live metrics; with the
-        // fleet actually enforced the next refresh restores eligibility.
-        {
-            let policy = &n0.policy;
-            let live = n0.peer_fleet_enforced();
-            assert!(live, "fleet still enforced in live metrics");
-            policy.set_fleet_enforced(live);
-            assert!(policy.snapshot_build_enabled());
+
+        // Pending work ACCUMULATES while suspended: with log_threshold = 4,
+        // write well past the threshold. Builds are gated on every node, so
+        // no snapshot may be selected — the work stays pending.
+        let snap_before_suspension = current_snapshot_index(&leader).await;
+        for tx in 100..112u64 {
+            write_with_retry(&nodes, tx, "suspended", std::time::Duration::from_secs(30)).await;
+        }
+        let suspend_deadline = Instant::now() + std::time::Duration::from_millis(500);
+        while Instant::now() < suspend_deadline {
+            for n in &nodes {
+                n.notify_peer_hello_prober();
+            }
+            assert_eq!(
+                current_snapshot_index(&leader).await,
+                snap_before_suspension,
+                "no snapshot may be selected while the fleet is suspended"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
 
-        for s in servers {
-            s.abort();
+        // Part 3 — resumption reconstructs the work. §10.4: a Suspended fleet
+        // only re-confirms after the OPERATOR acknowledgement, i.e. a restart
+        // carrying `ack_regression == regression_id`. Every strict node whose
+        // prober sampled the permissive victim suspended with its OWN fresh
+        // regression_id (the prober polls every PEER_HELLO_POLL_INTERVAL on
+        // every node), so: (1) restart the victim back into strict+confirmed
+        // (same dir, durable latch reloaded => same enforcement epoch), then
+        // (2) restart EVERY suspended node with its exact regression_id ack.
+        // (1) victim back to strict+confirmed.
+        {
+            let victim = nodes[victim_idx].clone();
+            let server = servers.remove(victim_idx);
+            server.abort();
+            let _ = server.await;
+            let _ = victim.shutdown().await;
+            let listener = TcpListener::bind(addrs[victim_idx]).await.unwrap();
+            let rt = make_strict_rt(
+                victim_idx as u64,
+                &node_dirs[victim_idx],
+                PeerTlsEnforceMode::Confirmed,
+                &clock,
+            );
+            let latch =
+                read_and_validate_latch_file(&node_dirs[victim_idx], "prod", victim_idx as u64)
+                    .expect("durable latch persisted");
+            rt.initialize_from_durable_latch(&latch).unwrap();
+            let members = members_from_addrs(&addrs);
+            let n = Arc::new(
+                RootRangeRaftHarness::new_with_snapshot_config_and_peer_tls(
+                    victim_idx as u64,
+                    &node_dirs[victim_idx],
+                    members,
+                    {
+                        let mut c = SnapshotConfig::default_for_build();
+                        c.snapshots_permitted = false;
+                        c.build_armed = true;
+                        c.log_threshold = 4;
+                        c.byte_threshold = 0;
+                        c
+                    },
+                    rt,
+                )
+                .await
+                .unwrap(),
+            );
+            servers.insert(
+                victim_idx,
+                tokio::spawn(Arc::clone(&n).serve_peer_rpc_with_listener(listener)),
+            );
+            nodes[victim_idx] = n;
         }
-        for n in nodes {
-            let _ = n.shutdown().await;
+        // (2) Operator-acknowledged restart of every suspended node: same
+        // dir and addr, durable latch reloaded (same enforcement epoch), and
+        // the node's own §10.4 regression acknowledgement.
+        for i in 0..3usize {
+            if i == victim_idx {
+                continue;
+            }
+            let ack = match nodes[i].peer_tls().fleet_state_snapshot() {
+                crate::peer_tls::PeerFleetState::Suspended { regression_id, .. } => {
+                    Some(regression_id)
+                }
+                _ => None,
+            };
+            let Some(ack) = ack else {
+                continue;
+            };
+            let old = nodes[i].clone();
+            let server = servers.remove(i);
+            server.abort();
+            let _ = server.await;
+            let _ = old.shutdown().await;
+            let listener = TcpListener::bind(addrs[i]).await.unwrap();
+            let rt = make_strict_rt_ack(
+                i as u64,
+                &node_dirs[i],
+                PeerTlsEnforceMode::Confirmed,
+                Some(ack),
+                &clock,
+            );
+            let latch = read_and_validate_latch_file(&node_dirs[i], "prod", i as u64)
+                .expect("durable latch persisted");
+            rt.initialize_from_durable_latch(&latch).unwrap();
+            let members = members_from_addrs(&addrs);
+            let n = Arc::new(
+                RootRangeRaftHarness::new_with_snapshot_config_and_peer_tls(
+                    i as u64,
+                    &node_dirs[i],
+                    members,
+                    {
+                        let mut c = SnapshotConfig::default_for_build();
+                        c.snapshots_permitted = false;
+                        c.build_armed = true;
+                        c.log_threshold = 4;
+                        c.byte_threshold = 0;
+                        c
+                    },
+                    rt,
+                )
+                .await
+                .unwrap(),
+            );
+            servers.insert(
+                i,
+                tokio::spawn(Arc::clone(&n).serve_peer_rpc_with_listener(listener)),
+            );
+            nodes[i] = n;
         }
+        // Every node re-confirms the fleet through its live prober once all
+        // members report enforced=true under the current membership; the
+        // forwarders mirror it and builds resume.
+        let deadline = Instant::now() + std::time::Duration::from_secs(90);
+        loop {
+            for n in &nodes {
+                n.notify_peer_hello_prober();
+            }
+            if nodes.iter().all(|n| n.peer_fleet_enforced()) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for fleet resumption on all acked nodes"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        for n in &nodes {
+            wait_build_enabled(n, "builds resumed after fleet resumption").await;
+        }
+        // The reconstructed work produces a REAL snapshot: the log-count
+        // threshold crossed during the suspension is due, so the forwarder's
+        // reconstructed activation request builds one now — with NO new
+        // writes after the resumption. The acked restarts re-elect a leader;
+        // wait for one, then observe the new selection.
+        wait_for_any_leader(&nodes, Instant::now() + std::time::Duration::from_secs(30))
+            .await
+            .expect("leader after acked restarts");
+        let leader2 = nodes
+            .iter()
+            .find(|n| n.as_leader_id().is_ok())
+            .expect("leader after acked restarts")
+            .clone();
+        match snap_before_suspension {
+            Some(prev) => {
+                wait_snapshot_advanced(&leader2, prev, "snapshot rebuilt on resumption").await;
+            }
+            None => {
+                wait_snapshot_selected(&leader2, "snapshot rebuilt on resumption").await;
+            }
+        }
+
+        stop_cluster(&nodes, servers).await;
     }
 
     // ----- Acceptance item 4 (evidence): legacy record and fixture record
