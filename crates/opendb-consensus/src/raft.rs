@@ -36188,6 +36188,7 @@ mod peer_tls_11g_tests {
 // paragraph requires them in the release profile; the `make
 // test-release-snapshot-path` target (BR11h-EX1) runs this module under
 // `--release` with real TLS and no fixture feature.
+#[cfg(test)]
 mod peer_tls_11h_tests {
     use super::*;
     use crate::peer_tls::test_x509::{AdjustableTimeProvider, load_fixture_keypair, make_ca_cert, make_leaf_cert};
@@ -36364,6 +36365,13 @@ mod peer_tls_11h_tests {
                     Err(RaftError::APIError(ClientWriteError::ForwardToLeader(_))) => {
                         forwarded = true;
                     }
+                    // Leader-change race under load: the entry was discarded,
+                    // not applied; retry (application deduplicates by tx id).
+                    Err(RaftError::APIError(ClientWriteError::LogEntryDiscarded(_)))
+                        if Instant::now() < deadline =>
+                    {
+                        forwarded = true;
+                    }
                     Err(err) => panic!("write failed unexpectedly: {err}"),
                 }
             }
@@ -36389,7 +36397,8 @@ mod peer_tls_11h_tests {
         write_cmd_with_retry(nodes, mk_cmd(tx, tag), timeout).await;
     }
 
-    async fn bootstrap_11h_cluster(nodes: &[Arc<RootRangeRaftHarness>], members: Vec<u64>) {
+    async fn bootstrap_11h_cluster(
+        nodes: &[Arc<RootRangeRaftHarness>], members: Vec<u64>) {
         write_cmd_with_retry(
             nodes,
             RootRangeCommand::single(CommitRecord::root_bootstrap(members)),
