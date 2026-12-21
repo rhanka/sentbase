@@ -2,7 +2,9 @@ use kube::CustomResource;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::recovery::ClusterRecoveryAggregate;
+use crate::recovery::{
+    ClusterRecoveryAggregate, FetchErrorSummary, PodPeerTlsStatus, PodRaftStatus,
+};
 
 pub const PHASE_PENDING: &str = "Pending";
 pub const PHASE_DEGRADED: &str = "Degraded";
@@ -232,6 +234,21 @@ pub fn compute_open_db_cluster_status_with_recovery(
     compute_open_db_cluster_status_at(snapshot, recovery, chrono::Utc::now())
 }
 
+/// Lot 11j: the full status computation, additionally pushing the advisory
+/// `PeerTransportSecure` condition computed from the per-pod §13 views.
+pub fn compute_open_db_cluster_status_full(
+    snapshot: OpenDbClusterStatusSnapshot,
+    recovery: Option<ClusterRecoveryAggregate>,
+    peer_transport_pods: &[PeerTransportPodView],
+) -> OpenDbClusterStatus {
+    let mut status = compute_open_db_cluster_status_with_recovery(snapshot, recovery);
+    let now = chrono::Utc::now();
+    status
+        .conditions
+        .push(peer_transport_secure_condition(peer_transport_pods, now));
+    status
+}
+
 pub fn compute_open_db_cluster_status_at(
     snapshot: OpenDbClusterStatusSnapshot,
     recovery: Option<ClusterRecoveryAggregate>,
@@ -362,6 +379,411 @@ fn range_catalog_condition(
             ),
             last_transition_time: Some(now),
         }
+    }
+}
+
+// ----- Lot 11j: the advisory PeerTransportSecure condition (§12.2 Operator) -----
+
+pub const CONDITION_PEER_TRANSPORT_SECURE: &str = "PeerTransportSecure";
+
+/// §10.3: each half of the evidence toward a member is fresh for 30 s (three
+/// 10 s probe periods). The operator reads the ages the node publishes in
+/// the §13 `peerTls.peers` block and applies the same bound.
+pub const PEER_EVIDENCE_FRESH_MS: u64 = 30_000;
+
+const REASON_PEER_FLEET_SECURE: &str = "FleetSecure";
+const REASON_PEER_NO_PODS: &str = "NoPods";
+const REASON_PEER_VIEW_INCOMPLETE: &str = "ViewIncomplete";
+const REASON_PEER_DUPLICATE_NODE_ID: &str = "DuplicateNodeId";
+const REASON_PEER_CONTRADICTORY_MEMBERSHIP: &str = "ContradictoryMembership";
+const REASON_PEER_NO_MAJORITY: &str = "NoMajorityView";
+const REASON_PEER_NOT_ENFORCED: &str = "NotEnforced";
+const REASON_PEER_FLEET_UNCONFIRMED: &str = "FleetUnconfirmed";
+const REASON_PEER_EVIDENCE_NOT_FRESH: &str = "EvidenceNotFresh";
+const REASON_PEER_MATERIAL_UNUSABLE: &str = "MaterialUnusable";
+const REASON_PEER_CLUSTER_MISMATCH: &str = "ClusterMismatch";
+
+/// One pod's contribution to the condition: its name, whether the fetch
+/// reached it, and the decoded §13 blocks when it did.
+#[derive(Clone, Debug)]
+pub struct PeerTransportPodView {
+    pub name: String,
+    pub status: Result<PodPeerTransportStatus, FetchErrorSummary>,
+}
+
+/// The §13 blocks of one pod, already decoded by the bounded envelope
+/// reader of lot 11d. `None` blocks mean the pod runs a pre-11e binary or
+/// has the mode `off`: the view is incomplete, not false.
+#[derive(Clone, Debug, Default)]
+pub struct PodPeerTransportStatus {
+    pub raft: Option<PodRaftStatus>,
+    pub peer_tls: Option<PodPeerTlsStatus>,
+}
+
+/// Lot 11j (§12.2 Operator): the advisory `PeerTransportSecure` condition.
+///
+/// The expected membership is the one reported, with the same membership
+/// log ID, by a majority of the reporting pods including the leader; the
+/// replica count of the CRD is not a membership. `True` requires, for every
+/// expected voter and learner: a distinct node ID, the same cluster name,
+/// `enforced: true`, `fleetState: confirmed`, fresh evidence in both
+/// directions toward every other member, and usable material. An
+/// all-permissive fleet with working TLS is not `True`. `Unknown` on
+/// incomplete, stale, duplicate or contradictory views, including zero
+/// pods; `False` with a reason otherwise.
+///
+/// The function is pure: every input is a value the caller collected, so
+/// each reason is unit-testable without a cluster.
+pub fn peer_transport_secure_condition(
+    pods: &[PeerTransportPodView],
+    now: chrono::DateTime<chrono::Utc>,
+) -> OpenDbClusterCondition {
+    let state = evaluate_peer_transport_secure(pods);
+    OpenDbClusterCondition {
+        r#type: CONDITION_PEER_TRANSPORT_SECURE.to_string(),
+        status: state.status.as_str().to_string(),
+        reason: state.reason.to_string(),
+        message: state.message,
+        last_transition_time: Some(now),
+    }
+}
+
+struct PeerConditionState {
+    status: ConditionStatus,
+    reason: &'static str,
+    message: String,
+}
+
+fn unknown(reason: &'static str, message: String) -> PeerConditionState {
+    PeerConditionState {
+        status: ConditionStatus::Unknown,
+        reason,
+        message,
+    }
+}
+
+fn false_with(reason: &'static str, message: String) -> PeerConditionState {
+    PeerConditionState {
+        status: ConditionStatus::False,
+        reason,
+        message,
+    }
+}
+
+/// A membership view as reported by one pod: the log ID plus the full voter
+/// and learner sets, compared as whole records (§10.4 continuity applies to
+/// the node; the operator compares what pods report).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct MembershipView {
+    log_id: String,
+    voters: Vec<u64>,
+    learners: Vec<u64>,
+}
+
+fn membership_view_of(raft: &PodRaftStatus) -> Option<MembershipView> {
+    let log_id = raft.membership_log_id.clone()?;
+    if log_id.trim().is_empty() {
+        return None;
+    }
+    let mut voters = raft.voters.clone();
+    let mut learners = raft.learners.clone();
+    voters.sort_unstable();
+    learners.sort_unstable();
+    Some(MembershipView {
+        log_id,
+        voters,
+        learners,
+    })
+}
+
+fn evaluate_peer_transport_secure(pods: &[PeerTransportPodView]) -> PeerConditionState {
+    if pods.is_empty() {
+        return unknown(
+            REASON_PEER_NO_PODS,
+            "no pod was observed; the peer transport state is unknown.".to_string(),
+        );
+    }
+
+    // Incomplete views: a pod that did not answer, or answered without the
+    // §13 blocks, cannot support any conclusion.
+    let mut reporting: Vec<(&str, &PodPeerTransportStatus)> = Vec::new();
+    let mut incomplete: Vec<String> = Vec::new();
+    for pod in pods {
+        match &pod.status {
+            Ok(status) => match (&status.raft, &status.peer_tls) {
+                (Some(_), Some(_)) => reporting.push((pod.name.as_str(), status)),
+                _ => incomplete.push(pod.name.clone()),
+            },
+            Err(summary) => incomplete.push(format!("{} ({summary:?})", pod.name)),
+        }
+    }
+    if !incomplete.is_empty() {
+        return unknown(
+            REASON_PEER_VIEW_INCOMPLETE,
+            format!(
+                "{} of {} pods did not report the raft and peerTls status blocks: {}.",
+                incomplete.len(),
+                pods.len(),
+                incomplete.join(", ")
+            ),
+        );
+    }
+
+    // Every reporting pod must present a readable membership view.
+    let mut views: Vec<(&str, MembershipView, &PodPeerTlsStatus)> = Vec::new();
+    for (name, status) in &reporting {
+        let raft = status.raft.as_ref().expect("checked above");
+        let peer_tls = status.peer_tls.as_ref().expect("checked above");
+        match membership_view_of(raft) {
+            Some(view) => views.push((name, view, peer_tls)),
+            None => {
+                return unknown(
+                    REASON_PEER_VIEW_INCOMPLETE,
+                    format!("pod {name} reported no membership log ID."),
+                );
+            }
+        }
+    }
+
+    // Duplicate node IDs: two pods claiming the same identity is a
+    // contradictory view, never a True.
+    let mut seen_ids: std::collections::BTreeMap<u64, &str> = std::collections::BTreeMap::new();
+    for (name, _, peer_tls) in &views {
+        if let Some(node_id) = peer_tls.node_id
+            && let Some(first) = seen_ids.insert(node_id, name)
+        {
+            return unknown(
+                REASON_PEER_DUPLICATE_NODE_ID,
+                format!("pods {first} and {name} both report node ID {node_id}."),
+            );
+        }
+    }
+
+    // Contradictory memberships: the reported views must agree as whole
+    // records; a minority view is reported, not resolved by the operator.
+    let mut groups: std::collections::BTreeMap<&MembershipView, Vec<&str>> =
+        std::collections::BTreeMap::new();
+    for (name, view, _) in &views {
+        groups.entry(view).or_default().push(name);
+    }
+    if groups.len() > 1 {
+        let described = groups
+            .iter()
+            .map(|(view, names)| format!("{} report log ID {}", names.join("+"), view.log_id))
+            .collect::<Vec<_>>()
+            .join("; ");
+        return unknown(
+            REASON_PEER_CONTRADICTORY_MEMBERSHIP,
+            format!("pods report contradictory memberships: {described}."),
+        );
+    }
+
+    // Majority including the leader: the expected membership is the one
+    // reported by a majority of the pods including the leader. With one
+    // agreeing view, the majority question is who leads according to it.
+    let (view, reporters) = groups.iter().next().expect("one group");
+    let leader_ids: std::collections::BTreeSet<u64> = reporting
+        .iter()
+        .filter_map(|(_, status)| status.raft.as_ref()?.leader_id)
+        .collect();
+    let membership_ids: std::collections::BTreeSet<u64> = view
+        .voters
+        .iter()
+        .chain(view.learners.iter())
+        .copied()
+        .collect();
+    if !leader_ids.is_empty() && !leader_ids.iter().all(|id| membership_ids.contains(id)) {
+        return unknown(
+            REASON_PEER_NO_MAJORITY,
+            format!(
+                "reported leader ID(s) {:?} are outside the reported membership {:?}.",
+                leader_ids.iter().collect::<Vec<_>>(),
+                membership_ids.iter().collect::<Vec<_>>()
+            ),
+        );
+    }
+    let majority = reporters.len() * 2 > pods.len();
+    if !majority {
+        return unknown(
+            REASON_PEER_NO_MAJORITY,
+            format!(
+                "only {} of {} pods report the membership; no majority view including the leader.",
+                reporters.len(),
+                pods.len()
+            ),
+        );
+    }
+
+    // Per-member evaluation against the expected membership.
+    let expected: Vec<u64> = view
+        .voters
+        .iter()
+        .chain(view.learners.iter())
+        .copied()
+        .collect();
+    let mut not_enforced: Vec<String> = Vec::new();
+    let mut unconfirmed: Vec<String> = Vec::new();
+    let mut cluster_mismatch: Vec<String> = Vec::new();
+    let mut material_unusable: Vec<String> = Vec::new();
+    let mut evidence_stale: Vec<String> = Vec::new();
+    let cluster_name = views
+        .iter()
+        .filter_map(|(_, _, peer_tls)| peer_tls.cluster.as_deref())
+        .next();
+
+    for (name, _, peer_tls) in &views {
+        let node_id = peer_tls.node_id;
+        let in_membership = node_id.is_some_and(|id| membership_ids.contains(&id));
+        if !in_membership {
+            // A pod outside the expected membership contradicts the view.
+            return unknown(
+                REASON_PEER_CONTRADICTORY_MEMBERSHIP,
+                format!(
+                    "pod {name} reports node ID {:?} outside the expected membership {:?}.",
+                    node_id,
+                    membership_ids.iter().collect::<Vec<_>>()
+                ),
+            );
+        }
+        if peer_tls.enforced != Some(true) {
+            not_enforced.push(format!("{name}(mode {:?})", peer_tls.mode));
+        }
+        if peer_tls.fleet_state.as_deref() != Some("confirmed") {
+            unconfirmed.push(format!("{name}(fleetState {:?})", peer_tls.fleet_state));
+        }
+        match (cluster_name, peer_tls.cluster.as_deref()) {
+            (Some(expected_cluster), Some(reported)) if expected_cluster != reported => {
+                cluster_mismatch.push(format!("{name}(cluster {reported:?})"));
+            }
+            (None, None) => {
+                cluster_mismatch.push(format!("{name}(no cluster name)"));
+            }
+            _ => {}
+        }
+        // Usable material: a leaf in an ok/expiring state and at least one
+        // in-use anchor that is not expired, with no failed last reload.
+        let leaf_usable = peer_tls
+            .certificate
+            .as_ref()
+            .and_then(|certificate| certificate.state.as_deref())
+            .is_some_and(|state| state == "ok" || state == "expiring");
+        let anchor_usable = peer_tls.trust_anchors.iter().any(|anchor| {
+            anchor.in_use == Some(true)
+                && anchor
+                    .state
+                    .as_deref()
+                    .is_some_and(|state| state == "ok" || state == "expiring")
+        });
+        let reload_failed = peer_tls
+            .reload
+            .as_ref()
+            .and_then(|reload| reload.failures)
+            .is_some_and(|failures| failures > 0)
+            || peer_tls
+                .reload
+                .as_ref()
+                .and_then(|reload| reload.last_error.as_deref())
+                .is_some_and(|error| !error.is_empty());
+        if !leaf_usable || !anchor_usable || reload_failed {
+            material_unusable.push(name.to_string());
+        }
+        // Fresh evidence in both directions toward every other expected
+        // member, from this pod's own §13 peers block.
+        if let Some(id) = node_id {
+            for other in expected.iter().filter(|other| **other != id) {
+                let evidence = peer_tls
+                    .peers
+                    .iter()
+                    .find(|peer| peer.node_id == Some(*other));
+                let fresh = evidence.is_some_and(|peer| {
+                    peer.outbound.as_deref() == Some("tls-ok")
+                        && peer.inbound.as_deref() == Some("tls-ok")
+                        && peer
+                            .outbound_age_ms
+                            .is_some_and(|age| age <= PEER_EVIDENCE_FRESH_MS)
+                        && peer
+                            .inbound_age_ms
+                            .is_some_and(|age| age <= PEER_EVIDENCE_FRESH_MS)
+                });
+                if !fresh {
+                    evidence_stale.push(format!("{name} toward node {other}"));
+                }
+            }
+        }
+    }
+
+    // Missing expected members: a member no pod reports is an incomplete
+    // view, not a false one.
+    let reported_ids: std::collections::BTreeSet<u64> = views
+        .iter()
+        .filter_map(|(_, _, peer_tls)| peer_tls.node_id)
+        .collect();
+    let missing: Vec<u64> = expected
+        .iter()
+        .copied()
+        .filter(|id| !reported_ids.contains(id))
+        .collect();
+    if !missing.is_empty() {
+        return unknown(
+            REASON_PEER_VIEW_INCOMPLETE,
+            format!("no pod reports expected member(s) {missing:?}."),
+        );
+    }
+
+    if !cluster_mismatch.is_empty() {
+        return false_with(
+            REASON_PEER_CLUSTER_MISMATCH,
+            format!(
+                "cluster name diverges across pods: {}.",
+                cluster_mismatch.join(", ")
+            ),
+        );
+    }
+    if !not_enforced.is_empty() {
+        return false_with(
+            REASON_PEER_NOT_ENFORCED,
+            format!(
+                "peer TLS is not enforced on every expected member: {}. An all-permissive fleet is not secure.",
+                not_enforced.join(", ")
+            ),
+        );
+    }
+    if !unconfirmed.is_empty() {
+        return false_with(
+            REASON_PEER_FLEET_UNCONFIRMED,
+            format!(
+                "the fleet is not confirmed on every expected member: {}.",
+                unconfirmed.join(", ")
+            ),
+        );
+    }
+    if !material_unusable.is_empty() {
+        return false_with(
+            REASON_PEER_MATERIAL_UNUSABLE,
+            format!(
+                "peer TLS material is not usable on: {}.",
+                material_unusable.join(", ")
+            ),
+        );
+    }
+    if !evidence_stale.is_empty() {
+        return unknown(
+            REASON_PEER_EVIDENCE_NOT_FRESH,
+            format!(
+                "evidence is not fresh in both directions for: {}.",
+                evidence_stale.join(", ")
+            ),
+        );
+    }
+
+    PeerConditionState {
+        status: ConditionStatus::True,
+        reason: REASON_PEER_FLEET_SECURE,
+        message: format!(
+            "all {} expected members report enforced peer TLS, a confirmed fleet, usable material and fresh mutual evidence under membership log ID {}.",
+            expected.len(),
+            view.log_id
+        ),
     }
 }
 
@@ -1134,6 +1556,320 @@ mod tests {
             assert_eq!(by_type["RangeCatalogStable"].reason, "StatusUnknown");
             let json = serde_json::to_value(&status).expect("serialize");
             assert!(json["recovery"]["rangeCatalog"].is_null());
+        }
+    }
+
+    // ----- Lot 11j: PeerTransportSecure condition tests -----
+
+    mod peer_transport_secure_tests {
+        use super::super::{
+            CONDITION_PEER_TRANSPORT_SECURE, PeerTransportPodView, PodPeerTransportStatus,
+            peer_transport_secure_condition,
+        };
+        use crate::recovery::{
+            FetchErrorSummary, PodPeerTlsAnchor, PodPeerTlsCertificate, PodPeerTlsPeer,
+            PodPeerTlsReload, PodPeerTlsStatus, PodRaftStatus,
+        };
+
+        fn now() -> chrono::DateTime<chrono::Utc> {
+            chrono::Utc::now()
+        }
+
+        /// A fully secure pod: strict, enforced, fleet confirmed, usable
+        /// material, fresh mutual TLS evidence toward the other two members.
+        fn secure_pod(name: &str, node_id: u64, leader_id: u64) -> PeerTransportPodView {
+            let others: Vec<u64> = [0u64, 1, 2]
+                .into_iter()
+                .filter(|id| *id != node_id)
+                .collect();
+            PeerTransportPodView {
+                name: name.to_string(),
+                status: Ok(PodPeerTransportStatus {
+                    raft: Some(PodRaftStatus {
+                        leader_id: Some(leader_id),
+                        membership_log_id: Some("1:0:1".to_string()),
+                        voters: vec![0, 1, 2],
+                        learners: vec![],
+                    }),
+                    peer_tls: Some(PodPeerTlsStatus {
+                        mode: Some("strict".to_string()),
+                        enforced: Some(true),
+                        fleet_state: Some("confirmed".to_string()),
+                        cluster: Some("prod".to_string()),
+                        node_id: Some(node_id),
+                        certificate: Some(PodPeerTlsCertificate {
+                            identity: Some(format!("opendb://prod/node/{node_id}")),
+                            state: Some("ok".to_string()),
+                        }),
+                        trust_anchors: vec![PodPeerTlsAnchor {
+                            state: Some("ok".to_string()),
+                            in_use: Some(true),
+                        }],
+                        reload: Some(PodPeerTlsReload {
+                            last_error: None,
+                            failures: Some(0),
+                        }),
+                        peers: others
+                            .iter()
+                            .map(|other| PodPeerTlsPeer {
+                                node_id: Some(*other),
+                                role: Some("voter".to_string()),
+                                outbound: Some("tls-ok".to_string()),
+                                inbound: Some("tls-ok".to_string()),
+                                outbound_age_ms: Some(1_000),
+                                inbound_age_ms: Some(1_000),
+                            })
+                            .collect(),
+                    }),
+                }),
+            }
+        }
+
+        fn condition_of(pods: &[PeerTransportPodView]) -> (String, String) {
+            let condition = peer_transport_secure_condition(pods, now());
+            assert_eq!(condition.r#type, CONDITION_PEER_TRANSPORT_SECURE);
+            (condition.status, condition.reason)
+        }
+
+        #[test]
+        fn true_when_every_member_is_enforced_confirmed_with_fresh_evidence() {
+            let pods = vec![
+                secure_pod("opendb-0", 0, 0),
+                secure_pod("opendb-1", 1, 0),
+                secure_pod("opendb-2", 2, 0),
+            ];
+            let (status, reason) = condition_of(&pods);
+            assert_eq!(status, "True");
+            assert_eq!(reason, "FleetSecure");
+        }
+
+        #[test]
+        fn all_permissive_fleet_is_not_true() {
+            // §12.2: a fleet that is all-permissive with working TLS is not
+            // True. Every pod keeps working mutual TLS but reports
+            // enforced: false and fleetState: unconfirmed.
+            let mut pods = vec![
+                secure_pod("opendb-0", 0, 0),
+                secure_pod("opendb-1", 1, 0),
+                secure_pod("opendb-2", 2, 0),
+            ];
+            for pod in pods.iter_mut() {
+                let Ok(status) = pod.status.as_mut() else {
+                    panic!("secure pod");
+                };
+                let peer_tls = status.peer_tls.as_mut().expect("peerTls block");
+                peer_tls.mode = Some("permissive".to_string());
+                peer_tls.enforced = Some(false);
+                peer_tls.fleet_state = Some("unconfirmed".to_string());
+            }
+            let (status, reason) = condition_of(&pods);
+            assert_eq!(status, "False");
+            assert_eq!(reason, "NotEnforced");
+        }
+
+        #[test]
+        fn zero_pods_is_unknown() {
+            let (status, reason) = condition_of(&[]);
+            assert_eq!(status, "Unknown");
+            assert_eq!(reason, "NoPods");
+        }
+
+        #[test]
+        fn duplicate_node_ids_is_unknown() {
+            let pods = vec![
+                secure_pod("opendb-0", 0, 0),
+                secure_pod("opendb-1", 0, 0),
+                secure_pod("opendb-2", 2, 0),
+            ];
+            let (status, reason) = condition_of(&pods);
+            assert_eq!(status, "Unknown");
+            assert_eq!(reason, "DuplicateNodeId");
+        }
+
+        #[test]
+        fn contradictory_memberships_is_unknown() {
+            let mut pods = vec![
+                secure_pod("opendb-0", 0, 0),
+                secure_pod("opendb-1", 1, 0),
+                secure_pod("opendb-2", 2, 0),
+            ];
+            // One pod reports a different membership log ID.
+            let Ok(status) = pods[2].status.as_mut() else {
+                panic!("secure pod");
+            };
+            status.raft.as_mut().expect("raft block").membership_log_id = Some("2:0:7".to_string());
+            let (status, reason) = condition_of(&pods);
+            assert_eq!(status, "Unknown");
+            assert_eq!(reason, "ContradictoryMembership");
+        }
+
+        #[test]
+        fn unreachable_pod_makes_the_view_incomplete() {
+            let pods = vec![
+                secure_pod("opendb-0", 0, 0),
+                secure_pod("opendb-1", 1, 0),
+                PeerTransportPodView {
+                    name: "opendb-2".to_string(),
+                    status: Err(FetchErrorSummary::Unreachable),
+                },
+            ];
+            let (status, reason) = condition_of(&pods);
+            assert_eq!(status, "Unknown");
+            assert_eq!(reason, "ViewIncomplete");
+        }
+
+        #[test]
+        fn pod_without_peer_tls_block_makes_the_view_incomplete() {
+            // A pre-11e binary or a node in mode off: no peerTls block.
+            let pods = vec![
+                secure_pod("opendb-0", 0, 0),
+                secure_pod("opendb-1", 1, 0),
+                PeerTransportPodView {
+                    name: "opendb-2".to_string(),
+                    status: Ok(PodPeerTransportStatus {
+                        raft: Some(PodRaftStatus {
+                            leader_id: Some(0),
+                            membership_log_id: Some("1:0:1".to_string()),
+                            voters: vec![0, 1, 2],
+                            learners: vec![],
+                        }),
+                        peer_tls: None,
+                    }),
+                },
+            ];
+            let (status, reason) = condition_of(&pods);
+            assert_eq!(status, "Unknown");
+            assert_eq!(reason, "ViewIncomplete");
+        }
+
+        #[test]
+        fn stale_evidence_is_unknown() {
+            let mut pods = vec![
+                secure_pod("opendb-0", 0, 0),
+                secure_pod("opendb-1", 1, 0),
+                secure_pod("opendb-2", 2, 0),
+            ];
+            // Node 1's evidence toward node 2 is older than the 30 s bound.
+            let Ok(status) = pods[1].status.as_mut() else {
+                panic!("secure pod");
+            };
+            let peers = &mut status.peer_tls.as_mut().expect("peerTls block").peers;
+            let toward_2 = peers
+                .iter_mut()
+                .find(|peer| peer.node_id == Some(2))
+                .expect("evidence toward node 2");
+            toward_2.outbound_age_ms = Some(31_000);
+            let (status, reason) = condition_of(&pods);
+            assert_eq!(status, "Unknown");
+            assert_eq!(reason, "EvidenceNotFresh");
+        }
+
+        #[test]
+        fn plaintext_evidence_is_not_fresh_tls_evidence() {
+            let mut pods = vec![
+                secure_pod("opendb-0", 0, 0),
+                secure_pod("opendb-1", 1, 0),
+                secure_pod("opendb-2", 2, 0),
+            ];
+            let Ok(status) = pods[0].status.as_mut() else {
+                panic!("secure pod");
+            };
+            let peers = &mut status.peer_tls.as_mut().expect("peerTls block").peers;
+            let toward_1 = peers
+                .iter_mut()
+                .find(|peer| peer.node_id == Some(1))
+                .expect("evidence toward node 1");
+            toward_1.inbound = Some("legacy-plaintext".to_string());
+            let (status, reason) = condition_of(&pods);
+            assert_eq!(status, "Unknown");
+            assert_eq!(reason, "EvidenceNotFresh");
+        }
+
+        #[test]
+        fn unconfirmed_fleet_is_false() {
+            let mut pods = vec![
+                secure_pod("opendb-0", 0, 0),
+                secure_pod("opendb-1", 1, 0),
+                secure_pod("opendb-2", 2, 0),
+            ];
+            for pod in pods.iter_mut() {
+                let Ok(status) = pod.status.as_mut() else {
+                    panic!("secure pod");
+                };
+                let peer_tls = status.peer_tls.as_mut().expect("peerTls block");
+                // Enforced but the fleet confirmation has not landed yet.
+                peer_tls.fleet_state = Some("unconfirmed".to_string());
+            }
+            let (status, reason) = condition_of(&pods);
+            assert_eq!(status, "False");
+            assert_eq!(reason, "FleetUnconfirmed");
+        }
+
+        #[test]
+        fn expired_leaf_is_unusable_material() {
+            let mut pods = vec![
+                secure_pod("opendb-0", 0, 0),
+                secure_pod("opendb-1", 1, 0),
+                secure_pod("opendb-2", 2, 0),
+            ];
+            let Ok(status) = pods[1].status.as_mut() else {
+                panic!("secure pod");
+            };
+            status
+                .peer_tls
+                .as_mut()
+                .expect("peerTls block")
+                .certificate
+                .as_mut()
+                .expect("certificate")
+                .state = Some("expired".to_string());
+            let (status, reason) = condition_of(&pods);
+            assert_eq!(status, "False");
+            assert_eq!(reason, "MaterialUnusable");
+        }
+
+        #[test]
+        fn divergent_cluster_name_is_false() {
+            let mut pods = vec![
+                secure_pod("opendb-0", 0, 0),
+                secure_pod("opendb-1", 1, 0),
+                secure_pod("opendb-2", 2, 0),
+            ];
+            let Ok(status) = pods[2].status.as_mut() else {
+                panic!("secure pod");
+            };
+            status.peer_tls.as_mut().expect("peerTls block").cluster = Some("other".to_string());
+            let (status, reason) = condition_of(&pods);
+            assert_eq!(status, "False");
+            assert_eq!(reason, "ClusterMismatch");
+        }
+
+        #[test]
+        fn expected_member_without_a_reporting_pod_is_unknown() {
+            // Only two of the three expected members report.
+            let pods = vec![secure_pod("opendb-0", 0, 0), secure_pod("opendb-1", 1, 0)];
+            let (status, reason) = condition_of(&pods);
+            assert_eq!(status, "Unknown");
+            assert_eq!(reason, "ViewIncomplete");
+        }
+
+        #[test]
+        fn failed_reload_is_unusable_material() {
+            let mut pods = vec![
+                secure_pod("opendb-0", 0, 0),
+                secure_pod("opendb-1", 1, 0),
+                secure_pod("opendb-2", 2, 0),
+            ];
+            let Ok(status) = pods[0].status.as_mut() else {
+                panic!("secure pod");
+            };
+            status.peer_tls.as_mut().expect("peerTls block").reload = Some(PodPeerTlsReload {
+                last_error: Some("read failed".to_string()),
+                failures: Some(1),
+            });
+            let (status, reason) = condition_of(&pods);
+            assert_eq!(status, "False");
+            assert_eq!(reason, "MaterialUnusable");
         }
     }
 }

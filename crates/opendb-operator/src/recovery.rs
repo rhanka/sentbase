@@ -30,6 +30,111 @@ pub struct PodRecoveryStatus {
     pub latest_recovery_artifact: Option<String>,
     #[serde(default)]
     pub range_catalog: Option<PodRangeCatalogStatus>,
+    /// Lot 11j (§12.2 Operator): the §13 `raft` block, decoded additively so
+    /// the advisory `PeerTransportSecure` condition can read the reported
+    /// membership. Absent on a pre-11e node.
+    #[serde(default)]
+    pub raft: Option<PodRaftStatus>,
+    /// Lot 11j (§12.2 Operator): the §13 `peerTls` block. Absent on a
+    /// pre-11e node or a node whose mode is `off`.
+    #[serde(default)]
+    pub peer_tls: Option<PodPeerTlsStatus>,
+}
+
+/// Lot 11j: the §13 `raft` block, restricted to the fields the operator
+/// condition reads. Every other field of the block stays additive-ignored.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PodRaftStatus {
+    #[serde(default)]
+    pub leader_id: Option<u64>,
+    #[serde(default)]
+    pub membership_log_id: Option<String>,
+    #[serde(default)]
+    pub voters: Vec<u64>,
+    #[serde(default)]
+    pub learners: Vec<u64>,
+}
+
+/// Lot 11j: the §13 `peerTls` block, restricted to the fields the operator
+/// condition reads (`mode`, `enforced`, `fleetState`, `cluster`, `nodeId`,
+/// `certificate`, `trustAnchors`, `reload`, `peers`). Counters and the
+/// remaining fields stay additive-ignored.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PodPeerTlsStatus {
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub enforced: Option<bool>,
+    #[serde(default)]
+    pub fleet_state: Option<String>,
+    #[serde(default)]
+    pub cluster: Option<String>,
+    #[serde(default)]
+    pub node_id: Option<u64>,
+    #[serde(default)]
+    pub certificate: Option<PodPeerTlsCertificate>,
+    #[serde(default)]
+    pub trust_anchors: Vec<PodPeerTlsAnchor>,
+    #[serde(default)]
+    pub reload: Option<PodPeerTlsReload>,
+    #[serde(default)]
+    pub peers: Vec<PodPeerTlsPeer>,
+}
+
+/// Lot 11j: the leaf certificate summary of the §13 `peerTls.certificate`
+/// block. `state` is one of `ok`, `expiring`, `expired`, `not-yet-valid`
+/// (§12.1); anything else is not usable material.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PodPeerTlsCertificate {
+    #[serde(default)]
+    pub identity: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
+}
+
+/// Lot 11j: one trust anchor of the §13 `peerTls.trustAnchors` block.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PodPeerTlsAnchor {
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub in_use: Option<bool>,
+}
+
+/// Lot 11j: the §13 `peerTls.reload` block. A failed last attempt means the
+/// node may still be serving a superseded generation.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PodPeerTlsReload {
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub failures: Option<u64>,
+}
+
+/// Lot 11j: one entry of the §13 `peerTls.peers` block — the freshness
+/// evidence toward one other member. `outbound`/`inbound` are each
+/// `tls-ok`, `legacy-plaintext`, `auth-failed`, `unreachable` or `unknown`;
+/// the ages are the §10.3 observation ages in milliseconds.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PodPeerTlsPeer {
+    #[serde(default)]
+    pub node_id: Option<u64>,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub outbound: Option<String>,
+    #[serde(default)]
+    pub inbound: Option<String>,
+    #[serde(default)]
+    pub outbound_age_ms: Option<u64>,
+    #[serde(default)]
+    pub inbound_age_ms: Option<u64>,
 }
 
 /// Lot 11d: nested additive fields inside `rangeCatalog` are ignored too.
@@ -814,6 +919,8 @@ mod aggregate_tests {
                 archive_metadata_replayed: true,
                 latest_recovery_artifact: None,
                 range_catalog: None,
+                raft: None,
+                peer_tls: None,
             }),
         }
     }

@@ -135,7 +135,11 @@ where
         let recoveries = collect_pod_recovery(&observed_pods, health_port, fetcher).await;
         let aggregate = recovery::aggregate_cluster_recovery(&recoveries);
         let snapshot = crd::snapshot_from_observed_pods(cluster.spec.replicas, &observed_pods);
-        let status = crd::compute_open_db_cluster_status_with_recovery(snapshot, aggregate);
+        // Lot 11j: the same bounded fetches carry the §13 blocks the
+        // advisory PeerTransportSecure condition reads.
+        let peer_transport_pods = peer_transport_views(&recoveries);
+        let status =
+            crd::compute_open_db_cluster_status_full(snapshot, aggregate, &peer_transport_pods);
         let patch = status_merge_patch(&status);
 
         clusters
@@ -216,6 +220,29 @@ where
 
 fn clamp_health_port(port: i32) -> u16 {
     port.clamp(1, u16::MAX as i32) as u16
+}
+
+/// Lot 11j: project the collected pod recoveries into the per-pod views the
+/// advisory `PeerTransportSecure` condition reads. A pod whose fetch failed
+/// keeps its failure summary; a pod that answered keeps the decoded §13
+/// blocks (absent blocks stay absent: the view is incomplete, not false).
+fn peer_transport_views(
+    recoveries: &[recovery::ObservedPodRecovery],
+) -> Vec<crd::PeerTransportPodView> {
+    recoveries
+        .iter()
+        .map(|observed| crd::PeerTransportPodView {
+            name: observed.name.clone(),
+            status: observed
+                .status
+                .as_ref()
+                .map(|status| crd::PodPeerTransportStatus {
+                    raft: status.raft.clone(),
+                    peer_tls: status.peer_tls.clone(),
+                })
+                .map_err(|summary| summary.clone()),
+        })
+        .collect()
 }
 
 fn observed_open_db_pod_from_kube(pod: &Pod) -> Option<crd::ObservedOpenDbPod> {
@@ -471,6 +498,8 @@ mod tests {
                 archive_metadata_replayed: true,
                 latest_recovery_artifact: None,
                 range_catalog: None,
+                raft: None,
+                peer_tls: None,
             },
         };
 

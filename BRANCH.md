@@ -66,15 +66,15 @@ Implement lot 11j of `docs/specs/2026-12-19-raft-peer-mtls-design.md` (§14 "11j
 - `deferred` — live lab run items that need an isolated cluster: if no disposable k3d cluster can be created in this environment, the lab target reports "not run: no isolated cluster" and nothing falls back to an existing cluster (owner instruction; spec §14 lab scope r2 N2).
 
 ## Plan / Todo (lot-based)
-- [ ] **Lot 0 — Baseline & constraints**
-  - [ ] Confirm worktree `tmp/raft11j`, branch `feat/raft-peer-tls-deploy-lab`, `harness check branch`.
-  - [ ] Declare `BR11j-EX1`..`BR11j-EX4`.
-- [ ] **Lot 1 — Operator condition `PeerTransportSecure`**
-  - [ ] Additive decode of the `raft` and `peerTls` `/status` blocks in `recovery.rs`.
-  - [ ] Pure condition function in `crd.rs`: expected membership from a majority view incl. the leader; `True` only with distinct node IDs, same cluster name, `enforced`, `fleetState: confirmed`, fresh bidirectional evidence and usable material; `Unknown` on incomplete/stale/duplicate/contradictory views incl. zero pods and an all-permissive fleet; `False` with a reason otherwise.
-  - [ ] Wire into the reconcile loop in `main.rs`.
-  - [ ] Unit tests for each reason: all-permissive fleet (not `True`), zero pods, duplicate IDs, contradictory memberships.
-  - [ ] Commit atomically; lot gate: `make lint` + `make test`.
+- [x] **Lot 0 — Baseline & constraints**
+  - [x] Confirm worktree `tmp/raft11j`, branch `feat/raft-peer-tls-deploy-lab`, `harness check branch`.
+  - [x] Declare `BR11j-EX1`..`BR11j-EX4`.
+- [x] **Lot 1 — Operator condition `PeerTransportSecure`**
+  - [x] Additive decode of the `raft` and `peerTls` `/status` blocks in `recovery.rs`.
+  - [x] Pure condition function in `crd.rs`: expected membership from a majority view incl. the leader; `True` only with distinct node IDs, same cluster name, `enforced`, `fleetState: confirmed`, fresh bidirectional evidence and usable material; `Unknown` on incomplete/stale/duplicate/contradictory views incl. zero pods and an all-permissive fleet; `False` with a reason otherwise.
+  - [x] Wire into the reconcile loop in `main.rs`.
+  - [x] Unit tests for each reason: all-permissive fleet (not `True`), zero pods, duplicate IDs, contradictory memberships.
+  - [x] Commit atomically; lot gate: `make lint` + `make test`.
 - [ ] **Lot 2 — Peer-TLS stager**
   - [ ] Restartable stager (Node/TS run as the pod UID, or shell in the node image): copy each complete mounted generation into a new directory of the memory-backed volume, pin the source generation while copying (re-check the source pointer afterwards, discard on change), switch one pointer by atomic rename, keep at most two generations.
   - [ ] Startup probe on the stager holds the node container until the first generation is published; the node mounts it read-only.
