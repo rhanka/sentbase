@@ -317,11 +317,17 @@ impl NodeConfig {
         })
     }
 
-    /// Production gate (design §3.10): forwarding stays off until
-    /// ODB-RAFT-11, and the test switch is refused outside the fixture
-    /// build. Called before any socket is bound.
+    /// Production gate (design §3.10, OQ-11): forwarding stays off until
+    /// ODB-RAFT-11, non-Linux targets are refused (fail closed), and the test
+    /// switch is refused outside the fixture build. Called before any socket is bound.
     pub fn validate_forwarding_gates(&self) -> OpenDbResult<()> {
         if Self::parse_switch(&self.forward_writes, "OPENDB_FORWARD_WRITES")? {
+            if let Err(reason) = opendb_consensus::not_leader_retry::validate_forwarding_platform()
+            {
+                return Err(OpenDbError::InvalidInput(format!(
+                    "OPENDB_FORWARD_WRITES=on is refused: {reason}"
+                )));
+            }
             return Err(OpenDbError::InvalidInput(
                 "OPENDB_FORWARD_WRITES=on is refused until ODB-RAFT-11 peer authentication ships"
                     .to_owned(),
