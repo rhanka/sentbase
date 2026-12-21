@@ -2049,6 +2049,25 @@ async function scenarioForeignCertificate(): Promise<void> {
   record("foreign-cert recovery", "ok", `${target} restarted with the correct certificate`);
 }
 
+/** PVC identity bound to a pod (claim name, PVC uid, volume name) for retention checks. */
+async function readPodPvcIdentity(
+  podName: string
+): Promise<{ claim: string; uid: string; volumeName: string } | null> {
+  try {
+    const pod = JSON.parse(
+      await kubectlOrFail(["-n", LAB_NAMESPACE, "get", "pod", podName, "-o", "json"])
+    ) as { spec?: { volumes?: Array<{ persistentVolumeClaim?: { claimName?: string } }> } };
+    const claim = pod.spec?.volumes?.find((v) => v.persistentVolumeClaim?.claimName)?.persistentVolumeClaim?.claimName;
+    if (claim === undefined) return null;
+    const pvc = JSON.parse(
+      await kubectlOrFail(["-n", LAB_NAMESPACE, "get", "pvc", claim, "-o", "json"])
+    ) as { metadata?: { uid?: string }; spec?: { volumeName?: string } };
+    return { claim, uid: pvc.metadata?.uid ?? "?", volumeName: pvc.spec?.volumeName ?? "?" };
+  } catch {
+    return null;
+  }
+}
+
 // ----- Scenario (e): retained-state lagging follower --------------------------
 
 /**
@@ -2078,55 +2097,101 @@ async function scenarioLaggingFollower(): Promise<void> {
   }
   console.log(`lab: leader is node ${leaderId}; lagging follower is ${followerPod}`);
 
-  // Record the follower's applied index before the stop.
+  // Pre-stop evidence. A null applied index or an unreadable PVC identity
+  // makes lag unprovable — fail loudly instead of passing (R2-P1-2).
   const beforeStatus = await readPodStatus(followerPod).catch(() => null);
   const beforeApplied = beforeStatus?.raft?.lastAppliedIndex ?? null;
+  const beforeProcessGen = beforeStatus?.peerTls?.processGeneration ?? null;
+  const pvcBefore = await readPodPvcIdentity(followerPod);
+  if (beforeApplied === null || pvcBefore === null) {
+    record(
+      "lagging follower scaffolding",
+      "failed",
+      `cannot prove lag: beforeApplied=${beforeApplied ?? "null"} pvcIdentity=${pvcBefore?.claim ?? "null"}; scenario (e) unverified`
+    );
+    return;
+  }
 
-  // Stop the follower by deleting the pod. The PVC is retained (StatefulSet
-  // volumeClaimTemplates), so the Raft state survives.
-  await kubectlOrFail(["-n", LAB_NAMESPACE, "delete", "pod", followerPod, "--wait=false"]);
-  console.log(`lab: deleted follower ${followerPod}; PVC retained`);
-
-  // Write past the threshold while the follower is down. The shipping
-  // binary refuses snapshots, so the leader cannot compact; the follower
-  // will catch up by log replication, not snapshot install. We still
-  // generate enough writes to prove the follower was genuinely behind.
+  // Hold the follower down for a measured interval: empty its peer-TLS
+  // source, then delete the pod. The recreated pod's stager cannot publish
+  // a generation from an empty source, so the startup probe holds the
+  // node container absent (gate closed) until we republish. The PVC
+  // (volumeClaimTemplates) is retained across the recreation.
+  const podDir = join(PKI_MOUNT_HOST, TLS_CLUSTER_NAME, "nodes", followerPod);
+  for (const name of ["tls.crt", "tls.key", "ca.crt"]) rmSync(join(podDir, name), { force: true });
   const table = `lag_load_${Date.now()}_${process.pid}`;
+  await kubectlOrFail(["-n", LAB_NAMESPACE, "delete", "pod", followerPod, "--wait=false"]);
+  console.log(`lab: deleted follower ${followerPod} with empty peer-TLS source; PVC retained`);
   const load = await startWriteLoad(table);
   try {
-    // Wait for a meaningful number of writes to accumulate.
-    const writeDeadline = Date.now() + 60_000;
-    while (Date.now() < writeDeadline && load.inserted() < 20) {
+    // Observe the downtime interval: pod absent, or recreated with the
+    // node container not started (gate closed).
+    let downAt: number | null = null;
+    let writesAtDownStart = 0;
+    const downDeadline = Date.now() + 90_000;
+    while (Date.now() < downDeadline) {
+      const state = await readPodState(followerPod).catch(() => null);
+      if (state === null || !nodeContainerStarted(state)) {
+        downAt = Date.now();
+        writesAtDownStart = load.inserted();
+        break;
+      }
       await delay(1000);
     }
-    const written = load.inserted();
-    console.log(`lab: ${written} writes accumulated while ${followerPod} was down`);
+    if (downAt === null) {
+      publishSourceGeneration();
+      record(
+        "lagging follower scaffolding",
+        "failed",
+        `${followerPod} was never observed down (pod absent / node not started) within 90s of the delete; ` +
+          "downtime unproven, scenario (e) unverified"
+      );
+      return;
+    }
 
-    // Restart the follower (the StatefulSet recreates it with the same PVC).
-    // Under OnDelete the pod stays deleted until we trigger recreation;
-    // delete is idempotent — the StatefulSet controller recreates immediately.
-    // Actually the StatefulSet recreates the pod automatically; we just wait.
+    // Writes must land INSIDE the downtime interval past the threshold.
+    const writeDeadline = Date.now() + 120_000;
+    while (Date.now() < writeDeadline && load.inserted() < writesAtDownStart + 20) {
+      await delay(1000);
+    }
+    const writtenDuringDowntime = load.inserted() - writesAtDownStart;
+
+    // Sample the real lag at restore: leader commit vs the follower's
+    // pre-stop applied index.
+    const leaderSample = await sampleLeaderCommit();
+    const leaderCommitAtRestore = leaderSample.commit;
+    const lag = leaderCommitAtRestore === null ? null : leaderCommitAtRestore - beforeApplied;
+
+    // Restore the source: the gate opens and the retained PVC re-joins.
+    publishSourceGeneration();
+    const restoreAt = Date.now();
+    console.log(
+      `lab: ${writtenDuringDowntime} writes landed during ${followerPod} downtime ` +
+        `(${(restoreAt - downAt) / 1000}s); lag at restore=${lag ?? "unknown"}; republishing source`
+    );
     await waitForPodCondition(
       "follower pod recreated",
       [followerPod],
       (state) => nodeContainerStarted(state),
       180_000
     ).catch((error) => {
-      record("lagging follower scaffolding", "failed", formatError(error));
+      record("lagging follower scaffolding", "failed", `${formatError(error)}; source republication may need a fresh lab run`);
       throw error;
     });
 
-    // Wait for the follower to catch up: its applied index must advance
-    // past where it was before the stop.
+    // Catch-up must close the sampled gap: applied reaches the leader
+    // commit sampled at restore (and advances past the pre-stop index).
     const catchupDeadline = Date.now() + 120_000;
     let caughtUp = false;
     let finalApplied: number | null = null;
+    let finalStatus: PodStatus | null = null;
     while (Date.now() < catchupDeadline) {
       const status = await readPodStatus(followerPod).catch(() => null);
       const applied = status?.raft?.lastAppliedIndex ?? null;
       if (applied !== null) {
         finalApplied = applied;
-        if (beforeApplied === null || applied > beforeApplied) {
+        finalStatus = status;
+        if (leaderCommitAtRestore !== null && applied >= leaderCommitAtRestore && applied > beforeApplied) {
           caughtUp = true;
           break;
         }
@@ -2134,12 +2199,42 @@ async function scenarioLaggingFollower(): Promise<void> {
       await delay(3000);
     }
 
+    const pvcAfter = await readPodPvcIdentity(followerPod);
+    const afterProcessGen = finalStatus?.peerTls?.processGeneration ?? null;
+    const problems: string[] = [];
+    if (writtenDuringDowntime < 20) problems.push(`only ${writtenDuringDowntime} writes landed during downtime (< 20)`);
+    if (lag === null || lag < 10) problems.push(`lag at restore not proven real: lag=${lag ?? "unreadable"} (< 10)`);
+    if (!caughtUp) {
+      problems.push(
+        `catch-up to sampled leader commit ${leaderCommitAtRestore ?? "null"} not reached (finalApplied=${finalApplied ?? "null"})`
+      );
+    }
+    if (
+      pvcAfter === null ||
+      pvcAfter.claim !== pvcBefore.claim ||
+      pvcAfter.uid !== pvcBefore.uid ||
+      pvcAfter.volumeName !== pvcBefore.volumeName
+    ) {
+      problems.push(
+        `PVC identity not retained: before=${pvcBefore.claim}/${pvcBefore.uid}/${pvcBefore.volumeName} ` +
+          `after=${pvcAfter ? `${pvcAfter.claim}/${pvcAfter.uid}/${pvcAfter.volumeName}` : "unreadable"}`
+      );
+    }
+    if (beforeProcessGen === null || afterProcessGen === null || afterProcessGen === beforeProcessGen) {
+      problems.push(`restart not proven: processGeneration ${beforeProcessGen ?? "null"} -> ${afterProcessGen ?? "null"}`);
+    }
+
     record(
       "lagging follower scaffolding",
-      caughtUp ? "ok" : "failed",
-      `${followerPod} applied ${beforeApplied ?? "?"} -> ${finalApplied ?? "?"} ` +
-      `after ${written} writes during its downtime; ` +
-      `positive snapshot install deferred to lot 11k (shipping binary refuses OPENDB_RAFT_SNAPSHOTS=on)`
+      problems.length === 0 ? "ok" : "failed",
+      `${followerPod} down for ${((restoreAt - downAt) / 1000).toFixed(1)}s (gate-closed interval), ` +
+        `${writtenDuringDowntime} writes during downtime, lag at restore=${lag ?? "?"} ` +
+        `(leaderCommit=${leaderCommitAtRestore ?? "?"} appliedBefore=${beforeApplied}), ` +
+        `applied ${beforeApplied} -> ${finalApplied ?? "?"} (caughtUp=${caughtUp}), ` +
+        `PVC ${pvcBefore.claim} uid=${pvcBefore.uid} volume=${pvcBefore.volumeName} retained=${pvcAfter?.uid === pvcBefore.uid}, ` +
+        `processGeneration ${beforeProcessGen ?? "?"} -> ${afterProcessGen ?? "?"}` +
+        (problems.length > 0 ? `; FAILURES: ${problems.join("; ")}` : "") +
+        `; positive snapshot install deferred to lot 11k (shipping binary refuses OPENDB_RAFT_SNAPSHOTS=on)`
     );
   } finally {
     await load.stop();
