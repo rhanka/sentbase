@@ -1823,12 +1823,27 @@ async function scenarioLeaderReplacement(): Promise<void> {
 async function scenarioCaRotation(): Promise<void> {
   console.log("lab: scenario (c) — full CA overlap rotation with no pod restart");
   const openssl = (args: string[]) => execFileAsync("openssl", args, { timeout: 30_000 });
+  // Anchor evidence by VALUE (R2-P2-1): openssl SHA-256 fingerprints of
+  // the CA certificates, normalized to the node's lowercase unseparated
+  // hex form, compared as exact sets — never by anchor count alone.
+  const certFingerprintSha256 = async (path: string): Promise<string> => {
+    const { stdout } = await openssl(["x509", "-in", path, "-noout", "-fingerprint", "-sha256"]);
+    const match = stdout.match(/Fingerprint=([0-9A-Fa-f:]+)/);
+    if (match === null) throw new Error(`cannot parse openssl fingerprint for ${path}: ${stdout.trim()}`);
+    return (match[1] as string).replaceAll(":", "").toLowerCase();
+  };
+  const sameFingerprintSet = (actual: string[], expected: string[]): boolean => {
+    const a = actual.map((f) => f.replaceAll(":", "").toLowerCase()).sort();
+    const e = [...expected].sort();
+    return a.length === e.length && a.every((value, i) => value === e[i]);
+  };
+  const anchorFingerprints = (s: PodStatus | null): string[] =>
+    (s?.peerTls?.trustAnchors ?? []).map((a) => a.fingerprintSha256 ?? "");
 
   // Capture the pre-rotation state: process generation and fingerprints.
   const before = await Promise.all(POD_NAMES.map((p) => readPodStatus(p).catch(() => null)));
   const beforeProcessGen = before.map((s) => s?.peerTls?.processGeneration ?? null);
-  const beforeCertFp = before.map((s) => s?.peerTls?.certificate?.fingerprintSha256 ?? null);
-  const beforeAnchorFp = before.map((s) => (s?.peerTls?.trustAnchors ?? []).map((a) => a.fingerprintSha256 ?? "?"));
+  const ca1Fingerprint = await certFingerprintSha256(join(PKI_PRIVATE, "ca.crt"));
 
   // Step 1: issue a new CA (ca2).
   const ca2Key = join(PKI_PRIVATE, "ca2.key");
@@ -1843,6 +1858,7 @@ async function scenarioCaRotation(): Promise<void> {
   ]);
   chmodSync(ca2Key, 0o600);
   chmodSync(ca2Crt, 0o600);
+  const ca2Fingerprint = await certFingerprintSha256(ca2Crt);
   console.log("lab: issued second CA (ca2)");
 
   // Step 2: reissue every leaf under ca2, publish bundle = ca1 + ca2.
@@ -1863,6 +1879,13 @@ async function scenarioCaRotation(): Promise<void> {
       "-out", nodeCrt
     ]);
   }
+  // Expected post-rotation leaf fingerprints (the files just reissued).
+  const expectedLeafFingerprint: string[] = [];
+  for (const podName of POD_NAMES) {
+    expectedLeafFingerprint.push(
+      await certFingerprintSha256(join(PKI_PRIVATE, `node-${nodeIdForPodName(podName)}.crt`))
+    );
+  }
   // Overlap bundle: ca1 + ca2 concatenated.
   const ca1Crt = readFileSync(join(PKI_PRIVATE, "ca.crt"));
   const ca2CrtBytes = readFileSync(ca2Crt);
@@ -1877,14 +1900,20 @@ async function scenarioCaRotation(): Promise<void> {
   // fingerprint changes on every pod.
   const overlapDeadline = Date.now() + 180_000;
   let overlapOk = false;
+  let overlapDetail = "";
   while (Date.now() < overlapDeadline) {
     const now = await Promise.all(POD_NAMES.map((p) => readPodStatus(p).catch(() => null)));
-    const allChanged = now.every((s, i) => {
-      const fp = s?.peerTls?.certificate?.fingerprintSha256 ?? null;
-      return fp !== null && fp !== beforeCertFp[i];
-    });
-    const allHaveBothAnchors = now.every((s) => (s?.peerTls?.trustAnchors ?? []).length >= 2);
-    if (allChanged && allHaveBothAnchors) {
+    const leavesMatch = now.every(
+      (s, i) =>
+        (s?.peerTls?.certificate?.fingerprintSha256 ?? "").replaceAll(":", "").toLowerCase() ===
+        expectedLeafFingerprint[i]
+    );
+    const anchorsExact = now.every((s) =>
+      sameFingerprintSet(anchorFingerprints(s), [ca1Fingerprint, ca2Fingerprint])
+    );
+    overlapDetail = `leavesMatchCa2Issued=${leavesMatch} anchorSetExactlyCa1Ca2=${anchorsExact} ` +
+      `anchors=${JSON.stringify(now.map((s) => anchorFingerprints(s).map((f) => f.slice(0, 8))))}`;
+    if (leavesMatch && anchorsExact) {
       overlapOk = true;
       break;
     }
@@ -1897,8 +1926,8 @@ async function scenarioCaRotation(): Promise<void> {
   record(
     "CA rotation step 2: overlap active without pod restart",
     overlapOk && noRestart ? "ok" : "failed",
-    `cert fingerprints changed=${overlapOk} processGeneration unchanged=${noRestart} ` +
-    `anchors=${JSON.stringify(midStatus.map((s) => (s?.peerTls?.trustAnchors ?? []).length))}`
+    `${overlapDetail} processGeneration unchanged=${noRestart} ` +
+    `ca1=${ca1Fingerprint.slice(0, 8)} ca2=${ca2Fingerprint.slice(0, 8)}`
   );
 
   // Step 3: remove the old CA — publish a bundle with ONLY ca2.
@@ -1906,14 +1935,22 @@ async function scenarioCaRotation(): Promise<void> {
   publishSourceGeneration();
   record("CA rotation step 3: old CA removed", "ok", "bundle now contains only ca2");
 
-  // Wait for every pod to show only the ca2 anchor and no reload error.
+  // Wait for every pod to show exactly the ca2 anchor (by fingerprint),
+  // a PRESENT reload block with lastError === null (a missing block is
+  // not "no error"), and fleetState confirmed (R2-P2-1).
   const finalDeadline = Date.now() + 180_000;
   let finalOk = false;
+  let finalDetail = "";
   while (Date.now() < finalDeadline) {
     const now = await Promise.all(POD_NAMES.map((p) => readPodStatus(p).catch(() => null)));
-    const allSingleAnchor = now.every((s) => (s?.peerTls?.trustAnchors ?? []).length === 1);
-    const noReloadError = now.every((s) => s?.peerTls?.reload?.lastError === null || s?.peerTls?.reload?.lastError === undefined);
-    if (allSingleAnchor && noReloadError) {
+    const anchorsExactlyCa2 = now.every((s) => sameFingerprintSet(anchorFingerprints(s), [ca2Fingerprint]));
+    const reloadOk = now.every((s) => s?.peerTls?.reload !== undefined && s.peerTls.reload.lastError === null);
+    const fleetConfirmed = now.every((s) => s?.peerTls?.fleetState === "confirmed");
+    finalDetail =
+      `anchorSetExactlyCa2=${anchorsExactlyCa2} reloadPresentNoError=${reloadOk} fleetConfirmed=${fleetConfirmed} ` +
+      `anchors=${JSON.stringify(now.map((s) => anchorFingerprints(s).map((f) => f.slice(0, 8))))} ` +
+      `reloadErrors=${JSON.stringify(now.map((s) => s?.peerTls?.reload?.lastError ?? "absent"))}`;
+    if (anchorsExactlyCa2 && reloadOk && fleetConfirmed) {
       finalOk = true;
       break;
     }
@@ -1926,8 +1963,7 @@ async function scenarioCaRotation(): Promise<void> {
   record(
     "CA rotation step 4: old CA removed, fleet healthy, no pod restart",
     finalOk && stillNoRestart ? "ok" : "failed",
-    `single anchor=${finalOk} processGeneration unchanged=${stillNoRestart} ` +
-    `reloadErrors=${JSON.stringify(finalStatus.map((s) => s?.peerTls?.reload?.lastError ?? null))}`
+    `${finalDetail} processGeneration unchanged=${stillNoRestart} ca2=${ca2Fingerprint.slice(0, 8)}`
   );
 
   // Promote ca2 to be THE ca pair in PKI_PRIVATE, so subsequent scenarios
