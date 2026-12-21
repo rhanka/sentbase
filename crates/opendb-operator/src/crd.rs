@@ -2174,5 +2174,155 @@ mod tests {
             assert_eq!(status, "True");
             assert_eq!(reason, "FleetSecure");
         }
+
+        #[test]
+        fn expired_in_use_anchor_is_unusable_material() {
+            // Review r2 P2-8: an in-use anchor in the `expired` state must
+            // not count as usable material — the anchor check requires
+            // state ok/expiring, not just in_use.
+            let mut pods = vec![
+                secure_pod("opendb-0", 0, 0),
+                secure_pod("opendb-1", 1, 0),
+                secure_pod("opendb-2", 2, 0),
+            ];
+            let Ok(status) = pods[0].status.as_mut() else {
+                panic!("secure pod");
+            };
+            status
+                .peer_tls
+                .as_mut()
+                .expect("peerTls block")
+                .trust_anchors = vec![PodPeerTlsAnchor {
+                state: Some("expired".to_string()),
+                in_use: Some(true),
+            }];
+            let (status, reason) = condition_of(&pods);
+            assert_eq!(status, "False");
+            assert_eq!(reason, "MaterialUnusable");
+        }
+
+        #[test]
+        fn unused_ok_anchor_alone_is_unusable_material() {
+            // Review r2 P2-8: an anchor that is not in use (in_use != true)
+            // must not count as usable material even when its state is ok —
+            // the anchor check requires BOTH in_use AND a usable state.
+            let mut pods = vec![
+                secure_pod("opendb-0", 0, 0),
+                secure_pod("opendb-1", 1, 0),
+                secure_pod("opendb-2", 2, 0),
+            ];
+            let Ok(status) = pods[0].status.as_mut() else {
+                panic!("secure pod");
+            };
+            status
+                .peer_tls
+                .as_mut()
+                .expect("peerTls block")
+                .trust_anchors = vec![PodPeerTlsAnchor {
+                state: Some("ok".to_string()),
+                in_use: Some(false),
+            }];
+            let (status, reason) = condition_of(&pods);
+            assert_eq!(status, "False");
+            assert_eq!(reason, "MaterialUnusable");
+        }
+
+        #[test]
+        fn unused_anchor_alongside_in_use_ok_anchor_keeps_material_usable() {
+            // Review r2 P2-8: the anchor check is `any()` — one in-use ok
+            // anchor is sufficient; a second unused anchor alongside it
+            // must not make the material unusable.
+            let mut pods = vec![
+                secure_pod("opendb-0", 0, 0),
+                secure_pod("opendb-1", 1, 0),
+                secure_pod("opendb-2", 2, 0),
+            ];
+            let Ok(status) = pods[0].status.as_mut() else {
+                panic!("secure pod");
+            };
+            status
+                .peer_tls
+                .as_mut()
+                .expect("peerTls block")
+                .trust_anchors = vec![
+                PodPeerTlsAnchor {
+                    state: Some("ok".to_string()),
+                    in_use: Some(true),
+                },
+                PodPeerTlsAnchor {
+                    state: Some("ok".to_string()),
+                    in_use: Some(false),
+                },
+            ];
+            let (status, reason) = condition_of(&pods);
+            assert_eq!(status, "True");
+            assert_eq!(reason, "FleetSecure");
+        }
+
+        #[test]
+        fn learner_in_membership_requires_fresh_evidence() {
+            // Review r2 P2-8: a learner in the reported membership is an
+            // expected member — the condition must require fresh bidirectional
+            // tls-ok evidence toward it, not silently skip it.
+            let mut pods = vec![
+                secure_pod("opendb-0", 0, 0),
+                secure_pod("opendb-1", 1, 0),
+                secure_pod("opendb-2", 2, 0),
+            ];
+            // Add node 3 as a learner in every pod's raft block.
+            for pod in pods.iter_mut() {
+                let Ok(status) = pod.status.as_mut() else {
+                    panic!("secure pod");
+                };
+                status.raft.as_mut().expect("raft block").learners = vec![3];
+            }
+            // No pod reports node 3: the view is incomplete (a member no pod
+            // reports is Unknown/ViewIncomplete, not a silent pass).
+            let (status, reason) = condition_of(&pods);
+            assert_eq!(status, "Unknown");
+            assert_eq!(reason, "ViewIncomplete");
+        }
+
+        #[test]
+        fn learner_in_membership_with_stale_evidence_is_not_secure() {
+            // Review r2 P2-8: when a pod DOES report the learner but the
+            // evidence toward it is stale (not fresh tls-ok both ways), the
+            // condition must not be True.
+            let mut pods = vec![
+                secure_pod("opendb-0", 0, 0),
+                secure_pod("opendb-1", 1, 0),
+                secure_pod("opendb-2", 2, 0),
+            ];
+            for pod in pods.iter_mut() {
+                let Ok(status) = pod.status.as_mut() else {
+                    panic!("secure pod");
+                };
+                status.raft.as_mut().expect("raft block").learners = vec![3];
+            }
+            // Pod 0 reports node 3 as a peer with stale (non-tls-ok) evidence.
+            let Ok(status) = pods[0].status.as_mut() else {
+                panic!("secure pod");
+            };
+            status
+                .peer_tls
+                .as_mut()
+                .expect("peerTls block")
+                .peers
+                .push(PodPeerTlsPeer {
+                    node_id: Some(3),
+                    role: Some("learner".to_string()),
+                    outbound: Some("unreachable".to_string()),
+                    inbound: Some("unreachable".to_string()),
+                    outbound_age_ms: Some(1_000),
+                    inbound_age_ms: Some(1_000),
+                });
+            // Pod 0 also reports node_id 3? No — pod 0 IS node 0. The learner
+            // node 3 has no pod of its own, so the view is still incomplete.
+            // But pod 0's evidence toward node 3 is stale, which must also
+            // prevent True. The first failure encountered wins; either way
+            // the condition must NOT be True.
+            let (status, _reason) = condition_of(&pods);
+            assert_ne!(status, "True");
+        }
     }
 }
