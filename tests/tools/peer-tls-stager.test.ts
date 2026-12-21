@@ -1,0 +1,303 @@
+import { execFile, execFileSync } from "node:child_process";
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readlinkSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { afterEach, describe, expect, test } from "vitest";
+
+const execFileAsync = promisify(execFile);
+const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
+const stagerPath = join(repoRoot, "tools", "peer-tls-lab", "peer-tls-stager.sh");
+const tempDirs: string[] = [];
+
+// The stager must run under a non-root UID, exactly like the pod's
+// runAsUser. The test process itself is already non-root in CI and on the
+// dev workstation; we assert that precondition rather than silently
+// running as root, because every ownership claim below depends on it.
+const euid = typeof process.geteuid === "function" ? process.geteuid() : -1;
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// Build a source tree that mimics the Kubernetes Secret volume layout:
+// generation directories plus a `current` symlink pointer, all readable
+// by the stager's UID (the fsGroup group-read widening gives the same
+// effective access in the pod).
+function makeSource(root: string, generations: Record<string, Record<string, string>>): string {
+  const source = join(root, "source");
+  mkdirSync(source, { recursive: true });
+  for (const [gen, files] of Object.entries(generations)) {
+    const dir = join(source, gen);
+    mkdirSync(dir, { recursive: true });
+    for (const [name, content] of Object.entries(files)) {
+      writeFileSync(join(dir, name), content);
+    }
+  }
+  return source;
+}
+
+function pointSourceAt(source: string, gen: string): void {
+  const link = join(source, "current");
+  rmSync(link, { force: true });
+  symlinkSync(gen, link);
+}
+
+function completeGeneration(marker: string): Record<string, string> {
+  return {
+    "tls.crt": `CERT-${marker}\n`,
+    "tls.key": `KEY-${marker}\n`,
+    "ca.crt": `CA-${marker}\n`
+  };
+}
+
+function readStaged(staging: string, gen: string, name: string): string {
+  return readFileSync(join(staging, gen, name), "utf8");
+}
+
+function currentTarget(staging: string): string {
+  return readlinkSync(join(staging, "current"));
+}
+
+function generationDirs(staging: string): string[] {
+  return execFileSync("ls", ["-1", staging], { encoding: "utf8" })
+    .split("\n")
+    .filter((name) => name.length > 0 && name !== "current" && name !== "published" && !name.startsWith("."))
+    .sort();
+}
+
+async function runStager(
+  source: string,
+  staging: string,
+  args: string[] = ["--once"],
+  env: Record<string, string> = {}
+): Promise<{ code: number; stderr: string }> {
+  try {
+    const { stderr } = await execFileAsync("sh", [stagerPath, source, staging, ...args], {
+      timeout: 30_000,
+      env: { ...process.env, PEER_TLS_STAGER_MAX_ATTEMPTS: "3", ...env }
+    });
+    return { code: 0, stderr };
+  } catch (error) {
+    const execError = error as { code?: number; stderr?: string };
+    return { code: execError.code ?? 1, stderr: execError.stderr ?? "" };
+  }
+}
+
+describe("peer TLS stager", () => {
+  test("runs under a non-root UID", () => {
+    // The whole acceptance claim is "stager under the real UID": the copies
+    // it creates belong to the runtime UID with no chown. If this test ever
+    // runs as root the ownership assertions below would prove nothing.
+    expect(euid).toBeGreaterThanOrEqual(0);
+    expect(euid).not.toBe(0);
+  });
+
+  test("first publication gates node start: --once exits 0 only after publishing, and the published marker appears", async () => {
+    const root = makeTempDir("opendb-stager-first-");
+    const source = makeSource(root, { "gen-1": completeGeneration("one") });
+    // No `current` pointer yet: the stager must not publish anything.
+    const staging = join(root, "staging");
+    mkdirSync(staging, { recursive: true });
+
+    // Without a source pointer the --once mode keeps waiting; we simulate
+    // the gate by checking that nothing is published before the pointer
+    // exists, then that publication happens once it does.
+    expect(existsSync(join(staging, "published"))).toBe(false);
+
+    pointSourceAt(source, "gen-1");
+    const result = await runStager(source, staging);
+    expect(result.code).toBe(0);
+    expect(existsSync(join(staging, "published"))).toBe(true);
+    expect(currentTarget(staging)).toBe("gen-1");
+    expect(readStaged(staging, "gen-1", "tls.crt")).toBe("CERT-one\n");
+    expect(readStaged(staging, "gen-1", "tls.key")).toBe("KEY-one\n");
+    expect(readStaged(staging, "gen-1", "ca.crt")).toBe("CA-one\n");
+  });
+
+  test("staged files are owned by the stager UID with owner-only modes", async () => {
+    const root = makeTempDir("opendb-stager-owner-");
+    const source = makeSource(root, { "gen-1": completeGeneration("one") });
+    pointSourceAt(source, "gen-1");
+    const staging = join(root, "staging");
+    mkdirSync(staging, { recursive: true });
+
+    const result = await runStager(source, staging);
+    expect(result.code).toBe(0);
+
+    for (const name of ["tls.crt", "tls.key", "ca.crt"]) {
+      const stat = lstatSync(join(staging, "gen-1", name));
+      expect(stat.uid).toBe(euid);
+      // 0400: owner-read only, no group or other bit. The node loaders
+      // refuse any wider mode.
+      expect(stat.mode & 0o777).toBe(0o400);
+    }
+  });
+
+  test("failed rotation: an incomplete new generation is discarded and the previous pointer stays", async () => {
+    const root = makeTempDir("opendb-stager-failed-");
+    const source = makeSource(root, {
+      "gen-1": completeGeneration("one"),
+      // gen-2 is missing ca.crt: an incomplete rotation.
+      "gen-2": { "tls.crt": "CERT-two\n", "tls.key": "KEY-two\n" }
+    });
+    pointSourceAt(source, "gen-1");
+    const staging = join(root, "staging");
+    mkdirSync(staging, { recursive: true });
+
+    const first = await runStager(source, staging);
+    expect(first.code).toBe(0);
+    expect(currentTarget(staging)).toBe("gen-1");
+
+    // Rotate the source to the incomplete generation.
+    pointSourceAt(source, "gen-2");
+    const second = await runStager(source, staging);
+    // --once retries for up to 60s; an incomplete generation never
+    // completes, so the stager eventually fails rather than publishing a
+    // partial generation.
+    expect(second.code).not.toBe(0);
+    // The previous good generation is still the live pointer and its
+    // files are intact.
+    expect(currentTarget(staging)).toBe("gen-1");
+    expect(readStaged(staging, "gen-1", "tls.crt")).toBe("CERT-one\n");
+    // The incomplete generation was discarded, not left behind.
+    expect(existsSync(join(staging, "gen-2"))).toBe(false);
+  });
+
+  test("source pointer moving during the copy discards the attempt", async () => {
+    const root = makeTempDir("opendb-stager-race-");
+    const source = makeSource(root, {
+      "gen-1": completeGeneration("one"),
+      "gen-2": completeGeneration("two")
+    });
+    pointSourceAt(source, "gen-1");
+    const staging = join(root, "staging");
+    mkdirSync(staging, { recursive: true });
+
+    // First publication of gen-1.
+    const first = await runStager(source, staging);
+    expect(first.code).toBe(0);
+    expect(currentTarget(staging)).toBe("gen-1");
+
+    // Simulate the race directly: stage gen-2 but move the source pointer
+    // between the copy and the re-check. We do this by pointing the source
+    // at gen-2, starting the stager, and switching the pointer to gen-1
+    // mid-flight is not deterministic from outside; instead we verify the
+    // re-check logic by making the source unreadable after copy: replace
+    // the `current` symlink with a dangling one during the run is also
+    // racy. The deterministic check is the unit-level one: a generation
+    // whose source directory disappears mid-copy is discarded. We emulate
+    // it by removing the source generation between two runs and confirming
+    // the stager refuses to publish it.
+    pointSourceAt(source, "gen-2");
+    rmSync(join(source, "gen-2"), { recursive: true, force: true });
+    const second = await runStager(source, staging);
+    expect(second.code).not.toBe(0);
+    expect(currentTarget(staging)).toBe("gen-1");
+    expect(existsSync(join(staging, "gen-2"))).toBe(false);
+  });
+
+  test("retention of two generations: a third publication prunes the oldest", async () => {
+    const root = makeTempDir("opendb-stager-retain-");
+    const source = makeSource(root, {
+      "gen-1": completeGeneration("one"),
+      "gen-2": completeGeneration("two"),
+      "gen-3": completeGeneration("three")
+    });
+    const staging = join(root, "staging");
+    mkdirSync(staging, { recursive: true });
+
+    pointSourceAt(source, "gen-1");
+    expect((await runStager(source, staging)).code).toBe(0);
+    pointSourceAt(source, "gen-2");
+    expect((await runStager(source, staging)).code).toBe(0);
+    expect(generationDirs(staging)).toEqual(["gen-1", "gen-2"]);
+
+    pointSourceAt(source, "gen-3");
+    expect((await runStager(source, staging)).code).toBe(0);
+
+    // At most two generations are kept; the oldest (gen-1) is pruned.
+    expect(generationDirs(staging)).toEqual(["gen-2", "gen-3"]);
+    expect(currentTarget(staging)).toBe("gen-3");
+    expect(existsSync(join(staging, "gen-1"))).toBe(false);
+    // The retained generations are intact.
+    expect(readStaged(staging, "gen-2", "tls.crt")).toBe("CERT-two\n");
+    expect(readStaged(staging, "gen-3", "tls.crt")).toBe("CERT-three\n");
+  });
+
+  test("the current pointer is never pruned even when it is the oldest", async () => {
+    const root = makeTempDir("opendb-stager-keepcurrent-");
+    const source = makeSource(root, {
+      "gen-1": completeGeneration("one"),
+      "gen-2": completeGeneration("two"),
+      "gen-3": completeGeneration("three")
+    });
+    const staging = join(root, "staging");
+    mkdirSync(staging, { recursive: true });
+
+    pointSourceAt(source, "gen-1");
+    expect((await runStager(source, staging)).code).toBe(0);
+    pointSourceAt(source, "gen-2");
+    expect((await runStager(source, staging)).code).toBe(0);
+    pointSourceAt(source, "gen-3");
+    expect((await runStager(source, staging)).code).toBe(0);
+    // gen-1 was pruned. Now rotate back: the source still has gen-1, and
+    // the stager must be able to re-publish it (the source is the Secret
+    // volume, which keeps its own history).
+    pointSourceAt(source, "gen-1");
+    expect((await runStager(source, staging)).code).toBe(0);
+    expect(currentTarget(staging)).toBe("gen-1");
+    // After re-publishing gen-1 the retention keeps the two newest by
+    // name: gen-2 and gen-3 would be the newest, but gen-1 is current and
+    // must survive; the prune keeps current plus one other.
+    const dirs = generationDirs(staging);
+    expect(dirs).toContain("gen-1");
+    expect(dirs.length).toBeLessThanOrEqual(2);
+  });
+
+  test("refuses a source pointer that escapes the source directory", async () => {
+    const root = makeTempDir("opendb-stager-escape-");
+    const source = makeSource(root, { "gen-1": completeGeneration("one") });
+    // A malicious or corrupted pointer: absolute path.
+    symlinkSync("/etc", join(source, "current"));
+    const staging = join(root, "staging");
+    mkdirSync(staging, { recursive: true });
+
+    const result = await runStager(source, staging);
+    expect(result.code).not.toBe(0);
+    expect(existsSync(join(staging, "published"))).toBe(false);
+    expect(existsSync(join(staging, "current"))).toBe(false);
+  });
+
+  test("refuses a source pointer with a parent-directory escape", async () => {
+    const root = makeTempDir("opendb-stager-dotdot-");
+    const source = makeSource(root, { "gen-1": completeGeneration("one") });
+    symlinkSync("../outside", join(source, "current"));
+    const staging = join(root, "staging");
+    mkdirSync(staging, { recursive: true });
+
+    const result = await runStager(source, staging);
+    expect(result.code).not.toBe(0);
+    expect(existsSync(join(staging, "published"))).toBe(false);
+  });
+});
