@@ -35095,11 +35095,19 @@ mod peer_tls_11g_tests {
             )
             .await;
         match res_cap {
+            Err(PeerListenerError::Transport(err)) => {
+                assert!(
+                    err.detail.contains("plaintext quiesced by cutover"),
+                    "unexpected SnapshotCapability error detail: {}",
+                    err.detail
+                );
+            }
             Err(PeerListenerError::Rejected(msg)) => {
                 assert_eq!(msg, "plaintext SnapshotCapability quiesced by cutover");
             }
-            other => panic!("expected SnapshotCapability Rejected, got {other:?}"),
+            other => panic!("expected SnapshotCapability quiesced error, got {other:?}"),
         }
+        drop(server_cap);
         let mut reply = [0u8; 1];
         assert_eq!(client_cap.read(&mut reply).await.unwrap(), 0);
 
@@ -35133,11 +35141,19 @@ mod peer_tls_11g_tests {
             .await;
         drop(gate_hold);
         match res_gate {
+            Err(PeerListenerError::Transport(err)) => {
+                assert!(
+                    err.detail.contains("plaintext quiesced by cutover"),
+                    "unexpected gate-wait error detail: {}",
+                    err.detail
+                );
+            }
             Err(PeerListenerError::Rejected(msg)) => {
                 assert_eq!(msg, "plaintext AppendEntries quiesced by cutover");
             }
-            other => panic!("expected gate-wait Rejected, got {other:?}"),
+            other => panic!("expected gate-wait quiesced error, got {other:?}"),
         }
+        drop(s_gate);
         assert_eq!(c_gate.read(&mut reply).await.unwrap(), 0);
         assert_eq!(node.inbound_core_submissions.load(Ordering::SeqCst), 0);
         assert_eq!(node.raft.metrics().borrow_watched().vote, initial_vote);
@@ -35292,7 +35308,32 @@ mod peer_tls_11g_tests {
         let mut builder = n0.store.clone().get_snapshot_builder().await;
         let built = builder.build_snapshot().await.expect("build snapshot");
         let snap_log_id = built.meta.last_log_id.expect("last_log_id");
-        let staging_path = follower_dir
+
+        // Switch follower 1 to a fresh empty store so `install_full_snapshot` truly installs
+        // and purges through `snap_log_id.index` rather than no-oping on an already-synced log.
+        s1.abort();
+        let _ = n1.shutdown().await;
+        let fresh_follower_dir = dir.path().join("follower_fresh");
+        let n1 = Arc::new(
+            RootRangeRaftHarness::new_with_snapshot_gates(
+                1,
+                &fresh_follower_dir,
+                members_from_addrs(&[a0, a1]),
+                SnapshotGates::install_only(),
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(
+            n1.raft
+                .metrics()
+                .borrow_watched()
+                .last_applied
+                .map(|id| id.index)
+                .unwrap_or(0)
+                < snap_log_id.index
+        );
+        let staging_path = fresh_follower_dir
             .join("root-range")
             .join(format!("snapshot-{}.odsn.tmp", snap_log_id.index));
         let mut src_file = built.snapshot.file;
@@ -35305,6 +35346,7 @@ mod peer_tls_11g_tests {
                 .try_into()
                 .expect("4-byte trailer crc"),
         );
+        std::fs::create_dir_all(staging_path.parent().expect("staging parent")).unwrap();
         std::fs::write(&staging_path, &bytes).unwrap();
         let completed_file = fs::File::open(&staging_path).await.unwrap();
 
