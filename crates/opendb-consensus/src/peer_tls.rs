@@ -5344,14 +5344,16 @@ impl PeerTlsRuntime {
                         dir_sync_failure,
                     ) {
                         Ok(_) => {
-                            let mut st = self.strict_state.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut st =
+                                self.strict_state.lock().unwrap_or_else(|e| e.into_inner());
                             if st.fleet_write_seq == rollback_seq {
                                 st.fleet_write_dirty = false;
                                 st.fleet_write_error = None;
                             }
                         }
                         Err(err) => {
-                            let mut st = self.strict_state.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut st =
+                                self.strict_state.lock().unwrap_or_else(|e| e.into_inner());
                             st.fleet_write_error = Some(err.clone());
                             st.fleet_write_dirty = true;
                             tracing::error!(
