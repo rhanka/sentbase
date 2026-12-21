@@ -156,3 +156,41 @@ cluster loses a voter until then.
 - Learners do not count toward the finalization gate. Require a fresh
   `1` before sending them snapshots or promoting them to voters (§8.4,
   §9.2).
+
+## 8. Peer-mTLS production path (ODB-RAFT-11h, 2026-12-19)
+
+Lot 11h adds the §11.1 production path of
+`docs/specs/2026-12-19-raft-peer-mtls-design.md`. The fixture path
+(`OPENDB_TEST_RAFT_SNAPSHOTS=on` in a `test-forward-auth` build) is
+unchanged; this section covers only the production path, which stays
+closed in shipping binaries until lot 11k.
+
+- **Arm vs permission.** `OPENDB_RAFT_SNAPSHOTS=on` arms the build
+  (`build_armed`) independently of permission. An armed node runs with
+  `LogsSinceLast(N)` and its byte threshold whether or not it is permitted
+  yet; permission comes at runtime from `peer_auth_enforced()` once the
+  peer-mTLS cutover completes (§10.5). The shipping binary still refuses
+  the switch before bind.
+- **Builds require the fleet.** New builds and sends need production
+  permission, D-9 finalization, and `peer_fleet_enforced()`. A fleet
+  suspension pauses new builds; resumption reconstructs pending log and
+  byte work and wakes the forwarder. The status surface reports
+  `fleet-not-confirmed` as the inactive reason while the fleet term is the
+  blocker.
+- **Evidence binding.** `snapshot-cluster-version.json` records
+  `confirmation_provenance: {kind: "peer-mtls", enforcement_epoch}` when
+  written under peer-mTLS enforcement. At startup the record counts only if
+  its epoch equals the current enforcement epoch; a legacy record, a
+  fixture record, or one that survived a stopped reset takes the initial
+  path — every remote voter must answer `1` on an authorized TLS stream in
+  the current membership before the latch finalizes again. Revocations from
+  a non-counting record are preserved apart until fresh positives clear
+  them. Unknown provenance kinds are refused at decode.
+- **Paired restore (OQ-12).** A full backup restores both the peer-TLS
+  latch and the snapshot latch with matching epochs, so the epoch check
+  does not detect a paired restore. Before readmitting an ambiguously
+  restored directory, invalidate both records and requalify the node.
+- **Receive path.** Snapshot receive and capability `1` require an
+  authorized TLS stream under production permission; a permitted node
+  answers capability `0` on a stream that could not carry a snapshot to it.
+  Plaintext binary snapshot dispatch is fixture-only.
