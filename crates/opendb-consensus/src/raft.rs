@@ -2106,7 +2106,7 @@ impl RootRangeRaftHarness {
     }
 
     /// Triggers one D-22 outbound candidate `PeerHello` probe (tests).
-    #[cfg(test)]
+    #[cfg(all(test, not(feature = "test-forward-auth")))]
     pub(crate) async fn probe_candidate_hello(
         &self,
         node_id: OpenDbRaftNodeId,
@@ -35535,6 +35535,7 @@ mod peer_tls_11g_tests {
         assert!(!rr.join(PEER_ENFORCED_FILENAME).exists());
     }
 
+    #[cfg(not(feature = "test-forward-auth"))]
     #[tokio::test]
     async fn d22_in_process_candidate_admission_requires_working_reverse_path() {
         let dir = tempfile::tempdir().expect("tempdir");
