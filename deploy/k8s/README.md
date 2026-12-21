@@ -222,15 +222,17 @@ switches the `current` pointer by a single atomic rename. It keeps at most
 two generations (zero-padded names, so name sort is numeric) and then keeps
 **watching** the source: a rotation propagates into the pod without a pod
 restart. The node container mounts the staging volume read-only and reads
-the three files through `current`; its startup probe holds the container
-until the stager writes the `published` marker, so the first publication
-gates node start.
+the three files through `current`; the startup probe ON THE STAGER sidecar
+holds the node container in PodInitializing until the stager writes the
+`published` marker, so the first publication gates node start (§12.2
+Staging).
 
-The base alternative — one Secret with a pair per ordinal mounted only in the
-stager — is a shared compromise domain and is documented as such (§12.2
-Per-pod identity). Production uses per-workload key issuance (for example the
-cert-manager CSI driver with an `Issuer` dedicated to the cluster), whose
-policy binds each pod to its own identity.
+The base ships ONE Secret with three flat keys (tls.crt, tls.key, ca.crt)
+shared by every ordinal and mounted only in the stager — a shared compromise
+domain, documented as such (§12.2 Per-pod identity). Production uses
+per-workload key issuance (for example the cert-manager CSI driver with an
+`Issuer` dedicated to the cluster), whose policy binds each pod to its own
+identity.
 
 ### Rotation
 

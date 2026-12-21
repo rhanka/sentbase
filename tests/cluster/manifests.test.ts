@@ -299,8 +299,8 @@ test("base ships a NetworkPolicy restricting peer and forward ports to the clust
 test("base StatefulSet carries the peer-TLS stager sidecar with features off", () => {
   // §12.2 Staging (ODB-RAFT-11j): the stager init container running as a
   // native sidecar (restartPolicy Always, review P1-2), the startup probe
-  // gating the node on first publication, the read-only node mount, and
-  // the mode defaulting to `off` (OQ-3).
+  // ON THE STAGER gating the node on first publication (review r2 P1-B),
+  // the read-only node mount, and the mode defaulting to `off` (OQ-3).
   const yaml = readFileSync(join(repoRoot, "deploy", "k8s", "base", "statefulset.yaml"), "utf8");
 
   expect(yaml).toContain("name: peer-tls-stager");
@@ -459,9 +459,11 @@ spec:
 `;
 
 // ODB-RAFT-11j: the peer-TLS stanza every full StatefulSet fixture must
-// carry (stager init container, startup probe, env vars, volumes). Added to
-// manifestsWithFullNodeHandoff so the negative tests derived from it reach
-// their specific assertion instead of failing earlier on a missing resource.
+// carry (stager init container with its startup probe, env vars, volumes).
+// Added to manifestsWithFullNodeHandoff so the negative tests derived from
+// it reach their specific assertion instead of failing earlier on a missing
+// resource. Review r2 P1-B: the startup probe sits ON THE STAGER native
+// sidecar (§12.2), not on the node container.
 const peerTlsInitContainer = `        - name: peer-tls-stager
           image: opendb-node:dev
           imagePullPolicy: IfNotPresent
@@ -489,6 +491,7 @@ const peerTlsInitContainer = `        - name: peer-tls-stager
               install -m 0400 "$SRC/$f" "$tmp/$f" || { rm -rf "$tmp"; return 1; };
               done;
               mv -T "$tmp" "$DST/$gen";
+              rm -f "$DST/.current.tmp.$$";
               ln -s "$gen" "$DST/.current.tmp.$$";
               mv -T "$DST/.current.tmp.$$" "$DST/current";
               [ -f "$DST/published" ] || : > "$DST/published";
@@ -496,6 +499,14 @@ const peerTlsInitContainer = `        - name: peer-tls-stager
               return 0;
               };
               stage_once
+          startupProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -ec
+                - test -f /run/opendb/peer-tls/published
+            periodSeconds: 1
+            failureThreshold: 60
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
@@ -522,16 +533,6 @@ const peerTlsNodeEnv = `            - name: OPENDB_PEER_TLS_MODE
               value: /run/opendb/peer-tls/current/tls.key
             - name: OPENDB_PEER_TLS_CA
               value: /run/opendb/peer-tls/current/ca.crt
-`;
-
-const peerTlsStartupProbe = `          startupProbe:
-            exec:
-              command:
-                - /bin/sh
-                - -ec
-                - test -f /run/opendb/peer-tls/published
-            periodSeconds: 1
-            failureThreshold: 60
 `;
 
 const peerTlsNodeMount = `            - name: peer-tls-staging
@@ -574,10 +575,6 @@ ${peerTlsInitContainer}      containers:`
       `            - name: OPENDB_PGWIRE_VERIFIER_FILE
               value: /run/opendb/pgwire/verifiers.json
 ${peerTlsNodeEnv}`
-    )
-    .replace(
-      `          readinessProbe:`,
-      `${peerTlsStartupProbe}          readinessProbe:`
     )
     .replace(
       `            - name: pgwire-verifier

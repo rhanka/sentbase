@@ -94,7 +94,11 @@ describe("peer TLS lab statefulset render", () => {
     );
   });
 
-  test("the node container keeps its read-only staging mount and startup probe", () => {
+  test("the node container keeps its read-only staging mount; the startup probe stays on the stager sidecar", () => {
+    // Review r2 P1-B (§12.2): the startup probe sits on the peer-tls-stager
+    // native sidecar, not on opendb-node. The render must preserve that
+    // placement byte-identically: the node carries no startupProbe, the
+    // stager carries it.
     const base = parseDocument(
       readFileSync(join(repoRoot, "deploy", "k8s", "base", "statefulset.yaml"), "utf8")
     ).toJS() as RenderedStatefulSet;
@@ -110,8 +114,18 @@ describe("peer TLS lab statefulset render", () => {
     };
 
     expect(renderedNode.startupProbe).toEqual(baseNode.startupProbe);
+    expect(renderedNode.startupProbe).toBeUndefined();
     const stagingMount = renderedNode.volumeMounts?.find((m) => m.name === "peer-tls-staging");
     expect(stagingMount?.readOnly).toBe(true);
+
+    const baseStager = base.spec?.template?.spec?.initContainers?.find((c) => c.name === "peer-tls-stager") as unknown as {
+      startupProbe?: unknown;
+    };
+    const renderedStager = rendered.spec?.template?.spec?.initContainers?.find(
+      (c) => c.name === "peer-tls-stager"
+    ) as unknown as { startupProbe?: unknown };
+    expect(renderedStager.startupProbe).toEqual(baseStager.startupProbe);
+    expect(renderedStager.startupProbe).toBeDefined();
   });
 
   test("string env values stay quoted in the raw YAML (Kubernetes reads YAML 1.1 booleans)", () => {
