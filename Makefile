@@ -385,6 +385,7 @@ lab-recovery-drill: npm-ci ## Timed restore drill on a synthetic database: SIZE_
 # lab's own cluster; it never falls back to an existing cluster.
 .PHONY: lab-peer-tls
 lab-peer-tls: npm-ci ## Run the ODB-RAFT-11j peer TLS lab on a disposable k3d cluster (isolated kubeconfig)
+	cd $(WORKTREE) && node --conditions=@sentropic/source --import tsx tools/peer-tls-lab/lab.ts down || true
 	cd $(WORKTREE) && node --conditions=@sentropic/source --import tsx tools/peer-tls-lab/lab.ts up
 
 .PHONY: lab-peer-tls-down
