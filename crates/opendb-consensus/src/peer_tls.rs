@@ -2741,10 +2741,14 @@ struct RetryAndRefusalState {
     persistent_refusals: HashMap<(u64, String, u64), PersistentRefusalEntry>,
 }
 
+const MAX_RETIRED_PROCESS_GENERATIONS: usize = 64;
+
 #[derive(Clone, Debug, Default)]
 struct PeerHelloHalfObservation {
     observed_at: Option<Instant>,
     state: &'static str,
+    membership_log_id: Option<String>,
+    local_material_generation: Option<u64>,
     peer_mode: Option<String>,
     peer_enforced: Option<bool>,
     peer_process_generation: Option<u64>,
@@ -2771,8 +2775,25 @@ impl PeerHelloHalfObservation {
 struct PeerHelloRecord {
     last_request_seq: u64,
     last_applied_seq: u64,
+    retired_process_generations: std::collections::VecDeque<u64>,
     outbound: PeerHelloHalfObservation,
     inbound: PeerHelloHalfObservation,
+}
+
+impl PeerHelloRecord {
+    fn retire_process_generation(&mut self, pg: u64) {
+        if self.retired_process_generations.contains(&pg) {
+            return;
+        }
+        if self.retired_process_generations.len() >= MAX_RETIRED_PROCESS_GENERATIONS {
+            self.retired_process_generations.pop_front();
+        }
+        self.retired_process_generations.push_back(pg);
+    }
+
+    fn is_retired_process_generation(&self, pg: u64) -> bool {
+        self.retired_process_generations.contains(&pg)
+    }
 }
 
 impl Default for PeerHelloRecord {
@@ -2780,6 +2801,7 @@ impl Default for PeerHelloRecord {
         Self {
             last_request_seq: 0,
             last_applied_seq: 0,
+            retired_process_generations: std::collections::VecDeque::new(),
             outbound: PeerHelloHalfObservation::unknown(),
             inbound: PeerHelloHalfObservation::unknown(),
         }
@@ -3078,7 +3100,7 @@ impl PeerHelloState {
         let gen_changed = self.last_local_material_generation != local_material_generation;
         let record_changed = match (&self.last_membership_record, record) {
             (Some(prev), Some(next)) => prev != next,
-            (None, Some(_)) => false,
+            (None, Some(_)) => true,
             (Some(_), None) => true,
             (None, None) => false,
         };
@@ -3090,8 +3112,6 @@ impl PeerHelloState {
                 rec.outbound.clear_to_unknown();
                 rec.inbound.clear_to_unknown();
             }
-        } else if self.last_membership_record.is_none() && record.is_some() {
-            self.last_membership_record = record.cloned();
         }
     }
 
@@ -4559,22 +4579,31 @@ impl PeerTlsRuntime {
             }
             rec.last_applied_seq = request_seq;
 
-            // If the remote process/material generation changed relative to the inbound half,
-            // discard the stale inbound half (§10.3).
-            if rec
+            // If the remote process/material generation changed relative to the prior outbound
+            // or inbound observation, retire the superseded process generation and discard the
+            // stale inbound half (§10.3).
+            if let Some(prev_out_pg) = rec.outbound.peer_process_generation
+                && prev_out_pg != payload.process_generation
+            {
+                rec.retire_process_generation(prev_out_pg);
+            }
+            if let Some(prev_in_pg) = rec.inbound.peer_process_generation
+                && prev_in_pg != payload.process_generation
+            {
+                rec.retire_process_generation(prev_in_pg);
+                rec.inbound.clear_to_unknown();
+            } else if rec
                 .inbound
-                .peer_process_generation
-                .is_some_and(|pg| pg != payload.process_generation)
-                || rec
-                    .inbound
-                    .peer_material_generation
-                    .is_some_and(|mg| mg != payload.material_generation)
+                .peer_material_generation
+                .is_some_and(|mg| mg != payload.material_generation)
             {
                 rec.inbound.clear_to_unknown();
             }
             rec.outbound = PeerHelloHalfObservation {
                 observed_at: Some(now),
                 state: "tls-ok",
+                membership_log_id: membership_log_id.map(str::to_owned),
+                local_material_generation: Some(local_material_generation),
                 peer_mode: Some(payload.mode.clone()),
                 peer_enforced: Some(payload.enforced),
                 peer_process_generation: Some(payload.process_generation),
@@ -4616,6 +4645,8 @@ impl PeerTlsRuntime {
         rec.outbound = PeerHelloHalfObservation {
             observed_at: Some(now),
             state,
+            membership_log_id: membership_log_id.map(str::to_owned),
+            local_material_generation: Some(local_material_generation),
             peer_mode: None,
             peer_enforced: None,
             peer_process_generation: None,
@@ -4647,6 +4678,33 @@ impl PeerTlsRuntime {
             let mut ph = self.peer_hello.lock().unwrap_or_else(|e| e.into_inner());
             ph.sync_context(membership_log_id, current_gen);
             let rec = ph.peers.entry(peer_id).or_default();
+            // Reject delayed/reordered inbound PeerHello observations (§10.3).
+            // Note: `process_generation` is a random ephemeral 64-bit hash (not monotonic
+            // across restarts), so staleness across restarts is tracked via the bounded
+            // `retired_process_generations` history rather than numeric `<`, avoiding false
+            // rejection of ~50% of legitimate peer restarts. Within one process generation,
+            // `material_generation` is strictly monotonic and `enforced` is monotonic under
+            // Rule T-7; observation timestamps must also not move backwards.
+            if rec.is_retired_process_generation(payload.process_generation) {
+                return false;
+            }
+            if rec.inbound.observed_at.is_some_and(|prev| now < prev) {
+                return false;
+            }
+            let stale_same_pg_material = (rec.inbound.peer_process_generation
+                == Some(payload.process_generation)
+                && rec
+                    .inbound
+                    .peer_material_generation
+                    .is_some_and(|mg| payload.material_generation < mg))
+                || (rec.outbound.peer_process_generation == Some(payload.process_generation)
+                    && rec
+                        .outbound
+                        .peer_material_generation
+                        .is_some_and(|mg| payload.material_generation < mg));
+            if stale_same_pg_material {
+                return false;
+            }
             // Rule T-7: within one process generation `enforced` only turns true;
             // a false arriving after true for the same process generation is stale.
             stale_same_pg_false = !payload.enforced
@@ -4657,20 +4715,28 @@ impl PeerTlsRuntime {
             if stale_same_pg_false {
                 return false;
             }
-            if rec
+            if let Some(prev_in_pg) = rec.inbound.peer_process_generation
+                && prev_in_pg != payload.process_generation
+            {
+                rec.retire_process_generation(prev_in_pg);
+            }
+            if let Some(prev_out_pg) = rec.outbound.peer_process_generation
+                && prev_out_pg != payload.process_generation
+            {
+                rec.retire_process_generation(prev_out_pg);
+                rec.outbound.clear_to_unknown();
+            } else if rec
                 .outbound
-                .peer_process_generation
-                .is_some_and(|pg| pg != payload.process_generation)
-                || rec
-                    .outbound
-                    .peer_material_generation
-                    .is_some_and(|mg| mg != payload.material_generation)
+                .peer_material_generation
+                .is_some_and(|mg| mg != payload.material_generation)
             {
                 rec.outbound.clear_to_unknown();
             }
             rec.inbound = PeerHelloHalfObservation {
                 observed_at: Some(now),
                 state: "tls-ok",
+                membership_log_id: membership_log_id.map(str::to_owned),
+                local_material_generation: Some(local_material_generation),
                 peer_mode: Some(payload.mode.clone()),
                 peer_enforced: Some(payload.enforced),
                 peer_process_generation: Some(payload.process_generation),
@@ -4722,6 +4788,10 @@ impl PeerTlsRuntime {
                     && in_fresh
                     && rec.outbound.state == "tls-ok"
                     && rec.inbound.state == "tls-ok"
+                    && rec.outbound.membership_log_id.as_deref() == Some(membership.log_id.as_str())
+                    && rec.inbound.membership_log_id.as_deref() == Some(membership.log_id.as_str())
+                    && rec.outbound.local_material_generation == Some(current_gen)
+                    && rec.inbound.local_material_generation == Some(current_gen)
                     && out_mode_ok
                     && in_mode_ok
                     && rec.outbound.peer_process_generation.is_some()
@@ -4765,6 +4835,10 @@ impl PeerTlsRuntime {
                     && in_fresh
                     && rec.outbound.state == "tls-ok"
                     && rec.inbound.state == "tls-ok"
+                    && rec.outbound.membership_log_id.as_deref() == Some(membership.log_id.as_str())
+                    && rec.inbound.membership_log_id.as_deref() == Some(membership.log_id.as_str())
+                    && rec.outbound.local_material_generation == Some(current_gen)
+                    && rec.inbound.local_material_generation == Some(current_gen)
                     && rec.outbound.peer_enforced == Some(true)
                     && rec.inbound.peer_enforced == Some(true)
                     && rec.outbound.peer_process_generation.is_some()
@@ -12742,5 +12816,121 @@ mod peer_tls_11g_tests {
         let read_back = read_and_validate_latch_file(dir.path(), "prod", 0).expect("read back");
         assert_eq!(read_back.enforcement_epoch, epoch);
         assert_eq!(read_back.fleet, valid.fleet);
+    }
+
+    #[test]
+    fn inbound_stale_reordered_evidence_is_rejected_without_wiping_outbound() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let clock = AdjustableTimeProvider::new(T0);
+        let rt = make_strict_runtime(0, dir.path(), None, &clock);
+        let m = sample_membership("1:0:1", &[0, 1], &[]);
+        rt.observe_membership(Some(m.clone()), Some(m.clone()));
+        let t1 = Instant::now();
+        let t2 = t1 + Duration::from_millis(50);
+
+        // Peer 1 starts at pg=100, mg=1, then restarts to pg=200, mg=2.
+        record_both_halves(&rt, 1, "1:0:1", "strict", true, 100, 1, t1);
+        let seq_new = rt.begin_peer_hello_request(1);
+        assert!(rt.record_peer_hello_outbound_success(
+            1,
+            seq_new,
+            Some("1:0:1"),
+            &hello_payload(1, "strict", true, 200, 2),
+            T0 + 30 * DAY,
+            1,
+            t2,
+        ));
+        assert!(rt.record_peer_hello_inbound(
+            1,
+            Some("1:0:1"),
+            &hello_payload(1, "strict", true, 200, 2),
+            T0 + 30 * DAY,
+            1,
+            t2,
+        ));
+        assert!(rt.missing_cutover_evidence(&m, t2).is_empty());
+
+        // 1. Delayed inbound from retired pre-restart process_generation=100 is rejected
+        //    and MUST NOT wipe the fresh outbound half (pg=200, mg=2).
+        assert!(!rt.record_peer_hello_inbound(
+            1,
+            Some("1:0:1"),
+            &hello_payload(1, "permissive", false, 100, 1),
+            T0 + 30 * DAY,
+            1,
+            t2 + Duration::from_millis(10),
+        ));
+        // 2. Same process_generation=200 with older material_generation=1 is rejected.
+        assert!(!rt.record_peer_hello_inbound(
+            1,
+            Some("1:0:1"),
+            &hello_payload(1, "strict", true, 200, 1),
+            T0 + 30 * DAY,
+            1,
+            t2 + Duration::from_millis(10),
+        ));
+        // 3. Reordered inbound with older observed_at (t1 < t2) is rejected.
+        assert!(!rt.record_peer_hello_inbound(
+            1,
+            Some("1:0:1"),
+            &hello_payload(1, "strict", true, 200, 2),
+            T0 + 30 * DAY,
+            1,
+            t1,
+        ));
+        // 4. Rule T-7: same process_generation=200 with enforced=false after true is rejected.
+        assert!(!rt.record_peer_hello_inbound(
+            1,
+            Some("1:0:1"),
+            &hello_payload(1, "permissive", false, 200, 2),
+            T0 + 30 * DAY,
+            1,
+            t2 + Duration::from_millis(10),
+        ));
+        assert!(rt.missing_cutover_evidence(&m, t2).is_empty());
+        assert!(rt.missing_fleet_evidence(&m, t2).is_empty());
+    }
+
+    #[test]
+    fn evidence_under_unknown_or_mismatched_membership_log_id_is_rejected() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let clock = AdjustableTimeProvider::new(T0);
+        let rt = make_strict_runtime(0, dir.path(), None, &clock);
+        let m = sample_membership("1:0:1", &[0, 1], &[]);
+        let now = Instant::now();
+
+        // Record both halves BEFORE any membership record is observed (last_membership_record=None).
+        record_both_halves(&rt, 1, "1:0:1", "strict", true, 50, 1, now);
+        // Transitioning (None, Some(m)) in sync_membership_record must clear prior evidence.
+        assert_eq!(rt.missing_cutover_evidence(&m, now), vec![1]);
+        assert_eq!(rt.missing_fleet_evidence(&m, now), vec![1]);
+
+        // Record valid evidence under `m`, then tamper the inbound half's membership_log_id
+        // directly to prove both evaluators reject mismatched per-half log IDs independently
+        // of sync-time clearing.
+        rt.observe_membership(Some(m.clone()), Some(m.clone()));
+        record_both_halves(&rt, 1, "1:0:1", "strict", true, 50, 1, now);
+        assert!(rt.missing_cutover_evidence(&m, now).is_empty());
+        assert!(rt.missing_fleet_evidence(&m, now).is_empty());
+        {
+            let mut ph = rt.peer_hello.lock().unwrap_or_else(|e| e.into_inner());
+            ph.peers
+                .get_mut(&1)
+                .expect("peer 1")
+                .inbound
+                .membership_log_id = Some("1:0:0".to_owned());
+        }
+        assert_eq!(rt.missing_cutover_evidence(&m, now), vec![1]);
+        assert_eq!(rt.missing_fleet_evidence(&m, now), vec![1]);
+
+        // Restore log ID and tamper local_material_generation on outbound half.
+        {
+            let mut ph = rt.peer_hello.lock().unwrap_or_else(|e| e.into_inner());
+            let rec = ph.peers.get_mut(&1).expect("peer 1");
+            rec.inbound.membership_log_id = Some("1:0:1".to_owned());
+            rec.outbound.local_material_generation = Some(999);
+        }
+        assert_eq!(rt.missing_cutover_evidence(&m, now), vec![1]);
+        assert_eq!(rt.missing_fleet_evidence(&m, now), vec![1]);
     }
 }
