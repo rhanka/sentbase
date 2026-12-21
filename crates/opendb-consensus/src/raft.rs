@@ -2047,10 +2047,10 @@ impl RootRangeRaftHarness {
                 "add_learner requires a non-empty peer address".to_owned(),
             ));
         }
-        // D-22 (§6.2): in a shipping build with mode != `off`, a leader calls
+        // D-22 (§6.2): whenever peer TLS mode is not `off`, a leader calls
         // `add_learner` only if it enforces and holds fresh bidirectional
         // candidate evidence that the joiner enforces.
-        if self.peer_tls.mode() != PeerTlsMode::Off && !cfg!(feature = "test-forward-auth") {
+        if self.peer_tls.mode() != PeerTlsMode::Off {
             if !self.peer_tls.peer_auth_enforced() {
                 return Err(OpenDbError::InvalidInput(
                     "cannot admit learner: leader has not latched peer TLS enforcement (D-22)"
@@ -2110,7 +2110,7 @@ impl RootRangeRaftHarness {
     }
 
     /// Triggers one D-22 outbound candidate `PeerHello` probe (tests).
-    #[cfg(all(test, not(feature = "test-forward-auth")))]
+    #[cfg(test)]
     pub(crate) async fn probe_candidate_hello(
         &self,
         node_id: OpenDbRaftNodeId,
@@ -35622,7 +35622,6 @@ mod peer_tls_11g_tests {
         assert!(!rr.join(PEER_ENFORCED_FILENAME).exists());
     }
 
-    #[cfg(not(feature = "test-forward-auth"))]
     #[tokio::test]
     async fn d22_in_process_candidate_admission_requires_working_reverse_path() {
         let dir = tempfile::tempdir().expect("tempdir");
