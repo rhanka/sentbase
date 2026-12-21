@@ -104,7 +104,7 @@ Implement lot 11i of `docs/specs/2026-12-19-raft-peer-mtls-design.md` (ODB-RAFT-
 - [ ] **Lot 8 — Review r1 fixes (`.h2a/REVIEW-raft11i-mistral.md`)**
   - [x] P1-3: parse IPv6 addresses via `std::net::SocketAddr`/`IpAddr` in `forward_peer_host_with_port` with tests for `::1`, `::1:7000`, `[::1]`.
   - [x] P1-2: document at `SystemMonotonicClock` and each production `SuspendGuard` check site that suspend detection is pending OQ-11.
-  - [ ] P2-2 & P0-3: single server deadline computation from `ForwardBudgetsAnchor`, unified clock domain, and check fleet/suspend/`S'` before `begin_proposal_until`.
-  - [ ] P0-2: wire `SingleForwardGuard` into `Session::dispatch_unit`, preserve freshest leader hint on `NotSent`, and distinguish retryable pre-dispatch `57P03` rejections (`pre_dispatch: bool`).
+  - [x] P2-2 & P0-3: single server deadline computation from `ForwardBudgetsAnchor`, unified clock domain, and check fleet/suspend/`S'` before `begin_proposal_until`.
+  - [x] P0-2: wire `SingleForwardGuard` into `Session::dispatch_unit`, preserve freshest leader hint on `NotSent`, and distinguish retryable pre-dispatch `57P03` rejections (`pre_dispatch: bool`).
   - [ ] P0-1, P1-1 & P2-3: add in-process node TLS forwarding tests exercising `build_tls_forward_server`/`configure_tls_forwarding`/`forward_to_leader_tls`/`execute_tls_forward_unit`/`execute_leader_unit_with_guard`, real-path `08007` single-effect test with `pause_apply`, and pending-then-suspend `poll_submit_with_guard` test.
   - [ ] P1-6 & final gates: run full gates including `make check` and `make vitest`, investigate any vitest hang against `origin/main`, append `Review r1 fixes` to `.h2a/RAFT11I-REPORT.md`, and run `make clean-target`.

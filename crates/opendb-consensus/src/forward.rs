@@ -27,8 +27,10 @@
 
 use crate::not_leader_retry::{
     ClockRateBound, ForwardBudgetsAnchor, MonotonicClock, SuspendGuard, SystemMonotonicClock,
-    clamp_remote_budgets, compute_forwarded_remaining_budgets,
+    compute_forwarded_remaining_budgets,
 };
+#[cfg(feature = "test-forward-auth")]
+use crate::not_leader_retry::clamp_remote_budgets;
 use crate::peer_tls::{
     DialOptions, PeerChannel, PeerExchangeBudget, PeerFirstByteClass, PeerTlsRuntime, StreamAuth,
     TlsStreamAuth, classify_peer_first_byte, peek_first_byte_bounded,
@@ -87,6 +89,13 @@ pub struct ForwardEnvelope {
 /// Extended handler input carried on the production TLS forwarding path
 /// (ODB-RAFT-11i, spec §11.2 / §12.1), adding the injectable monotonic clock,
 /// suspend guard, anchored cutoffs, and immutable TLS stream auth record.
+///
+/// Clock domains (P2-2):
+/// - `submission_cutoff` and `outcome_cutoff` are authoritative cutoffs in
+///   `clock`'s monotonic domain, computed once from [`ForwardBudgetsAnchor`].
+/// - `envelope.submission_deadline` and `envelope.outcome_deadline` are
+///   Tokio `Instant` projections derived from that **same** single anchor
+///   immediately before handler dispatch (never computed separately).
 #[derive(Clone)]
 pub struct TlsForwardEnvelope {
     pub envelope: ForwardEnvelope,
@@ -242,6 +251,7 @@ async fn read_frame_until<S: AsyncRead + Unpin>(
     Ok((header, body))
 }
 
+#[cfg(feature = "test-forward-auth")]
 fn remote_deadlines(
     header: &FrameHeader,
     hello: Instant,
@@ -260,12 +270,28 @@ fn remote_deadlines(
     Ok((hello + submission, hello + outcome))
 }
 
+/// Projects a single [`ForwardBudgetsAnchor`] (in `clock`'s monotonic domain)
+/// onto Tokio `Instant` deadlines relative to `now_inst`.
+///
+/// This is the sole bridge between the anchor clock and Tokio timeouts on the
+/// production TLS forward server, avoiding divergent dual deadline computations.
+fn project_anchor_to_instants(
+    anchor: ForwardBudgetsAnchor,
+    clock_now: Duration,
+    now_inst: Instant,
+) -> (Instant, Instant) {
+    let rem_sub = anchor.submission_deadline.saturating_sub(clock_now);
+    let rem_out = anchor.outcome_deadline.saturating_sub(clock_now);
+    (now_inst + rem_sub, now_inst + rem_out)
+}
+
 fn rejected(sqlstate: &str, message: &str) -> ForwardOutcome {
     ForwardOutcome::Rejected {
         sqlstate: sqlstate.to_owned(),
         message: message.to_owned(),
         hint: None,
         statement_index: None,
+        pre_dispatch: true,
     }
 }
 
@@ -520,13 +546,26 @@ impl TlsForwardServer {
         .await
         .map_err(|_| OpenDbError::Busy("forward Hello deadline expired".to_owned()))??;
 
-        let (header, body) = read_frame_until(
+        let mut anchored: Option<(ForwardBudgetsAnchor, Instant, Instant)> = None;
+        let (_header, body) = read_frame_until(
             &mut tls_stream,
             MAX_FORWARD_REQUEST_LEN,
             hello_instant + FRAME_READ_TIMEOUT,
             |header| {
-                remote_deadlines(header, hello_instant, self.max_write_deadline)
-                    .map(|(submission, _)| Some(submission))
+                let anchor = ForwardBudgetsAnchor::from_wire_budgets(
+                    header.submission_ms,
+                    header.deadline_ms,
+                    hello_anchor,
+                    suspend_guard,
+                    self.max_write_deadline,
+                )
+                .ok_or_else(|| {
+                    OpenDbError::InvalidInput("invalid forward frame budgets".to_owned())
+                })?;
+                let (sub_inst, out_inst) =
+                    project_anchor_to_instants(anchor, self.clock.now(), Instant::now());
+                anchored = Some((anchor, sub_inst, out_inst));
+                Ok(Some(sub_inst))
             },
         )
         .await?;
@@ -536,17 +575,13 @@ impl TlsForwardServer {
             hook(peer_id).await;
         }
 
-        let Some(anchor) = ForwardBudgetsAnchor::from_wire_budgets(
-            header.submission_ms,
-            header.deadline_ms,
-            hello_anchor,
-            suspend_guard,
-            self.max_write_deadline,
-        ) else {
+        let Some((anchor, _, _)) = anchored else {
             return Ok(());
         };
+        // Re-project Tokio Instant deadlines from the single ForwardBudgetsAnchor
+        // after frame read (and any test hook) so both domains stay unified.
         let (submission_deadline, outcome_deadline) =
-            remote_deadlines(&header, hello_instant, self.max_write_deadline)?;
+            project_anchor_to_instants(anchor, self.clock.now(), Instant::now());
         let decoder = tokio::time::timeout_at(
             submission_deadline,
             Arc::clone(&self.decoders).acquire_owned(),

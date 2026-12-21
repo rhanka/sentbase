@@ -103,11 +103,19 @@ pub enum ForwardOutcome {
     },
     /// Definite outcome: the unit was not applied. `statement_index`
     /// names the failing statement in a replayed prefix when known.
+    ///
+    /// `pre_dispatch` is `true` only when the leader proved the rejection
+    /// happened before `begin_proposal_until` / dispatch (e.g. gate refusal,
+    /// suspend/cutoff before prepare, or `NotLeader`). Callers must fail
+    /// closed when `pre_dispatch` is `false` (the serde default for legacy
+    /// payloads) and must not retry `57P03` as a pre-write refusal.
     Rejected {
         sqlstate: String,
         message: String,
         hint: Option<String>,
         statement_index: Option<usize>,
+        #[serde(default)]
+        pre_dispatch: bool,
     },
     /// Possible enqueue with no definitive result: maps to 08007 and
     /// suppresses automatic retry (design §3.2).
