@@ -1911,6 +1911,7 @@ impl RootRangeRaftHarness {
             Arc::new(SystemMonotonicClock::new()),
             SnapshotProberConfig::default(),
             peer_tls,
+            None,
         )
         .await
     }
@@ -1958,6 +1959,42 @@ impl RootRangeRaftHarness {
             Arc::new(SystemMonotonicClock::new()),
             SnapshotProberConfig::default(),
             peer_tls,
+            None,
+        )
+        .await
+    }
+
+    /// Join-mode constructor with an explicit cluster-incarnation
+    /// (`bootstrap_replica_node_ids`) override, decoupled from the
+    /// discovery/advertising `members` map. Use when the joiner's members
+    /// map holds only itself (D-22 reverse-probe addressing) but the
+    /// snapshot §8.2 receiver cross-check must see the existing cluster's
+    /// genesis set.
+    #[cfg(test)]
+    pub(crate) async fn new_join_with_bootstrap_and_peer_tls(
+        node_id: OpenDbRaftNodeId,
+        data_dir: impl AsRef<Path>,
+        members: BTreeMap<OpenDbRaftNodeId, BasicNode>,
+        bootstrap_replica_node_ids: Vec<OpenDbRaftNodeId>,
+        snapshot_config: SnapshotConfig,
+        peer_tls: Arc<PeerTlsRuntime>,
+    ) -> OpenDbResult<Self> {
+        snapshot_config.validate()?;
+        let policy = Arc::new(SnapshotRuntimePolicy::from_config(
+            &snapshot_config,
+            Arc::clone(&peer_tls),
+        ));
+        Self::new_with_policy_config_and_prober(
+            node_id,
+            true,
+            data_dir,
+            members,
+            policy,
+            &snapshot_config,
+            Arc::new(SystemMonotonicClock::new()),
+            SnapshotProberConfig::default(),
+            peer_tls,
+            Some(bootstrap_replica_node_ids),
         )
         .await
     }
@@ -2001,6 +2038,7 @@ impl RootRangeRaftHarness {
             Arc::new(SystemMonotonicClock::new()),
             SnapshotProberConfig::default(),
             PeerTlsRuntime::off(node_id),
+            None,
         )
         .await
     }
@@ -2029,6 +2067,7 @@ impl RootRangeRaftHarness {
             prober_clock,
             prober_config,
             PeerTlsRuntime::off(node_id),
+            None,
         )
         .await
     }
@@ -2044,10 +2083,20 @@ impl RootRangeRaftHarness {
         prober_clock: Arc<dyn ProberClock>,
         prober_config: SnapshotProberConfig,
         peer_tls: Arc<PeerTlsRuntime>,
+        bootstrap_override: Option<Vec<OpenDbRaftNodeId>>,
     ) -> OpenDbResult<Self> {
         policy.set_probe_timeout(prober_config.probe_timeout);
         let data_dir = data_dir.as_ref();
-        let bootstrap_replica_node_ids = members.keys().copied().collect::<Vec<_>>();
+        // `bootstrap_replica_node_ids` identifies the cluster incarnation
+        // (the genesis set), NOT the discovery/advertising members map. In
+        // join mode they can differ: a fresh joiner may know only itself (or
+        // a subset excluding the leader) in its members map while the
+        // cluster incarnation is the existing cluster's genesis set. The
+        // §8.2 receiver cross-check compares the snapshot header against
+        // this set, so a joiner that would otherwise derive it from a
+        // self-only members map needs the explicit override.
+        let bootstrap_replica_node_ids =
+            bootstrap_override.unwrap_or_else(|| members.keys().copied().collect::<Vec<_>>());
         let root_range = RootRange::new_with_authority_and_bootstrap_replicas(
             data_dir,
             crate::root_range::RootRangeAuthority::Standalone,
@@ -10170,7 +10219,13 @@ async fn snapshot_forwarder_loop(
         // live openraft metrics. When it flips, the predicate edge below
         // reconstructs pending work and the watchdog Notify wakes this
         // loop — including a fleet resumption after a suspension.
-        {
+        //
+        // P1-7: only pay for the metrics clone + membership conversion on
+        // the production path (`strict` mode). In `off`/`permissive` mode
+        // (all fixture suites) `peer_fleet_enforced_for` is constant false
+        // and `set_fleet_enforced` never changes anything, so the per-pass
+        // work was pure overhead that starved peer tasks on loaded runners.
+        if store.policy.peer_tls.mode() == PeerTlsMode::Strict {
             let m = raft.metrics().borrow_watched().clone();
             let eff = stored_membership_to_record(&m.membership_config);
             let comm = stored_membership_to_record(&m.committed_membership_config);
@@ -35324,7 +35379,10 @@ mod peer_tls_11g_tests {
             if !forwarded {
                 let _ = wait_for_any_leader(nodes, deadline).await;
             } else {
-                tokio::task::yield_now().await;
+                // P1-7: real backoff instead of a yield-spin (same fix as
+                // the 11h helper): a busy retry loop starves peer tasks on
+                // loaded runners.
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         }
     }
@@ -35899,13 +35957,17 @@ mod peer_tls_11g_tests {
                 .await
                 .expect("timed out waiting for leader");
         bootstrap_11g_cluster(&nodes, vec![0, 1, 2]).await;
-        write_with_retry(&nodes, 1, "k1", std::time::Duration::from_secs(30)).await;
+        write_with_retry(&nodes, 1, "k1", std::time::Duration::from_secs(10)).await;
 
         // Phase 2 (§10.5): restart non-leaders first, then leader, into strict (confirmed).
         let mut restart_order: Vec<usize> = (0..3).filter(|&i| i != leader_id as usize).collect();
         restart_order.push(leader_id as usize);
         for i in restart_order {
-            servers[i].abort();
+            // P1-7: take the serve handle out, abort AND join it so the
+            // listening socket is really released before the rebind.
+            let server = std::mem::replace(&mut servers[i], tokio::spawn(async { Ok(()) }));
+            server.abort();
+            let _ = server.await;
             let _ = nodes[i].shutdown().await;
             let listener = TcpListener::bind(addrs[i]).await.unwrap();
             let rt = make_strict_rt(
@@ -35947,7 +36009,7 @@ mod peer_tls_11g_tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        write_with_retry(&nodes, 2, "k2", std::time::Duration::from_secs(30)).await;
+        write_with_retry(&nodes, 2, "k2", std::time::Duration::from_secs(10)).await;
         for (i, _n) in nodes.iter().enumerate() {
             let latch = read_and_validate_latch_file(&node_dirs[i], "prod", i as u64).unwrap();
             assert!(matches!(latch.fleet, PeerFleetState::Confirmed { .. }));
@@ -35955,7 +36017,9 @@ mod peer_tls_11g_tests {
 
         // Stopped-cluster drill (§10.5): stop all 3, delete latches, keep identities, restart permissive.
         for i in 0..3 {
-            servers[i].abort();
+            let server = std::mem::replace(&mut servers[i], tokio::spawn(async { Ok(()) }));
+            server.abort();
+            let _ = server.await;
             let _ = nodes[i].shutdown().await;
             let latch_path = node_dirs[i]
                 .join(ROOT_RANGE_SUBDIR)
@@ -35985,14 +36049,16 @@ mod peer_tls_11g_tests {
             servers[i] = tokio::spawn(Arc::clone(&n).serve_peer_rpc_with_listener(listener));
             nodes[i] = n;
         }
-        write_with_retry(&nodes, 3, "k3", std::time::Duration::from_secs(30)).await;
+        write_with_retry(&nodes, 3, "k3", std::time::Duration::from_secs(10)).await;
         for n in &nodes {
             assert!(!n.peer_tls().peer_auth_enforced());
         }
 
         // Rollback before any latch: permissive -> off in order, writes preserved.
         for i in 0..3 {
-            servers[i].abort();
+            let server = std::mem::replace(&mut servers[i], tokio::spawn(async { Ok(()) }));
+            server.abort();
+            let _ = server.await;
             let _ = nodes[i].shutdown().await;
             let listener = TcpListener::bind(addrs[i]).await.unwrap();
             let rt = PeerTlsRuntime::off(i as u64);
@@ -36010,7 +36076,7 @@ mod peer_tls_11g_tests {
             servers[i] = tokio::spawn(Arc::clone(&n).serve_peer_rpc_with_listener(listener));
             nodes[i] = n;
         }
-        write_with_retry(&nodes, 4, "k4", std::time::Duration::from_secs(30)).await;
+        write_with_retry(&nodes, 4, "k4", std::time::Duration::from_secs(10)).await;
         for i in 0..3 {
             servers[i].abort();
             let _ = nodes[i].shutdown().await;
