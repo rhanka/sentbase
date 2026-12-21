@@ -729,10 +729,19 @@ interface ContainerState {
   terminated?: { exitCode?: number; reason?: string; message?: string; finishedAt?: string };
 }
 
+interface ContainerStatus {
+  name?: string;
+  state?: ContainerState;
+  lastState?: ContainerState;
+  ready?: boolean;
+  started?: boolean;
+  restartCount?: number;
+}
+
 interface PodState {
   phase?: string;
-  initContainerStatuses?: Array<{ name?: string; state?: ContainerState; lastState?: ContainerState }>;
-  containerStatuses?: Array<{ name?: string; state?: ContainerState; ready?: boolean }>;
+  initContainerStatuses?: ContainerStatus[];
+  containerStatuses?: ContainerStatus[];
 }
 
 async function readPodState(podName: string): Promise<PodState> {
@@ -743,8 +752,17 @@ async function readPodState(podName: string): Promise<PodState> {
   return pod.status ?? {};
 }
 
+/**
+ * The node container has successfully started: it is in the running state
+ * AND the kubelet has marked it started (the startup probe passed). With a
+ * native sidecar stager, the node container can briefly show a running
+ * state before the startup probe kills it — the `started` flag is the
+ * authoritative signal that the first-publication gate opened.
+ */
 function nodeContainerStarted(state: PodState): boolean {
-  return (state.containerStatuses ?? []).some((c) => c.name === "opendb-node" && c.state?.running !== undefined);
+  return (state.containerStatuses ?? []).some(
+    (c) => c.name === "opendb-node" && c.state?.running !== undefined && c.started === true
+  );
 }
 
 function initContainerState(state: PodState, name: string): ContainerState | undefined {
@@ -972,43 +990,53 @@ async function applyLabManifests(): Promise<void> {
 
 /**
  * Step 5a (gate closed): with the per-pod source directories empty, the
- * stager init container cannot read a `current` pointer, so it fails and
- * the kubelet retries it; the node container is never created. This is the
+ * sidecar stager cannot stage any generation, so the `published` marker
+ * never exists and the node container's startup probe keeps failing. The
+ * node container never reaches `started: true`. This is the
  * first-publication gate of §12.2 holding node start.
+ *
+ * With a native sidecar (restartPolicy: Always) the stager does NOT crash
+ * on an empty source — its watch loop keeps retrying (`stage_once ||
+ * true; sleep`). The gate is the node container's startup probe, not the
+ * stager's exit code.
  */
 async function verifyGateClosed(): Promise<void> {
   console.log("lab: phase A — source directories empty, the gate must hold node start");
   await applyLabManifests();
 
+  // Wait for the pods to be scheduled and the node container to attempt
+  // starting (and fail its startup probe). The node container must never
+  // reach started=true while the source is empty.
   await waitForPodCondition(
-    "pods reach the peer-tls-stager init failure",
+    "pods scheduled with node container attempting start",
     POD_NAMES,
     (state) => {
-      const stager = initContainerState(state, "peer-tls-stager");
-      const last = (state.initContainerStatuses ?? []).find((c) => c.name === "peer-tls-stager")?.lastState;
-      return (
-        stager?.waiting?.reason === "CrashLoopBackOff" ||
-        stager?.terminated?.exitCode !== undefined ||
-        last?.terminated?.exitCode !== undefined
-      );
+      const node = (state.containerStatuses ?? []).find((c) => c.name === "opendb-node");
+      // The node container exists in some state (waiting, running, or
+      // terminated) — the kubelet has tried to start it.
+      return node !== undefined && node.state !== undefined;
     },
     120_000
   ).catch((error) => {
-    record("gate closed: stager init fails on empty source", "failed", formatError(error));
+    record("gate closed: node container attempts start on empty source", "failed", formatError(error));
     throw error;
   });
+
+  // Give the startup probe time to fail at least once (failureThreshold 60
+  // at periodSeconds 1, but the first failure is visible within seconds).
+  await delay(10_000);
 
   const states = await Promise.all(POD_NAMES.map((p) => readPodState(p)));
   const anyNodeStarted = states.some((s) => nodeContainerStarted(s));
   const details = states
     .map((s, i) => {
+      const node = (s.containerStatuses ?? []).find((c) => c.name === "opendb-node");
       const stager = initContainerState(s, "peer-tls-stager");
-      const verifier = initContainerState(s, "pgwire-verifier");
       return (
         `${POD_NAMES[i]} phase=${s.phase ?? "?"} ` +
-        `verifier=${verifier?.terminated?.exitCode ?? verifier?.waiting?.reason ?? "?"} ` +
-        `stager=${stager?.waiting?.reason ?? stager?.terminated?.exitCode ?? "?"} ` +
-        `nodeContainer=${nodeContainerStarted(s) ? "started" : "absent"}`
+        `node=${node?.state?.running ? "running" : node?.state?.waiting?.reason ?? node?.state?.terminated?.reason ?? "?"} ` +
+        `started=${node?.started ?? false} restarts=${node?.restartCount ?? 0} ` +
+        `stager=${stager?.running ? "running(sidecar)" : stager?.waiting?.reason ?? stager?.terminated?.exitCode ?? "?"}`
       );
     })
     .join("; ");
