@@ -14,8 +14,8 @@ use opendb_consensus::peer_tls::{
     StartupDecision11f, StartupDirClass, cleanup_stale_peer_temp_files,
     evaluate_startup_classification, extract_cert_validity_secs, extract_leaf_spki_der,
     inspect_startup_dir, is_valid_dns1123_label, is_valid_dns1123_subdomain,
-    read_and_validate_latch_file, reestablish_latch_durability,
-    write_peer_enforced_latch_durable, write_peer_identity_durable,
+    read_and_validate_latch_file, reestablish_latch_durability, write_peer_enforced_latch_durable,
+    write_peer_identity_durable,
 };
 use ring::digest::{SHA256, digest};
 use rustls_pki_types::{CertificateDer, UnixTime};
@@ -749,18 +749,16 @@ pub(crate) fn finalize_peer_tls_identity(
     prepared: &PreparedPeerTls,
 ) -> anyhow::Result<()> {
     cleanup_stale_peer_temp_files(data_dir);
-    let cluster = prepared
-        .cluster
-        .as_deref()
-        .or_else(|| {
-            prepared
-                .classification
-                .latch_to_write
-                .as_ref()
-                .map(|l| l.cluster.as_str())
-        });
-    let apply_latch = |latch: &opendb_consensus::peer_tls::PeerEnforcedLatchFile| -> anyhow::Result<()> {
-        write_peer_enforced_latch_durable(
+    let cluster = prepared.cluster.as_deref().or_else(|| {
+        prepared
+            .classification
+            .latch_to_write
+            .as_ref()
+            .map(|l| l.cluster.as_str())
+    });
+    let apply_latch =
+        |latch: &opendb_consensus::peer_tls::PeerEnforcedLatchFile| -> anyhow::Result<()> {
+            write_peer_enforced_latch_durable(
             data_dir,
             latch,
             LatchWriteCrashPoint::None,
@@ -772,14 +770,14 @@ pub(crate) fn finalize_peer_tls_identity(
                 outcome.error.unwrap_or_default()
             )
         })?;
-        let persisted = read_and_validate_latch_file(data_dir, &latch.cluster, node_id)
-            .map_err(|err| anyhow::anyhow!("re-read enforcement latch: {err}"))?;
-        prepared
-            .runtime
-            .initialize_from_durable_latch(&persisted)
-            .map_err(|err| anyhow::anyhow!("activate enforcement latch: {err}"))?;
-        Ok(())
-    };
+            let persisted = read_and_validate_latch_file(data_dir, &latch.cluster, node_id)
+                .map_err(|err| anyhow::anyhow!("re-read enforcement latch: {err}"))?;
+            prepared
+                .runtime
+                .initialize_from_durable_latch(&persisted)
+                .map_err(|err| anyhow::anyhow!("activate enforcement latch: {err}"))?;
+            Ok(())
+        };
     match &prepared.classification.decision {
         StartupDecision11f::Proceed | StartupDecision11f::ProceedPhase2Unlatched => Ok(()),
         StartupDecision11f::WriteIdentity => {
@@ -789,8 +787,8 @@ pub(crate) fn finalize_peer_tls_identity(
             Ok(())
         }
         StartupDecision11f::AdoptLegacyIdentity => {
-            let cluster =
-                cluster.context("cluster name required for legacy adoption of peer-identity.json")?;
+            let cluster = cluster
+                .context("cluster name required for legacy adoption of peer-identity.json")?;
             tracing::warn!(
                 data_dir = %data_dir.display(),
                 cluster,
@@ -813,8 +811,8 @@ pub(crate) fn finalize_peer_tls_identity(
             apply_latch(latch)
         }
         StartupDecision11f::AdoptLegacyIdentityThenLatch => {
-            let cluster =
-                cluster.context("cluster name required for legacy adoption of peer-identity.json")?;
+            let cluster = cluster
+                .context("cluster name required for legacy adoption of peer-identity.json")?;
             tracing::warn!(
                 data_dir = %data_dir.display(),
                 cluster,
@@ -1042,7 +1040,10 @@ mod tests {
         ]);
         let err =
             run_peer_tls_check_at(&cfg_imm_perm, fixture_now()).expect_err("immediate non-strict");
-        assert!(err.to_string().contains("OPENDB_PEER_TLS_ENFORCE"), "{err:#}");
+        assert!(
+            err.to_string().contains("OPENDB_PEER_TLS_ENFORCE"),
+            "{err:#}"
+        );
 
         let cfg_strict_no_mat = parse_config_isolated([
             "opendb-node",
@@ -1089,7 +1090,10 @@ mod tests {
         let prepared =
             prepare_peer_tls_startup_at(&cfg_legacy, fixture_now()).expect("legacy defaults off");
         assert_eq!(prepared.runtime.mode(), PeerTlsMode::Off);
-        assert_eq!(prepared.classification.decision, StartupDecision11f::Proceed);
+        assert_eq!(
+            prepared.classification.decision,
+            StartupDecision11f::Proceed
+        );
         assert!(!rr.join("peer-identity.json").exists());
     }
 
