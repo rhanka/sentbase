@@ -1634,6 +1634,18 @@ async function scenarioCaRotation(): Promise<void> {
     `single anchor=${finalOk} processGeneration unchanged=${stillNoRestart} ` +
     `reloadErrors=${JSON.stringify(finalStatus.map((s) => s?.peerTls?.reload?.lastError ?? null))}`
   );
+
+  // Promote ca2 to be THE ca pair in PKI_PRIVATE, so subsequent scenarios
+  // (d: foreign cert) sign with the current CA. Without this, ca.crt would
+  // hold ca2 while ca.key still holds ca1's key — a mismatch that fails
+  // openssl signing with "CA certificate and CA private key do not match".
+  rmSync(join(PKI_PRIVATE, "ca.key"), { force: true });
+  rmSync(join(PKI_PRIVATE, "ca.crt"), { force: true });
+  renameSync(ca2Key, join(PKI_PRIVATE, "ca.key"));
+  renameSync(ca2Crt, join(PKI_PRIVATE, "ca.crt"));
+  chmodSync(join(PKI_PRIVATE, "ca.key"), 0o600);
+  chmodSync(join(PKI_PRIVATE, "ca.crt"), 0o600);
+  console.log("lab: ca2 promoted to the current CA pair in PKI_PRIVATE");
 }
 
 // ----- Scenario (d): foreign-cluster certificate refused ---------------------
