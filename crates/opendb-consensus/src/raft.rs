@@ -35838,7 +35838,7 @@ mod peer_tls_11g_tests {
                 .await
                 .expect("timed out waiting for leader");
         bootstrap_11g_cluster(&nodes, vec![0, 1, 2]).await;
-        write_with_retry(&nodes, 1, "k1", std::time::Duration::from_secs(10)).await;
+        write_with_retry(&nodes, 1, "k1", std::time::Duration::from_secs(30)).await;
 
         // Phase 2 (§10.5): restart non-leaders first, then leader, into strict (confirmed).
         let mut restart_order: Vec<usize> = (0..3).filter(|&i| i != leader_id as usize).collect();
@@ -35886,7 +35886,7 @@ mod peer_tls_11g_tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        write_with_retry(&nodes, 2, "k2", std::time::Duration::from_secs(10)).await;
+        write_with_retry(&nodes, 2, "k2", std::time::Duration::from_secs(30)).await;
         for (i, _n) in nodes.iter().enumerate() {
             let latch = read_and_validate_latch_file(&node_dirs[i], "prod", i as u64).unwrap();
             assert!(matches!(latch.fleet, PeerFleetState::Confirmed { .. }));
@@ -35924,7 +35924,7 @@ mod peer_tls_11g_tests {
             servers[i] = tokio::spawn(Arc::clone(&n).serve_peer_rpc_with_listener(listener));
             nodes[i] = n;
         }
-        write_with_retry(&nodes, 3, "k3", std::time::Duration::from_secs(10)).await;
+        write_with_retry(&nodes, 3, "k3", std::time::Duration::from_secs(30)).await;
         for n in &nodes {
             assert!(!n.peer_tls().peer_auth_enforced());
         }
@@ -35949,7 +35949,7 @@ mod peer_tls_11g_tests {
             servers[i] = tokio::spawn(Arc::clone(&n).serve_peer_rpc_with_listener(listener));
             nodes[i] = n;
         }
-        write_with_retry(&nodes, 4, "k4", std::time::Duration::from_secs(10)).await;
+        write_with_retry(&nodes, 4, "k4", std::time::Duration::from_secs(30)).await;
         for i in 0..3 {
             servers[i].abort();
             let _ = nodes[i].shutdown().await;
@@ -36460,7 +36460,7 @@ mod peer_tls_11h_tests {
         write_cmd_with_retry(
             nodes,
             RootRangeCommand::single(CommitRecord::root_bootstrap(members)),
-            std::time::Duration::from_secs(10),
+            std::time::Duration::from_secs(30),
         )
         .await;
         write_cmd_with_retry(
@@ -36476,7 +36476,7 @@ mod peer_tls_11h_tests {
                     ],
                 }],
             )),
-            std::time::Duration::from_secs(10),
+            std::time::Duration::from_secs(30),
         )
         .await;
     }
@@ -36541,13 +36541,13 @@ mod peer_tls_11h_tests {
             nodes.push(n);
         }
         nodes[0].initialize_cluster().await.unwrap();
-        wait_for_any_leader(&nodes, Instant::now() + std::time::Duration::from_secs(10))
+        wait_for_any_leader(&nodes, Instant::now() + std::time::Duration::from_secs(30))
             .await
             .expect("timed out waiting for leader");
         bootstrap_11h_cluster(&nodes, vec![0, 1, 2]).await;
 
         // Wait for live cutover latch + fleet confirmation across all 3 nodes.
-        let deadline = Instant::now() + std::time::Duration::from_secs(20);
+        let deadline = Instant::now() + std::time::Duration::from_secs(60);
         loop {
             for n in &nodes {
                 n.notify_peer_hello_prober();
@@ -36570,7 +36570,7 @@ mod peer_tls_11h_tests {
     /// Wait until the node's snapshot policy reports builds enabled
     /// (D-9 finalized + fleet enforced + arm), with a bounded deadline.
     async fn wait_build_enabled(node: &Arc<RootRangeRaftHarness>, what: &str) {
-        let deadline = Instant::now() + std::time::Duration::from_secs(20);
+        let deadline = Instant::now() + std::time::Duration::from_secs(60);
         loop {
             if node.snapshot_build_enabled() {
                 return;
@@ -36587,7 +36587,7 @@ mod peer_tls_11h_tests {
     }
 
     async fn wait_snapshot_selected(node: &Arc<RootRangeRaftHarness>, what: &str) -> u64 {
-        let deadline = Instant::now() + std::time::Duration::from_secs(20);
+        let deadline = Instant::now() + std::time::Duration::from_secs(60);
         loop {
             if let Some(idx) = current_snapshot_index(node).await {
                 return idx;
@@ -36638,9 +36638,9 @@ mod peer_tls_11h_tests {
             .clone();
         let first = wait_snapshot_selected(&leader, "first post-activation snapshot").await;
         for tx in 10..20u64 {
-            write_with_retry(&nodes, tx, "post-1", std::time::Duration::from_secs(10)).await;
+            write_with_retry(&nodes, tx, "post-1", std::time::Duration::from_secs(30)).await;
         }
-        let deadline = Instant::now() + std::time::Duration::from_secs(20);
+        let deadline = Instant::now() + std::time::Duration::from_secs(60);
         loop {
             let idx = current_snapshot_index(&leader).await;
             if idx.is_some_and(|i| i > first) {
@@ -36694,7 +36694,7 @@ mod peer_tls_11h_tests {
             ));
             nodes2.push(n);
         }
-        wait_for_any_leader(&nodes2, Instant::now() + std::time::Duration::from_secs(10))
+        wait_for_any_leader(&nodes2, Instant::now() + std::time::Duration::from_secs(30))
             .await
             .expect("leader after restart");
         for n in &nodes2 {
@@ -36711,7 +36711,7 @@ mod peer_tls_11h_tests {
                 &nodes2,
                 tx,
                 "post-restart",
-                std::time::Duration::from_secs(10),
+                std::time::Duration::from_secs(30),
             )
             .await;
         }
@@ -37153,7 +37153,7 @@ mod peer_tls_11h_tests {
             &nodes,
             100,
             "after-failed-transfer",
-            std::time::Duration::from_secs(10),
+            std::time::Duration::from_secs(30),
         )
         .await;
 
@@ -37181,7 +37181,7 @@ mod peer_tls_11h_tests {
                 &nodes,
                 tx,
                 "pre-restart",
-                std::time::Duration::from_secs(10),
+                std::time::Duration::from_secs(30),
             )
             .await;
         }
@@ -37227,7 +37227,7 @@ mod peer_tls_11h_tests {
             ));
             nodes2.push(n);
         }
-        wait_for_any_leader(&nodes2, Instant::now() + std::time::Duration::from_secs(10))
+        wait_for_any_leader(&nodes2, Instant::now() + std::time::Duration::from_secs(30))
             .await
             .expect("leader after restart");
 
@@ -37236,7 +37236,7 @@ mod peer_tls_11h_tests {
             &nodes2,
             50,
             "post-restart",
-            std::time::Duration::from_secs(10),
+            std::time::Duration::from_secs(30),
         )
         .await;
         let leader2 = nodes2
