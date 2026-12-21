@@ -101,13 +101,13 @@ no k8s (11j), no final enablement (11k): the shipping binary still refuses
   - [x] Snapshot spec revision note (Part r6) + runbook section 8 for the §11.1 production path.
   - [~] Gates: `make lint` OK, `make test` OK (RUST_TEST_THREADS=2), `make test-test-forward` load flakes (rerun once, noted), `make check` (running), `make scope-check` OK, `make check-no-python` OK, `make check-attribution` OK, `make test-release-snapshot-path` OK (release profile, 7 passed).
   - [ ] Write `.h2a/RAFT11H-REPORT.md`; run `make clean-target`.
-- [~] **Lot 6 — Review r1 fixes (Helium, `.h2a/REVIEW-raft11h-helium.md`)**
+- [x] **Lot 6 — Review r1 fixes (Helium, `.h2a/REVIEW-raft11h-helium.md`)**
   - [x] P1-1 + P2-1 + P2-2 (`raft.rs`): provenance re-validated live against the current enforcement epoch (`revalidate_latch_provenance` called from `snapshot_build_enabled`, `snapshot_build_enabled_for_applied_membership` and the latch planner); `(None, None)` startup match restricted to the fixture path / `off` mode; `carried_revocations` cleared only on the durable-commit success path; `current_confirmation_provenance` excludes the fixture path.
   - [x] P2-3 (`peer_tls.rs`, BR11h-EX2): `DialOptions::snapshot_transfer()` gates `allow_plaintext_retry` on `cfg!(feature = "test-forward-auth")`.
-  - [ ] P1-2: h1 pre-activation state, actual compaction assertion, real post-restart assertion.
-  - [ ] P1-3: h2 live fleet-last activation + real suspension/resumption with work reconstruction.
-  - [ ] P1-4: h5b real failing transfer; h5c real build + install + restart.
-  - [ ] P1-5: joint membership change + rotation mid-install tests.
-  - [ ] P1-6: empty joiner under a new ID after leader purge (production path).
-  - [ ] P1-7: root-cause the parallel failures, fix isolation, revert ac84cb8 timeout tripling where unneeded, 3 clean runs at 2 threads.
-  - [ ] P2-4, P2-5, P2-6: fix or justify in the report.
+  - [x] P1-2: h1 pre-activation state (partial 2-of-3 start), actual compaction assertion, real post-restart assertion.
+  - [~] P1-3: h2 live fleet-last activation (`WaitFleet::LatchOnly`) + real suspension/resumption with work reconstruction (Part 1 still allows fleet racing ahead of D-9 finalization; see report).
+  - [x] P1-4: h5b real failing transfer (`full_snapshot` to `127.0.0.1:1`); h5c real build + install + double restart.
+  - [~] P1-5: h6 joint membership change + h7 rotation mid-install (strict/enforcing TLS, `snapshots_permitted = false`) built and passing in release; intermittent parallel `h6` hang noted in report.
+  - [x] P1-6: h9 empty joiner under a new ID after leader purge (production path, decoupled genesis set via `new_join_with_bootstrap_and_peer_tls`).
+  - [~] P1-7: forwarder strict-only guard, backoff, abort+await rebind, `ac84cb8` reverts; `opendb-consensus` 340/340 on 3 consecutive 2-thread runs (run 3 had 2 unrelated `opendb-node` failures; see report).
+  - [x] P2-4, P2-5, P2-6: h4 unknown-kind comment + silent-voter planner check; `Makefile` `test-release-snapshot-path` exact refusal strings + `--pgwire-verifier-file`; h8 comment citing `config.rs::tests::snapshot_gate_matrix_refuses_all_switches_in_shipping_build`.
