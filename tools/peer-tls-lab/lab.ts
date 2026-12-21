@@ -59,6 +59,7 @@ import { execFile, spawn } from "node:child_process";
 import { createConnection } from "node:net";
 import {
   chmodSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   realpathSync,
@@ -213,15 +214,76 @@ async function clusterExists(): Promise<boolean> {
   }
 }
 
+/**
+ * Canonicalize the lab directory BEFORE any side effect in clusterUp
+ * (review R2-P1-4): walk up to the nearest existing ancestor, realpath
+ * it, and re-join the remaining segments; refuse when the result escapes
+ * the worktree, and refuse when the kubeconfig path exists as a symlink.
+ * A symlinked tmp/peer-tls-lab must be refused before the rmSync calls,
+ * the k3d create, and the kubeconfig write can follow it outside.
+ * Returns the canonical lab directory.
+ */
+function canonicalLabDirOrRefuse(): string {
+  const canonicalRoot = realpathSync(repoRoot);
+  const segments: string[] = [];
+  let cursor = LAB_DIR;
+  let canonicalLabDir: string | null = null;
+  while (canonicalLabDir === null) {
+    try {
+      canonicalLabDir = realpathSync(cursor);
+      for (const segment of segments.reverse()) {
+        canonicalLabDir = join(canonicalLabDir as string, segment);
+      }
+    } catch {
+      const parent = dirname(cursor);
+      if (parent === cursor) {
+        throw new KubeSafetyError(`cannot canonicalize the lab directory ${LAB_DIR}; refusing to continue`);
+      }
+      segments.push(cursor.slice(parent.length + 1));
+      cursor = parent;
+    }
+  }
+  const rel = relative(canonicalRoot, canonicalLabDir);
+  if (rel.startsWith("..") || isAbsolute(rel)) {
+    throw new KubeSafetyError(
+      `lab directory ${LAB_DIR} resolves to ${canonicalLabDir}, outside this worktree (${canonicalRoot}). ` +
+        "Refusing to delete, create, or write anything through a path outside the worktree."
+    );
+  }
+  try {
+    if (lstatSync(LAB_KUBECONFIG).isSymbolicLink()) {
+      throw new KubeSafetyError(
+        `kubeconfig path ${LAB_KUBECONFIG} is a symlink; refusing to write through it. ` +
+          "Remove the symlink and let the lab create its own kubeconfig file."
+      );
+    }
+  } catch (error) {
+    if (error instanceof KubeSafetyError) throw error;
+    // ENOENT: no kubeconfig yet — the normal first-`up` path.
+  }
+  return canonicalLabDir;
+}
+
 async function clusterUp(): Promise<void> {
+  // Containment first (R2-P1-4): no rmSync, k3d call, or kubeconfig write
+  // may run before the canonical lab-dir check passes.
+  const expectedKubeconfig = join(canonicalLabDirOrRefuse(), "kubeconfig");
+
   // If KUBECONFIG is set, it must already point at the lab's own
-  // kubeconfig path (review P2-2): silently accepting an unrelated
-  // kubeconfig inside the worktree (another lab's cluster) would surprise
-  // callers by overwriting LAB_KUBECONFIG and reassigning the env var.
+  // kubeconfig path (review P2-2), compared canonically: silently
+  // accepting an unrelated kubeconfig inside the worktree (another lab's
+  // cluster) would surprise callers by overwriting LAB_KUBECONFIG and
+  // reassigning the env var.
   const kubeconfigEnv = process.env.KUBECONFIG;
   if (kubeconfigEnv !== undefined && kubeconfigEnv.trim() !== "") {
     const pointed = resolve(kubeconfigEnv);
-    if (pointed !== LAB_KUBECONFIG) {
+    let pointedCanonical: string;
+    try {
+      pointedCanonical = realpathSync(pointed);
+    } catch {
+      pointedCanonical = pointed === LAB_KUBECONFIG ? expectedKubeconfig : pointed;
+    }
+    if (pointedCanonical !== expectedKubeconfig) {
       throw new KubeSafetyError(
         `KUBECONFIG is set to ${pointed}, but the lab only runs against its own ` +
           `kubeconfig ${LAB_KUBECONFIG}. Unset KUBECONFIG or point it at the lab's ` +
