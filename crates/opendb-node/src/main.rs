@@ -252,9 +252,9 @@ async fn main() -> anyhow::Result<()> {
 /// Constructs the production TLS-only forward ingress (ODB-RAFT-11i, spec §11.2).
 /// Not called from `main()` while `validate_forwarding_gates()` still refuses
 /// `OPENDB_FORWARD_WRITES=on` in shipping builds (enablement belongs to lot 11k
-/// pending OQ-11).
+/// pending OQ-11); exercised directly by in-process TLS forwarding tests.
 #[allow(dead_code)]
-fn build_tls_forward_server(
+pub(crate) fn build_tls_forward_server(
     config: &NodeConfig,
     shared: Arc<SharedDatabase>,
 ) -> Option<Arc<opendb_consensus::forward::TlsForwardServer>> {

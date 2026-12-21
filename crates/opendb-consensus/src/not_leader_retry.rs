@@ -789,7 +789,7 @@ mod clock_tests {
     use super::*;
     use std::future::Future;
     use std::pin::Pin;
-    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::task::{Context, Poll, Waker};
 
     /// Deterministic virtual monotonic clock with controllable rate and suspend epoch.
@@ -1077,51 +1077,7 @@ mod clock_tests {
         assert_eq!(polls.load(Ordering::SeqCst), 1);
     }
 
-    #[test]
-    fn outcome_unknown_08007_at_d_yields_single_effect_and_no_replay() {
-        // Pure virtual-clock state machine modeling §11.2 / §3.8:
-        // unit enqueued before S', Raft core delayed past D, client observes
-        // 08007 at D, single-forward guard prevents replay, eventual apply
-        // produces exactly one effect.
-        let origin_clock = VirtualClock::new(Duration::ZERO);
-        let leader_clock = VirtualClock::new(Duration::from_secs(50));
-        let budgets = write_budgets(10_000, 2_000);
-        let origin_d = origin_clock.now() + budgets.deadline;
-        let guard = SuspendGuard::capture(&leader_clock);
-        let anchor = ForwardBudgetsAnchor::from_wire_budgets(
-            budgets.submission.as_millis() as u32,
-            budgets.deadline.as_millis() as u32,
-            leader_clock.now(),
-            guard,
-            budgets.deadline,
-        )
-        .expect("anchor");
-
-        let mut single_forward = SingleForwardGuard::new();
-        assert!(single_forward.mark_forwarded());
-        let enqueued = AtomicBool::new(false);
-        let applied_effects = AtomicU64::new(0);
-
-        // Enqueue succeeds at t = 100 ms (before S').
-        leader_clock.advance(Duration::from_millis(100));
-        assert!(anchor.check_before_handoff(&leader_clock).is_ok());
-        enqueued.store(true, Ordering::SeqCst);
-
-        // Advance past origin D while Raft commit is still unresolved.
-        origin_clock.set(origin_d);
-        leader_clock.advance(Duration::from_millis(9_900));
-        assert!(anchor.is_outcome_expired(&leader_clock));
-        let client_outcome = if enqueued.load(Ordering::SeqCst) {
-            "08007"
-        } else {
-            "57P03"
-        };
-        assert_eq!(client_outcome, "08007");
-        // Replay MUST be suppressed after 08007.
-        assert!(!single_forward.mark_forwarded());
-
-        // Leader eventually applies the already-enqueued proposal once.
-        applied_effects.fetch_add(1, Ordering::SeqCst);
-        assert_eq!(applied_effects.load(Ordering::SeqCst), 1);
-    }
+    // NOTE (Review r1 P1-1): the real-path 08007 single-effect / no-replay test
+    // lives in `raft::peer_tls_11i_tests::peer_tls_11i_unresolved_commit_answers_08007_single_effect_no_replay`,
+    // driving a real `TlsForwardServer` -> `submit_expect` with `pause_apply`.
 }

@@ -1882,6 +1882,55 @@ pub(crate) struct RootRangeRaftHarness {
     background_builds_join_pending: Arc<AtomicBool>,
 }
 
+/// Polls a Raft enqueue future while re-checking `ForwardSubmissionGuard`
+/// (suspend epoch, monotonic submission cutoff, fleet enforcement) and
+/// `fence.submission` before every poll, including wakeups after
+/// `Poll::Pending` (spec §11.2, Review r1 P2-3).
+async fn poll_submit_with_guard<F, T, E>(
+    enqueue: F,
+    fence: &RaftWriteFence,
+    is_fleet_enforced: impl Fn() -> bool,
+) -> OpenDbResult<T>
+where
+    F: Future<Output = Result<T, E>>,
+    E: std::fmt::Display,
+{
+    tokio::pin!(enqueue);
+    let expired = || OpenDbError::Busy("proposal deadline expired before enqueue".to_owned());
+    let send = std::future::poll_fn(|cx| {
+        if let Some(guard) = fence.clock_guard.as_ref() {
+            // PENDING OQ-11: on SystemMonotonicClock, suspend_epoch() is always 0,
+            // so has_suspended() is a no-op in production builds until OQ-11 lands.
+            if guard.suspend_guard.has_suspended(&*guard.clock) {
+                return std::task::Poll::Ready(Err(OpenDbError::Busy(
+                    "monotonic clock suspend detected before enqueue".to_owned(),
+                )));
+            }
+            if guard.clock.now() >= guard.submission_cutoff {
+                return std::task::Poll::Ready(Err(expired()));
+            }
+            if guard.require_fleet_enforced && !is_fleet_enforced() {
+                return std::task::Poll::Ready(Err(OpenDbError::Busy(
+                    "peer fleet ceased to be enforced before enqueue".to_owned(),
+                )));
+            }
+        }
+        if Instant::now() >= fence.submission {
+            return std::task::Poll::Ready(Err(expired()));
+        }
+        enqueue.as_mut().poll(cx).map(|result| {
+            result.map_err(|err| {
+                OpenDbError::Busy(format!("Raft queue closed before enqueue: {err}"))
+            })
+        })
+    });
+    tokio::select! {
+        biased;
+        _ = tokio::time::sleep_until(fence.submission) => Err(expired()),
+        result = send => result,
+    }
+}
+
 impl RootRangeRaftHarness {
     #[allow(dead_code)]
     pub(crate) async fn new(
@@ -2705,40 +2754,8 @@ impl RootRangeRaftHarness {
             [command],
             WriteOption::expect_leader(fence.leader).with_last_log_id(fence.base),
         );
-        tokio::pin!(enqueue);
-        let expired = || OpenDbError::Busy("proposal deadline expired before enqueue".to_owned());
-        let send = std::future::poll_fn(|cx| {
-            if let Some(guard) = fence.clock_guard.as_ref() {
-                // PENDING OQ-11: on SystemMonotonicClock, suspend_epoch() is always 0,
-                // so has_suspended() is a no-op in production builds until OQ-11 lands.
-                if guard.suspend_guard.has_suspended(&*guard.clock) {
-                    return std::task::Poll::Ready(Err(OpenDbError::Busy(
-                        "monotonic clock suspend detected before enqueue".to_owned(),
-                    )));
-                }
-                if guard.clock.now() >= guard.submission_cutoff {
-                    return std::task::Poll::Ready(Err(expired()));
-                }
-                if guard.require_fleet_enforced && !self.peer_fleet_enforced() {
-                    return std::task::Poll::Ready(Err(OpenDbError::Busy(
-                        "peer fleet ceased to be enforced before enqueue".to_owned(),
-                    )));
-                }
-            }
-            if Instant::now() >= fence.submission {
-                return std::task::Poll::Ready(Err(expired()));
-            }
-            enqueue.as_mut().poll(cx).map(|result| {
-                result.map_err(|err| {
-                    OpenDbError::Busy(format!("Raft queue closed before enqueue: {err}"))
-                })
-            })
-        });
-        let mut stream = tokio::select! {
-            biased;
-            _ = tokio::time::sleep_until(fence.submission) => return Err(expired()),
-            result = send => result?,
-        };
+        let mut stream =
+            poll_submit_with_guard(enqueue, &fence, || self.peer_fleet_enforced()).await?;
         let expiry = Instant::now() + reservation_timeout;
         let (sender, receiver) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
@@ -40054,5 +40071,287 @@ mod peer_tls_11i_tests {
             rtt_us.len()
         );
         srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn peer_tls_11i_poll_submit_with_guard_aborts_on_suspend_after_pending_poll() {
+        // Review r1 P2-3: prove suspend is re-checked on the poll *after*
+        // enqueue returned Poll::Pending, not only on the very first poll.
+        struct PendingOnceThenReady {
+            clock: Arc<VirtualTestClock>,
+            polls: Arc<AtomicUsize>,
+        }
+        impl std::future::Future for PendingOnceThenReady {
+            type Output = Result<(), &'static str>;
+            fn poll(
+                self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Self::Output> {
+                let n = self.polls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // Simulate suspend arriving while the enqueue future is pending,
+                    // then wake the task so submit_expect re-polls through the guard.
+                    self.clock.trigger_suspend();
+                    cx.waker().wake_by_ref();
+                    std::task::Poll::Pending
+                } else {
+                    std::task::Poll::Ready(Ok(()))
+                }
+            }
+        }
+        let clock = VirtualTestClock::new();
+        let suspend_guard = SuspendGuard::capture(&*clock);
+        let polls = Arc::new(AtomicUsize::new(0));
+        let fence = RaftWriteFence {
+            leader: openraft::impls::leader_id_adv::LeaderId {
+                term: 1,
+                node_id: 0,
+            },
+            base: openraft::LogId {
+                leader_id: openraft::impls::leader_id_adv::LeaderId {
+                    term: 1,
+                    node_id: 0,
+                },
+                index: 1,
+            },
+            submission: Instant::now() + std::time::Duration::from_secs(5),
+            outcome: Instant::now() + std::time::Duration::from_secs(10),
+            clock_guard: Some(ForwardSubmissionGuard {
+                clock: Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+                suspend_guard,
+                submission_cutoff: std::time::Duration::from_secs(5),
+                require_fleet_enforced: true,
+            }),
+        };
+        let err = poll_submit_with_guard(
+            PendingOnceThenReady {
+                clock: Arc::clone(&clock),
+                polls: Arc::clone(&polls),
+            },
+            &fence,
+            || true,
+        )
+        .await
+        .expect_err("suspend between Pending and re-poll must abort before second enqueue poll");
+        assert!(
+            matches!(&err, OpenDbError::Busy(msg) if msg.contains("monotonic clock suspend")),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(
+            polls.load(Ordering::SeqCst),
+            1,
+            "enqueue future must not be polled again after suspend"
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_tls_11i_unresolved_commit_answers_08007_single_effect_no_replay() {
+        // Review r1 P1-1: real-path 08007 test (replaces the self-fulfilling
+        // virtual-clock bookkeeping test). Drives a real TlsForwardServer ->
+        // RootRange::begin_proposal_until -> Proposal::with_submission_guard ->
+        // submit_expect with Raft apply paused. The client observes 08007 at D,
+        // SingleForwardGuard refuses replay, and releasing apply yields
+        // exactly one WAL effect.
+        let dir0 = tempfile::tempdir().expect("dir0");
+        let dir1 = tempfile::tempdir().expect("dir1");
+        let l0 = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr0 = l0.local_addr().expect("addr0").to_string();
+        drop(l0);
+        let tp = AdjustableTimeProvider::new(T0);
+        let addrs = vec![(0_u64, addr0.clone())];
+        let rt0 = build_strict_runtime_for_node(dir0.path(), 0, &addrs, tp.clone(), false);
+        let rt1 = build_strict_runtime_for_node(
+            dir1.path(),
+            1,
+            &[(1_u64, "127.0.0.1:17401".to_owned())],
+            tp.clone(),
+            true,
+        );
+        let (rr0, srv0) = RootRange::new_raft_backed_with_peer_tls(
+            dir0.path(),
+            0,
+            vec![RootRangePeer {
+                node_id: 0,
+                addr: addr0.clone(),
+            }],
+            opendb_storage::wal_writer::WalCommitDelay::default(),
+            SnapshotConfig::default_for_build(),
+            Arc::clone(&rt0),
+        )
+        .await
+        .expect("rr0");
+        srv0.initialize_cluster().await.expect("init");
+        srv0.wait_for_leader(0, std::time::Duration::from_secs(10))
+            .await
+            .expect("leader");
+        srv0.ensure_leader().await.expect("ensure leader");
+
+        let rstat = rr0.raft_status().await.expect("raft status");
+        let live_mem = canonical_membership_record(
+            rstat.membership_log_id.expect("membership log id"),
+            vec![rstat.voters],
+            rstat.learners,
+            vec![PeerMemberAddress {
+                node_id: 0,
+                address: rr0.effective_member_addr(0).expect("member 0 addr"),
+            }],
+        );
+        rt0.observe_membership(Some(live_mem.clone()), Some(live_mem.clone()));
+        let confirm = rt0
+            .attempt_fleet_confirm(|| (Some(live_mem.clone()), Some(live_mem.clone())))
+            .await;
+        assert!(
+            matches!(
+                confirm,
+                crate::peer_tls::FleetRewriteOutcome::Confirmed
+                    | crate::peer_tls::FleetRewriteOutcome::NoChange
+            ),
+            "fleet confirm failed: {confirm:?}"
+        );
+        assert!(rr0.peer_fleet_enforced());
+        assert!(rt1.peer_fleet_enforced());
+
+        // Bootstrap root descriptor so baseline WAL length is 1.
+        rr0.ensure_bootstrapped().await.expect("bootstrap");
+        rr0.set_write_deadline(std::time::Duration::from_secs(5));
+        assert_eq!(rr0.replay().await.expect("replay seed").len(), 1);
+
+        // Build a real TlsForwardServer that runs the real proposal + submit_expect path.
+        // Allow node 1 as a forward member via a wrapper gate backed by rr0's live gate.
+        struct LiveLeaderPlusNode1(Arc<dyn crate::forward::ForwardAuthGate>);
+        impl crate::forward::ForwardAuthGate for LiveLeaderPlusNode1 {
+            fn peer_fleet_enforced(&self) -> bool {
+                self.0.peer_fleet_enforced()
+            }
+            fn is_leader(&self) -> bool {
+                self.0.is_leader()
+            }
+            fn is_effective_member(&self, node_id: u64) -> bool {
+                self.0.is_effective_member(node_id) || node_id == 1
+            }
+        }
+        let rr_handler = Arc::clone(&rr0);
+        let handler_invocations = Arc::new(AtomicUsize::new(0));
+        let handler_inv_clone = Arc::clone(&handler_invocations);
+        let handler: TlsForwardHandler = Arc::new(move |env: TlsForwardEnvelope| {
+            let rr = Arc::clone(&rr_handler);
+            let inv = Arc::clone(&handler_inv_clone);
+            Box::pin(async move {
+                inv.fetch_add(1, Ordering::SeqCst);
+                let now_clk = env.clock.now();
+                let now_inst = Instant::now();
+                let sub = now_inst + env.submission_cutoff.saturating_sub(now_clk);
+                let out = now_inst + env.outcome_cutoff.saturating_sub(now_clk);
+                let proposal = match rr.begin_proposal_until(sub).await {
+                    Ok(p) => p.with_submission_guard(ForwardSubmissionGuard {
+                        clock: Arc::clone(&env.clock),
+                        suspend_guard: env.suspend_guard,
+                        submission_cutoff: env.submission_cutoff,
+                        require_fleet_enforced: true,
+                    }),
+                    Err(e) => {
+                        return ForwardOutcome::Rejected {
+                            sqlstate: "57P03".to_owned(),
+                            message: e.to_string(),
+                            hint: None,
+                            statement_index: None,
+                            pre_dispatch: false,
+                        };
+                    }
+                };
+                let rec = CommitRecord::new_for_range(
+                    RangeId::ROOT,
+                    TransactionId(2),
+                    LogicalTimestamp(2),
+                    "fwd-11i",
+                    vec![Mutation::CreateTable {
+                        table: "fwd_once".to_owned(),
+                        columns: vec![
+                            opendb_storage::commit_stream::ColumnDefinition::primary_key(
+                                "id",
+                                opendb_storage::commit_stream::ColumnType::Int64,
+                            ),
+                        ],
+                    }],
+                );
+                match proposal.commit_until(vec![rec], out).await {
+                    Ok(outcome) if outcome.applied => ForwardOutcome::Committed {
+                        log_id: outcome.log_id,
+                        first_tx_id: outcome.first_tx_id,
+                        last_tx_id: outcome.last_tx_id,
+                        record_count: outcome.record_count,
+                        results: Vec::new(),
+                    },
+                    Err(OpenDbError::OutcomeUnknown(message)) => {
+                        ForwardOutcome::Unknown { message }
+                    }
+                    other => ForwardOutcome::Rejected {
+                        sqlstate: "XX000".to_owned(),
+                        message: format!("unexpected commit result: {other:?}"),
+                        hint: None,
+                        statement_index: None,
+                        pre_dispatch: false,
+                    },
+                }
+            })
+        });
+        let fwd_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind fwd");
+        let fwd_addr = fwd_listener.local_addr().expect("fwd addr").to_string();
+        let server = Arc::new(TlsForwardServer::new(
+            0,
+            Arc::clone(&rt0),
+            Arc::new(LiveLeaderPlusNode1(rr0.forward_auth_gate().expect("gate"))),
+            handler,
+            std::time::Duration::from_secs(5),
+        ));
+        let fwd_task = tokio::spawn(async move {
+            let _ = server.serve_on(fwd_listener).await;
+        });
+
+        // Pause Raft apply so enqueue succeeds before S', commit remains unresolved past D.
+        let apply_guard = srv0.pause_apply_for_test().await;
+        let mut single_forward = crate::not_leader_retry::SingleForwardGuard::new();
+        assert!(single_forward.mark_forwarded());
+        let client_res = forward_unit_tls(
+            &rt1,
+            &fwd_addr,
+            1,
+            0,
+            &unit(),
+            std::time::Duration::from_millis(500),
+            std::time::Duration::from_millis(600),
+            99,
+        )
+        .await;
+        let sqlstate = match client_res {
+            Ok(ForwardOutcome::Unknown { .. }) | Err(ForwardClientError::AfterSend(_)) => "08007",
+            other => panic!("expected Unknown/AfterSend -> 08007 at D, got {other:?}"),
+        };
+        assert_eq!(sqlstate, "08007");
+        // SingleForwardGuard must refuse any replay attempt.
+        assert!(!single_forward.mark_forwarded());
+        assert_eq!(handler_invocations.load(Ordering::SeqCst), 1);
+        // While apply is paused, the forwarded record has not been applied yet.
+        assert_eq!(rr0.replay().await.expect("replay paused").len(), 1);
+
+        // Release apply and wait for the single enqueued proposal to finish applying.
+        drop(apply_guard);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while rr0.replay().await.expect("replay wait").len() < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("enqueued proposal must apply after releasing apply gate");
+        let records = rr0.replay().await.expect("replay final");
+        assert_eq!(
+            records.len(),
+            2,
+            "exactly one effect must be applied after 08007 (no replay)"
+        );
+        assert_eq!(handler_invocations.load(Ordering::SeqCst), 1);
+
+        fwd_task.abort();
+        srv0.shutdown().await.expect("shutdown");
     }
 }
