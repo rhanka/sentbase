@@ -6,7 +6,11 @@ use opendb_consensus::root_range::{
     DEFAULT_SNAPSHOT_TRANSFER_TIMEOUT_SECS, MAX_SNAPSHOT_CHUNK_BYTES, OpenDbRaftNodeId,
     RootRangeAuthority, RootRangePeer, SnapshotConfig,
 };
-use std::{collections::HashSet, net::SocketAddr, path::PathBuf};
+use std::{
+    collections::{BTreeMap, HashSet},
+    net::SocketAddr,
+    path::PathBuf,
+};
 
 const DEFAULT_ADVERTISE_ADDR: &str = "127.0.0.1:7000";
 pub const ADMIN_ADDR_ENV: &str = "OPENDB_ADMIN_ADDR";
@@ -447,14 +451,17 @@ impl NodeConfig {
         self.initial_peers
             .0
             .iter()
-            .map(|peer| {
-                let host = peer
-                    .addr
-                    .rsplit_once(':')
-                    .map(|(host, _)| host)
-                    .unwrap_or(peer.addr.as_str());
-                (peer.node_id, format!("{host}:{port}"))
-            })
+            .map(|peer| (peer.node_id, forward_peer_host_with_port(&peer.addr, port)))
+            .collect()
+    }
+
+    /// Explicit `OPENDB_FORWARD_PEERS` map (if configured).
+    #[allow(dead_code)]
+    pub fn explicit_forward_peers(&self) -> BTreeMap<OpenDbRaftNodeId, String> {
+        self.forward_peers
+            .0
+            .iter()
+            .map(|peer| (peer.node_id, peer.addr.clone()))
             .collect()
     }
 
@@ -540,6 +547,28 @@ pub fn validate_admin_addr(
 pub struct InitialPeer {
     pub node_id: OpenDbRaftNodeId,
     pub addr: String,
+}
+
+/// Replaces the port component of a Raft peer address (`host:port` or
+/// `[ipv6]:port`) with `forward_port` (§11.2).
+pub fn forward_peer_host_with_port(addr: &str, forward_port: u16) -> String {
+    let host = addr.rsplit_once(':').map(|(host, _)| host).unwrap_or(addr);
+    format!("{host}:{forward_port}")
+}
+
+/// Resolves the leader's forward ingress address (§11.2):
+/// explicit `OPENDB_FORWARD_PEERS` entries take precedence over the current
+/// effective membership address combined with `forward_port`.
+pub fn resolve_forward_peer_addr(
+    leader_id: OpenDbRaftNodeId,
+    membership_addr: Option<&str>,
+    forward_port: u16,
+    explicit: &BTreeMap<OpenDbRaftNodeId, String>,
+) -> Option<String> {
+    if let Some(addr) = explicit.get(&leader_id) {
+        return Some(addr.clone());
+    }
+    membership_addr.map(|addr| forward_peer_host_with_port(addr, forward_port))
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -1448,6 +1477,25 @@ pub(crate) mod tests {
                 (1, "host-b:7401".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn resolve_forward_peer_addr_prefers_explicit_map_over_membership() {
+        let mut explicit = BTreeMap::new();
+        explicit.insert(0, "override-a:9400".to_string());
+        assert_eq!(
+            resolve_forward_peer_addr(0, Some("member-a:7000"), 7401, &explicit),
+            Some("override-a:9400".to_string())
+        );
+        assert_eq!(
+            resolve_forward_peer_addr(1, Some("member-b:7000"), 7401, &explicit),
+            Some("member-b:7401".to_string())
+        );
+        assert_eq!(
+            resolve_forward_peer_addr(2, Some("[::1]:7000"), 7401, &explicit),
+            Some("[::1]:7401".to_string())
+        );
+        assert_eq!(resolve_forward_peer_addr(3, None, 7401, &explicit), None);
     }
 
     #[test]

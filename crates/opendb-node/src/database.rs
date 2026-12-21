@@ -134,7 +134,9 @@ pub struct ForwardRuntimeConfig {
     write_deadline_ms: std::sync::atomic::AtomicU64,
     not_leader_retry_ms: std::sync::atomic::AtomicU64,
     test_enabled: std::sync::atomic::AtomicBool,
+    tls_enabled: std::sync::atomic::AtomicBool,
     self_node_id: std::sync::atomic::AtomicU64,
+    forward_port: std::sync::atomic::AtomicU16,
     peers: Mutex<BTreeMap<u64, String>>,
 }
 
@@ -148,7 +150,9 @@ impl Default for ForwardRuntimeConfig {
                 opendb_consensus::not_leader_retry::DEFAULT_NOT_LEADER_RETRY_MS,
             ),
             test_enabled: std::sync::atomic::AtomicBool::new(false),
+            tls_enabled: std::sync::atomic::AtomicBool::new(false),
             self_node_id: std::sync::atomic::AtomicU64::new(u64::MAX),
+            forward_port: std::sync::atomic::AtomicU16::new(7400),
             peers: Mutex::new(BTreeMap::new()),
         }
     }
@@ -403,6 +407,39 @@ impl SharedDatabase {
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Enables production TLS forwarding (ODB-RAFT-11i, spec §11.2).
+    /// Startup gates still refuse `OPENDB_FORWARD_WRITES=on` in shipping builds
+    /// until lot 11k / OQ-11. Explicit entries take precedence over current
+    /// effective membership addresses combined with `forward_port`.
+    #[allow(dead_code)]
+    pub fn configure_tls_forwarding(
+        &self,
+        self_node_id: u64,
+        forward_port: u16,
+        explicit_peers: BTreeMap<u64, String>,
+    ) {
+        self.forward_config
+            .tls_enabled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.forward_config
+            .self_node_id
+            .store(self_node_id, std::sync::atomic::Ordering::SeqCst);
+        self.forward_config
+            .forward_port
+            .store(forward_port, std::sync::atomic::Ordering::SeqCst);
+        *self
+            .forward_config
+            .peers
+            .lock()
+            .expect("forward peer map lock poisoned") = explicit_peers;
+    }
+
+    pub fn tls_forwarding_enabled(&self) -> bool {
+        self.forward_config
+            .tls_enabled
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// The originating-node `(D, S, R)` budgets for one statement
     /// (design §3.8) from the configured millisecond values.
     pub fn write_budgets(&self) -> opendb_consensus::not_leader_retry::WriteBudgets {
@@ -474,6 +511,133 @@ impl SharedDatabase {
         .await
     }
 
+    /// Forward one unit over mutually authenticated TLS 1.3 (`opendb-forward/1`)
+    /// to the leader named by `leader_id` (ODB-RAFT-11i, spec §11.2).
+    /// Addresses come from the explicit `OPENDB_FORWARD_PEERS` map when present,
+    /// otherwise from the current effective membership address plus `forward_port`.
+    async fn forward_to_leader_tls(
+        &self,
+        leader_id: u64,
+        unit: &opendb_consensus::forward::WriteUnit,
+        request_id: u64,
+        deadlines: UnitDeadlines,
+    ) -> Result<ForwardOutcome, opendb_consensus::forward::ForwardClientError> {
+        use opendb_consensus::forward::ForwardClientError;
+        let Some(peer_tls) = self.root_range.peer_tls() else {
+            return Err(ForwardClientError::NotSent(
+                "peer TLS runtime unavailable for forwarding".to_owned(),
+            ));
+        };
+        if !self.root_range.peer_fleet_enforced() {
+            return Err(ForwardClientError::NotSent(
+                "peer fleet is not enforced".to_owned(),
+            ));
+        }
+        let membership_addr = self.root_range.effective_member_addr(leader_id);
+        let forward_port = self
+            .forward_config
+            .forward_port
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let explicit = self
+            .forward_config
+            .peers
+            .lock()
+            .expect("forward peer map lock poisoned")
+            .clone();
+        let addr = crate::config::resolve_forward_peer_addr(
+            leader_id,
+            membership_addr.as_deref(),
+            forward_port,
+            &explicit,
+        )
+        .ok_or_else(|| {
+            ForwardClientError::NotSent(format!(
+                "no forward peer address available for leader {leader_id}"
+            ))
+        })?;
+        let self_node_id = self
+            .forward_config
+            .self_node_id
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let now = Instant::now();
+        let submission = deadlines.submission.saturating_duration_since(now);
+        let deadline = deadlines.outcome.saturating_duration_since(now);
+        opendb_consensus::forward::forward_unit_tls(
+            &peer_tls,
+            &addr,
+            self_node_id,
+            leader_id,
+            unit,
+            submission,
+            deadline,
+            request_id,
+        )
+        .await
+    }
+
+    /// Executes a unit received over the production TLS forward ingress
+    /// (ODB-RAFT-11i, spec §11.2, §12.1), re-checking `peer_fleet_enforced()`,
+    /// stream admission, and monotonic clock suspend before execution and
+    /// through the final enqueue poll.
+    #[allow(dead_code)]
+    pub async fn execute_tls_forward_unit(
+        &self,
+        envelope: opendb_consensus::forward::TlsForwardEnvelope,
+    ) -> ForwardOutcome {
+        if !self.root_range.peer_fleet_enforced() {
+            return rejected_outcome("57P03", "peer fleet is not enforced", None);
+        }
+        if let Some(peer_tls) = self.root_range.peer_tls()
+            && peer_tls
+                .authorize_stream_admission(&opendb_consensus::peer_tls::StreamAuth::Tls(
+                    envelope.stream_auth.clone(),
+                ))
+                .is_err()
+        {
+            return rejected_outcome("57P03", "forward TLS stream admission refused", None);
+        }
+        if envelope.suspend_guard.has_suspended(&*envelope.clock) {
+            return rejected_outcome("57P03", "monotonic clock suspend detected", None);
+        }
+        if envelope.clock.now() >= envelope.submission_cutoff {
+            return rejected_outcome("57P03", "forward submission deadline expired", None);
+        }
+        let guard = opendb_consensus::root_range::ForwardSubmissionGuard {
+            clock: Arc::clone(&envelope.clock),
+            suspend_guard: envelope.suspend_guard,
+            submission_cutoff: envelope.submission_cutoff,
+            require_fleet_enforced: true,
+        };
+        let unit = LeaderUnit {
+            clock_micros: envelope.envelope.clock_micros,
+            statements: envelope
+                .envelope
+                .statements
+                .into_iter()
+                .map(|statement| match statement {
+                    opendb_consensus::write_unit::ForwardStatement::Sql(sql) => {
+                        UnitStatement::Sql(sql)
+                    }
+                    opendb_consensus::write_unit::ForwardStatement::Copy(copy) => {
+                        UnitStatement::Copy(copy)
+                    }
+                })
+                .collect(),
+            expect: envelope.envelope.expect,
+            mode: envelope.envelope.mode,
+            implicit: envelope.envelope.implicit,
+            limit_results: true,
+        };
+        let deadlines = UnitDeadlines {
+            started: Instant::now(),
+            submission: envelope.envelope.submission_deadline,
+            outcome: envelope.envelope.outcome_deadline,
+            retry: std::time::Duration::ZERO,
+        };
+        self.execute_leader_unit_with_guard(&unit, deadlines, Some(guard))
+            .await
+    }
+
     #[cfg(feature = "test-forward-auth")]
     pub async fn execute_forward_unit(
         &self,
@@ -512,12 +676,22 @@ impl SharedDatabase {
         unit: &LeaderUnit,
         deadlines: UnitDeadlines,
     ) -> ForwardOutcome {
+        self.execute_leader_unit_with_guard(unit, deadlines, None)
+            .await
+    }
+
+    async fn execute_leader_unit_with_guard(
+        &self,
+        unit: &LeaderUnit,
+        deadlines: UnitDeadlines,
+        submission_guard: Option<opendb_consensus::root_range::ForwardSubmissionGuard>,
+    ) -> ForwardOutcome {
         let remaining = match unit.validate() {
             Ok(remaining) => remaining,
             Err(error) => return error_to_rejected(&error, None),
         };
         loop {
-            let proposal = match self
+            let mut proposal = match self
                 .root_range
                 .begin_proposal_until(deadlines.submission)
                 .await
@@ -525,6 +699,22 @@ impl SharedDatabase {
                 Ok(proposal) => proposal,
                 Err(error) => return error_to_rejected(&error, None),
             };
+            if let Some(ref guard) = submission_guard {
+                if guard.require_fleet_enforced && !self.root_range.peer_fleet_enforced() {
+                    return rejected_outcome("57P03", "peer fleet is not enforced", None);
+                }
+                if guard.suspend_guard.has_suspended(&*guard.clock) {
+                    return rejected_outcome(
+                        "57P03",
+                        "monotonic clock suspend detected before execution",
+                        None,
+                    );
+                }
+                if guard.clock.now() >= guard.submission_cutoff {
+                    return rejected_outcome("57P03", "forward submission deadline expired", None);
+                }
+                proposal = proposal.with_submission_guard(guard.clone());
+            }
             let worker = match Arc::clone(&self.query_worker).try_acquire_owned() {
                 Ok(worker) => worker,
                 Err(_) => return rejected_outcome("57P03", "query worker is busy", None),
@@ -2142,7 +2332,6 @@ pub struct Session {
     txn_clock_micros: Option<i64>,
     min_applied: Option<RootRangeLogId>,
     replay_txn: Option<ReplayTransaction>,
-    #[cfg(feature = "test-forward-auth")]
     forward_request_seq: u64,
 }
 
@@ -2251,7 +2440,6 @@ impl Session {
             txn_clock_micros: None,
             min_applied: None,
             replay_txn: None,
-            #[cfg(feature = "test-forward-auth")]
             forward_request_seq: 0,
         })
     }
@@ -2326,6 +2514,59 @@ impl Session {
                         return Ok(outcome);
                     }
                     Ok(outcome)
+                }
+                Err(
+                    error @ OpenDbError::NotLeader {
+                        leader_id: Some(leader_id),
+                        ..
+                    },
+                ) if shared.tls_forwarding_enabled() && shared.root_range.peer_fleet_enforced() => {
+                    use opendb_consensus::forward::{
+                        ForwardClientError, ForwardStatement, WriteUnit,
+                    };
+                    let statements = unit
+                        .statements
+                        .iter()
+                        .map(|statement| match statement {
+                            UnitStatement::Sql(sql) => Some(ForwardStatement::Sql(sql.clone())),
+                            UnitStatement::Copy(copy) => Some(ForwardStatement::Copy(copy.clone())),
+                            UnitStatement::Parsed(_) => None,
+                        })
+                        .collect::<Option<Vec<_>>>();
+                    let Some(statements) = statements else {
+                        return Err(error);
+                    };
+                    let request = WriteUnit {
+                        clock_micros: unit.clock_micros,
+                        statements,
+                        mode: unit.mode,
+                        expect: unit.expect.clone(),
+                        implicit: unit.implicit,
+                    };
+                    self.forward_request_seq = self.forward_request_seq.saturating_add(1);
+                    match shared
+                        .forward_to_leader_tls(
+                            leader_id,
+                            &request,
+                            self.forward_request_seq,
+                            deadlines,
+                        )
+                        .await
+                    {
+                        Ok(outcome) if matches!(&outcome, ForwardOutcome::Rejected { sqlstate, .. } if sqlstate == "57P03") => {
+                            Ok(outcome)
+                        }
+                        Ok(outcome) => return Ok(outcome),
+                        Err(ForwardClientError::AfterSend(message))
+                            if unit.mode == UnitMode::Commit =>
+                        {
+                            return Err(OpenDbError::OutcomeUnknown(message));
+                        }
+                        Err(ForwardClientError::IncompatibleVersion(message)) => {
+                            return Err(OpenDbError::Sql(format!("0A000: {message}")));
+                        }
+                        Err(_) => Err(error),
+                    }
                 }
                 #[cfg(feature = "test-forward-auth")]
                 Err(

@@ -323,3 +323,28 @@ The production gate and bounded 57P03 retry are in §3.10. Follower transactions
 | P1 decoder allocation | §3.4 R1, §4 | Check lengths, counts and arithmetic before allocation and stream within validated bounds |
 | P2 checked IDs | §3.3, §4 | Reject overflow with fenced 22003 before enqueue |
 | P2 owner decisions | §5–§6 | Preserve the three accepted decisions |
+
+## 8. ODB-RAFT-11i status (2026-12-21)
+
+Lot 11i moves the forwarding transport into all builds over mutually
+authenticated TLS 1.3 with ALPN `opendb-forward/1` (`PeerChannel::Forward`),
+leaving only the plaintext claim-trusting fixture authenticator (`ForwardServer`,
+`forward_unit`, `forward_unit_until`) behind `test-forward-auth`:
+
+- **Transport & auth**: `TlsForwardServer` accepts TLS only, enforces Rule T-4
+  (`Hello.node_id` and `origin_node_id` equal the verified leaf identity),
+  releases the slot and closes silently on foreign origin in shipping builds
+  (keeping `57P03` in fixture builds), checks `peer_fleet_enforced()`,
+  leadership, effective membership, per-stream expiry/generation (§12.1), and
+  monotonic clock suspend both at `Hello` and again immediately before
+  dispatch.
+- **Clock contract**: `MonotonicClock`, `ClockRateBound` (rational lower bound
+  `r`, rounded down, zero rejected), `SuspendGuard`, `ForwardBudgetsAnchor`
+  (anchored at `t_h` before `HelloAck`), and `ForwardSubmissionGuard` checked
+  through the final poll of `submit_expect` before enqueue.
+- **Failure semantics**: pre-write failures map to `NotSent`; version mismatch
+  maps to `0A000`; any failure or timeout during unit write including `flush()`
+  maps to `AfterSend` (`08007` on `Commit`, no replay; definite on `DryRun`).
+- **Startup gate**: `OPENDB_FORWARD_WRITES=on` remains refused in shipping
+  builds until lot 11k and OQ-11 platform evidence (`UNVERIFIED-8`) for the
+  monotonic clock rate bound `r` and suspend detection.
