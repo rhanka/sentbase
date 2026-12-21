@@ -561,12 +561,21 @@ function publishSourceGeneration(): void {
 
 let labKubeconfig: string = LAB_KUBECONFIG;
 
+/**
+ * The one argv prefix every kubectl invocation carries (review R2-P2-3):
+ * `--kubeconfig <lab file> --context <lab context>`, always, on every
+ * helper. Exported so the guard tests pin the prefix — deleting either
+ * flag from this function fails the suite.
+ */
+export function labKubectlArgs(args: string[]): string[] {
+  return ["--kubeconfig", labKubeconfig, "--context", LAB_CONTEXT_NAME, ...args];
+}
+
 async function kubectl(args: string[], options: { timeout?: number } = {}): Promise<string> {
-  const { stdout } = await execFileAsync(
-    "kubectl",
-    ["--kubeconfig", labKubeconfig, "--context", LAB_CONTEXT_NAME, ...args],
-    { timeout: options.timeout ?? 30_000, maxBuffer: 16 * 1024 * 1024 }
-  );
+  const { stdout } = await execFileAsync("kubectl", labKubectlArgs(args), {
+    timeout: options.timeout ?? 30_000,
+    maxBuffer: 16 * 1024 * 1024
+  });
   return stdout;
 }
 
@@ -582,13 +591,9 @@ async function kubectlWithStdin(
   options: { timeout?: number } = {}
 ): Promise<string> {
   return await new Promise<string>((resolvePromise, reject) => {
-    const child = spawn(
-      "kubectl",
-      ["--kubeconfig", labKubeconfig, "--context", LAB_CONTEXT_NAME, ...args],
-      {
-        stdio: ["pipe", "pipe", "pipe"]
-      }
-    );
+    const child = spawn("kubectl", labKubectlArgs(args), {
+      stdio: ["pipe", "pipe", "pipe"]
+    });
     const timeoutMs = options.timeout ?? 30_000;
     let stdout = "";
     let stderr = "";
@@ -746,11 +751,7 @@ async function readPodStatus(podName: string): Promise<PodStatus> {
   const localPort = nextLocalPort++;
   const pf = spawn(
     "kubectl",
-    [
-      "--kubeconfig", labKubeconfig,
-      "--context", LAB_CONTEXT_NAME,
-      "-n", LAB_NAMESPACE, "port-forward", `pod/${podName}`, `${localPort}:8080`
-    ],
+    labKubectlArgs(["-n", LAB_NAMESPACE, "port-forward", `pod/${podName}`, `${localPort}:8080`]),
     { stdio: ["ignore", "pipe", "pipe"] }
   );
 
@@ -933,12 +934,7 @@ async function startWriteLoad(tableName: string): Promise<WriteLoad> {
   const localPort = nextLocalPort++;
   const pf = spawn(
     "kubectl",
-    [
-      "--kubeconfig", labKubeconfig,
-      "--context", LAB_CONTEXT_NAME,
-      "-n", LAB_NAMESPACE,
-      "port-forward", "service/opendb-pgwire", `${localPort}:5432`
-    ],
+    labKubectlArgs(["-n", LAB_NAMESPACE, "port-forward", "service/opendb-pgwire", `${localPort}:5432`]),
     { stdio: ["ignore", "pipe", "pipe"] }
   );
 
