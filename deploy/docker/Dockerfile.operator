@@ -1,4 +1,4 @@
-FROM ghcr.io/rhanka/base/cc@sha256:f09262d6b8dfaa7b232b47ad2b1e32d87da25dd11eea4a72b7c55141fee66842
+FROM ghcr.io/rhanka/base/cc@sha256:8b4d9eb2faa5ecb781ca13e6cfe17eb285345d2a3572b6c91775d6b1b21a1565
 
 COPY target/release/opendb-operator /usr/local/bin/opendb-operator
 

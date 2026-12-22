@@ -74,7 +74,7 @@
     {
       "base": null,
       "decision": null,
-      "digest": "sha256:9ecef512ec1a7c69e292bf44d27feda565fb2ccb8c8a1fad7c8da42a05f56916",
+      "digest": "sha256:c3c213994619d7ccc40c67f2d58e4b7eff863dc3a0f6ca437ea87e9d58e4894a",
       "evidenceSha256": "ca3d163bab055381827226140568f3bef7eaac187cebd76878e0b63e9e442356",
       "kind": "dockerfile",
       "reasons": [
@@ -88,7 +88,7 @@
     {
       "base": null,
       "decision": null,
-      "digest": "sha256:7d33972805a0a17a66f0027f86cffb59f4a9f3633e28a1fd1f8fef3c2bdb42be",
+      "digest": "sha256:4aa3917d2894b618a84007e51be9b4c39d919a7b01f946363dd37e12f56a6218",
       "evidenceSha256": "ca3d163bab055381827226140568f3bef7eaac187cebd76878e0b63e9e442356",
       "kind": "dockerfile",
       "reasons": [
