@@ -46,7 +46,7 @@
     "lab:peer-tls:status": "tsx --conditions=@sentropic/source tools/peer-tls-lab/lab.ts status"
   },
   "devDependencies": {
-    "@types/node": "26.6.11",
+    "@types/node": "26.6.12",
     "@types/pg": "8.23.1",
     "drizzle-orm": "0.45.4",
     "pg": "8.23.1",
