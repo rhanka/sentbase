@@ -74,14 +74,13 @@
     {
       "base": null,
       "decision": null,
-      "digest": "sha256:fe33b1ecc3b4478e4c9772a77d04a434ce2591f853714657e827a7e3843f86f2",
+      "digest": "sha256:9ecef512ec1a7c69e292bf44d27feda565fb2ccb8c8a1fad7c8da42a05f56916",
       "evidenceSha256": "ca3d163bab055381827226140568f3bef7eaac187cebd76878e0b63e9e442356",
       "kind": "dockerfile",
       "reasons": [
-        "dockerfile-live-resolution",
-        "unpinned-base"
+        "dockerfile-live-resolution"
       ],
-      "reasonsSha256": "91ec37ed27077e358f054039bfdd9d4ca9c56101b3e055c4f4c7a3b1ac5f4372",
+      "reasonsSha256": "1714e3c1810015c928e2f3ef8b7524e753cc742f611b8108d702c49bae109bb6",
       "ref": "deploy/docker/Dockerfile.node",
       "scope": "lab-only",
       "verdict": "blocked"
@@ -89,14 +88,13 @@
     {
       "base": null,
       "decision": null,
-      "digest": "sha256:33b7cd9c005fee0026f67dd8fe8220b08957f397e98a8a592c1c0355ce3dc4c9",
+      "digest": "sha256:7d33972805a0a17a66f0027f86cffb59f4a9f3633e28a1fd1f8fef3c2bdb42be",
       "evidenceSha256": "ca3d163bab055381827226140568f3bef7eaac187cebd76878e0b63e9e442356",
       "kind": "dockerfile",
       "reasons": [
-        "dockerfile-live-resolution",
-        "unpinned-base"
+        "dockerfile-live-resolution"
       ],
-      "reasonsSha256": "91ec37ed27077e358f054039bfdd9d4ca9c56101b3e055c4f4c7a3b1ac5f4372",
+      "reasonsSha256": "1714e3c1810015c928e2f3ef8b7524e753cc742f611b8108d702c49bae109bb6",
       "ref": "deploy/docker/Dockerfile.operator",
       "scope": "lab-only",
       "verdict": "blocked"
