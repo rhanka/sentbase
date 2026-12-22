@@ -6,6 +6,7 @@ mod peer_tls_config;
 mod pem_file;
 mod pgwire;
 mod secret_file;
+mod stage;
 
 use anyhow::Context;
 use clap::Parser;
@@ -27,8 +28,34 @@ const _: () = assert!(
     "a shipping build cannot enable test-forward-auth"
 );
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> std::process::ExitCode {
+    // `opendb-node stage ...` performs shell-less staging for the pod's
+    // init and sidecar containers (design 2026-12-22, option (a)). It
+    // dispatches before tracing and the node runtime start, and never
+    // reaches the flat NodeConfig parser, which has no positional argument.
+    if let Some(code) = stage::run_if_stage() {
+        return std::process::ExitCode::from(code);
+    }
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("Error: {error:?}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(node_main()) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Error: {error:?}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+async fn node_main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

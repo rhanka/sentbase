@@ -1,0 +1,1331 @@
+//! `opendb-node stage ...`: shell-less file staging for the pod's
+//! init and sidecar containers (design 2026-12-22, option (a)).
+//!
+//! The StatefulSet's `pgwire-verifier` init container staged the SCRAM
+//! verifier file with `/bin/sh` and `install -m 0400`; `stage files`
+//! performs the same copy through `std::fs`, so the node image needs no
+//! shell. `stage peer-tls` ports the inline peer-TLS stager sidecar and
+//! `stage probe` replaces its `test -f` startup probe. Nothing here reads
+//! an `OPENDB_*` variable, opens a socket, or touches the data directory,
+//! and lifecycle messages go to stderr directly because tracing has not
+//! started (design section 3.4).
+
+use std::collections::HashSet;
+use std::ffi::OsString;
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
+
+use clap::{Parser, Subcommand};
+
+/// Largest staged file: the loaders' limit (design section 3.2 step 1).
+pub(crate) const MAX_STAGED_LEN: usize = 1024 * 1024;
+/// Mode of every staged file, set at creation so no wider mode ever exists
+/// (design section 3.9).
+const STAGED_MODE: u32 = 0o400;
+/// Suffix of the temporary file written beside a `stage files` destination.
+const TEMP_SUFFIX: &str = ".stage-tmp";
+/// Peer-TLS files staged by `stage peer-tls`, in publish order.
+const PEER_TLS_FILES: [&str; 3] = ["tls.crt", "tls.key", "ca.crt"];
+const DEFAULT_POLL_SECS: u64 = 5;
+const DEFAULT_MAX_ATTEMPTS: u64 = 60;
+/// Retry pause of the `--once` loop, the shell version's fixed `sleep 1`.
+const ONCE_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Why staging stopped, with the design's exit code for each refusal
+/// (section 3.1). Messages carry paths and byte counts, never content.
+#[derive(Debug)]
+pub(crate) enum StageFailure {
+    /// Missing, unreadable, not a regular file, empty, or over 1 MiB.
+    Source { path: PathBuf, reason: String },
+    /// Create, write, sync, or rename of the destination failed.
+    Destination { path: PathBuf, reason: String },
+    /// The staged file fails the node's own loader check.
+    LoaderCheck { path: PathBuf, reason: String },
+    /// Anything unexpected that is none of the above.
+    Internal { reason: String },
+    /// `stage peer-tls --once` exhausted its attempts (section 3.1).
+    NoGeneration,
+}
+
+impl StageFailure {
+    pub(crate) fn exit_code(&self) -> u8 {
+        match self {
+            Self::Source { .. } => 3,
+            Self::Destination { .. } => 4,
+            Self::LoaderCheck { .. } => 5,
+            Self::Internal { .. } => 1,
+            Self::NoGeneration => 6,
+        }
+    }
+
+    fn source(path: &Path, reason: impl Into<String>) -> Self {
+        Self::Source {
+            path: path.to_path_buf(),
+            reason: reason.into(),
+        }
+    }
+
+    fn destination(path: &Path, reason: impl Into<String>) -> Self {
+        Self::Destination {
+            path: path.to_path_buf(),
+            reason: reason.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for StageFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Source { path, reason } => {
+                write!(f, "source refused: {}: {reason}", path.display())
+            }
+            Self::Destination { path, reason } => {
+                write!(f, "destination error: {}: {reason}", path.display())
+            }
+            Self::LoaderCheck { path, reason } => write!(
+                f,
+                "staged file fails loader check: {}: {reason}",
+                path.display()
+            ),
+            Self::Internal { reason } => write!(f, "internal error: {reason}"),
+            Self::NoGeneration => {
+                f.write_str("no complete peer-TLS generation within the allowed attempts")
+            }
+        }
+    }
+}
+
+impl std::error::Error for StageFailure {}
+
+/// One `--copy <SRC>=<DST>` pair of `stage files`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CopySpec {
+    pub(crate) source: PathBuf,
+    pub(crate) destination: PathBuf,
+}
+
+/// Splits a `--copy` value at the first `=`: no path in the base manifests
+/// contains one (design section 3.5). A missing `=`, an empty source, or an
+/// empty destination is a usage error.
+pub(crate) fn parse_copy_arg(value: &str) -> Result<CopySpec, String> {
+    let invalid = || format!("invalid --copy value {value:?}: expected <SRC>=<DST>");
+    let Some(eq) = value.find('=') else {
+        return Err(invalid());
+    };
+    let (source, rest) = value.split_at(eq);
+    let destination = &rest[1..];
+    if source.is_empty() || destination.is_empty() {
+        return Err(invalid());
+    }
+    Ok(CopySpec {
+        source: PathBuf::from(source),
+        destination: PathBuf::from(destination),
+    })
+}
+
+#[derive(Parser)]
+#[command(
+    name = "opendb-node",
+    bin_name = "opendb-node stage",
+    about = "Shell-less file staging for opendb-node containers"
+)]
+pub(crate) struct StageCli {
+    #[command(subcommand)]
+    pub(crate) command: StageCommand,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum StageCommand {
+    /// Copy each file to mode 0400 atomically, then exit.
+    Files(FilesArgs),
+    /// Publish peer-TLS generations from a Secret mount into a staging dir.
+    #[command(name = "peer-tls")]
+    PeerTls(PeerTlsArgs),
+    /// Exit 0 when the marker is a regular file, else 1.
+    Probe(ProbeArgs),
+}
+
+#[derive(clap::Args)]
+pub(crate) struct FilesArgs {
+    /// Source and destination joined by the first `=`; repeatable.
+    #[arg(long = "copy", required = true, value_parser = parse_copy_arg)]
+    pub(crate) copies: Vec<CopySpec>,
+}
+
+#[derive(clap::Args)]
+pub(crate) struct PeerTlsArgs {
+    /// Directory holding `tls.crt`, `tls.key`, and `ca.crt`.
+    #[arg(long)]
+    pub(crate) source: PathBuf,
+    /// Directory receiving `gen-NNNN` generations and the `current` pointer.
+    #[arg(long)]
+    pub(crate) staging: PathBuf,
+    /// Exit after the first publication instead of watching forever.
+    #[arg(long)]
+    pub(crate) once: bool,
+    /// Watch-mode poll interval in seconds.
+    #[arg(
+        long,
+        default_value_t = DEFAULT_POLL_SECS,
+        value_parser = clap::value_parser!(u64).range(1..=300)
+    )]
+    pub(crate) poll_secs: u64,
+    /// `--once` attempts before giving up with exit code 6.
+    #[arg(long, default_value_t = DEFAULT_MAX_ATTEMPTS)]
+    pub(crate) max_attempts: u64,
+}
+
+#[derive(clap::Args)]
+pub(crate) struct ProbeArgs {
+    /// Marker file that must exist as a regular file.
+    #[arg(long)]
+    pub(crate) marker: PathBuf,
+}
+
+/// Runs the `stage` subcommand when the first argument is `stage`, before
+/// tracing or any runtime starts (design section 3.4). Returns the process
+/// exit code, or `None` when this invocation is a node start, so no working
+/// node command line changes meaning.
+pub(crate) fn run_if_stage() -> Option<u8> {
+    let mut args = std::env::args_os();
+    let _program = args.next();
+    if args.next().as_deref() != Some(std::ffi::OsStr::new("stage")) {
+        return None;
+    }
+    let cli = match StageCli::try_parse_from(std::iter::once(OsString::from("stage")).chain(args)) {
+        Ok(cli) => cli,
+        // Clap usage errors exit 2 here; `--help` exits 0.
+        Err(error) => error.exit(),
+    };
+    Some(run(cli))
+}
+
+fn run(cli: StageCli) -> u8 {
+    match cli.command {
+        StageCommand::Files(args) => run_files(&args.copies),
+        StageCommand::PeerTls(args) => run_peer_tls(&args),
+        StageCommand::Probe(args) => {
+            if marker_present(&args.marker) {
+                0
+            } else {
+                1
+            }
+        }
+    }
+}
+
+/// `stage probe` core: the marker counts only as a regular file, checked on
+/// the opened descriptor so a FIFO is refused instead of blocking.
+pub(crate) fn marker_present(marker: &Path) -> bool {
+    crate::secret_file::open_regular(marker).is_ok()
+}
+
+fn run_files(copies: &[CopySpec]) -> u8 {
+    match stage_files(copies) {
+        Ok(()) => 0,
+        Err(failure) => {
+            eprintln!("stage files: {failure}");
+            failure.exit_code()
+        }
+    }
+}
+
+/// Reads one source through the descriptor check `open_regular` (design
+/// section 3.2 step 1: not `open_owner_only`, because the source is
+/// root-owned and group-readable by design), capped at 1 MiB. Every failure
+/// here is a source refusal: missing, unreadable, not a regular file,
+/// empty (unless allowed for a digest input), or over the cap.
+fn read_source_bounded(path: &Path, allow_empty: bool) -> Result<Vec<u8>, StageFailure> {
+    let file = crate::secret_file::open_regular(path)
+        .map_err(|error| StageFailure::source(path, format!("{error:#}")))?;
+    let mut contents = Vec::new();
+    file.take(MAX_STAGED_LEN as u64 + 1)
+        .read_to_end(&mut contents)
+        .map_err(|error| StageFailure::source(path, format!("read source: {error}")))?;
+    if contents.len() > MAX_STAGED_LEN {
+        return Err(StageFailure::source(
+            path,
+            format!("exceeds {MAX_STAGED_LEN} bytes"),
+        ));
+    }
+    if contents.is_empty() && !allow_empty {
+        return Err(StageFailure::source(path, "empty file"));
+    }
+    Ok(contents)
+}
+
+/// `stage files` core (design section 3.2): read every source before
+/// writing anything, so a missing key cannot leave a new certificate
+/// beside an old private key. Several files are then switched one by one;
+/// they are not one atomic unit, which is acceptable because the node
+/// starts only after the init container exits 0.
+pub(crate) fn stage_files(copies: &[CopySpec]) -> Result<(), StageFailure> {
+    let mut pending: Vec<(&CopySpec, Vec<u8>)> = Vec::with_capacity(copies.len());
+    for copy in copies {
+        let bytes = read_source_bounded(&copy.source, false)?;
+        pending.push((copy, bytes));
+    }
+    for (copy, bytes) in &pending {
+        stage_one(copy, bytes)?;
+    }
+    Ok(())
+}
+
+fn stage_one(copy: &CopySpec, bytes: &[u8]) -> Result<(), StageFailure> {
+    if destination_already_staged(&copy.destination, bytes) {
+        // Step 2 already proved the loader check (owner-only open, exactly
+        // 0400, same bytes), so keeping the file needs no step 4.
+        eprintln!(
+            "stage files: already staged {} ({} bytes)",
+            copy.destination.display(),
+            bytes.len()
+        );
+        return Ok(());
+    }
+    write_atomically_0400(&copy.destination, bytes)?;
+    verify_staged(&copy.destination, bytes)?;
+    eprintln!(
+        "stage files: staged {} -> {} ({} bytes)",
+        copy.source.display(),
+        copy.destination.display(),
+        bytes.len()
+    );
+    Ok(())
+}
+
+/// Step 2: the destination is kept only when it passes `open_owner_only`,
+/// its mode is exactly `0400`, and its bytes are the source bytes. Any
+/// doubt falls through to a rewrite, which the atomic rename makes safe.
+fn destination_already_staged(destination: &Path, expected: &[u8]) -> bool {
+    let Ok(file) = crate::secret_file::open_owner_only(destination) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match file.metadata() {
+            Ok(metadata) if metadata.mode() & 0o777 == STAGED_MODE => {}
+            _ => return false,
+        }
+    }
+    let mut contents = Vec::new();
+    match file
+        .take(MAX_STAGED_LEN as u64 + 1)
+        .read_to_end(&mut contents)
+    {
+        Ok(_) => contents.as_slice() == expected,
+        Err(_) => false,
+    }
+}
+
+/// The temporary path beside a destination: the destination path with
+/// [`TEMP_SUFFIX`] appended, so the rename stays on one filesystem.
+fn temp_path_for(destination: &Path) -> PathBuf {
+    let mut temp = destination.as_os_str().to_os_string();
+    temp.push(TEMP_SUFFIX);
+    PathBuf::from(temp)
+}
+
+/// Creates a new file at mode `0400` where the platform carries modes, so
+/// the file never exists with a wider mode (design section 3.9).
+fn create_0400(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(STAGED_MODE);
+    }
+    options.open(path)
+}
+
+/// Step 3: remove any stale temporary file, create a new one beside the
+/// destination with `create_new` at `0400`, write and sync it, then rename
+/// it over the destination. Every failure is a destination error, and the
+/// temporary file is removed best-effort on the way out.
+fn write_atomically_0400(destination: &Path, bytes: &[u8]) -> Result<(), StageFailure> {
+    let temp = temp_path_for(destination);
+    if let Err(error) = remove_path(&temp) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            return Err(StageFailure::destination(
+                &temp,
+                format!("remove stale temporary file: {error}"),
+            ));
+        }
+    }
+    let written = (|| -> std::io::Result<()> {
+        let mut file = create_0400(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = written {
+        remove_path_best_effort(&temp);
+        return Err(StageFailure::destination(
+            destination,
+            format!("write temporary file: {error}"),
+        ));
+    }
+    if let Err(error) = std::fs::rename(&temp, destination) {
+        remove_path_best_effort(&temp);
+        return Err(StageFailure::destination(
+            destination,
+            format!("rename temporary file over destination: {error}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Step 4: reopen the destination through the node's own loader check. A
+/// refusal, an unreadable staged file, or bytes that differ from the
+/// source read in step 1 is exit code 5.
+fn verify_staged(destination: &Path, expected: &[u8]) -> Result<(), StageFailure> {
+    let file = crate::secret_file::open_owner_only(destination).map_err(|error| {
+        StageFailure::LoaderCheck {
+            path: destination.to_path_buf(),
+            reason: format!("{error:#}"),
+        }
+    })?;
+    let mut contents = Vec::new();
+    file.take(MAX_STAGED_LEN as u64 + 1)
+        .read_to_end(&mut contents)
+        .map_err(|error| StageFailure::LoaderCheck {
+            path: destination.to_path_buf(),
+            reason: format!("read staged file: {error}"),
+        })?;
+    if contents.as_slice() != expected {
+        return Err(StageFailure::LoaderCheck {
+            path: destination.to_path_buf(),
+            reason: format!(
+                "staged {} bytes, expected {} bytes",
+                contents.len(),
+                expected.len()
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Removes one path: a directory tree, or a file or symlink. The metadata
+/// comes from `symlink_metadata`, so a symlink to a directory is unlinked
+/// itself rather than followed.
+fn remove_path(path: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.is_dir() {
+                std::fs::remove_dir_all(path)
+            } else {
+                std::fs::remove_file(path)
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn remove_path_best_effort(path: &Path) {
+    let _ = remove_path(path);
+}
+
+/// Change-detection token for one peer-TLS attempt (design section 3.3):
+/// the `..data` symlink target when the source carries one, refused when
+/// it is absolute or contains `..`; otherwise a SHA-256 digest over the
+/// three files (`ring`, never logged) instead of the shell's `cksum`.
+fn peer_token(source: &Path) -> Result<String, StageFailure> {
+    let dot_data = source.join("..data");
+    let is_pointer = matches!(
+        std::fs::symlink_metadata(&dot_data),
+        Ok(metadata) if metadata.file_type().is_symlink()
+    );
+    if is_pointer {
+        let target = std::fs::read_link(&dot_data).map_err(|error| {
+            StageFailure::source(&dot_data, format!("read ..data pointer: {error}"))
+        })?;
+        if target.is_absolute()
+            || target
+                .components()
+                .any(|component| matches!(component, Component::ParentDir))
+        {
+            return Err(StageFailure::source(
+                &dot_data,
+                "refused ..data pointer (absolute or containing ..)",
+            ));
+        }
+        return target
+            .to_str()
+            .filter(|token| !token.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                StageFailure::source(&dot_data, "..data pointer is empty or not valid UTF-8")
+            });
+    }
+    use ring::digest::{Context, SHA256};
+    let mut context = Context::new(&SHA256);
+    for name in PEER_TLS_FILES {
+        let bytes = read_source_bounded(&source.join(name), true)?;
+        context.update(&(bytes.len() as u64).to_le_bytes());
+        context.update(&bytes);
+    }
+    Ok(context
+        .finish()
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
+/// The token recorded by the last publication, if any. Trailing newlines
+/// are ignored, as the shell's command substitution ignored them.
+fn staged_token(staging: &Path) -> Option<String> {
+    let stored = std::fs::read_to_string(staging.join(".token")).ok()?;
+    let mut end = stored.len();
+    while end > 0 && matches!(stored.as_bytes()[end - 1], b'\n' | b'\r') {
+        end -= 1;
+    }
+    Some(stored[..end].to_owned())
+}
+
+/// The generation name `current` points at, verbatim, when it can be read.
+fn current_generation(staging: &Path) -> Option<String> {
+    std::fs::read_link(staging.join("current"))
+        .ok()
+        .and_then(|target| target.to_str().map(str::to_owned))
+}
+
+/// Parses a `gen-<digits>` name to its number; anything else is not a
+/// generation.
+fn parse_generation(name: &str) -> Option<u64> {
+    let digits = name.strip_prefix("gen-")?;
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// The next `gen-%04d` name above the newest generation in the staging
+/// directory, or `gen-0001` when there is none yet.
+fn next_generation(staging: &Path) -> Result<String, StageFailure> {
+    let mut newest: Option<u64> = None;
+    match std::fs::read_dir(staging) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry.map_err(|error| {
+                    StageFailure::destination(staging, format!("list staging directory: {error}"))
+                })?;
+                if let Some(number) = entry.file_name().to_str().and_then(parse_generation) {
+                    newest = Some(newest.map_or(number, |current| current.max(number)));
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(StageFailure::destination(
+                staging,
+                format!("list staging directory: {error}"),
+            ));
+        }
+    }
+    let next = match newest {
+        None => 1,
+        Some(number) => number
+            .checked_add(1)
+            .ok_or_else(|| StageFailure::Internal {
+                reason: "generation numbering overflow".to_owned(),
+            })?,
+    };
+    Ok(format!("gen-{next:04}"))
+}
+
+/// Startup cleanup (design section 3.3): leftover `.tmp.*` generation
+/// directories and `.current.tmp.*` pointer temporaries from a crashed
+/// stager are removed best-effort before the first attempt.
+pub(crate) fn cleanup_stale_temporaries(staging: &Path) {
+    let Ok(entries) = std::fs::read_dir(staging) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if name.starts_with(".tmp.") || name.starts_with(".current.tmp.") {
+            remove_path_best_effort(&entry.path());
+        }
+    }
+}
+
+/// Writes one file inside a fresh generation directory at `0400`.
+fn write_0400_file(path: &Path, bytes: &[u8]) -> Result<(), StageFailure> {
+    let mut file = create_0400(path)
+        .map_err(|error| StageFailure::destination(path, format!("create: {error}")))?;
+    file.write_all(bytes)
+        .map_err(|error| StageFailure::destination(path, format!("write: {error}")))?;
+    file.sync_all()
+        .map_err(|error| StageFailure::destination(path, format!("sync: {error}")))?;
+    Ok(())
+}
+
+/// Switches `current` to a generation by creating a temporary symlink and
+/// renaming it over `current`, atomically (design section 3.3).
+fn switch_current(staging: &Path, generation: &str) -> Result<(), StageFailure> {
+    #[cfg(unix)]
+    {
+        let current = staging.join("current");
+        let temporary = staging.join(format!(".current.tmp.{}", std::process::id()));
+        remove_path_best_effort(&temporary);
+        std::os::unix::fs::symlink(generation, &temporary).map_err(|error| {
+            StageFailure::destination(&current, format!("create current pointer: {error}"))
+        })?;
+        if let Err(error) = std::fs::rename(&temporary, &current) {
+            remove_path_best_effort(&temporary);
+            return Err(StageFailure::destination(
+                &current,
+                format!("install current pointer: {error}"),
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (staging, generation);
+        Err(StageFailure::Internal {
+            reason: "peer-TLS staging requires unix symlinks".to_owned(),
+        })
+    }
+}
+
+/// Creates the `published` marker the startup probe checks, when absent.
+fn ensure_published_marker(staging: &Path) -> Result<(), StageFailure> {
+    let marker = staging.join("published");
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    match options.open(&marker) {
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            match std::fs::metadata(&marker) {
+                Ok(metadata) if metadata.is_file() => Ok(()),
+                _ => Err(StageFailure::destination(
+                    &marker,
+                    "published marker exists and is not a regular file",
+                )),
+            }
+        }
+        Err(error) => Err(StageFailure::destination(
+            &marker,
+            format!("create published marker: {error}"),
+        )),
+    }
+}
+
+/// Retention (design section 3.3): keep the current generation plus the
+/// newest other one, and remove every other generation directory. The
+/// `current` symlink itself is never removed by name.
+fn prune_generations(staging: &Path) -> Result<(), StageFailure> {
+    let mut generations: Vec<(u64, String)> = Vec::new();
+    let mut entries: Vec<(String, PathBuf)> = Vec::new();
+    let listing = std::fs::read_dir(staging).map_err(|error| {
+        StageFailure::destination(staging, format!("list staging directory: {error}"))
+    })?;
+    for entry in listing {
+        let entry = entry.map_err(|error| {
+            StageFailure::destination(staging, format!("list staging directory: {error}"))
+        })?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some(number) = parse_generation(&name) {
+            generations.push((number, name.clone()));
+        }
+        entries.push((name, entry.path()));
+    }
+    generations.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| right.1.cmp(&left.1)));
+    let mut keep: HashSet<String> = HashSet::new();
+    match current_generation(staging) {
+        Some(current) => {
+            keep.insert(current.clone());
+            if let Some((_, newest_other)) = generations.iter().find(|(_, name)| *name != current) {
+                keep.insert(newest_other.clone());
+            }
+        }
+        None => {
+            for (_, name) in generations.iter().take(2) {
+                keep.insert(name.clone());
+            }
+        }
+    }
+    for (name, path) in entries {
+        if name == "current" || keep.contains(&name) {
+            continue;
+        }
+        if path.is_dir() {
+            remove_path(&path).map_err(|error| {
+                StageFailure::destination(&path, format!("prune generation: {error}"))
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// Outcome of one peer-TLS staging attempt, so watch mode can stay silent
+/// when nothing changed, as the shell loop did.
+#[derive(Debug)]
+pub(crate) enum PublishOutcome {
+    /// A new generation was published under this name.
+    Published(String),
+    /// The recorded token already matches the source; this generation is
+    /// the one `current` was last switched to.
+    AlreadyStaged(String),
+}
+
+/// One peer-TLS staging attempt (design section 3.3): token check, copy to
+/// a temporary directory at `0400`, source re-check, rename into place,
+/// `current` switch, marker, token record, prune. A failed attempt leaves
+/// the active generation untouched.
+pub(crate) fn publish_generation(
+    source: &Path,
+    staging: &Path,
+) -> Result<PublishOutcome, StageFailure> {
+    std::fs::create_dir_all(staging).map_err(|error| {
+        StageFailure::destination(staging, format!("create staging directory: {error}"))
+    })?;
+    let token = peer_token(source)?;
+    if staged_token(staging).as_deref() == Some(token.as_str()) {
+        return Ok(PublishOutcome::AlreadyStaged(
+            current_generation(staging).unwrap_or_default(),
+        ));
+    }
+    let generation = next_generation(staging)?;
+    let temporary = staging.join(format!(".tmp.{generation}.{}", std::process::id()));
+    remove_path_best_effort(&temporary);
+    std::fs::create_dir(&temporary).map_err(|error| {
+        StageFailure::destination(
+            &temporary,
+            format!("create temporary generation directory: {error}"),
+        )
+    })?;
+    match publish_from_temporary(source, staging, &token, &generation, &temporary) {
+        Ok(outcome) => Ok(outcome),
+        Err(failure) => {
+            remove_path_best_effort(&temporary);
+            Err(failure)
+        }
+    }
+}
+
+fn publish_from_temporary(
+    source: &Path,
+    staging: &Path,
+    token: &str,
+    generation: &str,
+    temporary: &Path,
+) -> Result<PublishOutcome, StageFailure> {
+    for name in PEER_TLS_FILES {
+        let bytes = read_source_bounded(&source.join(name), false)?;
+        write_0400_file(&temporary.join(name), &bytes)?;
+    }
+    // Re-check the source after the copy; any change discards the attempt.
+    if peer_token(source)? != token {
+        return Err(StageFailure::source(
+            source,
+            "source changed during staging",
+        ));
+    }
+    let final_dir = staging.join(generation);
+    if std::fs::symlink_metadata(&final_dir).is_ok() {
+        if current_generation(staging).as_deref() == Some(generation) {
+            remove_path_best_effort(temporary);
+            return Ok(PublishOutcome::AlreadyStaged(generation.to_owned()));
+        }
+        remove_path(&final_dir).map_err(|error| {
+            StageFailure::destination(&final_dir, format!("remove stale generation: {error}"))
+        })?;
+    }
+    std::fs::rename(temporary, &final_dir).map_err(|error| {
+        StageFailure::destination(&final_dir, format!("publish generation: {error}"))
+    })?;
+    switch_current(staging, generation)?;
+    ensure_published_marker(staging)?;
+    std::fs::write(staging.join(".token"), token).map_err(|error| {
+        StageFailure::destination(
+            &staging.join(".token"),
+            format!("record staging token: {error}"),
+        )
+    })?;
+    prune_generations(staging)?;
+    Ok(PublishOutcome::Published(generation.to_owned()))
+}
+
+/// `stage peer-tls --once` attempts (design section 3.1): retry until a
+/// complete generation is published or the attempts run out. Every failure
+/// is logged with its code, so the reason stays visible when exhaustion
+/// exits 6.
+async fn peer_tls_once_loop(
+    source: PathBuf,
+    staging: PathBuf,
+    max_attempts: u64,
+    retry_interval: Duration,
+) -> u8 {
+    let mut attempt = 0u64;
+    while attempt < max_attempts {
+        match publish_generation(&source, &staging) {
+            Ok(PublishOutcome::Published(generation)) => {
+                eprintln!("stage peer-tls: published {generation}");
+                return 0;
+            }
+            Ok(PublishOutcome::AlreadyStaged(generation)) => {
+                eprintln!("stage peer-tls: already published {generation}");
+                return 0;
+            }
+            Err(failure) => {
+                eprintln!(
+                    "stage peer-tls: attempt {} failed (exit {}): {failure}",
+                    attempt + 1,
+                    failure.exit_code()
+                );
+            }
+        }
+        attempt += 1;
+        if attempt < max_attempts {
+            tokio::time::sleep(retry_interval).await;
+        }
+    }
+    eprintln!("stage peer-tls: no complete generation within {max_attempts} attempts");
+    StageFailure::NoGeneration.exit_code()
+}
+
+fn run_peer_tls_once(
+    source: &Path,
+    staging: &Path,
+    max_attempts: u64,
+    retry_interval: Duration,
+) -> u8 {
+    cleanup_stale_temporaries(staging);
+    match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime.block_on(peer_tls_once_loop(
+            source.to_path_buf(),
+            staging.to_path_buf(),
+            max_attempts,
+            retry_interval,
+        )),
+        Err(error) => {
+            eprintln!("stage peer-tls: create runtime: {error}");
+            1
+        }
+    }
+}
+
+/// Watch mode (design sections 3.1, 3.3): failures are logged and retried
+/// at the poll interval, never fatal, so the active generation survives a
+/// bad rotation. SIGTERM exits 0; as PID 1 the stager otherwise gets no
+/// default signal action and would run to SIGKILL.
+async fn peer_tls_watch_loop(source: PathBuf, staging: PathBuf, poll_interval: Duration) {
+    #[cfg(unix)]
+    let mut sigterm = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    {
+        Ok(stream) => stream,
+        Err(error) => {
+            eprintln!("stage peer-tls: install SIGTERM handler: {error}");
+            return;
+        }
+    };
+    loop {
+        match publish_generation(&source, &staging) {
+            Ok(PublishOutcome::Published(generation)) => {
+                eprintln!("stage peer-tls: published {generation}");
+            }
+            Ok(PublishOutcome::AlreadyStaged(_)) => {}
+            Err(failure) => {
+                eprintln!(
+                    "stage peer-tls: staging failed (exit {}): {failure}",
+                    failure.exit_code()
+                );
+            }
+        }
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                _ = tokio::time::sleep(poll_interval) => {}
+                _ = sigterm.recv() => {
+                    eprintln!("stage peer-tls: SIGTERM received, exiting");
+                    return;
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        tokio::time::sleep(poll_interval).await;
+    }
+}
+
+fn run_peer_tls(args: &PeerTlsArgs) -> u8 {
+    if args.once {
+        return run_peer_tls_once(
+            &args.source,
+            &args.staging,
+            args.max_attempts,
+            ONCE_RETRY_INTERVAL,
+        );
+    }
+    cleanup_stale_temporaries(&args.staging);
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("stage peer-tls: create runtime: {error}");
+            return 1;
+        }
+    };
+    runtime.block_on(peer_tls_watch_loop(
+        args.source.clone(),
+        args.staging.clone(),
+        Duration::from_secs(args.poll_secs),
+    ));
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(source: &Path, destination: &Path) -> CopySpec {
+        CopySpec {
+            source: source.to_path_buf(),
+            destination: destination.to_path_buf(),
+        }
+    }
+
+    fn write(path: &Path, bytes: &[u8]) {
+        std::fs::write(path, bytes).expect("write fixture file");
+    }
+
+    #[cfg(unix)]
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).expect("metadata").mode() & 0o777
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+            .expect("set fixture mode");
+    }
+
+    #[test]
+    fn exit_codes_match_the_design_table() {
+        let path = PathBuf::from("x");
+        assert_eq!(
+            StageFailure::source(&path, "missing").exit_code(),
+            3,
+            "source refused"
+        );
+        assert_eq!(
+            StageFailure::destination(&path, "full").exit_code(),
+            4,
+            "destination error"
+        );
+        assert_eq!(
+            StageFailure::LoaderCheck {
+                path,
+                reason: "mode".to_owned(),
+            }
+            .exit_code(),
+            5,
+            "loader check"
+        );
+        assert_eq!(
+            StageFailure::Internal {
+                reason: "overflow".to_owned(),
+            }
+            .exit_code(),
+            1,
+            "internal error"
+        );
+        assert_eq!(
+            StageFailure::NoGeneration.exit_code(),
+            6,
+            "--once exhausted"
+        );
+    }
+
+    #[test]
+    fn copy_arg_splits_at_the_first_equals() {
+        let parsed = parse_copy_arg("a=b=c").expect("split at first equals");
+        assert_eq!(parsed.source, PathBuf::from("a"));
+        assert_eq!(parsed.destination, PathBuf::from("b=c"));
+        for invalid in ["", "no-equals", "=destination", "source="] {
+            assert!(
+                parse_copy_arg(invalid).is_err(),
+                "value {invalid:?} must be a usage error"
+            );
+        }
+    }
+
+    #[test]
+    fn temp_path_sits_beside_the_destination() {
+        assert_eq!(
+            temp_path_for(Path::new("/run/opendb/pgwire/verifiers.json")),
+            PathBuf::from("/run/opendb/pgwire/verifiers.json.stage-tmp")
+        );
+        assert_eq!(
+            temp_path_for(Path::new("verifiers.json")),
+            PathBuf::from("verifiers.json.stage-tmp")
+        );
+    }
+
+    #[test]
+    fn probe_follows_marker_presence() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let marker = dir.path().join("published");
+        assert!(!marker_present(&marker), "absent marker");
+        write(&marker, b"");
+        assert!(marker_present(&marker), "regular marker file");
+        assert!(!marker_present(dir.path()), "a directory is not a marker");
+    }
+
+    #[test]
+    fn generation_names_parse_strictly() {
+        assert_eq!(parse_generation("gen-0007"), Some(7));
+        assert_eq!(parse_generation("gen-10000"), Some(10_000));
+        for not_a_generation in ["gen-", "gen-x", "gen-12x", "current", "gen-1.5"] {
+            assert_eq!(
+                parse_generation(not_a_generation),
+                None,
+                "{not_a_generation:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn files_copies_the_source_bytes() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let source = dir.path().join("verifiers.json");
+        let destination = dir.path().join("staged.json");
+        write(&source, b"verifier-bytes");
+        stage_files(&[spec(&source, &destination)]).expect("stage one file");
+        assert_eq!(
+            std::fs::read(&destination).expect("read staged file"),
+            b"verifier-bytes"
+        );
+        #[cfg(unix)]
+        assert_eq!(mode_of(&destination), 0o400, "staged mode must be 0400");
+        assert!(
+            !temp_path_for(&destination).exists(),
+            "the temporary file was renamed into place"
+        );
+    }
+
+    #[test]
+    fn files_rerun_with_unchanged_source_changes_nothing() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let source = dir.path().join("source");
+        let destination = dir.path().join("destination");
+        write(&source, b"same-bytes");
+        let copies = [spec(&source, &destination)];
+        stage_files(&copies).expect("first staging");
+        let before = std::fs::metadata(&destination).expect("staged metadata");
+        stage_files(&copies).expect("idempotent rerun");
+        let after = std::fs::metadata(&destination).expect("staged metadata after rerun");
+        assert_eq!(
+            std::fs::read(&destination).expect("read staged file"),
+            b"same-bytes"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                before.ino(),
+                after.ino(),
+                "an identical rerun keeps the same file"
+            );
+            assert_eq!(mode_of(&destination), 0o400);
+        }
+    }
+
+    #[test]
+    fn files_missing_second_source_writes_nothing() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let present = dir.path().join("present");
+        let present_destination = dir.path().join("present-out");
+        let missing_destination = dir.path().join("missing-out");
+        write(&present, b"present-bytes");
+        let failure = stage_files(&[
+            spec(&present, &present_destination),
+            spec(&dir.path().join("absent"), &missing_destination),
+        ])
+        .expect_err("a missing source must refuse the whole run");
+        assert_eq!(failure.exit_code(), 3, "source refused: {failure}");
+        assert!(
+            !present_destination.exists() && !missing_destination.exists(),
+            "every source is read before anything is written"
+        );
+    }
+
+    #[test]
+    fn files_directory_source_is_refused() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let destination = dir.path().join("out");
+        let failure = stage_files(&[spec(dir.path(), &destination)])
+            .expect_err("a directory is not a stageable file");
+        assert_eq!(failure.exit_code(), 3, "source refused: {failure}");
+        assert!(!destination.exists());
+    }
+
+    #[test]
+    fn files_empty_and_oversized_sources_are_refused() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let empty = dir.path().join("empty");
+        write(&empty, b"");
+        let failure = stage_files(&[spec(&empty, &dir.path().join("empty-out"))])
+            .expect_err("an empty source must be refused");
+        assert_eq!(failure.exit_code(), 3, "empty source: {failure}");
+
+        let oversized = dir.path().join("oversized");
+        write(&oversized, &vec![b'x'; MAX_STAGED_LEN + 1]);
+        let out = dir.path().join("oversized-out");
+        let failure = stage_files(&[spec(&oversized, &out)])
+            .expect_err("an oversized source must be refused");
+        assert_eq!(failure.exit_code(), 3, "oversized source: {failure}");
+        assert!(!out.exists());
+    }
+
+    #[test]
+    fn files_missing_destination_parent_is_a_destination_error() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let source = dir.path().join("source");
+        write(&source, b"payload");
+        let failure = stage_files(&[spec(&source, &dir.path().join("no-such-dir").join("out"))])
+            .expect_err("the temporary file cannot be created without its directory");
+        assert_eq!(failure.exit_code(), 4, "destination error: {failure}");
+    }
+
+    #[test]
+    fn files_stale_temporary_file_is_replaced() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let source = dir.path().join("source");
+        let destination = dir.path().join("destination");
+        write(&source, b"fresh-bytes");
+        write(&temp_path_for(&destination), b"stale-junk");
+        stage_files(&[spec(&source, &destination)]).expect("stage over a stale temp");
+        assert_eq!(
+            std::fs::read(&destination).expect("read staged file"),
+            b"fresh-bytes"
+        );
+        assert!(!temp_path_for(&destination).exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn files_wrong_bytes_and_wrong_mode_are_rewritten_to_0400() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let source = dir.path().join("source");
+        let destination = dir.path().join("destination");
+        write(&source, b"wanted-bytes");
+        // Same bytes at 0600: the skip rule demands exactly 0400, so the
+        // file is rewritten rather than kept.
+        write(&destination, b"wanted-bytes");
+        set_mode(&destination, 0o600);
+        stage_files(&[spec(&source, &destination)]).expect("rewrite a 0600 destination");
+        assert_eq!(mode_of(&destination), 0o400);
+        // Different bytes at a wider mode are replaced outright. The staged
+        // 0400 file must be made writable before it can hold new bytes.
+        set_mode(&destination, 0o600);
+        write(&destination, b"old-bytes");
+        set_mode(&destination, 0o644);
+        stage_files(&[spec(&source, &destination)]).expect("replace a stale destination");
+        assert_eq!(
+            std::fs::read(&destination).expect("read staged file"),
+            b"wanted-bytes"
+        );
+        assert_eq!(mode_of(&destination), 0o400);
+    }
+
+    #[cfg(unix)]
+    fn peer_source(dir: &Path, key: &[u8]) -> PathBuf {
+        std::fs::create_dir_all(dir).expect("create peer source");
+        write(&dir.join("tls.crt"), b"certificate-bytes");
+        write(&dir.join("tls.key"), key);
+        write(&dir.join("ca.crt"), b"ca-bytes");
+        dir.to_path_buf()
+    }
+
+    #[cfg(unix)]
+    fn generation_count(staging: &Path) -> usize {
+        std::fs::read_dir(staging)
+            .expect("list staging")
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| parse_generation(name).is_some())
+            })
+            .count()
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn peer_tls_publishes_first_generation_and_skips_unchanged() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let source = peer_source(&dir.path().join("source"), b"key-v1");
+        let staging = dir.path().join("staging");
+        let outcome = publish_generation(&source, &staging).expect("publish first generation");
+        assert!(
+            matches!(&outcome, PublishOutcome::Published(name) if name == "gen-0001"),
+            "first publication: {outcome:?}"
+        );
+        assert_eq!(current_generation(&staging).as_deref(), Some("gen-0001"));
+        let staged_key = staging.join("gen-0001").join("tls.key");
+        assert_eq!(
+            std::fs::read(&staged_key).expect("read staged key"),
+            b"key-v1"
+        );
+        assert_eq!(mode_of(&staged_key), 0o400);
+        assert!(staging.join("published").is_file(), "published marker");
+
+        let outcome = publish_generation(&source, &staging).expect("unchanged source");
+        assert!(
+            matches!(&outcome, PublishOutcome::AlreadyStaged(name) if name == "gen-0001"),
+            "an unchanged source publishes nothing new: {outcome:?}"
+        );
+        assert_eq!(generation_count(&staging), 1);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn peer_tls_change_publishes_and_prunes_to_two_generations() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let source = peer_source(&dir.path().join("source"), b"key-v1");
+        let staging = dir.path().join("staging");
+        let versions: [(&[u8], &str); 3] = [
+            (b"key-v1", "gen-0001"),
+            (b"key-v2", "gen-0002"),
+            (b"key-v3", "gen-0003"),
+        ];
+        for (key, expected) in versions {
+            write(&source.join("tls.key"), key);
+            let outcome = publish_generation(&source, &staging).expect("publish generation");
+            assert!(
+                matches!(&outcome, PublishOutcome::Published(name) if name == expected),
+                "publication of {expected}: {outcome:?}"
+            );
+        }
+        assert_eq!(current_generation(&staging).as_deref(), Some("gen-0003"));
+        assert!(
+            !staging.join("gen-0001").exists(),
+            "retention keeps the current generation plus one"
+        );
+        assert!(staging.join("gen-0002").is_dir());
+        assert!(staging.join("gen-0003").is_dir());
+        assert_eq!(generation_count(&staging), 2);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn peer_tls_incomplete_source_publishes_nothing() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let source = dir.path().join("source");
+        std::fs::create_dir_all(&source).expect("create source");
+        write(&source.join("tls.crt"), b"certificate-bytes");
+        write(&source.join("tls.key"), b"key-v1");
+        let staging = dir.path().join("staging");
+        let failure = publish_generation(&source, &staging).expect_err("ca.crt is missing");
+        assert_eq!(failure.exit_code(), 3, "source refused: {failure}");
+        assert_eq!(generation_count(&staging), 0);
+        assert!(!staging.join("current").exists(), "no generation went live");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn peer_tls_once_exit_codes_follow_publication() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let source = peer_source(&dir.path().join("source"), b"key-v1");
+        let staging = dir.path().join("staging");
+        assert_eq!(
+            run_peer_tls_once(&source, &staging, 3, Duration::ZERO),
+            0,
+            "a ready source publishes on the first attempt"
+        );
+        let empty_source = dir.path().join("empty-source");
+        std::fs::create_dir_all(&empty_source).expect("create empty source");
+        assert_eq!(
+            run_peer_tls_once(&empty_source, &dir.path().join("other"), 2, Duration::ZERO),
+            6,
+            "no complete generation within the allowed attempts"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn peer_tls_dotdata_pointer_drives_change_detection() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let source = dir.path().join("source");
+        for version in ["v1", "v2"] {
+            let bundle = source.join(version);
+            std::fs::create_dir_all(&bundle).expect("create bundle");
+            write(&bundle.join("tls.crt"), b"certificate-bytes");
+            write(&bundle.join("tls.key"), version.as_bytes());
+            write(&bundle.join("ca.crt"), b"ca-bytes");
+        }
+        for name in PEER_TLS_FILES {
+            std::os::unix::fs::symlink(source.join("v1").join(name), source.join(name))
+                .expect("link bundle file");
+        }
+        std::os::unix::fs::symlink("v1", source.join("..data")).expect("link ..data");
+        let staging = dir.path().join("staging");
+        let outcome = publish_generation(&source, &staging).expect("publish v1");
+        assert!(matches!(&outcome, PublishOutcome::Published(name) if name == "gen-0001"));
+        let outcome = publish_generation(&source, &staging).expect("v1 again");
+        assert!(matches!(&outcome, PublishOutcome::AlreadyStaged(_)));
+
+        for name in PEER_TLS_FILES {
+            std::fs::remove_file(source.join(name)).expect("unlink bundle file");
+            std::os::unix::fs::symlink(source.join("v2").join(name), source.join(name))
+                .expect("link bundle file");
+        }
+        std::fs::remove_file(source.join("..data")).expect("unlink ..data");
+        std::os::unix::fs::symlink("v2", source.join("..data")).expect("link ..data");
+        let outcome = publish_generation(&source, &staging).expect("publish v2");
+        assert!(
+            matches!(&outcome, PublishOutcome::Published(name) if name == "gen-0002"),
+            "the ..data change publishes a new generation: {outcome:?}"
+        );
+        assert_eq!(
+            std::fs::read(staging.join("gen-0002").join("tls.key")).expect("read staged key"),
+            b"v2"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn peer_tls_refuses_an_absolute_dotdata_pointer() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let source = peer_source(&dir.path().join("source"), b"key-v1");
+        std::os::unix::fs::symlink(&source, source.join("..data"))
+            .expect("link an absolute ..data");
+        let staging = dir.path().join("staging");
+        let failure =
+            publish_generation(&source, &staging).expect_err("an absolute pointer is refused");
+        assert_eq!(failure.exit_code(), 3, "source refused: {failure}");
+        assert!(!staging.join("current").exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn peer_tls_startup_cleanup_removes_stale_temp_directories() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let staging = dir.path().join("staging");
+        let stale = staging.join(".tmp.gen-0009.4242");
+        std::fs::create_dir_all(&stale).expect("create stale temp dir");
+        write(&stale.join("tls.key"), b"junk");
+        let stale_link = staging.join(".current.tmp.4242");
+        std::os::unix::fs::symlink("gen-0009", &stale_link).expect("create stale link");
+        cleanup_stale_temporaries(&staging);
+        assert!(!stale.exists(), "leftover .tmp.* directory removed");
+        assert!(
+            std::fs::symlink_metadata(&stale_link).is_err(),
+            "leftover .current.tmp.* link removed"
+        );
+    }
+}
