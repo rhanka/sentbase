@@ -1,8 +1,4 @@
-FROM debian:trixie-slim
-
-RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates \
- && rm -rf /var/lib/apt/lists/*
+FROM ghcr.io/rhanka/base/cc@sha256:8b4d9eb2faa5ecb781ca13e6cfe17eb285345d2a3572b6c91775d6b1b21a1565
 
 COPY target/release/opendb-operator /usr/local/bin/opendb-operator
 
