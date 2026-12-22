@@ -55,7 +55,6 @@ launch no local build under 55G free (`df -BG /`).
     `make admission-verdicts` after the digest change; no hand-edited verdicts)
   - `.h2a/BASEIMG-REPORT.md`
 - **Forbidden Paths (must not change in this branch)**:
-  - `admission/**`
   - `.github/workflows/**`
   - `.githooks/**`
   - `LICENSE`

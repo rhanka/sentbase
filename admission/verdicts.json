@@ -74,13 +74,14 @@
     {
       "base": null,
       "decision": null,
-      "digest": "sha256:c3c213994619d7ccc40c67f2d58e4b7eff863dc3a0f6ca437ea87e9d58e4894a",
+      "digest": "sha256:fe33b1ecc3b4478e4c9772a77d04a434ce2591f853714657e827a7e3843f86f2",
       "evidenceSha256": "ca3d163bab055381827226140568f3bef7eaac187cebd76878e0b63e9e442356",
       "kind": "dockerfile",
       "reasons": [
-        "dockerfile-live-resolution"
+        "dockerfile-live-resolution",
+        "unpinned-base"
       ],
-      "reasonsSha256": "1714e3c1810015c928e2f3ef8b7524e753cc742f611b8108d702c49bae109bb6",
+      "reasonsSha256": "91ec37ed27077e358f054039bfdd9d4ca9c56101b3e055c4f4c7a3b1ac5f4372",
       "ref": "deploy/docker/Dockerfile.node",
       "scope": "lab-only",
       "verdict": "blocked"
