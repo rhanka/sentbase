@@ -40,6 +40,13 @@ spec:
         # UID, so the copy it creates belongs to that UID with no chown: the
         # group-read widening is what lets it read the source at all.
         #
+        # The stager is the node binary itself (`opendb-node stage files`), so
+        # this container needs neither a shell nor `install` from the image.
+        # It writes the copy at 0400, renames it into place and reopens it
+        # through the node's own loader check. A refused source exits 3 with
+        # the path and the reason on stderr. The path is absolute because
+        # the image's PATH does not have to contain /usr/local/bin.
+        #
         # Two things are unverified here. The stager reaches the Secret only
         # through that fsGroup group-read, so a kubelet that does not widen the
         # mounted mode fails the copy and leaves the pods in Init:0/1 rather
@@ -50,12 +57,10 @@ spec:
           image: opendb-node:dev
           imagePullPolicy: IfNotPresent
           command:
-            - /bin/sh
-            - -ec
-            - >-
-              install -m 0400
-              /run/opendb/pgwire-secret/verifiers.json
-              /run/opendb/pgwire/verifiers.json
+            - /usr/local/bin/opendb-node
+            - stage
+            - files
+            - --copy=/run/opendb/pgwire-secret/verifiers.json=/run/opendb/pgwire/verifiers.json
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
@@ -221,13 +226,11 @@ spec:
         #   image: opendb-node:dev
         #   imagePullPolicy: IfNotPresent
         #   command:
-        #     - /bin/sh
-        #     - -ec
-        #     - >-
-        #       install -m 0400 /run/opendb/pgwire-tls-secret/tls.crt
-        #       /run/opendb/pgwire-tls/server-cert.pem
-        #       && install -m 0400 /run/opendb/pgwire-tls-secret/tls.key
-        #       /run/opendb/pgwire-tls/server-key.pem
+        #     - /usr/local/bin/opendb-node
+        #     - stage
+        #     - files
+        #     - --copy=/run/opendb/pgwire-tls-secret/tls.crt=/run/opendb/pgwire-tls/server-cert.pem
+        #     - --copy=/run/opendb/pgwire-tls-secret/tls.key=/run/opendb/pgwire-tls/server-key.pem
         #   securityContext:
         #     allowPrivilegeEscalation: false
         #     capabilities:
