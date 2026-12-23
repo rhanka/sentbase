@@ -22,6 +22,11 @@ const runtimeUid = 10001;
 const verifierSecretMount = "/run/opendb/pgwire-secret";
 const verifierFileName = PGWIRE_VERIFIER_SECRET.key;
 const verifierMountPath = `${PGWIRE_VERIFIER_MOUNT}/${verifierFileName}`;
+const peerTlsSecretMount = "/run/opendb/peer-tls-secret";
+const peerTlsStagingMount = "/run/opendb/peer-tls";
+// The node image carries no shell, and its PATH does not have to contain
+// /usr/local/bin, so every stager names the node binary by absolute path.
+const nodeBinaryPath = "/usr/local/bin/opendb-node";
 // 0400 in decimal: the mode bits are a number, not an octal spelling.
 const ownerReadOnlyMode = 256;
 
@@ -514,23 +519,18 @@ function assertPgwireVerifier(
   // Two init containers: the pgwire-verifier stager and the peer-TLS
   // stager (ODB-RAFT-11j). Both are asserted separately.
   expectEqual(initContainers.length, 2, initContext);
-  const command = requireStringArrayField(stager, "command", stagerContext);
-  expectEqual(command[0], "/bin/sh", `${stagerContext}.command[0]`);
-  const staging = command[command.length - 1] ?? "";
-  for (const fragment of [
-    "install -m 0400",
-    `${verifierSecretMount}/${verifierFileName}`,
-    verifierMountPath
-  ]) {
-    if (!staging.includes(fragment)) {
-      fail(`${stagerContext}.command must include ${formatValue(fragment)}`);
-    }
-  }
-  // The stager runs as the runtime UID itself, so it creates the copy as its
-  // own owner: an `-o`/`-g` chown would need the root it no longer has.
-  if (staging.includes("-o ") || staging.includes("-g ")) {
-    fail(`${stagerContext}.command must not chown the staged verifier file`);
-  }
+  // `stage files` writes the copy at 0400 as the runtime UID itself, so it
+  // owns the copy with no chown: that would need the root it no longer has.
+  assertStageCommand(
+    stager,
+    [
+      nodeBinaryPath,
+      "stage",
+      "files",
+      `--copy=${verifierSecretMount}/${verifierFileName}=${verifierMountPath}`
+    ],
+    stagerContext
+  );
   const stagerSecurity = requireRecordField(stager, "securityContext", stagerContext);
   expectEqual(stagerSecurity.runAsUser, runtimeUid, `${stagerContext}.securityContext.runAsUser`);
   expectEqual(stagerSecurity.runAsGroup, runtimeUid, `${stagerContext}.securityContext.runAsGroup`);
@@ -571,6 +571,23 @@ function assertPgwireVerifier(
   const stagedVolume = requireNamedRecord(volumes, "pgwire-verifier", volumeContext);
   const emptyDir = requireRecordField(stagedVolume, "emptyDir", `${volumeContext}[name=pgwire-verifier]`);
   expectEqual(emptyDir.medium, "Memory", `${volumeContext}[name=pgwire-verifier].emptyDir.medium`);
+}
+
+/**
+ * A stager runs exactly one `opendb-node stage` argv. The whole list is
+ * compared, so a shell, a chown or an extra copy cannot be added beside it,
+ * and `args` is refused because Kubernetes appends it to `command`.
+ */
+function assertStageCommand(container: Record<string, unknown>, expected: string[], context: string): void {
+  assertArgv(container, expected, context);
+  if (container.args !== undefined) {
+    fail(`${context}.args must be absent: Kubernetes appends it to command`);
+  }
+}
+
+function assertArgv(record: Record<string, unknown>, expected: string[], context: string): void {
+  const command = requireStringArrayField(record, "command", context);
+  expectEqual(JSON.stringify(command), JSON.stringify(expected), `${context}.command`);
 }
 
 // The base manifests provision no credential of their own: a Secret committed
@@ -787,6 +804,19 @@ function assertPeerTlsStaging(): void {
   const stager = requireNamedRecord(initContainers, "peer-tls-stager", `${podContext}.initContainers`);
   const stagerContext = `${podContext}.initContainers[name=peer-tls-stager]`;
   expectEqual(stager.restartPolicy, "Always", `${stagerContext}.restartPolicy`);
+  // Watch mode, so no `--once`: the sidecar would exit after the first
+  // publication and be restarted instead of following rotations.
+  assertStageCommand(
+    stager,
+    [
+      nodeBinaryPath,
+      "stage",
+      "peer-tls",
+      `--source=${peerTlsSecretMount}`,
+      `--staging=${peerTlsStagingMount}`
+    ],
+    stagerContext
+  );
   const stagerSecurity = requireRecordField(stager, "securityContext", stagerContext);
   expectEqual(stagerSecurity.runAsUser, runtimeUid, `${stagerContext}.securityContext.runAsUser`);
   expectEqual(stagerSecurity.runAsGroup, runtimeUid, `${stagerContext}.securityContext.runAsGroup`);
@@ -805,8 +835,10 @@ function assertPeerTlsStaging(): void {
 
   const stagerMounts = requireArrayField(stager, "volumeMounts", stagerContext);
   const secretMount = requireNamedRecord(stagerMounts, "peer-tls-secret", `${stagerContext}.volumeMounts`);
+  expectEqual(secretMount.mountPath, peerTlsSecretMount, `${stagerContext}.volumeMounts[name=peer-tls-secret].mountPath`);
   expectEqual(secretMount.readOnly, true, `${stagerContext}.volumeMounts[name=peer-tls-secret].readOnly`);
   const stagingMount = requireNamedRecord(stagerMounts, "peer-tls-staging", `${stagerContext}.volumeMounts`);
+  expectEqual(stagingMount.mountPath, peerTlsStagingMount, `${stagerContext}.volumeMounts[name=peer-tls-staging].mountPath`);
 
   // Review r2 P1-B (§12.2 Staging): the startup probe sits ON THE STAGER
   // native sidecar. A sidecar init container stays in its startup phase
@@ -816,11 +848,11 @@ function assertPeerTlsStaging(): void {
   // published.
   const stagerStartupProbe = requireRecordField(stager, "startupProbe", stagerContext);
   const stagerProbeExec = requireRecordField(stagerStartupProbe, "exec", `${stagerContext}.startupProbe`);
-  const stagerProbeCommand = requireStringArrayField(stagerProbeExec, "command", `${stagerContext}.startupProbe.exec`);
-  const stagerProbeText = stagerProbeCommand.join(" ");
-  if (!stagerProbeText.includes("published")) {
-    fail(`${stagerContext}.startupProbe must check for the published marker`);
-  }
+  assertArgv(
+    stagerProbeExec,
+    [nodeBinaryPath, "stage", "probe", `--marker=${peerTlsStagingMount}/published`],
+    `${stagerContext}.startupProbe.exec`
+  );
 
   // The node container: read-only staging mount, features-off mode
   // default. The node must NOT carry the startup probe instead (review
