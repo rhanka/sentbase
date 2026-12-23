@@ -420,6 +420,69 @@ test("the base peer-TLS stager and probe commands run and stage a flat Secret so
   expect(remaining).toEqual(["gen-0002", "gen-0003"]);
 });
 
+test.each([
+  {
+    name: "a shell pgwire verifier stager",
+    from: `            - /usr/local/bin/opendb-node
+            - stage
+            - files
+`,
+    to: `            - /bin/sh
+            - -ec
+`,
+    error: "initContainers[name=pgwire-verifier].command must be"
+  },
+  {
+    name: "a pgwire verifier copied outside the node's mount",
+    from: "verifiers.json=/run/opendb/pgwire/verifiers.json",
+    to: "verifiers.json=/tmp/verifiers.json",
+    error: "initContainers[name=pgwire-verifier].command must be"
+  },
+  {
+    name: "args appended to the pgwire verifier stager",
+    from: "=/run/opendb/pgwire/verifiers.json\n",
+    to: "=/run/opendb/pgwire/verifiers.json\n          args: [--copy=/a=/b]\n",
+    error: "initContainers[name=pgwire-verifier].args must be absent"
+  },
+  {
+    name: "a peer-TLS stager that stops watching",
+    from: "            - --staging=/run/opendb/peer-tls\n",
+    to: "            - --staging=/run/opendb/peer-tls\n            - --once\n",
+    error: "initContainers[name=peer-tls-stager].command must be"
+  },
+  {
+    name: "a shell peer-TLS startup probe",
+    from: `                - /usr/local/bin/opendb-node
+                - stage
+                - probe
+                - --marker=/run/opendb/peer-tls/published
+`,
+    to: `                - /bin/sh
+                - -ec
+                - test -f /run/opendb/peer-tls/published
+`,
+    error: "initContainers[name=peer-tls-stager].startupProbe.exec.command must be"
+  },
+  {
+    name: "a peer-TLS staging mount away from the stager's --staging",
+    from: "            - name: peer-tls-staging\n              mountPath: /run/opendb/peer-tls\n",
+    to: "            - name: peer-tls-staging\n              mountPath: /run/opendb/other\n",
+    error: "initContainers[name=peer-tls-stager].volumeMounts[name=peer-tls-staging].mountPath must be"
+  }
+])("manifest checker rejects $name", async ({ from, to, error }) => {
+  const fixture = manifestsWithFullNodeHandoffAndPeerTls.replace(from, () => to);
+  expect(fixture).not.toBe(manifestsWithFullNodeHandoffAndPeerTls);
+  const fixtureRoot = mkdtempSync(join(tmpdir(), "opendb-manifests-"));
+  tempDirs.push(fixtureRoot);
+  const baseDir = join(fixtureRoot, "deploy", "k8s", "base");
+  mkdirSync(baseDir, { recursive: true });
+  writeFileSync(join(baseDir, "manifests.yaml"), fixture);
+
+  await expect(execFileAsync(tsxBin, [checkManifestsPath], { cwd: fixtureRoot })).rejects.toMatchObject({
+    stderr: expect.stringContaining(error)
+  });
+});
+
 afterEach(() => {
   for (const dir of tempDirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true });
@@ -472,42 +535,18 @@ const peerTlsInitContainer = `        - name: peer-tls-stager
           imagePullPolicy: IfNotPresent
           restartPolicy: Always
           command:
-            - /bin/sh
-            - -ec
-            - >-
-              SRC=/run/opendb/peer-tls-secret;
-              DST=/run/opendb/peer-tls;
-              token() {
-              if [ -L "$SRC/..data" ]; then readlink "$SRC/..data";
-              else cksum "$SRC/tls.crt" "$SRC/tls.key" "$SRC/ca.crt" 2>/dev/null | cksum | cut -d' ' -f1;
-              fi;
-              };
-              stage_once() {
-              t=$(token) || return 1;
-              [ -n "$t" ] || return 1;
-              if [ -f "$DST/.token" ] && [ "$(cat "$DST/.token")" = "$t" ]; then return 0; fi;
-              gen=gen-0001;
-              tmp="$DST/.tmp.$gen.$$";
-              rm -rf "$tmp"; mkdir -p "$tmp" || return 1;
-              for f in tls.crt tls.key ca.crt; do
-              [ -f "$SRC/$f" ] || { rm -rf "$tmp"; return 1; };
-              install -m 0400 "$SRC/$f" "$tmp/$f" || { rm -rf "$tmp"; return 1; };
-              done;
-              mv -T "$tmp" "$DST/$gen";
-              rm -f "$DST/.current.tmp.$$";
-              ln -s "$gen" "$DST/.current.tmp.$$";
-              mv -T "$DST/.current.tmp.$$" "$DST/current";
-              [ -f "$DST/published" ] || : > "$DST/published";
-              printf '%s' "$t" > "$DST/.token";
-              return 0;
-              };
-              stage_once
+            - /usr/local/bin/opendb-node
+            - stage
+            - peer-tls
+            - --source=/run/opendb/peer-tls-secret
+            - --staging=/run/opendb/peer-tls
           startupProbe:
             exec:
               command:
-                - /bin/sh
-                - -ec
-                - test -f /run/opendb/peer-tls/published
+                - /usr/local/bin/opendb-node
+                - stage
+                - probe
+                - --marker=/run/opendb/peer-tls/published
             periodSeconds: 1
             failureThreshold: 60
           securityContext:
@@ -1004,12 +1043,10 @@ const manifestsWithFullNodeHandoff = manifestsWithValidOpenraftCluster
           image: opendb-node:dev
           imagePullPolicy: IfNotPresent
           command:
-            - /bin/sh
-            - -ec
-            - >-
-              install -m 0400
-              /run/opendb/pgwire-secret/verifiers.json
-              /run/opendb/pgwire/verifiers.json
+            - /usr/local/bin/opendb-node
+            - stage
+            - files
+            - --copy=/run/opendb/pgwire-secret/verifiers.json=/run/opendb/pgwire/verifiers.json
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
