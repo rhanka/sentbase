@@ -88,7 +88,7 @@ spec:
         # and the `current` pointer itself in the staging volume. The
         # kubelet switches the whole Secret projection atomically through
         # its own `..data` symlink; the stager detects a rotation by the
-        # `..data` target changing (content hash when `..data` is absent)
+        # `..data` target changing (SHA-256 of the files without `..data`)
         # and derives zero-padded generation names (gen-0001, ...) so name
         # sort stays numeric. The copy goes to a unique temp directory and
         # is moved into place only after the source re-check, so a failed
@@ -99,9 +99,15 @@ spec:
         # files through `current`; the startup probe ON THIS SIDECAR
         # holds the node container in PodInitializing until the
         # `published` marker exists (§12.2 Staging, review r2 P1-B).
-        # The inline command mirrors
-        # tools/peer-tls-lab/peer-tls-stager.sh (flat layout); the script
-        # also supports the real-symlink source layout of §12.3 plain hosts.
+        #
+        # The stager and its probe are the node binary itself
+        # (`opendb-node stage peer-tls` and `stage probe`), so this
+        # container needs no shell from the image. It polls every 5 s
+        # (`--poll-secs`), logs a refused source on stderr and retries, and
+        # exits 0 on SIGTERM. `stage peer-tls` also accepts the
+        # real-symlink source layout of §12.3 plain hosts. The shell script
+        # tools/peer-tls-lab/peer-tls-stager.sh is lab tooling: this
+        # manifest does not run it.
         #
         # The peer TLS mode defaults to `off` (OQ-3): the node ignores the
         # staged material until the operator sets OPENDB_PEER_TLS_MODE.
@@ -118,73 +124,11 @@ spec:
           # PodInitializing until this probe passes.
           restartPolicy: Always
           command:
-            - /bin/sh
-            - -ec
-            - >-
-              SRC=/run/opendb/peer-tls-secret;
-              DST=/run/opendb/peer-tls;
-              FILES="tls.crt tls.key ca.crt";
-              token() {
-              if [ -L "$SRC/..data" ]; then readlink "$SRC/..data";
-              else cksum "$SRC/tls.crt" "$SRC/tls.key" "$SRC/ca.crt" 2>/dev/null | cksum | cut -d' ' -f1;
-              fi;
-              };
-              next_gen() {
-              newest=$(ls -1 "$DST" 2>/dev/null | grep '^gen-[0-9]*$' | sort -t- -k2 -n | tail -1 || true);
-              if [ -z "$newest" ]; then printf 'gen-0001'; return; fi;
-              n=$(printf '%s' "$newest" | sed 's/^gen-0*//');
-              printf 'gen-%04d' $((n + 1));
-              };
-              stage_once() {
-              t=$(token) || return 1;
-              [ -n "$t" ] || return 1;
-              if [ -f "$DST/.token" ] && [ "$(cat "$DST/.token")" = "$t" ]; then return 0; fi;
-              gen=$(next_gen);
-              tmp="$DST/.tmp.$gen.$$";
-              rm -rf "$tmp"; mkdir -p "$tmp" || return 1;
-              for f in $FILES; do
-              [ -f "$SRC/$f" ] || { rm -rf "$tmp"; return 1; };
-              install -m 0400 "$SRC/$f" "$tmp/$f" || { rm -rf "$tmp"; return 1; };
-              done;
-              t2=$(token) || { rm -rf "$tmp"; return 1; };
-              [ "$t2" = "$t" ] || { rm -rf "$tmp"; return 1; };
-              final="$DST/$gen";
-              if [ -d "$final" ]; then
-              if [ "$(readlink "$DST/current" 2>/dev/null || true)" = "$gen" ]; then rm -rf "$tmp"; return 0; fi;
-              rm -rf "$final";
-              fi;
-              mv -T "$tmp" "$final";
-              rm -f "$DST/.current.tmp.$$";
-              ln -s "$gen" "$DST/.current.tmp.$$";
-              mv -T "$DST/.current.tmp.$$" "$DST/current";
-              [ -f "$DST/published" ] || : > "$DST/published";
-              printf '%s' "$t" > "$DST/.token";
-              cur=$(readlink "$DST/current");
-              keep="";
-              count=0;
-              for name in $(ls -1 "$DST" | grep '^gen-[0-9]*$' | sort -t- -k2 -nr); do
-              if [ "$name" = "$cur" ]; then keep="$keep $name"; continue; fi;
-              count=$((count + 1));
-              if [ $count -le 1 ]; then keep="$keep $name"; fi;
-              done;
-              if [ -z "$cur" ]; then keep=$(ls -1 "$DST" | grep '^gen-[0-9]*$' | sort -t- -k2 -nr | head -2); fi;
-              for d in "$DST"/*/; do
-              n=$(basename "$d");
-              case "$n" in current|published) continue;; esac;
-              case " $keep " in *" $n "*) continue;; esac;
-              rm -rf "$d";
-              done;
-              return 0;
-              };
-              if [ "${1:-}" = "--once" ]; then
-              max=${PEER_TLS_STAGER_MAX_ATTEMPTS:-60}; i=0;
-              while [ $i -lt "$max" ]; do
-              if stage_once; then exit 0; fi;
-              i=$((i + 1)); sleep 1;
-              done;
-              exit 1;
-              fi;
-              while true; do stage_once || true; sleep "${PEER_TLS_STAGER_POLL_SECS:-5}"; done
+            - /usr/local/bin/opendb-node
+            - stage
+            - peer-tls
+            - --source=/run/opendb/peer-tls-secret
+            - --staging=/run/opendb/peer-tls
           # The stager's own startup probe (ODB-RAFT-11j, §12.2 Staging): a native
           # sidecar init container stays in its startup phase until its
           # startup probe passes, and the kubelet holds every regular
@@ -195,9 +139,10 @@ spec:
           startupProbe:
             exec:
               command:
-                - /bin/sh
-                - -ec
-                - test -f /run/opendb/peer-tls/published
+                - /usr/local/bin/opendb-node
+                - stage
+                - probe
+                - --marker=/run/opendb/peer-tls/published
             periodSeconds: 1
             failureThreshold: 60
           securityContext:
