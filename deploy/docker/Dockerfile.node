@@ -1,8 +1,4 @@
-FROM debian:trixie-slim
-
-RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates \
- && rm -rf /var/lib/apt/lists/*
+FROM ghcr.io/rhanka/base/node@sha256:5b1f222ce36091f57c82023e7c0b45ecdd24f28c72d40879e4f61c2f169ef5f5
 
 COPY target/release/opendb-node /usr/local/bin/opendb-node
 
