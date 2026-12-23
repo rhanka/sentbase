@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import {
   existsSync,
   lstatSync,
@@ -15,12 +15,13 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { parseDocument } from "yaml";
-import { afterEach, expect, test } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 
 const execFileAsync = promisify(execFile);
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const tsxBin = join(repoRoot, "node_modules", ".bin", process.platform === "win32" ? "tsx.cmd" : "tsx");
 const checkManifestsPath = join(repoRoot, "tools", "check-manifests.ts");
+const nodeBinary = join(repoRoot, "target", "debug", "opendb-node");
 const tempDirs: string[] = [];
 
 test("base StatefulSet shows how to select TLS require with a Secret pair", () => {
@@ -326,59 +327,73 @@ test("base StatefulSet carries the peer-TLS stager sidecar with features off", (
   expect(yaml).toContain("- key: ca.crt");
 });
 
-test("the inline peer-TLS stager command runs and stages a flat Secret source", async () => {
-  // Review P2-4: the inline stager is executed, not string-matched. The
-  // command is extracted from the base StatefulSet and run under the same
-  // shell the node image carries (busybox sh when available, else sh),
-  // as a non-root UID, against a flat Secret-style source (three regular
-  // files, no symlinks — the layout a Kubernetes Secret volume projects).
+test("the base peer-TLS stager and probe commands run and stage a flat Secret source", async () => {
+  // Review P2-4: the stager is executed, not string-matched. Both commands
+  // are extracted from the base StatefulSet and run with the debug node
+  // binary, as a non-root UID, against a flat Secret-style source (three
+  // regular files, no symlinks).
+  if (!existsSync(nodeBinary)) {
+    throw new Error(`missing ${nodeBinary}; build it first with \`make build\` (or run via \`make vitest\`)`);
+  }
   const yaml = readFileSync(join(repoRoot, "deploy", "k8s", "base", "statefulset.yaml"), "utf8");
   const doc = parseDocument(yaml).toJS() as {
     spec?: {
       template?: {
         spec?: {
-          initContainers?: Array<{ name?: string; command?: string[] }>;
+          initContainers?: Array<{
+            name?: string;
+            command?: string[];
+            startupProbe?: { exec?: { command?: string[] } };
+          }>;
         };
       };
     };
   };
   const stager = doc.spec?.template?.spec?.initContainers?.find((c) => c.name === "peer-tls-stager");
   expect(stager).toBeDefined();
-  const command = stager?.command ?? [];
-  expect(command[0]).toBe("/bin/sh");
-  expect(command[1]).toBe("-ec");
-  const script = command[2] ?? "";
-  expect(script).toContain("peer-tls-secret");
 
   // Review R2-P2-6: scratch under the worktree's gitignored tmp/, never
   // the shared OS temp dir (the pre-existing tmpdir() fixtures above
   // predate this branch; this one does not).
-  const inlineScratchRoot = join(repoRoot, "tmp", "peer-tls-stager-inline-test");
-  mkdirSync(inlineScratchRoot, { recursive: true });
-  const root = mkdtempSync(join(inlineScratchRoot, "opendb-inline-stager-"));
+  const scratchRoot = join(repoRoot, "tmp", "peer-tls-stager-manifest-test");
+  mkdirSync(scratchRoot, { recursive: true });
+  const root = mkdtempSync(join(scratchRoot, "opendb-manifest-stager-"));
   tempDirs.push(root);
-  // Rewrite the hardcoded mount paths to the scratch directories.
-  const src = join(root, "src");
-  const dst = join(root, "dst");
-  mkdirSync(src, { recursive: true });
-  mkdirSync(dst, { recursive: true });
-  const rewritten = script
-    .replaceAll("/run/opendb/peer-tls-secret", src)
-    .replaceAll("/run/opendb/peer-tls\"", `${dst}\"`)
-    .replaceAll("/run/opendb/peer-tls;", `${dst};`);
-  expect(rewritten).not.toContain("/run/opendb");
+  const src = join(root, "peer-tls-secret");
+  const dst = join(root, "peer-tls");
+  mkdirSync(src);
+  mkdirSync(dst);
+  // Drop the in-image binary path and move the mount paths to the scratch.
+  const scratchArgs = (command: string[] | undefined): string[] => {
+    expect(command?.[0]).toBe("/usr/local/bin/opendb-node");
+    return (command ?? []).slice(1).map((arg) => arg.replace("/run/opendb/", `${root}/`));
+  };
+  const stagerArgs = scratchArgs(stager?.command);
+  const probeArgs = scratchArgs(stager?.startupProbe?.exec?.command);
+  const writeSource = (version: string): void => {
+    writeFileSync(join(src, "tls.crt"), `CERT-${version}\n`);
+    writeFileSync(join(src, "tls.key"), `KEY-${version}\n`);
+    writeFileSync(join(src, "ca.crt"), `CA-${version}\n`);
+  };
 
-  // Flat Secret-style source: three regular files.
-  writeFileSync(join(src, "tls.crt"), "CERT-one\n");
-  writeFileSync(join(src, "tls.key"), "KEY-one\n");
-  writeFileSync(join(src, "ca.crt"), "CA-one\n");
+  // Before the first publication the probe holds the node container.
+  await expect(execFileAsync(nodeBinary, probeArgs)).rejects.toMatchObject({ code: 1 });
 
-  const shell = existsSync("/usr/bin/busybox") ? "/usr/bin/busybox" : "/bin/sh";
-  const shellArgs = shell.endsWith("busybox") ? ["sh", "-ec", rewritten, "sh", "--once"] : ["-ec", rewritten, "sh", "--once"];
-  await execFileAsync(shell, shellArgs, {
-    timeout: 30_000,
-    env: { ...process.env, PEER_TLS_STAGER_MAX_ATTEMPTS: "3" }
+  // The unmodified argv watches the source: it publishes, keeps running and
+  // exits 0 on the SIGTERM the kubelet sends.
+  writeSource("one");
+  const watcher = spawn(nodeBinary, stagerArgs, { stdio: "ignore" });
+  const exited = new Promise<number | null>((resolve, reject) => {
+    watcher.once("error", reject);
+    watcher.once("exit", (code) => resolve(code));
   });
+  try {
+    await vi.waitFor(() => execFileAsync(nodeBinary, probeArgs), { timeout: 10_000, interval: 100 });
+    expect(watcher.exitCode).toBeNull();
+  } finally {
+    watcher.kill("SIGTERM");
+  }
+  expect(await exited).toBe(0);
 
   // The sidecar built the generation directory and the current pointer
   // itself (a Secret volume cannot carry symlinks).
@@ -386,31 +401,19 @@ test("the inline peer-TLS stager command runs and stages a flat Secret source", 
   expect(readFileSync(join(dst, "gen-0001", "tls.crt"), "utf8")).toBe("CERT-one\n");
   expect(readFileSync(join(dst, "gen-0001", "tls.key"), "utf8")).toBe("KEY-one\n");
   expect(readFileSync(join(dst, "gen-0001", "ca.crt"), "utf8")).toBe("CA-one\n");
-  expect(existsSync(join(dst, "published"))).toBe(true);
   // Owner-only modes on the staged copies.
   expect(lstatSync(join(dst, "gen-0001", "tls.key")).mode & 0o777).toBe(0o400);
 
   // Rotation: new content in the same flat files stages a new generation
-  // and moves the pointer, keeping at most two generations.
-  writeFileSync(join(src, "tls.crt"), "CERT-two\n");
-  writeFileSync(join(src, "tls.key"), "KEY-two\n");
-  writeFileSync(join(src, "ca.crt"), "CA-two\n");
-  await execFileAsync(shell, shellArgs, {
-    timeout: 30_000,
-    env: { ...process.env, PEER_TLS_STAGER_MAX_ATTEMPTS: "3" }
-  });
-  expect(readlinkSync(join(dst, "current"))).toBe("gen-0002");
-  expect(readFileSync(join(dst, "gen-0002", "tls.crt"), "utf8")).toBe("CERT-two\n");
+  // and moves the pointer. `--once` skips the 5 s poll interval.
+  for (const [version, generation] of [["two", "gen-0002"], ["three", "gen-0003"]] as const) {
+    writeSource(version);
+    await execFileAsync(nodeBinary, [...stagerArgs, "--once"], { timeout: 30_000 });
+    expect(readlinkSync(join(dst, "current"))).toBe(generation);
+    expect(readFileSync(join(dst, generation, "tls.crt"), "utf8")).toBe(`CERT-${version}\n`);
+  }
 
-  // A third rotation prunes the oldest: at most two generations remain.
-  writeFileSync(join(src, "tls.crt"), "CERT-three\n");
-  writeFileSync(join(src, "tls.key"), "KEY-three\n");
-  writeFileSync(join(src, "ca.crt"), "CA-three\n");
-  await execFileAsync(shell, shellArgs, {
-    timeout: 30_000,
-    env: { ...process.env, PEER_TLS_STAGER_MAX_ATTEMPTS: "3" }
-  });
-  expect(readlinkSync(join(dst, "current"))).toBe("gen-0003");
+  // The third generation pruned the oldest: at most two remain.
   const remaining = readdirSync(dst)
     .filter((name) => /^gen-[0-9]+$/.test(name))
     .sort();
