@@ -20,11 +20,13 @@
   - `crates/opendb-node/**`
   - `deploy/docker/Dockerfile.node`
   - `deploy/k8s/base/statefulset.yaml`
+  - `deploy/k8s/README.md`
+  - `tools/check-manifests.ts`
+  - `tests/cluster/manifests.test.ts`
+  - `admission/verdicts.json`
+  - `admission/REPORT.md`
 - **Forbidden Paths**:
   - `crates/opendb-consensus/**`
   - `crates/opendb-operator/**`
-  - `tools/**`
-  - `tests/**`
-  - `admission/**`
   - `.github/**`
   - `Makefile`
