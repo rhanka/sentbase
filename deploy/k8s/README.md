@@ -37,9 +37,12 @@ the right to rewrite it, so the pod runs both the `pgwire-verifier` stager and
 the `opendb-node` container as the same UID 10001. Kubernetes mounts Secret
 volumes `root`-owned, and with `fsGroup` set it widens them to group-read, so
 that stager copies the mounted document into a memory-backed volume with
-`install -m 0400`. It runs as UID 10001 with no privilege escalation, no
-capabilities and a read-only root filesystem, so the copy it creates belongs to
-UID 10001 with no chown. The node then reads
+`opendb-node stage files`, a subcommand of the node binary: the node image
+carries no shell. The copy is created at `0400`, renamed into place and reopened
+through the node's own loader check; a missing, empty or over 1 MiB source is
+refused with exit code 3 and the path on stderr. The stager runs as UID 10001
+with no privilege escalation, no capabilities and a read-only root filesystem,
+so the copy it creates belongs to UID 10001 with no chown. The node then reads
 `/run/opendb/pgwire/verifiers.json` through
 `OPENDB_PGWIRE_VERIFIER_FILE`. A cluster whose Secret is missing keeps its pods
 in `Init:0/1`: the stager fails before the node is ever started, rather than the
@@ -187,8 +190,8 @@ projection atomically through its own `..data` symlink, so the documented
 (review P1-3). The `peer-tls-stager` sidecar therefore builds the
 generation directories and the `current` pointer **itself** in the
 memory-backed staging volume, deriving a zero-padded generation name
-(`gen-0001`, `gen-0002`, …) from the projected content (`..data` target,
-falling back to a content hash).
+(`gen-0001`, `gen-0002`, …) whenever the projected content changes (`..data`
+target, falling back to a SHA-256 of the three files).
 
 ```sh
 # Publish the three flat keys as the Secret the StatefulSet mounts:
@@ -200,9 +203,10 @@ kubectl create secret generic opendb-peer-tls \
 ```
 
 On a plain host (no Kubernetes), the §12.3 layout applies directly: one
-directory per generation and a `current` symlink switched by rename; the
-stager script (`tools/peer-tls-lab/peer-tls-stager.sh`) also supports that
-pointer layout.
+directory per generation and a `current` symlink switched by rename.
+`opendb-node stage peer-tls`, the command the sidecar runs, also supports that
+pointer layout, as does the lab's shell stager
+(`tools/peer-tls-lab/peer-tls-stager.sh`), which the manifests do not run.
 
 Inspection is `opendb-node --peer-tls-check`, which validates settings and
 material, prints the identity, the leaf and bundle fingerprints and the
@@ -213,9 +217,10 @@ validity dates, and exits without binding any socket (§7, §12.3).
 The `peer-tls-stager` init container runs as a **native sidecar**
 (`restartPolicy: Always`, Kubernetes 1.29+) as the pod's own UID 10001 with
 no privilege escalation, no capabilities, a read-only root filesystem and
-the runtime-default seccomp profile. It copies each complete source
-generation into a unique temp directory of the memory-backed
-`peer-tls-staging` volume with `install -m 0400`, re-checks the source
+the runtime-default seccomp profile. Its command is
+`opendb-node stage peer-tls`, with no shell. It copies each complete source generation at `0400`
+into a unique temp directory of the memory-backed `peer-tls-staging` volume,
+passes each copy through the node's own loader check, re-checks the source
 afterwards and discards the attempt on change (a failed attempt never
 touches the active generation), moves the temp directory into place, and
 switches the `current` pointer by a single atomic rename. It keeps at most
@@ -223,9 +228,9 @@ two generations (zero-padded names, so name sort is numeric) and then keeps
 **watching** the source: a rotation propagates into the pod without a pod
 restart. The node container mounts the staging volume read-only and reads
 the three files through `current`; the startup probe ON THE STAGER sidecar
-holds the node container in PodInitializing until the stager writes the
-`published` marker, so the first publication gates node start (§12.2
-Staging).
+(`opendb-node stage probe`) holds the node container in PodInitializing until
+the stager writes the `published` marker, so the first publication gates node
+start (§12.2 Staging).
 
 The base ships ONE Secret with three flat keys (tls.crt, tls.key, ca.crt)
 shared by every ordinal and mounted only in the stager — a shared compromise
