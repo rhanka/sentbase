@@ -26,7 +26,7 @@ again and cluster evidence exists).
 
 - **Allowed Paths (implementation scope)**:
   - `BRANCH.md`
-  - `crates/opendb-node/**`
+  - `docs/specs/2026-12-22-raft-enable-11k-design.md`
 - **Forbidden Paths**:
   - `deploy/**`
   - `tools/**`
