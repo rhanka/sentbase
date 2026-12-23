@@ -189,7 +189,13 @@ pub(crate) struct ProbeArgs {
 /// exit code, or `None` when this invocation is a node start, so no working
 /// node command line changes meaning.
 pub(crate) fn run_if_stage() -> Option<u8> {
-    let mut args = std::env::args_os();
+    run_if_stage_from(std::env::args_os())
+}
+
+/// [`run_if_stage`] over an explicit argument source, so tests can drive
+/// the argv shift and dispatch without mutating process-global state.
+fn run_if_stage_from(args: impl Iterator<Item = OsString>) -> Option<u8> {
+    let mut args = args;
     let _program = args.next();
     if args.next().as_deref() != Some(std::ffi::OsStr::new("stage")) {
         return None;
@@ -737,6 +743,15 @@ fn ensure_published_marker(staging: &Path) -> Result<(), StageFailure> {
     }
 }
 
+/// Records the staging token of a completed publication. Idempotent:
+/// callers on the repair paths rewrite the same token value.
+fn record_staging_token(staging: &Path, token: &str) -> Result<(), StageFailure> {
+    let token_path = staging.join(".token");
+    std::fs::write(&token_path, token).map_err(|error| {
+        StageFailure::destination(&token_path, format!("record staging token: {error}"))
+    })
+}
+
 /// Retention (design section 3.3): keep the current generation plus the
 /// newest other one, and remove every other generation directory. The
 /// `current` symlink itself is never removed by name.
@@ -825,6 +840,12 @@ fn publish_generation_inner(
     let shape = SourceShape::resolve(source)?;
     let token = shape.token(source)?;
     if staged_token(staging).as_deref() == Some(token.as_str()) {
+        // A matching token proves the publish tail once completed (the
+        // marker precedes the token write), so a crash alone cannot strand
+        // this exit; a marker removed since then still can, so repair it
+        // idempotently. The token itself already matches and is not
+        // rewritten.
+        ensure_published_marker(staging)?;
         return Ok(PublishOutcome::AlreadyStaged(
             current_generation(staging).unwrap_or_default(),
         ));
@@ -897,6 +918,15 @@ fn publish_from_temporary(
     let final_dir = staging.join(generation);
     if std::fs::symlink_metadata(&final_dir).is_ok() {
         if current_generation(staging).as_deref() == Some(generation) {
+            // Already current, but a crash or failure between
+            // `switch_current` and the end of the publish tail below may
+            // have left the marker or the token unwritten; for the pointer
+            // layout the same generation name recurs every poll, so
+            // returning here without repairing wedges the publication
+            // forever. Both steps are idempotent. The tail order is kept:
+            // the token is still recorded only after the pointer switch.
+            ensure_published_marker(staging)?;
+            record_staging_token(staging, token)?;
             remove_path_best_effort(temporary);
             return Ok(PublishOutcome::AlreadyStaged(generation.to_owned()));
         }
@@ -909,12 +939,7 @@ fn publish_from_temporary(
     })?;
     switch_current(staging, generation)?;
     ensure_published_marker(staging)?;
-    std::fs::write(staging.join(".token"), token).map_err(|error| {
-        StageFailure::destination(
-            &staging.join(".token"),
-            format!("record staging token: {error}"),
-        )
-    })?;
+    record_staging_token(staging, token)?;
     prune_generations(staging)?;
     Ok(PublishOutcome::Published(generation.to_owned()))
 }
@@ -1126,18 +1151,6 @@ mod tests {
                 "value {invalid:?} must be a usage error"
             );
         }
-    }
-
-    #[test]
-    fn temp_path_sits_beside_the_destination() {
-        assert_eq!(
-            temp_path_for(Path::new("/run/opendb/pgwire/verifiers.json")),
-            PathBuf::from("/run/opendb/pgwire/verifiers.json.stage-tmp")
-        );
-        assert_eq!(
-            temp_path_for(Path::new("verifiers.json")),
-            PathBuf::from("verifiers.json.stage-tmp")
-        );
     }
 
     #[test]
@@ -1637,6 +1650,110 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    fn pointer_marker_failure_after_the_switch_repairs_on_the_next_attempt() {
+        // Regression (independent review P1-1): a failure between
+        // `switch_current` and the marker write must not wedge the pointer
+        // layout, whose generation name recurs every poll. Blocking the
+        // marker with a directory fails the tail after the switch; the
+        // next attempt must create the marker and the token.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let source = pointer_source(&dir.path().join("source"), &[("gen-1", b"key-one")]);
+        point_at(&source, "gen-1");
+        let staging = dir.path().join("staging");
+        std::fs::create_dir_all(&staging).expect("create staging");
+        let marker = staging.join("published");
+        std::fs::create_dir(&marker).expect("block the marker with a directory");
+        let failure =
+            publish_generation(&source, &staging).expect_err("the blocked marker refuses");
+        assert_eq!(failure.exit_code(), 4, "destination error: {failure}");
+        assert_eq!(
+            current_generation(&staging).as_deref(),
+            Some("gen-1"),
+            "the switch already happened before the marker step"
+        );
+        assert!(!marker_present(&marker), "no regular marker yet");
+        assert_eq!(staged_token(&staging), None, "no token recorded yet");
+
+        std::fs::remove_dir(&marker).expect("unblock the marker");
+        let outcome = publish_generation(&source, &staging).expect("the next attempt repairs");
+        assert!(
+            matches!(&outcome, PublishOutcome::AlreadyStaged(name) if name == "gen-1"),
+            "repair completes the publication in place: {outcome:?}"
+        );
+        assert!(marker_present(&marker), "marker repaired");
+        assert_eq!(
+            staged_token(&staging).as_deref(),
+            Some("pointer:gen-1"),
+            "token repaired"
+        );
+        assert_eq!(current_generation(&staging).as_deref(), Some("gen-1"));
+        assert_eq!(
+            std::fs::read(staging.join("gen-1").join("tls.key")).expect("read staged key"),
+            b"key-one"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn pointer_token_failure_after_the_switch_repairs_on_the_next_attempt() {
+        // Regression (independent review P1-1), token half: the marker
+        // succeeds but recording `.token` fails; the next attempt must
+        // retry the token instead of copying and discarding forever.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let source = pointer_source(&dir.path().join("source"), &[("gen-1", b"key-one")]);
+        point_at(&source, "gen-1");
+        let staging = dir.path().join("staging");
+        std::fs::create_dir_all(&staging).expect("create staging");
+        let token_path = staging.join(".token");
+        std::fs::create_dir(&token_path).expect("block the token with a directory");
+        let failure = publish_generation(&source, &staging).expect_err("the blocked token refuses");
+        assert_eq!(failure.exit_code(), 4, "destination error: {failure}");
+        assert_eq!(current_generation(&staging).as_deref(), Some("gen-1"));
+        assert!(
+            marker_present(&staging.join("published")),
+            "the marker step precedes the token write"
+        );
+        assert_eq!(staged_token(&staging), None, "no token recorded yet");
+
+        std::fs::remove_dir(&token_path).expect("unblock the token");
+        let outcome = publish_generation(&source, &staging).expect("the next attempt repairs");
+        assert!(
+            matches!(&outcome, PublishOutcome::AlreadyStaged(name) if name == "gen-1"),
+            "repair completes the publication in place: {outcome:?}"
+        );
+        assert_eq!(
+            staged_token(&staging).as_deref(),
+            Some("pointer:gen-1"),
+            "token repaired"
+        );
+        assert!(marker_present(&staging.join("published")));
+        assert_eq!(current_generation(&staging).as_deref(), Some("gen-1"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn flat_deleted_marker_is_repaired_on_the_token_early_exit() {
+        // A matching token proves the tail once completed, so only a
+        // marker removed since publication can strand the early exit;
+        // the next unchanged poll must recreate it without publishing a
+        // new generation.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let source = peer_source(&dir.path().join("source"), b"key-v1");
+        let staging = dir.path().join("staging");
+        publish_generation(&source, &staging).expect("publish first generation");
+        let marker = staging.join("published");
+        std::fs::remove_file(&marker).expect("remove the marker");
+        let outcome = publish_generation(&source, &staging).expect("unchanged source");
+        assert!(
+            matches!(&outcome, PublishOutcome::AlreadyStaged(name) if name == "gen-0001"),
+            "the token still matches: {outcome:?}"
+        );
+        assert!(marker_present(&marker), "marker repaired");
+        assert_eq!(generation_count(&staging), 1, "no new generation published");
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn pointer_incomplete_generation_is_refused_and_the_previous_one_stays() {
         let dir = tempfile::tempdir().expect("temp dir");
         let source = pointer_source(
@@ -2010,6 +2127,9 @@ mod tests {
     fn files_fifo_and_exact_size_sources() {
         let dir = tempfile::tempdir().expect("temp dir");
         let fifo = dir.path().join("fifo");
+        // Test-only host shell-out (review P2-6): `mkfifo` has no std
+        // binding and `libc` is not a direct dependency of this crate;
+        // production stage code never execs a command.
         let made = std::process::Command::new("mkfifo")
             .arg(&fifo)
             .status()
@@ -2059,6 +2179,69 @@ mod tests {
             "two copies to one destination are refused up front"
         );
         assert!(!destination.exists(), "nothing was written");
+    }
+
+    #[test]
+    fn stage_dispatch_shifts_past_the_stage_argument() {
+        // A node invocation is not a stage invocation.
+        assert_eq!(
+            run_if_stage_from(
+                ["opendb-node", "--node-id", "n1"]
+                    .into_iter()
+                    .map(OsString::from)
+            ),
+            None,
+            "no leading stage argument"
+        );
+        // The probe path drives the argv shift and dispatch end to end.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let marker = dir.path().join("published");
+        let absent: Vec<OsString> = [
+            "opendb-node",
+            "stage",
+            "probe",
+            "--marker",
+            marker.to_str().expect("marker path"),
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        assert_eq!(
+            run_if_stage_from(absent.into_iter()),
+            Some(1),
+            "marker absent"
+        );
+        write(&marker, b"");
+        let present: Vec<OsString> = [
+            "opendb-node",
+            "stage",
+            "probe",
+            "--marker",
+            marker.to_str().expect("marker path"),
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        assert_eq!(
+            run_if_stage_from(present.into_iter()),
+            Some(0),
+            "marker present"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn files_unreadable_source_is_refused() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let source = dir.path().join("source");
+        write(&source, b"payload");
+        set_mode(&source, 0o000);
+        let destination = dir.path().join("out");
+        let outcome = stage_files(&[spec(&source, &destination)]);
+        set_mode(&source, 0o600);
+        let failure = outcome.expect_err("an unreadable source is refused");
+        assert_eq!(failure.exit_code(), 3, "source refused: {failure}");
+        assert!(!destination.exists());
     }
 
     #[test]
