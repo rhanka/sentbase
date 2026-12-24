@@ -424,6 +424,11 @@ function assertStatefulSet(): void {
   const nodeContainer = requireNamedRecord(containers, "opendb-node", "StatefulSet/opendb.spec.template.spec.containers");
   expectEqual(nodeContainer.image, "opendb-node:dev", "StatefulSet/opendb container opendb-node.image");
   expectEqual(nodeContainer.imagePullPolicy, "IfNotPresent", "StatefulSet/opendb container opendb-node.imagePullPolicy");
+  // The image entrypoint is the node binary. A command would replace it, and a
+  // shell command cannot start at all: the image carries no shell.
+  if (nodeContainer.command !== undefined) {
+    fail("StatefulSet/opendb container opendb-node.command must be absent: it replaces the image entrypoint");
+  }
 
   const args = requireStringArrayField(nodeContainer, "args", "StatefulSet/opendb container opendb-node");
   expectIncludes(args, "--node-id=$(OPENDB_POD_NAME)", "StatefulSet/opendb container opendb-node.args");

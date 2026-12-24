@@ -422,6 +422,12 @@ test("the base peer-TLS stager and probe commands run and stage a flat Secret so
 
 test.each([
   {
+    name: "a shell command on the node container",
+    from: "        - name: opendb-node\n          image: opendb-node:dev\n",
+    to: "        - name: opendb-node\n          image: opendb-node:dev\n          command: [/bin/sh, -ec, exec opendb-node]\n",
+    error: "StatefulSet/opendb container opendb-node.command must be absent"
+  },
+  {
     name: "a shell pgwire verifier stager",
     from: `            - /usr/local/bin/opendb-node
             - stage
