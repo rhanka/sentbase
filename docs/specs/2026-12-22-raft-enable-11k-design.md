@@ -112,7 +112,7 @@ With forwarding off, a follower that knows the leader returns 57P03 with a leade
 | TLS-only forward ingress, re-checked before dispatch | `crates/opendb-consensus/src/forward.rs:512-518`, `:640-650` | Stage 2 server side |
 | Status blocks `snapshot`, `snapshotCluster`, `raft`, `peerTls` | `crates/opendb-node/src/health.rs:216-235` | Stage 1 signals |
 | Advisory condition `PeerTransportSecure` | `crates/opendb-operator/src/crd.rs:387`, `:499-852` | Human precondition |
-| Certificate stager: native sidecar `peer-tls-stager`, its script inlined from `tools/peer-tls-lab/peer-tls-stager.sh` | `deploy/k8s/base/statefulset.yaml:106-114`, script from `:118` | Kubernetes base |
+| Certificate stager: native sidecar `peer-tls-stager`. Since PR #159 its command is the node binary (`opendb-node stage peer-tls`) and its startup probe is `opendb-node stage probe`, with no shell; `tools/peer-tls-lab/peer-tls-stager.sh` is lab tooling only | `deploy/k8s/base/statefulset.yaml:117-131`, probe `:139-147` (this row only: tree at `9242187f`, after PR #159) | Kubernetes base |
 | Peer-TLS environment entries, forward port 7400, NetworkPolicy | `statefulset.yaml:295-302`, `:327-328`; `networkpolicy.yaml:27-36` | Kubernetes base |
 | Peer-TLS lab on the shipping image, features off | `tools/peer-tls-lab/lab.ts:2466-2503`; `Makefile:382-397` | Reused in §4 |
 
