@@ -16,7 +16,7 @@ const NODE_BIN: &str = env!("CARGO_BIN_EXE_opendb-node");
 /// key behind the kubelet's `..data` symlink at the mode `fsGroup` widens it
 /// to, and the staging volume.
 struct Mounts {
-    _root: tempfile::TempDir,
+    root: tempfile::TempDir,
     secret_key: PathBuf,
     source: PathBuf,
     destination: PathBuf,
@@ -39,7 +39,7 @@ impl Mounts {
         fs::create_dir(&staging).expect("create staging volume");
         Self {
             destination: staging.join("verifiers.json"),
-            _root: root,
+            root,
             secret_key,
             source,
         }
@@ -55,6 +55,16 @@ impl Mounts {
             ))
             .output()
             .expect("run opendb-node stage files")
+    }
+
+    /// Makes the destination a symlink to a new file outside the staging volume
+    /// and returns that file.
+    fn link_destination(&self, contents: &[u8], mode: u32) -> PathBuf {
+        let target = self.root.path().join("link-target.json");
+        fs::write(&target, contents).expect("write link target");
+        set_mode(&target, mode);
+        symlink(&target, &self.destination).expect("link destination");
+        target
     }
 
     fn assert_staged(&self, output: &Output, expected: &[u8]) {
@@ -142,4 +152,56 @@ fn second_run_succeeds_over_the_staged_0400_file() {
     fs::write(&mounts.secret_key, b"rotated").expect("rotate secret key");
     let third = mounts.stage();
     mounts.assert_staged(&third, b"rotated");
+}
+
+#[test]
+fn keeps_a_destination_symlink_whose_target_is_already_staged() {
+    let contents = opaque_bytes();
+    let mounts = Mounts::new(&contents);
+    let target = mounts.link_destination(&contents, 0o400);
+    let before = fs::symlink_metadata(&target).expect("target metadata");
+
+    let output = mounts.stage();
+
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(
+        fs::read_link(&mounts.destination).expect("destination is still a symlink"),
+        target
+    );
+    let after = fs::symlink_metadata(&target).expect("target metadata");
+    assert_eq!(after.ino(), before.ino(), "the target was not replaced");
+    assert_eq!(mode_of(&target), 0o400, "target mode");
+    assert_eq!(fs::read(&target).expect("read target"), contents);
+}
+
+#[test]
+fn replaces_a_destination_symlink_whose_target_is_not_staged() {
+    let contents = opaque_bytes();
+    for (case, existing, mode) in [
+        ("mode refused by the loader", contents.clone(), 0o440),
+        ("loadable mode other than 0400", contents.clone(), 0o600),
+        ("different bytes at 0400", b"other-bytes".to_vec(), 0o400),
+    ] {
+        let mounts = Mounts::new(&contents);
+        let target = mounts.link_destination(&existing, mode);
+        let before = fs::symlink_metadata(&target).expect("target metadata");
+
+        let output = mounts.stage();
+
+        mounts.assert_staged(&output, &contents);
+        assert!(
+            fs::symlink_metadata(&mounts.destination)
+                .expect("destination metadata")
+                .is_file(),
+            "{case}: the symlink must become a regular file"
+        );
+        let after = fs::symlink_metadata(&target).expect("target metadata");
+        assert_eq!(after.ino(), before.ino(), "{case}: target not replaced");
+        assert_eq!(mode_of(&target), mode, "{case}: target mode");
+        assert_eq!(
+            fs::read(&target).expect("read target"),
+            existing,
+            "{case}: target bytes"
+        );
+    }
 }
