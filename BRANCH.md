@@ -34,6 +34,6 @@
 ## Plan
 
 - [x] P2-1: pin the `stage files` destination symlink semantics in CLI tests
-- [ ] P2-2: refuse `command` on the opendb-node container in the manifest checker
+- [x] P2-2: refuse `command` on the opendb-node container in the manifest checker
 - [ ] P2-3a: describe the shell-less peer-TLS stager in the 11k design
 - [ ] P2-3b: look for the removed stager variables in the in-scope docs
