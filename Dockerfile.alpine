@@ -2,7 +2,7 @@
 # normalized context containing only this file and the executable.
 # `make image-integration` validates SQL and recovery under USER opendb.
 
-FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
 
 # Use the certificate bundle already frozen into the base digest. No live APK
 # repository or package resolution participates in this build.
