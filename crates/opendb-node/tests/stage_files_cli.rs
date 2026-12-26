@@ -75,6 +75,10 @@ impl Mounts {
             "staged bytes must equal the source bytes"
         );
         assert_eq!(mode_of(&self.destination), 0o400, "staged mode");
+        self.assert_no_temporary_file();
+    }
+
+    fn assert_no_temporary_file(&self) {
         let names: Vec<_> = fs::read_dir(self.destination.parent().expect("staging volume"))
             .expect("list staging volume")
             .map(|entry| entry.expect("staging entry").file_name())
@@ -172,6 +176,7 @@ fn keeps_a_destination_symlink_whose_target_is_already_staged() {
     assert_eq!(after.ino(), before.ino(), "the target was not replaced");
     assert_eq!(mode_of(&target), 0o400, "target mode");
     assert_eq!(fs::read(&target).expect("read target"), contents);
+    mounts.assert_no_temporary_file();
 }
 
 #[test]

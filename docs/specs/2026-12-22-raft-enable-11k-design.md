@@ -2,8 +2,9 @@
 
 - **Status:** draft r2 for owner decisions (§5), amended after cross-family review r1. Design only, no code in this
   change. r2 keeps the numbers Q1–Q6, rewrites the options of Q1, Q2, Q3, Q5 and Q6, and adds Q7–Q9.
-- **Base:** `bbb3d74` (tip of PR #154, contains lot 11j). All `file:line` references are to that tree. No cited file
-  differs at `70f0af04`, the current `origin/main`.
+- **Base:** `bbb3d74` (tip of PR #154, contains lot 11j). All `file:line` references are to that tree,
+  except the certificate stager row of §1.3, which cites the tree at `9242187f`. No file cited at `bbb3d74` differs at
+  `70f0af04`, the current `origin/main`.
 - **Short file names:** `config.rs`, `main.rs`, `database.rs`, `health.rs` and `peer_tls_config.rs` are in
   `crates/opendb-node/src/`; `raft.rs`, `peer_tls.rs`, `forward.rs` and `not_leader_retry.rs` in
   `crates/opendb-consensus/src/`; `crd.rs` and `recovery.rs` in `crates/opendb-operator/src/`; `statefulset.yaml` in
