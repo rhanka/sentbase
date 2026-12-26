@@ -1,6 +1,7 @@
 # ODB-RAFT-11k — Enabling Raft snapshots and write forwarding
 
-- **Status:** draft r2 for owner decisions (§5), amended after cross-family review r1. Design only, no code in this
+- **Status:** r2, owner decisions recorded 2026-12-26 (§5.2: option A on Q1–Q9; Track
+  `01MATAWERMPDYXFGMYASAET0ST`), amended after cross-family review r1. Design only, no code in this
   change. r2 keeps the numbers Q1–Q6, rewrites the options of Q1, Q2, Q3, Q5 and Q6, and adds Q7–Q9.
 - **Base:** `bbb3d74` (tip of PR #154, contains lot 11j). All `file:line` references are to that tree,
   except the certificate stager row of §1.3, which cites the tree at `9242187f`. No file cited at `bbb3d74` differs at
@@ -28,8 +29,9 @@ Evidence labels used in this document:
 ## Summary
 
 1. **Ship in two steps.** Stage 1 enables snapshots only. Stage 2 enables forwarding in a separate candidate.
-   This rests on OQ-13 (may snapshots ship alone?). A Track entry records the owner's answer as yes, but that entry is
-   `track-local` and the mTLS spec still lists OQ-13 as open. The record must be committed before 11k-1 starts (§5.2).
+   This rests on OQ-13 (may snapshots ship alone?). The owner's answer (yes, 2026-12-19) is recorded in Track
+   (`01MATAW7SVTN836PXYFAVE8HKE`, committed in 11k-0) and the mTLS spec lists OQ-13 as decided. That record is
+   committed before 11k-1 starts (§5.2).
 2. **The two switches are not at the same distance from production.** Snapshots need a gate edit: the production
    path is already built and wired. Forwarding also needs runtime wiring that `main()` does not have, status
    reporting that does not exist, and clock evidence from a real cluster.
@@ -560,26 +562,31 @@ architecture follow the answer to Q6, like the gate of §2.3.
 | Restore authority is undefined (OQ-12a) | Decision Q7; until then, bringing a restored directory back is an owner act |
 | A decision this design relies on is not recorded in the tree (OQ-13, OQ-4) | Records committed first in 11k-0 (§5.2) |
 
-### 5.2 Decisions requested
+### 5.2 Decisions requested — now recorded
 
-**Earlier decisions this design relies on.** They are not asked again, but their status differs:
+**Decided 2026-12-26.** The owner selected option A on Q1–Q9 below. The record is Track
+`01MATAWERMPDYXFGMYASAET0ST`, committed in 11k-0 together with the OQ-13, OQ-4 and OQ-11 records cited in the
+table below. Each question is marked decided in place.
+
+**Earlier decisions this design relies on.** They are not asked again, and their records are now committed:
 
 | Question | Recorded answer | Record | In the tree |
 |---|---|---|---|
-| OQ-13, snapshots alone | "OQ-13 yes, snapshots may ship alone with forwarding refused" (owner, 2026-12-19) | Track `01MA7KCMQ9MG1FYH2Z5VT3GYM4`, `track-local` | **Contradicted:** the mTLS spec lists it as open (`:7-8`, `:1460-1462`) |
-| OQ-4, performance gates | "<= +1 ms p50, <= +20% p99, zero extra elections in a 10-minute soak" (owner, 2026-12-19) | Track `01MA8AG780Z745GW6ZN15HY5DQ`, `track-local` | **Partial:** the spec states the same thresholds (`:1429-1433`) but lists OQ-4 as open (`:7`). Only the 8 MiB/s link rate is marked as an owner decision, in a code comment (`peer_tls.rs:1012-1013`) |
-| OQ-11, forwarding clock | Linux x86_64 and arm64, `r = 0.999` (owner, 2026-12-21) | mTLS spec `:1439-1450` | **Decided.** The header line `:8` is out of date |
+| OQ-13, snapshots alone | "OQ-13 yes, snapshots may ship alone with forwarding refused" (owner, 2026-12-19) | Track `01MATAW7SVTN836PXYFAVE8HKE` (committed in 11k-0) | **Decided:** mTLS spec header and §18 corrected in 11k-0 |
+| OQ-4, performance gates | "<= +1 ms p50, <= +20% p99, zero extra elections in a 10-minute soak" (owner, 2026-12-19) | Track `01MATAWEEHHFRQP6VGXT26MWM0` (committed in 11k-0) | **Decided:** mTLS spec §18 records the thresholds and the header is corrected in 11k-0. Only the 8 MiB/s link rate is marked as an owner decision, in a code comment (`peer_tls.rs:1012-1013`) |
+| OQ-11, forwarding clock | Linux x86_64 and arm64, `r = 0.999` (owner, 2026-12-21) | mTLS spec `:1439-1450`; Track `01MATAWEKTMM4H6DBWEZXE999A` (committed in 11k-0) | **Decided.** The header is corrected in 11k-0; Q6 option A narrows the 11k-2 gate (see Q6) |
 
-The quotations above bring the two missing records into the tree, but a design document is not where decisions are
-kept. The first change of 11k-0 therefore commits the Track log and corrects the spec (§2.8). **11k-1 does not start
-before that.** If the owner does not recognize one of these answers, it becomes an open question again; for OQ-13 that
-reopens the two-stage order (§2.1).
+The first change of 11k-0 commits the Track log and corrects the spec (§2.8), as done in this lot. **11k-1 does not
+start before that commit.** If the owner does not recognize one of these answers, it becomes an open question again;
+for OQ-13 that reopens the two-stage order (§2.1).
 
 Each question below takes exactly one option.
 
 **Q1. If the peer-TLS performance gate still misses on an idle host, is the release rule upheld or overridden?** Blocks
 11k-1. The mTLS spec already sets the rule: a miss blocks release until a measured remedy exists, namely a persistent
 authenticated connection per peer (`:474-476`, `:1318`). Without an answer, the rule applies.
+
+**Decided 2026-12-26: option A.**
 
 - **A. Uphold the rule (recommended, and the default).** Stage 1 waits until the remedy is built and passes P1. Cost:
   one more transport lot.
@@ -590,6 +597,8 @@ authenticated connection per peer (`:474-476`, `:1318`). Without an answer, the 
 **Q2. What proof of stability is required for the snapshot tests that fail intermittently?** Blocks 11k-1. The options
 are grades of one standard: each asks for less than the one before it. The final bar of A and B is the same, 20
 consecutive passes of the P3 tests on an idle host; one failure restarts the count.
+
+**Decided 2026-12-26: option A.**
 
 - **A. A bounded investigation, then 20 passes (recommended).** Each failing test is run under a controlled, recorded
   load with tracing, for at most 200 runs or one working day. It ends in one of three ways:
@@ -612,6 +621,8 @@ already sets two tiers (`:967-971`): production uses per-workload issuance, for 
 base uses one Secret with a pair per ordinal, mounted only in the stager, and documents that all keys share one
 compromise domain. The current base implements neither (G4).
 
+**Decided 2026-12-26: option A.**
+
 - **A. Confirm both tiers (recommended).** 11k-0 implements the base tier and documents the production tier as an
   overlay. No new dependency in the base.
 - B. Raise the bar: a cluster that arms an 11k feature must use the production tier. Better isolation, but cert-manager
@@ -619,6 +630,8 @@ compromise domain. The current base implements neither (G4).
 - C. Limit 11k to plain hosts and handle Kubernetes in a later lot.
 
 **Q4. How should the base satisfy the 1 GiB free-space floor on a 1 GiB volume?** Blocks stage 1 on Kubernetes only.
+
+**Decided 2026-12-26: option A.**
 
 - **A. Raise the base volume request to 10 GiB and keep the floor (recommended).** New clusters with a small state pass
   the check by default. Larger ones do not: step 1.1 asks for the floor plus two snapshot sizes, so 10 GiB is too small
@@ -630,6 +643,8 @@ compromise domain. The current base implements neither (G4).
 **Q5. When does forwarding follow snapshots?** Blocks 11k-2 only. In the base, the SQL Service normally reaches only the
 leader, so forwarding has little effect until clients are routed to followers. That routing is out of scope here (§6).
 
+**Decided 2026-12-26: option A.**
+
 - **A. In its own lot, opened by a decision to route clients to followers (recommended).** 11k closes after stage 1. The
   owner takes the routing decision; the conductor raises it when the stage 1 soak closes, and records the answer in
   Track. The forwarding parts of this document (§2.3, §2.7, §3.1, §3.5, §4.4) move to that lot unchanged, and Q6 can
@@ -640,6 +655,8 @@ leader, so forwarding has little effect until clients are routed to followers. T
 **Q6. What is required for arm64 before forwarding is accepted there?** Blocks 11k-2 only. OQ-11 names both
 architectures, and the mTLS spec asks for lab evidence on both before enabling forwarding (`:1376-1380`). No arm64 image
 exists (G10). The answer sets the gate (§2.3) and the lab rows (§4.4) together:
+
+**Decided 2026-12-26: option A.**
 
 | Option | Gate accepts | Clock and suspend evidence before the gate opens |
 |---|---|---|
@@ -655,6 +672,8 @@ rollback in §3.2), not the 11k-1 candidate. The node cannot detect a paired res
 matching epochs (snapshot runbook `:189-192`). In A and B, the procedure for a restored directory is the runbook's:
 invalidate both records, then requalify the node.
 
+**Decided 2026-12-26: option A.**
+
 - **A. The owner, case by case (recommended for the first rollouts).** Keeps the interim rule of §3.2 until it is
   revised. Cost: a rollback waits for the owner.
 - B. A cluster operator named in advance, following the written procedure and recording each case in Track. Faster, and
@@ -662,6 +681,8 @@ invalidate both records, then requalify the node.
 
 **Q8. May a joining node (`--join`) start with snapshots armed?** Blocks 11k-1. The mTLS startup matrix does not mention
 join mode. The switch does not affect receiving (§1.2), so a joining node can install a snapshot either way.
+
+**Decided 2026-12-26: option A.**
 
 - **A. Yes, under the same rule as any Raft node (recommended).** The node starts armed and pending. A joined node is
   not in the genesis peer list, and a start without `--join` then fails (`config.rs:280-297`), so it keeps the flag on
@@ -677,13 +698,15 @@ In both cases the evidence is in-process only (§4.2): no shipping control path 
 **Q9. Is the peer state `legacy-plaintext` emitted, or removed from the contract?** Blocks 11k-0 (P5), hence 11k-1.
 Neither option changes `PeerTransportSecure`, which accepts only `tls-ok` (`crd.rs:763-764`).
 
+**Decided 2026-12-26: option A.**
+
 - **A. Emit it (recommended).** The rolling procedure asks the operator to see legacy connectivity toward nodes that are
   not yet restarted (mTLS spec `:693-697`), and this state is how `/status` would show it. Cost: a consensus change with
   a test, in 11k-0.
 - B. Remove it: amend mTLS spec `:1032` and `:693-697`, `recovery.rs:138` and the operator test (`crd.rs:1847`). No
   consensus change, but a plaintext edge is then not distinguishable by name during a migration.
 
-If the owner prefers not to decide Q9, it can be delegated to the 11k-0 lane by name; the lane then applies A.
+Delegation was not needed: the owner decided Q9 on 2026-12-26.
 
 ### 5.3 Precedents
 

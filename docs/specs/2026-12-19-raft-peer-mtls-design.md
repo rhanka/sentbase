@@ -3,10 +3,10 @@
 Date: 2026-12-19 (revision r5, 2026-12-19; see [Review r4 disposition](#22-review-r4-disposition))
 Status: Design proposal, revision r5. No lot is built. Owner decisions of
 2026-12-19 are recorded in §17 (identity, parser crate, leaf lifetime and
-revocation, migration policy). Decisions D-1..D-22 not marked "decided by
-the owner" are the author's recommendations. OQ-1, OQ-3, OQ-4, OQ-6, OQ-9,
-OQ-11, OQ-12 and OQ-13 are open (§18). This branch changes documentation
-only.
+revocation, migration policy). OQ-4 and OQ-13 (2026-12-19) and OQ-11
+(2026-12-21) are decided and recorded in §18. Decisions D-1..D-22 not marked
+"decided by the owner" are the author's recommendations. OQ-1, OQ-3, OQ-6,
+OQ-9 and OQ-12 are open (§18). This branch changes documentation only.
 Base: `origin/main` at `a6113b1` (lots 09a-09g of ODB-RAFT-09 merged).
 Pinned libraries read: `openraft 0.10.2`, `rustls 0.23.46`,
 `rustls-webpki 0.103.17`, `tokio-rustls 0.26.4`, `rustls-pki-types 1.14.1`,
@@ -1426,11 +1426,12 @@ Author's recommendations:
   directories and require an explicit `OPENDB_PEER_TLS_MODE` on an empty
   Raft-mode directory (recommended). Blocks 11c; the base manifest follows
   by 11j. A release where `off` must be explicit everywhere can wait.
-- **OQ-4 Performance gates.** A supported peer link of at least
-  100 Mbit/s with 15 MiB commands (blocks the close of 11b); the
-  measurement protocol before 11c collects, and thresholds by its
-  acceptance: at most 1 ms added at p50 and 20% at p99, no extra election
-  in the steady-state soak. Repeated in 11i and 11k.
+- **OQ-4 Performance gates (DECIDED 2026-12-19, owner).** A supported peer
+  link of at least 100 Mbit/s with 15 MiB commands (blocks the close of
+  11b); the measurement protocol before 11c collects. Decided thresholds:
+  at most +1 ms at p50, +20% at p99, and zero extra elections in a
+  10-minute steady-state soak. Repeated in 11i and 11k. Track record:
+  `01MATAWEEHHFRQP6VGXT26MWM0` (committed in 11k-0).
 - **OQ-6 Mesh attestation.** Reject (recommended). Blocks no lot. Removing
   the unused public constant is a separate compatibility choice.
 - **OQ-9 Legacy plaintext targets.** Automatic zero-byte detection
@@ -1447,7 +1448,8 @@ Author's recommendations:
   `libc::clock_gettime`, advancing `SystemMonotonicClock::suspend_epoch`
   whenever `(BOOTTIME - MONOTONIC)` increases beyond a small tolerance.
   Unit and injection tests land in 11i; empirical Kubernetes lab
-  evidence is owned by lot 11k before enablement (`UNVERIFIED-8`).
+  evidence is owned by lot 11k before enablement (`UNVERIFIED-8`). Track
+  record: `01MATAWEKTMM4H6DBWEZXE999A` (committed in 11k-0).
 - **OQ-12 Adoption authority and membership administration.** Two parts.
   (12a) Who may vouch for a legacy directory and for a restored one, and by
   what procedure: blocks legacy adoption in 11c and the restore procedures
@@ -1457,9 +1459,11 @@ Author's recommendations:
   migration, rotation and snapshot catch-up of a retained-state follower.
   Part 12b blocks no lot of this plan but bounds what 11g and 11j may
   claim.
-- **OQ-13 Shipping the two features together.** May snapshots be enabled
-  alone if the forwarding clock contract is not met (recommended: yes)?
-  Blocks 11k. If the answer is no, OQ-11 also blocks 11k.
+- **OQ-13 Shipping the two features together (DECIDED 2026-12-19, owner).**
+  May snapshots be enabled alone if the forwarding clock contract is not
+  met? Yes: snapshots may ship alone with forwarding refused. A
+  snapshots-only candidate is therefore allowed. Track record:
+  `01MATAW7SVTN836PXYFAVE8HKE` (committed in 11k-0).
 
 ## 19. Review r1 disposition
 
