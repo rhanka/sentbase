@@ -325,14 +325,62 @@ describe("09g k3s snapshot lab isolation and non-destructive smoke guards", () =
   });
 
   it("keeps make smoke-k3s non-destructive by default", () => {
-    const plan = buildK3sSmokePlan(parseSmokeOptions([]));
+    const options = parseSmokeOptions([]);
+    const plan = buildK3sSmokePlan(options);
     const rendered = plan
       .map((s) => (s.command ? `${s.description}: ${s.command.command} ${s.command.args.join(" ")}` : s.description))
       .join("\n");
 
     expect(rendered).toContain("non-destructive default");
-    expect(rendered).not.toContain("kubectl delete pod");
     expect(rendered).not.toContain("rm -rf");
+
+    // The default plan may delete pods only to recreate its own smoke
+    // cluster (OnDelete): every `kubectl delete pod(s)` must carry this
+    // smoke's namespace and an explicit selector. A bare pod name, a
+    // namespace-wide delete without a selector, --all, or
+    // -A/--all-namespaces would destroy pods outside the smoke cluster.
+    for (const step of plan) {
+      const args = step.command?.args ?? [];
+      if (args[0] !== "delete" || (args[1] !== "pod" && args[1] !== "pods")) {
+        continue;
+      }
+      let deleteNamespace: string | undefined;
+      let selector: string | undefined;
+      const bareNames: string[] = [];
+      const forbidden: string[] = [];
+      for (let index = 2; index < args.length; index += 1) {
+        const arg = args[index] ?? "";
+        if (arg === "-n" || arg === "--namespace") {
+          deleteNamespace = args[index + 1];
+          index += 1;
+        } else if (arg.startsWith("--namespace=")) {
+          deleteNamespace = arg.slice("--namespace=".length);
+        } else if (arg.startsWith("-n=")) {
+          deleteNamespace = arg.slice("-n=".length);
+        } else if (arg === "-l" || arg === "--selector") {
+          selector = args[index + 1];
+          index += 1;
+        } else if (arg.startsWith("--selector=")) {
+          selector = arg.slice("--selector=".length);
+        } else if (arg.startsWith("-l=")) {
+          selector = arg.slice("-l=".length);
+        } else if (
+          arg === "-A" ||
+          arg === "--all-namespaces" ||
+          arg.startsWith("--all-namespaces=") ||
+          arg === "--all" ||
+          arg.startsWith("--all=")
+        ) {
+          forbidden.push(arg);
+        } else if (!arg.startsWith("-")) {
+          bareNames.push(arg);
+        }
+      }
+      expect(deleteNamespace).toBe(options.namespace);
+      expect(selector).toBeTruthy();
+      expect(bareNames).toEqual([]);
+      expect(forbidden).toEqual([]);
+    }
   });
 
   it("renders a 3-node lab StatefulSet, stopped-pod wipe helper, and checks PVC growth bounds", () => {
