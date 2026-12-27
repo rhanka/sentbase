@@ -9,6 +9,11 @@ metadata:
 spec:
   serviceName: opendb-peer
   podManagementPolicy: Parallel
+  # Only the leader is ready (/ready), so a rolling update would wait on a
+  # restarted follower forever. Rollout is manual pod deletion (OnDelete),
+  # the form the peer-TLS lab applies (§12.2 Rollout).
+  updateStrategy:
+    type: OnDelete
   replicas: 3
   selector:
     matchLabels:
