@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { Client } from "pg";
@@ -334,94 +334,50 @@ describe("09g k3s snapshot lab isolation and non-destructive smoke guards", () =
     expect(rendered).toContain("non-destructive default");
     expect(rendered).not.toContain("rm -rf");
 
-    // The default plan may delete pods only to recreate its own smoke
-    // cluster (OnDelete): every pod deletion must carry only this
-    // smoke's namespace and selectors identifying this smoke cluster.
-    // The `delete` token may sit anywhere in argv (global flags such as
-    // `-n` can precede the subcommand) and the resource may be pod,
-    // pods, or the po alias. A bare pod name, a namespace-wide delete
-    // without an identifying selector, --all, or -A/--all-namespaces
-    // would destroy pods outside the smoke cluster.
-    const selectorHasNonEmptyLabel = (selector: string, label: string): boolean =>
-      selector.split(",").some((part) => {
-        const requirement = part.trim();
-        const prefix = `${label}=`;
-        if (!requirement.startsWith(prefix)) {
-          return false;
-        }
-        const value = requirement.slice(prefix.length).replace(/^=/u, "");
-        return value.trim().length > 0;
-      });
+    // Exact whitelist, no argv parsing: the default plan is produced by
+    // buildK3sSmokePlan in tools/k3s-smoke.ts, whose only deletion is the
+    // OnDelete recreation constructed below from the same options — binary
+    // (options.kubectl), `delete pods`, namespace (options.namespace),
+    // selector (the smoke pod selector for options.clusterName:
+    // app.kubernetes.io/name=opendb, app.kubernetes.io/instance=<clusterName>),
+    // and --ignore-not-found. Every rendered command carrying a `delete`
+    // token must equal that command exactly, and every kubectl-binary
+    // command is examined as a candidate, so any other deletion form —
+    // comma-separated resource lists, aliases, grouped short flags, file
+    // manifests, another namespace, or different selector values —
+    // differs from the expected command by construction.
+    const expectedRecreation = {
+      command: options.kubectl,
+      args: [
+        "delete",
+        "pods",
+        "-n",
+        options.namespace,
+        "-l",
+        `app.kubernetes.io/name=opendb,app.kubernetes.io/instance=${options.clusterName}`,
+        "--ignore-not-found"
+      ]
+    };
+    const deletionCommands: { command: string; args: string[] }[] = [];
     for (const step of plan) {
-      const args = step.command?.args ?? [];
-      const deleteIndex = args.indexOf("delete");
-      if (deleteIndex === -1) {
+      if (step.command === undefined) {
         continue;
       }
-      const resourceIndex = args.findIndex(
-        (arg, index) =>
-          index > deleteIndex &&
-          (arg === "pod" ||
-            arg === "pods" ||
-            arg === "po" ||
-            arg.startsWith("pod/") ||
-            arg.startsWith("pods/") ||
-            arg.startsWith("po/"))
-      );
-      if (resourceIndex === -1) {
+      const binary = basename(step.command.command);
+      const hasDeleteToken = binary === "delete" || step.command.args.includes("delete");
+      const isKubectlCommand = binary === "kubectl" || step.command.command === options.kubectl;
+      if (!hasDeleteToken && !isKubectlCommand) {
         continue;
       }
-      const namespaces: string[] = [];
-      const selectors: string[] = [];
-      const bareNames: string[] = [];
-      const forbidden: string[] = [];
-      for (let index = 0; index < args.length; index += 1) {
-        const arg = args[index] ?? "";
-        if (arg === "-n" || arg === "--namespace") {
-          namespaces.push(args[index + 1] ?? "");
-          index += 1;
-        } else if (arg.startsWith("--namespace=")) {
-          namespaces.push(arg.slice("--namespace=".length));
-        } else if (arg.startsWith("-n=")) {
-          namespaces.push(arg.slice("-n=".length));
-        } else if (arg.length > 2 && arg.startsWith("-n")) {
-          namespaces.push(arg.slice(2));
-        } else if (arg === "-l" || arg === "--selector") {
-          selectors.push(args[index + 1] ?? "");
-          index += 1;
-        } else if (arg.startsWith("--selector=")) {
-          selectors.push(arg.slice("--selector=".length));
-        } else if (arg.startsWith("-l=")) {
-          selectors.push(arg.slice("-l=".length));
-        } else if (arg.length > 2 && arg.startsWith("-l")) {
-          selectors.push(arg.slice(2));
-        } else if (
-          arg === "-A" ||
-          arg.startsWith("-A=") ||
-          arg === "--all-namespaces" ||
-          arg.startsWith("--all-namespaces=") ||
-          arg === "--all" ||
-          arg.startsWith("--all=")
-        ) {
-          forbidden.push(arg);
-        } else if (index === resourceIndex && arg.includes("/")) {
-          bareNames.push(arg);
-        } else if (index > resourceIndex && !arg.startsWith("-")) {
-          bareNames.push(arg);
-        }
+      if (!hasDeleteToken) {
+        // A kubectl invocation with no delete token (config, apply, get,
+        // wait, create, port-forward in the default plan) cannot delete.
+        continue;
       }
-      expect(namespaces.length).toBeGreaterThan(0);
-      for (const namespace of namespaces) {
-        expect(namespace).toBe(options.namespace);
-      }
-      expect(selectors.length).toBeGreaterThan(0);
-      for (const selector of selectors) {
-        expect(selectorHasNonEmptyLabel(selector, "app.kubernetes.io/name")).toBe(true);
-        expect(selectorHasNonEmptyLabel(selector, "app.kubernetes.io/instance")).toBe(true);
-      }
-      expect(bareNames).toEqual([]);
-      expect(forbidden).toEqual([]);
+      deletionCommands.push(step.command);
+      expect(step.command).toEqual(expectedRecreation);
     }
+    expect(deletionCommands).toEqual([expectedRecreation]);
   });
 
   it("renders a 3-node lab StatefulSet, stopped-pod wipe helper, and checks PVC growth bounds", () => {
