@@ -10,7 +10,7 @@ import {
   summarizeOpenDbPods
 } from "../../tools/k3s-smoke.js";
 
-test("k3s smoke plan restarts the StatefulSet after applying the pgwire Secrets", () => {
+test("k3s smoke plan recreates the OnDelete pods after applying the pgwire Secrets", () => {
   const plan = buildK3sSmokePlan(parseSmokeOptions([]));
   const commands = plan.map((step) => step.command === undefined ? step.description : commandText(step.command));
 
@@ -20,9 +20,15 @@ test("k3s smoke plan restarts the StatefulSet after applying the pgwire Secrets"
   expect(commands).toContain("kubectl get opendbcluster opendb -n opendb-system -o json");
   expect(commands).toContain("kubectl port-forward service/opendb-pgwire 15432:5432 -n opendb-system");
   // The pods stage and load their verifier once at start, so the plan
-  // restarts them after the fresh Secrets land and waits for that rollout.
-  expect(commands).toContain("kubectl rollout restart statefulset/opendb -n opendb-system");
-  expect(commands).toContain("kubectl rollout status statefulset/opendb -n opendb-system --timeout=120s");
+  // deletes them after the fresh Secrets land: the StatefulSet is
+  // OnDelete, so `rollout restart` deletes no pod and `rollout status`
+  // does not apply. The StatefulSet recreates the deleted pods, and the
+  // pod/cluster polls below confirm they run and are Ready.
+  expect(commands).toContain(
+    "kubectl delete pods -n opendb-system -l app.kubernetes.io/name=opendb,app.kubernetes.io/instance=opendb --ignore-not-found"
+  );
+  expect(commands).not.toContain("kubectl rollout restart statefulset/opendb -n opendb-system");
+  expect(commands).not.toContain("kubectl rollout status statefulset/opendb -n opendb-system --timeout=120s");
 });
 
 test("k3s smoke plan uses the configured kubectl command and static milestone manifests", () => {
@@ -53,11 +59,15 @@ test("k3s smoke plan provisions both pgwire Secrets before the base manifests", 
   expect(commands.indexOf(client)).toBeLessThan(
     commands.indexOf("kubectl apply -f deploy/k8s/base/")
   );
-  // And the pods restart only after both Secrets and the base manifests are
-  // applied, so a rerun stages this run's credentials instead of the last.
-  const restart = commands.indexOf("kubectl rollout restart statefulset/opendb -n opendb-system");
-  expect(restart).toBeGreaterThan(commands.indexOf("kubectl apply -f deploy/k8s/base/"));
-  expect(restart).toBeGreaterThan(commands.indexOf(client));
+  // And the pods are recreated only after both Secrets and the base
+  // manifests are applied, so a rerun stages this run's credentials
+  // instead of the last.
+  const recreate = commands.indexOf(
+    "kubectl delete pods -n opendb-system -l app.kubernetes.io/name=opendb,app.kubernetes.io/instance=opendb --ignore-not-found"
+  );
+  expect(recreate).toBeGreaterThan(-1);
+  expect(recreate).toBeGreaterThan(commands.indexOf("kubectl apply -f deploy/k8s/base/"));
+  expect(recreate).toBeGreaterThan(commands.indexOf(client));
 });
 
 test("k3s smoke plan documents restart recovery without destructive default commands", () => {
@@ -71,7 +81,10 @@ test("k3s smoke plan documents restart recovery without destructive default comm
   expect(output).toContain("query the recovery smoke row through pgwire");
   expect(output).toContain("no object storage service is required");
   expect(output).toContain("non-destructive default");
-  expect(output).not.toContain("kubectl delete pod");
+  // The planned OnDelete recreation (`delete pods`) is part of the smoke
+  // flow; the leader delete for restart recovery is not in the default.
+  expect(output).toContain("kubectl delete pods -n opendb-system");
+  expect(output).not.toContain("kubectl delete pod <leader>");
   expect(deleteStep?.command).toBeUndefined();
 });
 
@@ -107,7 +120,7 @@ test("k3s smoke plan with --with-range-split documents the split exercise withou
 
   expect(output).toContain("split the root range through the leader admin endpoint");
   expect(output).toContain("RangeCatalogStable");
-  expect(output).not.toContain("kubectl delete pod");
+  expect(output).not.toContain("kubectl delete pod <leader>");
 });
 
 test("pod summary counts running DB containers and ignores terminating pods", () => {
