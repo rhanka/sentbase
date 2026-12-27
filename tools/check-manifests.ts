@@ -478,7 +478,9 @@ function assertStatefulSet(): void {
 
   const resources = requireRecordField(volumeSpec, "resources", "StatefulSet/opendb.spec.volumeClaimTemplates[0].spec");
   const requests = requireRecordField(resources, "requests", "StatefulSet/opendb.spec.volumeClaimTemplates[0].spec.resources");
-  expectEqual(requests.storage, "1Gi", "StatefulSet/opendb.spec.volumeClaimTemplates[0].spec.resources.requests.storage");
+  // Q4-A: the request is 10 GiB while the code floor stays 1 GiB
+  // (DEFAULT_SNAPSHOT_MIN_FREE_BYTES), so a fresh volume satisfies it.
+  expectEqual(requests.storage, "10Gi", "StatefulSet/opendb.spec.volumeClaimTemplates[0].spec.resources.requests.storage");
 
   assertPgwireVerifier(templateSpec, nodeContainer, env);
 }

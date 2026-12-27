@@ -379,4 +379,6 @@ spec:
         storageClassName: local-path
         resources:
           requests:
-            storage: 1Gi
+            # 10 GiB rather than 1 GiB: the snapshot free-space floor stays
+            # 1 GiB (Q4-A), so a 1 GiB volume could never satisfy it.
+            storage: 10Gi
