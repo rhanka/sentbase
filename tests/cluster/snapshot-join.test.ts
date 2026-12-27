@@ -335,9 +335,9 @@ describe("09g k3s snapshot lab isolation and non-destructive smoke guards", () =
     expect(rendered).not.toContain("rm -rf");
 
     // Exact whitelist, no argv parsing: the default plan is produced by
-    // buildK3sSmokePlan in tools/k3s-smoke.ts, whose only deletion is the
-    // OnDelete recreation constructed below from the same options — binary
-    // (options.kubectl), `delete pods`, namespace (options.namespace),
+    // buildK3sSmokePlan in tools/k3s-smoke.ts, whose only explicit kubectl
+    // deletion is the OnDelete recreation constructed below from the same
+    // options — binary (options.kubectl), `delete pods`, namespace (options.namespace),
     // selector (the smoke pod selector for options.clusterName:
     // app.kubernetes.io/name=opendb, app.kubernetes.io/instance=<clusterName>),
     // and --ignore-not-found. Every rendered command carrying a `delete`
@@ -378,6 +378,32 @@ describe("09g k3s snapshot lab isolation and non-destructive smoke guards", () =
       expect(step.command).toEqual(expectedRecreation);
     }
     expect(deletionCommands).toEqual([expectedRecreation]);
+
+    // Named fixture operation, counted explicitly instead of being filtered
+    // out silently above: the default plan launches tools/pgwire-smoke.ts
+    // exactly once via tsx. That helper deletes only a row from the parent
+    // fixture table it creates for the run and verifies the cascading
+    // deletion of the child row (tools/pgwire-smoke.ts: `DELETE FROM
+    // ${parents} WHERE id = 1`); that fixture-internal deletion is outside
+    // the plan's kubectl-deletion perimeter. Exact coverage is therefore
+    // exactly one explicit kubectl deletion (the whitelisted recreation
+    // asserted above) plus this single named pgwire fixture operation.
+    // Collecting every tsx step and requiring exact equality with the one
+    // expected launch means a missing, duplicated, or altered pgwire step,
+    // or any other tsx helper in the default plan, fails here — no other
+    // deletion, explicit or via a helper known to the default plan, is
+    // allowed without failing this test.
+    const expectedPgwireFixture = { command: "tsx", args: ["tools/pgwire-smoke.ts"] };
+    const pgwireFixtureCommands: { command: string; args: string[] }[] = [];
+    for (const step of plan) {
+      if (step.command === undefined) {
+        continue;
+      }
+      if (basename(step.command.command) === "tsx") {
+        pgwireFixtureCommands.push(step.command);
+      }
+    }
+    expect(pgwireFixtureCommands).toEqual([expectedPgwireFixture]);
   });
 
   it("renders a 3-node lab StatefulSet, stopped-pod wipe helper, and checks PVC growth bounds", () => {
