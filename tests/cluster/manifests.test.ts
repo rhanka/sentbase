@@ -321,10 +321,37 @@ test("base StatefulSet carries the peer-TLS stager sidecar with features off", (
   // not exposed as a container port.
   expect(yaml).toContain("containerPort: 7400");
   expect(yaml).not.toContain("containerPort: 7300");
-  // Review P1-3: the Secret carries three flat keys (no symlink keys).
-  expect(yaml).toContain("- key: tls.crt");
-  expect(yaml).toContain("- key: tls.key");
-  expect(yaml).toContain("- key: ca.crt");
+  // G4: assert on the parsed peer-TLS volume, not raw text: the commented
+  // pgwire TLS stanza also carries `- key: tls.crt`/`tls.key` lines, so raw
+  // text checks would pass without the per-ordinal projection existing.
+  const doc = parseDocument(yaml).toJS() as {
+    spec?: {
+      template?: {
+        spec?: {
+          volumes?: Array<{
+            name?: string;
+            secret?: { secretName?: string; items?: Array<{ key?: string; path?: string }> };
+          }>;
+        };
+      };
+    };
+  };
+  const peerTlsVolume = doc.spec?.template?.spec?.volumes?.find((volume) => volume.name === "peer-tls-secret");
+  expect(peerTlsVolume?.secret?.secretName).toBe("opendb-peer-tls");
+  const peerTlsMappings = (peerTlsVolume?.secret?.items ?? [])
+    .map((item) => `${item.key}=${item.path}`)
+    .sort();
+  expect(peerTlsMappings).toEqual([
+    "ca.crt=opendb-0/ca.crt",
+    "ca.crt=opendb-1/ca.crt",
+    "ca.crt=opendb-2/ca.crt",
+    "opendb-0-tls.crt=opendb-0/tls.crt",
+    "opendb-0-tls.key=opendb-0/tls.key",
+    "opendb-1-tls.crt=opendb-1/tls.crt",
+    "opendb-1-tls.key=opendb-1/tls.key",
+    "opendb-2-tls.crt=opendb-2/tls.crt",
+    "opendb-2-tls.key=opendb-2/tls.key"
+  ]);
 });
 
 test("the base peer-TLS stager and probe commands run and stage a flat Secret source", async () => {
@@ -546,6 +573,11 @@ const peerTlsInitContainer = `        - name: peer-tls-stager
             - peer-tls
             - --source=/run/opendb/peer-tls-secret
             - --staging=/run/opendb/peer-tls
+          env:
+            - name: OPENDB_POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
           startupProbe:
             exec:
               command:
@@ -568,6 +600,7 @@ const peerTlsInitContainer = `        - name: peer-tls-stager
           volumeMounts:
             - name: peer-tls-secret
               mountPath: /run/opendb/peer-tls-secret
+              subPathExpr: $(OPENDB_POD_NAME)
               readOnly: true
             - name: peer-tls-staging
               mountPath: /run/opendb/peer-tls
@@ -593,12 +626,24 @@ const peerTlsVolumes = `        - name: peer-tls-secret
             secretName: opendb-peer-tls
             defaultMode: 256
             items:
-              - key: tls.crt
-                path: tls.crt
-              - key: tls.key
-                path: tls.key
+              - key: opendb-0-tls.crt
+                path: opendb-0/tls.crt
+              - key: opendb-0-tls.key
+                path: opendb-0/tls.key
               - key: ca.crt
-                path: ca.crt
+                path: opendb-0/ca.crt
+              - key: opendb-1-tls.crt
+                path: opendb-1/tls.crt
+              - key: opendb-1-tls.key
+                path: opendb-1/tls.key
+              - key: ca.crt
+                path: opendb-1/ca.crt
+              - key: opendb-2-tls.crt
+                path: opendb-2/tls.crt
+              - key: opendb-2-tls.key
+                path: opendb-2/tls.key
+              - key: ca.crt
+                path: opendb-2/ca.crt
         - name: peer-tls-staging
           emptyDir:
             medium: Memory
@@ -721,7 +766,7 @@ spec:
   replicas: 3
   image: opendb-node:dev
   storageClassName: local-path
-  storageSize: 1Gi
+  storageSize: 10Gi
   pgwirePort: 5432
   healthPort: 8080
 ---
@@ -762,6 +807,8 @@ metadata:
 spec:
   serviceName: opendb-peer
   podManagementPolicy: Parallel
+  updateStrategy:
+    type: OnDelete
   replicas: 3
   selector:
     matchLabels:
@@ -821,7 +868,7 @@ spec:
         storageClassName: local-path
         resources:
           requests:
-            storage: 1Gi
+            storage: 10Gi
 ---
 apiVersion: v1
 kind: ServiceAccount
