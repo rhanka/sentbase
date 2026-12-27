@@ -150,17 +150,10 @@ export function buildK3sSmokePlan(options: K3sSmokePlanOptions): K3sSmokePlanSte
       command: { command: options.kubectl, args: ["apply", "-f", "deploy/k8s/base/"] }
     },
     {
-      description: "Restart the opendb pods so they stage and load the newly applied pgwire Secrets",
+      description: "Delete the opendb pods so the OnDelete StatefulSet recreates them staging the newly applied pgwire Secrets",
       command: {
         command: options.kubectl,
-        args: ["rollout", "restart", "statefulset/opendb", "-n", options.namespace]
-      }
-    },
-    {
-      description: "Wait for the restarted opendb StatefulSet rollout",
-      command: {
-        command: options.kubectl,
-        args: ["rollout", "status", "statefulset/opendb", "-n", options.namespace, "--timeout=120s"]
+        args: ["delete", "pods", "-n", options.namespace, "-l", selector, "--ignore-not-found"]
       }
     },
     {
@@ -336,14 +329,18 @@ async function runK3sSmoke(options: SmokeOptions): Promise<void> {
   // The init container stages the verifier once per pod start and the node
   // loads it once, before binding: pods from an earlier run would keep the
   // previous run's verifier while this run's clients present the new
-  // password. Restarting the StatefulSet makes every pod stage and load the
-  // Secrets this run just applied, so a second smoke run works.
-  await run(options.kubectl, ["rollout", "restart", "statefulset/opendb", "-n", options.namespace], {
-    timeoutMs: options.timeoutMs
-  });
+  // password. The StatefulSet updateStrategy is OnDelete, so neither
+  // `rollout restart` (which deletes no pod) nor `rollout status` applies:
+  // deleting the pods is this smoke's planned recreation step, and the
+  // StatefulSet recreates each one staging the Secrets this run just
+  // applied, so a second smoke run works. `--ignore-not-found` makes the
+  // delete a no-op on a fresh run before any pod exists. This is the only
+  // pod deletion in the default flow; the leader delete in restart
+  // recovery stays opt-in. The pod and cluster-status polls below confirm
+  // the recreated pods are running and Ready.
   await run(
     options.kubectl,
-    ["rollout", "status", "statefulset/opendb", "-n", options.namespace, "--timeout=120s"],
+    ["delete", "pods", "-n", options.namespace, "-l", openDbPodSelector(options.clusterName), "--ignore-not-found"],
     { timeoutMs: options.timeoutMs }
   );
   await run(
