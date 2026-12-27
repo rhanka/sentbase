@@ -77,14 +77,18 @@ test("k3s smoke plan documents the out-of-band peer-TLS Secret prerequisite", ()
 
   // The base mounts opendb-peer-tls even with peer TLS off, and the smoke
   // provisions only its pgwire Secrets: the plan must say the Secret is
-  // seeded out of band (fresh namespace first, flat-schema environments
-  // migrate before pod recreation, Q4-A rerun note) before the base is
-  // applied and before any pod is recreated — as documentation only, so
-  // the default flow gains no new command.
+  // seeded out of band (fresh namespace first; a supported rerun requires
+  // the new base already in place, since the apply of the 10Gi template
+  // on an existing 1Gi StatefulSet is rejected before pod deletion, Q4-A;
+  // retain the legacy pair until the old template is retired) before the
+  // base is applied and before any pod is recreated — as documentation
+  // only, so the default flow gains no new command.
   expect(prerequisite).toBeGreaterThan(-1);
   expect(plan[prerequisite]?.description).toContain("per-ordinal");
   expect(plan[prerequisite]?.description).toContain("even with peer TLS off");
   expect(plan[prerequisite]?.description).toContain("1Gi");
+  expect(plan[prerequisite]?.description).toContain("new base already in place");
+  expect(plan[prerequisite]?.description).toContain("retain the legacy pair");
   expect(plan[prerequisite]?.command).toBeUndefined();
   expect(prerequisite).toBeLessThan(commands.indexOf("kubectl apply -f deploy/k8s/base/"));
   expect(prerequisite).toBeLessThan(commands.indexOf(
