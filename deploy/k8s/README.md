@@ -128,31 +128,36 @@ same reliance on `fsGroup` group-read of the mounted Secret: the key loader
 refuses any group or other mode bit and any file another user owns, and a Secret
 mounted directly would carry the group widening once `fsGroup` applies. The node
 then reads the staged pair and refuses a plaintext startup packet with `28000`
-before any password challenge. Restart the pods after uncommenting the stanza
-or rotating the pair, as with the verifier Secrets below: the pair is loaded
-once, before the node binds.
+before any password challenge. Delete the pods after uncommenting the stanza
+or rotating the pair, as with the verifier Secrets below, so the StatefulSet
+recreates them: the pair is loaded once, before the node binds.
 
 ## Rotating credentials
 
-Rotate both Secrets together, then restart the pods:
+Rotate both Secrets together, then recreate the pods:
 
 1. Derive a new verifier document from the new password with the generator
    step above and publish it as `opendb-pgwire-verifiers`.
 2. Publish the matching login and password as `opendb-pgwire-client`.
-3. Restart the pods so they stage and load the new pair:
+3. Delete the pods so the StatefulSet recreates them staging and loading
+   the new pair, and wait until the pods are running and the cluster
+   reports Ready:
 
    ```sh
-   kubectl rollout restart statefulset/opendb --namespace opendb-system
+   kubectl delete pods --namespace opendb-system \
+     -l app.kubernetes.io/name=opendb,app.kubernetes.io/instance=opendb
    ```
 
-The restart is part of the rotation, not an optional extra. The init
-container stages the verifier once per pod start and the node reads the
-staged file once, before it binds, so a pod that is not restarted keeps
-authenticating with the previous password while clients present the new
-one. Changing only one of the two Secrets leaves the pair mismatched in
-the same way. `make smoke-k3s` performs this restart itself after applying
-the fresh Secrets it mints, so a second smoke run authenticates against
-the credentials that run just created.
+Pod deletion is the rollout mechanism here, not an optional extra: the
+StatefulSet `updateStrategy` is `OnDelete`, so pods update only when they
+are deleted and recreated. The init container stages the verifier once
+per pod start and the node reads the staged file once, before it binds,
+so a pod that is not recreated keeps authenticating with the previous
+password while clients present the new one. Changing only one of the two
+Secrets leaves the pair mismatched in the same way. `make smoke-k3s`
+performs this recreation itself after applying the fresh Secrets it
+mints, so a second smoke run authenticates against the credentials that
+run just created.
 
 ## Cluster field
 
@@ -181,24 +186,38 @@ of §6.3; per node a new EC P-256 key and a certificate with
 Issuers should backdate `notBefore` by the supported skew (60 s) and renew at
 two thirds of the lifetime, with a new key at each renewal.
 
-The Secret `opendb-peer-tls` carries three **flat keys** — `tls.crt` (leaf
-first), `tls.key` (one unencrypted PEM block) and `ca.crt` (the trust
-bundle, 1 to 16 anchors). A Secret volume cannot carry symlinks: the
-kubelet materializes every key as a regular file and switches the whole
-projection atomically through its own `..data` symlink, so the documented
-`current -> gen-N` symlink layout of §12.3 cannot live inside a Secret
-(review P1-3). The `peer-tls-stager` sidecar therefore builds the
-generation directories and the `current` pointer **itself** in the
-memory-backed staging volume, deriving a zero-padded generation name
-(`gen-0001`, `gen-0002`, …) whenever the projected content changes (`..data`
-target, falling back to a SHA-256 of the three files).
+The single Secret `opendb-peer-tls` carries seven **flat keys**: one pair
+per ordinal — `opendb-0-tls.crt`/`opendb-0-tls.key`,
+`opendb-1-tls.crt`/`opendb-1-tls.key` and
+`opendb-2-tls.crt`/`opendb-2-tls.key` (each certificate leaf first, each
+key one unencrypted PEM block) — plus the shared `ca.crt` trust bundle
+(1 to 16 anchors). The volume `items` project each pair into its own
+directory (`opendb-<n>/tls.crt`, `opendb-<n>/tls.key`,
+`opendb-<n>/ca.crt`), and the stager mount selects the pod's own
+directory with `subPathExpr: $(OPENDB_POD_NAME)`, so the mounted source
+still holds flat `tls.crt`/`tls.key`/`ca.crt` files. A Secret volume
+cannot carry symlinks: the kubelet materializes every key as a regular
+file and switches the whole projection atomically through its own
+`..data` symlink, so the documented `current -> gen-N` symlink layout of
+§12.3 cannot live inside a Secret (review P1-3). The `peer-tls-stager`
+sidecar therefore builds the generation directories and the `current`
+pointer **itself** in the memory-backed staging volume, deriving a
+zero-padded generation name (`gen-0001`, `gen-0002`, …) whenever the
+projected content of the pod's directory changes (`..data` target,
+falling back to a SHA-256 of the three files).
 
 ```sh
-# Publish the three flat keys as the Secret the StatefulSet mounts:
+# Publish one pair per ordinal plus the shared CA as the single Secret
+# the StatefulSet mounts (keys are flat; the volume items project each
+# pair into the per-pod directory named by the pod itself):
 kubectl create secret generic opendb-peer-tls \
   --namespace opendb-system \
-  --from-file=tls.crt=<leaf-chain.pem> \
-  --from-file=tls.key=<key.pem> \
+  --from-file=opendb-0-tls.crt=<leaf-chain-0.pem> \
+  --from-file=opendb-0-tls.key=<key-0.pem> \
+  --from-file=opendb-1-tls.crt=<leaf-chain-1.pem> \
+  --from-file=opendb-1-tls.key=<key-1.pem> \
+  --from-file=opendb-2-tls.crt=<leaf-chain-2.pem> \
+  --from-file=opendb-2-tls.key=<key-2.pem> \
   --from-file=ca.crt=<ca-bundle.pem>
 ```
 
@@ -225,31 +244,50 @@ afterwards and discards the attempt on change (a failed attempt never
 touches the active generation), moves the temp directory into place, and
 switches the `current` pointer by a single atomic rename. It keeps at most
 two generations (zero-padded names, so name sort is numeric) and then keeps
-**watching** the source: a rotation propagates into the pod without a pod
-restart. The node container mounts the staging volume read-only and reads
-the three files through `current`; the startup probe ON THE STAGER sidecar
+**watching** its mounted source directory. In this base tier that mount is
+a `subPathExpr` bind mount, so a Secret rotation is not visible to a
+running stager: it reaches the pod only after the pod is deleted and
+recreated (see Rotation below). The node container mounts the staging
+volume read-only and reads the three files through `current`; the startup probe ON THE STAGER sidecar
 (`opendb-node stage probe`) holds the node container in PodInitializing until
 the stager writes the `published` marker, so the first publication gates node
 start (§12.2 Staging).
 
-The base ships ONE Secret with three flat keys (tls.crt, tls.key, ca.crt)
-shared by every ordinal and mounted only in the stager — a shared compromise
-domain, documented as such (§12.2 Per-pod identity). Production uses
-per-workload key issuance (for example the cert-manager CSI driver with an
-`Issuer` dedicated to the cluster), whose policy binds each pod to its own
-identity.
+The base ships ONE Secret holding a pair per ordinal plus the shared
+`ca.crt`, mounted only in the stager. The volume items project each pair
+into a per-pod directory and the stager mount's `subPathExpr` selects
+this pod's directory, so each node verifies its leaf against its own node
+ID and the pods do not share a pair. All keys still share one compromise
+domain (a single Secret), documented as such (§12.2 Per-pod identity,
+base tier Q3-A). Production uses per-workload key issuance (for example
+the cert-manager CSI driver with an `Issuer` dedicated to the cluster),
+whose policy binds each pod to its own identity.
 
 ### Rotation
 
-CA rotation is three reloads (§12.1): add the new CA everywhere; reissue every
-leaf; remove the old CA. Each step updates the Secret's three flat keys (one
+CA rotation is three reloads (§12.1): add the new CA everywhere; reissue
+every leaf; remove the old CA. Each step updates the Secret — the shared
+`ca.crt` and, for the reissue step, the three
+`opendb-<n>-tls.crt`/`.key` pairs (one
 `kubectl create secret ... --dry-run=client -o yaml | kubectl apply -f -`
-per step); the kubelet re-projects the Secret atomically, the stager sidecar
-copies the new content into a new generation and switches its own `current`
-pointer by atomic rename, and the node polls the staged directory
-(`OPENDB_PEER_TLS_RELOAD_SECS`, default 30 s) and reloads without a pod
-restart. A rotation step is not finished until `/status` on every node shows
-the expected fingerprints.
+per step). In this base tier the stager source is a `subPathExpr` bind
+mount, so the kubelet's re-projection of the Secret does not reach a
+running pod: after each step, delete and recreate every pod so the
+stager re-stages the new content into a new generation (switching its
+own `current` pointer by atomic rename) and the node loads it:
+
+```sh
+kubectl delete pods --namespace opendb-system \
+  -l app.kubernetes.io/name=opendb,app.kubernetes.io/instance=opendb
+```
+
+A rotation step is not finished until the pods have been recreated and
+`/status` on every node shows the expected leaf and bundle fingerprints
+for that step. A fingerprint that is still the previous step's means the
+pod has not been recreated yet (or the Secret update did not land);
+recreating the pod is part of the step, not an optional extra. Once a
+generation is staged the node polls the staged directory
+(`OPENDB_PEER_TLS_RELOAD_SECS`, default 30 s) and reloads from it.
 
 ### Isolation
 
