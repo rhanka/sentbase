@@ -146,6 +146,13 @@ export function buildK3sSmokePlan(options: K3sSmokePlanOptions): K3sSmokePlanSte
       }
     },
     {
+      // Documentation only, no command: the smoke provisions its namespace
+      // and pgwire Secrets, never the peer-TLS Secret the base mounts
+      // unconditionally (see the matching comment in runK3sSmoke).
+      description:
+        "Seed the out-of-band opendb-peer-tls Secret at the per-ordinal schema before any pod starts (required even with peer TLS off; fresh namespace: seed it first; existing environment on the old flat schema: migrate it before the pod recreation below; rerun: an existing 1Gi claim template is not changed in place, Q4-A)"
+    },
+    {
       description: "Apply k3s base manifests",
       command: { command: options.kubectl, args: ["apply", "-f", "deploy/k8s/base/"] }
     },
@@ -325,6 +332,15 @@ async function runK3sSmoke(options: SmokeOptions): Promise<void> {
     { timeoutMs: options.timeoutMs }
   );
   await applyPgwireSecrets(options);
+  // Prerequisite this smoke does not satisfy: the base mounts the
+  // opendb-peer-tls Secret unconditionally (per-ordinal schema, required
+  // even with peer TLS off), and the smoke provisions only the namespace
+  // and its pgwire Secrets above. A fresh namespace must have that Secret
+  // seeded before any pod starts; an existing environment still on the
+  // old flat pair must migrate it before the pod recreation below
+  // recreates pods against the new base. A rerun runs against the new
+  // base, but per Q4-A an existing 1Gi claim template is not changed in
+  // place, so existing claims keep their size.
   await run(options.kubectl, ["apply", "-f", "deploy/k8s/base/"], { timeoutMs: options.timeoutMs });
   // The init container stages the verifier once per pod start and the node
   // loads it once, before binding: pods from an earlier run would keep the
