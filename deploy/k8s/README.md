@@ -172,18 +172,33 @@ cannot start until that Secret exists at the per-ordinal schema — the
 seven flat keys of [Peer TLS](#peer-tls-odb-raft-11j) issuance.
 
 - Fresh namespace: seed `opendb-peer-tls` first, at the per-ordinal
-  schema, before the smoke creates any pod.
-- Existing environment still on the old flat schema (one shared
-  `tls.crt`/`tls.key` pair): migrate the Secret to the per-ordinal
-  schema — publish the seven keys and drop the old flat pair — before
-  any pod deletion recreates pods against the new base, including the
-  recreation the smoke itself performs after applying its pgwire
-  Secrets. A recreated pod mounts the per-ordinal projection and fails
-  while the Secret still carries the flat schema.
-- Rerun: a rerun runs against the new base. Per Q4-A an existing 1 GiB
-  `volumeClaimTemplates` entry is not changed in place, so existing
-  claims keep their size; the 10 GiB request applies only to claims
-  created from the new template (for example a fresh namespace).
+  schema (the seven keys), before the smoke creates any pod.
+- Supported rerun: requires the new base already in place. The smoke
+  applies the base manifests — the 10 GiB `volumeClaimTemplates` and
+  the per-ordinal projection — *before* it deletes any pod. On a
+  StatefulSet still on the 1 GiB template, Kubernetes rejects that
+  immutable template change and the smoke stops there, before any pod
+  recreation. Per Q4-A the template cannot be edited in place: the
+  10 GiB request applies only to claims created from the new template
+  (for example in a fresh namespace), while claims under the old
+  template keep their size.
+- Existing 1 GiB environment: do not rerun the smoke against it to
+  migrate it. Start from a fresh smoke environment, or migrate the
+  StatefulSet separately (replace it under the new template, as its
+  own procedure), and only then rerun the smoke.
+- Legacy flat pair (`tls.crt`/`tls.key`): when staging the Secret for
+  a transition where pods under the old template can still be
+  recreated, publish the seven per-ordinal keys *and retain the
+  legacy pair* until the old template is retired; remove the legacy
+  pair only after the template has been replaced. Removing it up
+  front leaves any such recreated pod unable to mount the pair its
+  template requires, while a pod recreated under the new template
+  mounts the per-ordinal projection and needs the seven keys.
+  This legacy transition is a migration step separate from the CA
+  rotation below: rotation phases render the seven per-ordinal keys,
+  while the transition temporarily carries nine keys (the seven plus
+  the legacy pair) and returns to seven once the legacy pair is
+  dropped.
 
 ## Cluster field
 
@@ -333,17 +348,25 @@ cluster loses its quorum for as long as all members restart together.
 kubectl delete pod opendb-0 --namespace opendb-system
 ```
 
-**Verify the fingerprints at the end of each CA phase.** After the last
-member of phase 1 and of phase 3 has been recreated, `/status` on every
-one of the three nodes must show the expected leaf and bundle
-fingerprints for that phase (phase 1: the current leaves with the
-old-and-new bundle; phase 3: the new leaves with the new-CA-only
-bundle). A fingerprint that is still the previous phase's means that pod
-has not been recreated yet (or the Secret update did not land); do not
-proceed to the next phase until every member shows the expected
-fingerprints. Once a generation is staged the node polls the staged
-directory (`OPENDB_PEER_TLS_RELOAD_SECS`, default 30 s) and reloads
-from it.
+**Verify the fingerprints at the end of each phase.** At the end of
+*each* phase — 1, 2 and 3 — after the last member has been recreated,
+`/status` on every one of the three nodes must show that member's
+expected leaf and bundle fingerprints for that phase: phase 1, the
+current per-ordinal leaves with the old-and-new bundle; phase 2, the
+*new* per-ordinal leaves with the same old-and-new (overlap) bundle;
+phase 3, the new per-ordinal leaves with the new-CA-only bundle. This
+is the design rule: a rotation step is not finished until `/status`
+on every node shows the expected fingerprints. Do not publish the
+next phase until all three members show them — in particular, do not
+publish the new-CA-only bundle of phase 3 until the phase 2 check is
+complete on every member. Catch-up and a Ready leader during the
+overlap do not replace this check: a pod recreated from an earlier
+Secret revision can catch up and pass readiness still presenting its
+old leaf, and phase 3 would then revoke trust in the old CA under it.
+A fingerprint that is still the previous phase's means that pod has
+not been recreated yet (or the Secret update did not land). Once a
+generation is staged the node polls the staged directory
+(`OPENDB_PEER_TLS_RELOAD_SECS`, default 30 s) and reloads from it.
 
 ### Isolation
 
