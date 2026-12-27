@@ -70,6 +70,28 @@ test("k3s smoke plan provisions both pgwire Secrets before the base manifests", 
   expect(recreate).toBeGreaterThan(commands.indexOf(client));
 });
 
+test("k3s smoke plan documents the out-of-band peer-TLS Secret prerequisite", () => {
+  const plan = buildK3sSmokePlan(parseSmokeOptions([]));
+  const commands = plan.map((step) => step.command === undefined ? step.description : commandText(step.command));
+  const prerequisite = plan.findIndex((step) => step.description.includes("opendb-peer-tls"));
+
+  // The base mounts opendb-peer-tls even with peer TLS off, and the smoke
+  // provisions only its pgwire Secrets: the plan must say the Secret is
+  // seeded out of band (fresh namespace first, flat-schema environments
+  // migrate before pod recreation, Q4-A rerun note) before the base is
+  // applied and before any pod is recreated — as documentation only, so
+  // the default flow gains no new command.
+  expect(prerequisite).toBeGreaterThan(-1);
+  expect(plan[prerequisite]?.description).toContain("per-ordinal");
+  expect(plan[prerequisite]?.description).toContain("even with peer TLS off");
+  expect(plan[prerequisite]?.description).toContain("1Gi");
+  expect(plan[prerequisite]?.command).toBeUndefined();
+  expect(prerequisite).toBeLessThan(commands.indexOf("kubectl apply -f deploy/k8s/base/"));
+  expect(prerequisite).toBeLessThan(commands.indexOf(
+    "kubectl delete pods -n opendb-system -l app.kubernetes.io/name=opendb,app.kubernetes.io/instance=opendb --ignore-not-found"
+  ));
+});
+
 test("k3s smoke plan documents restart recovery without destructive default commands", () => {
   const plan = buildK3sSmokePlan(parseSmokeOptions([]));
   const output = plan
