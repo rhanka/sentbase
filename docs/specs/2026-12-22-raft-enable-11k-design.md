@@ -160,9 +160,11 @@ Service therefore normally routes to the leader. Forwarding also does not serve 
 (forwarding note `:167`).
 
 A single step would couple a feature that is ready for its candidate to one that is not, and would make a regression
-harder to attribute. The mTLS spec already describes the split on the basis of OQ-13, decided yes by the owner on
-2026-12-19 (Track `01MATAW7SVTN836PXYFAVE8HKE`, committed in 11k-0, §5.2): a snapshots-only candidate carries positive
-snapshot and negative forwarding matrices, and the joint test moves to the forwarding candidate (`:1294-1296`).
+harder to attribute. At `bbb3d74`, the mTLS spec describes the split conditionally (`:1294-1296`): if OQ-13
+allows snapshots alone, a snapshots-only candidate carries positive snapshot and negative forwarding matrices, and
+the joint test moves to the forwarding candidate. That condition is satisfied: OQ-13 was decided yes by the owner on
+2026-12-19 (Track `01MATAW7SVTN836PXYFAVE8HKE`, committed in 11k-0, §5.2), and the Track decision recorded
+there (Q1–Q9 = option A) confirms the two-stage order.
 
 ### 2.2 Pull requests
 
@@ -669,8 +671,9 @@ A temporarily narrows OQ-11. C overrides the spec's evidence rule.
 **Q7. Who may vouch for a restored or legacy data directory before it enters a cluster?** This is OQ-12a of the mTLS
 spec (`:1451-1455`). Blocks the stage 1 **rollout** on any cluster whose data matters (legacy adoption in step 1.0,
 rollback in §3.2), not the 11k-1 candidate. The node cannot detect a paired restore, because both records come back with
-matching epochs (snapshot runbook `:189-192`). In A and B, the procedure for a restored directory is the runbook's:
-invalidate both records, then requalify the node.
+matching epochs (snapshot runbook `:189-192`). In A and B, both records are invalidated and the node is requalified
+only before readmitting an ambiguously restored directory; case-by-case approval otherwise remains applicable to
+restored or inherited directories.
 
 **Decided 2026-12-26: option A.**
 
