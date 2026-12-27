@@ -407,6 +407,10 @@ function assertStatefulSet(): void {
   expectEqual(spec.replicas, 3, "StatefulSet/opendb.spec.replicas");
   expectEqual(spec.serviceName, "opendb-peer", "StatefulSet/opendb.spec.serviceName");
   expectEqual(spec.podManagementPolicy, "Parallel", "StatefulSet/opendb.spec.podManagementPolicy");
+  // §12.2 Rollout: /ready is true only on the leader, so the update must be
+  // OnDelete (manual pod deletion), never RollingUpdate.
+  const updateStrategy = requireRecordField(spec, "updateStrategy", "StatefulSet/opendb.spec");
+  expectEqual(updateStrategy.type, "OnDelete", "StatefulSet/opendb.spec.updateStrategy.type");
 
   const selector = requireRecordField(spec, "selector", "StatefulSet/opendb.spec");
   const matchLabels = requireRecordField(selector, "matchLabels", "StatefulSet/opendb.spec.selector");
