@@ -14,6 +14,14 @@ l.132-139, decisions Q3-A and Q4-A of 2026-12-26) in the base Kubernetes manifes
   (`unverified` in the design); the determination lands in the lot report, not in a
   runbook rewrite (G8 stays its own lot).
 Text and manifest checks only; no image build in this lot.
+Post-review widening (2026-12-27, cross-review g456rev1 CHANGES-REQUESTED, 3 P1):
+the G4 projection and G5 OnDelete break three surrounding contracts that must be
+fixed in this lot before PR — the `tests/cluster/manifests.test.ts` fixtures still
+describe the old flat Secret layout (ts CI would fail), `deploy/k8s/README.md`
+still documents the old single-pair issuance command and rotation without pod
+recreation, and `tools/k3s-smoke.ts` still uses `kubectl rollout restart/status`
+which is incompatible with `OnDelete`. The CR example `storageSize` is aligned
+to 10Gi in the same pass (review P2). Lab dedup (review P3) stays a follow-up.
 
 ## Scope / Guardrails
 - Branch work in worktree `tmp/g456`, branch `feat/raft-11k0-g456-manifests`, off `origin/main`.
@@ -24,8 +32,13 @@ Text and manifest checks only; no image build in this lot.
 ## Branch Scope Boundaries (MANDATORY)
 - **Allowed Paths (implementation scope)**:
   - `deploy/k8s/base/statefulset.yaml`
+  - `deploy/k8s/base/opendb-cluster.yaml`
+  - `deploy/k8s/README.md`
   - `tools/check-manifests.ts`
   - `tools/check-manifests*.ts`
+  - `tools/k3s-smoke.ts`
+  - `tests/cluster/manifests.test.ts`
+  - `tests/cluster/k3s-smoke.test.ts`
   - `BRANCH.md`
 - **Forbidden Paths (must not change in this branch)**:
   - `crates/**`
