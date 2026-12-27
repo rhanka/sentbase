@@ -13,6 +13,7 @@ permissions:
 
 jobs:
   scan:
-    uses: rhanka/h2a/.github/workflows/no-coauthor-trailer.yml@39e833936b2f89458a7b487904dbeaac6f32cce8 # h2a main 2026-11-21
+    uses: rhanka/h2a/.github/workflows/no-coauthor-trailer.yml@43038a55d4acdb497c06a1973c880922e134398c # h2a main 2026-12-27
     with:
       check-pr-body: true
+      allowed-bot-identities: "dependabot[bot],github-actions[bot]"
