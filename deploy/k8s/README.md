@@ -28,7 +28,8 @@ kubectl create secret generic opendb-pgwire-verifiers \
 ```
 
 `make smoke-k3s` performs both steps with a disposable login before it applies
-the base manifests.
+the base manifests. It does not provision the peer-TLS Secret the base also
+mounts; see [Smoke prerequisites](#smoke-prerequisites) below.
 
 The node pod must read that file as a `0400` file of its own runtime UID: its
 loader refuses any group or other mode bit, and it reads the mode from the open
@@ -102,8 +103,8 @@ Provision the pair as a Secret:
 ```sh
 kubectl create secret generic opendb-pgwire-tls \
   --namespace opendb-system \
-  --from-file=tls.crt=<leaf-chain.pem> \
-  --from-file=tls.key=<key.pem>
+  --from-file='tls.crt=<leaf-chain.pem>' \
+  --from-file='tls.key=<key.pem>'
 ```
 
 Then uncomment four blocks in `base/statefulset.yaml`, each marked as belonging
@@ -159,6 +160,31 @@ performs this recreation itself after applying the fresh Secrets it
 mints, so a second smoke run authenticates against the credentials that
 run just created.
 
+## Smoke prerequisites
+
+`make smoke-k3s` creates the namespace and its own disposable pgwire
+Secrets, then applies the base manifests. It does not provision the
+`opendb-peer-tls` Secret, which the base mounts unconditionally: the
+peer-TLS volume and its nine required items are part of every pod even
+when peer TLS is off (`OPENDB_PEER_TLS_MODE` defaults to `off`, so the
+node ignores the staged material, but the stager still mounts it). Pods
+cannot start until that Secret exists at the per-ordinal schema — the
+seven flat keys of [Peer TLS](#peer-tls-odb-raft-11j) issuance.
+
+- Fresh namespace: seed `opendb-peer-tls` first, at the per-ordinal
+  schema, before the smoke creates any pod.
+- Existing environment still on the old flat schema (one shared
+  `tls.crt`/`tls.key` pair): migrate the Secret to the per-ordinal
+  schema — publish the seven keys and drop the old flat pair — before
+  any pod deletion recreates pods against the new base, including the
+  recreation the smoke itself performs after applying its pgwire
+  Secrets. A recreated pod mounts the per-ordinal projection and fails
+  while the Secret still carries the flat schema.
+- Rerun: a rerun runs against the new base. Per Q4-A an existing 1 GiB
+  `volumeClaimTemplates` entry is not changed in place, so existing
+  claims keep their size; the 10 GiB request applies only to claims
+  created from the new template (for example a fresh namespace).
+
 ## Cluster field
 
 `OpenDbCluster.spec.pgwireVerifierSecret` names the verifier Secret the base
@@ -212,13 +238,13 @@ falling back to a SHA-256 of the three files).
 # pair into the per-pod directory named by the pod itself):
 kubectl create secret generic opendb-peer-tls \
   --namespace opendb-system \
-  --from-file=opendb-0-tls.crt=<leaf-chain-0.pem> \
-  --from-file=opendb-0-tls.key=<key-0.pem> \
-  --from-file=opendb-1-tls.crt=<leaf-chain-1.pem> \
-  --from-file=opendb-1-tls.key=<key-1.pem> \
-  --from-file=opendb-2-tls.crt=<leaf-chain-2.pem> \
-  --from-file=opendb-2-tls.key=<key-2.pem> \
-  --from-file=ca.crt=<ca-bundle.pem>
+  --from-file='opendb-0-tls.crt=<leaf-chain-0.pem>' \
+  --from-file='opendb-0-tls.key=<key-0.pem>' \
+  --from-file='opendb-1-tls.crt=<leaf-chain-1.pem>' \
+  --from-file='opendb-1-tls.key=<key-1.pem>' \
+  --from-file='opendb-2-tls.crt=<leaf-chain-2.pem>' \
+  --from-file='opendb-2-tls.key=<key-2.pem>' \
+  --from-file='ca.crt=<ca-bundle.pem>'
 ```
 
 On a plain host (no Kubernetes), the §12.3 layout applies directly: one
@@ -265,29 +291,59 @@ whose policy binds each pod to its own identity.
 
 ### Rotation
 
-CA rotation is three reloads (§12.1): add the new CA everywhere; reissue
-every leaf; remove the old CA. Each step updates the Secret — the shared
-`ca.crt` and, for the reissue step, the three
-`opendb-<n>-tls.crt`/`.key` pairs (one
-`kubectl create secret ... --dry-run=client -o yaml | kubectl apply -f -`
-per step). In this base tier the stager source is a `subPathExpr` bind
-mount, so the kubelet's re-projection of the Secret does not reach a
-running pod: after each step, delete and recreate every pod so the
-stager re-stages the new content into a new generation (switching its
-own `current` pointer by atomic rename) and the node loads it:
+CA rotation is three phases (§12.1): (1) add the new CA everywhere;
+(2) reissue every leaf against it; (3) remove the old CA.
+
+**Every phase renders all seven keys.** Each phase applies the complete
+Secret — the six per-ordinal leaf/key files plus `ca.crt`:
+`kubectl create secret generic opendb-peer-tls ... --dry-run=client -o yaml
+| kubectl apply -f -`, with a `--from-file` entry for every key. In phases
+1 and 3 only `ca.crt` changes, so those six entries carry the current
+leaf/key files unchanged. Never apply a CA-only manifest holding just
+`ca.crt`: `kubectl apply` reconciles the Secret against the
+last-applied-configuration it recorded for the previous apply, so after
+phase 2 a phase-3 manifest with only `ca.crt` would delete the six
+leaf/key keys phase 2 recorded, and every recreated pod would then fail
+to mount the required projection. Keep the current six leaf/key files on
+disk between phases and render all seven keys every time:
+
+- Phase 1: the current six leaf/key files, plus a `ca.crt` bundle holding
+  the old and new CAs.
+- Phase 2: the new six leaf/key files, plus the same old-and-new bundle.
+- Phase 3: the new (current) six leaf/key files, plus a `ca.crt` bundle
+  holding only the new CA.
+
+**Recreate the pods one member at a time.** In this base tier the stager
+source is a `subPathExpr` bind mount, so the kubelet's re-projection of
+the Secret does not reach a running pod: after applying a phase, delete
+and recreate each pod so the stager re-stages the new content into a new
+generation (switching its own `current` pointer by atomic rename) and
+the node loads it. Delete one member, wait until its recreated pod's
+node is running again and has caught up (in the membership, applied
+through the leader's committed position as `/status` reports it) and the
+cluster again reports a Ready leader — only then touch the next member.
+Restart non-leaders first and re-check who leads before each deletion,
+the leader last (§10.5). Never delete all three pods at once: the
+cluster loses its quorum for as long as all members restart together.
 
 ```sh
-kubectl delete pods --namespace opendb-system \
-  -l app.kubernetes.io/name=opendb,app.kubernetes.io/instance=opendb
+# One member at a time; repeat for the remaining members, leader last.
+# Do not delete the next member until this one is recreated, running,
+# caught up, and the cluster reports a Ready leader again.
+kubectl delete pod opendb-0 --namespace opendb-system
 ```
 
-A rotation step is not finished until the pods have been recreated and
-`/status` on every node shows the expected leaf and bundle fingerprints
-for that step. A fingerprint that is still the previous step's means the
-pod has not been recreated yet (or the Secret update did not land);
-recreating the pod is part of the step, not an optional extra. Once a
-generation is staged the node polls the staged directory
-(`OPENDB_PEER_TLS_RELOAD_SECS`, default 30 s) and reloads from it.
+**Verify the fingerprints at the end of each CA phase.** After the last
+member of phase 1 and of phase 3 has been recreated, `/status` on every
+one of the three nodes must show the expected leaf and bundle
+fingerprints for that phase (phase 1: the current leaves with the
+old-and-new bundle; phase 3: the new leaves with the new-CA-only
+bundle). A fingerprint that is still the previous phase's means that pod
+has not been recreated yet (or the Secret update did not land); do not
+proceed to the next phase until every member shows the expected
+fingerprints. Once a generation is staged the node polls the staged
+directory (`OPENDB_PEER_TLS_RELOAD_SECS`, default 30 s) and reloads
+from it.
 
 ### Isolation
 
