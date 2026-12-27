@@ -160,10 +160,9 @@ Service therefore normally routes to the leader. Forwarding also does not serve 
 (forwarding note `:167`).
 
 A single step would couple a feature that is ready for its candidate to one that is not, and would make a regression
-harder to attribute. The mTLS spec already describes the split, on the condition that OQ-13 allows it: a snapshots-only
-candidate carries positive snapshot and negative forwarding matrices, and the joint test moves to the forwarding
-candidate (`:1294-1296`). If OQ-13 were answered no, this order would not hold: both switches would need one candidate,
-and OQ-11 would also block it (`:1460-1462`).
+harder to attribute. The mTLS spec already describes the split on the basis of OQ-13, decided yes by the owner on
+2026-12-19 (Track `01MATAW7SVTN836PXYFAVE8HKE`, committed in 11k-0, §5.2): a snapshots-only candidate carries positive
+snapshot and negative forwarding matrices, and the joint test moves to the forwarding candidate (`:1294-1296`).
 
 ### 2.2 Pull requests
 

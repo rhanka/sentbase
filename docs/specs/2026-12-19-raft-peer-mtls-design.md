@@ -1454,10 +1454,11 @@ Author's recommendations:
 - **OQ-12 Adoption authority and membership administration.** Two parts.
   (12a) Who may vouch for a legacy directory and for a restored one, and by
   what procedure. **DECIDED for the first deployments (2026-12-26, owner;
-  11k Q7 option A): the owner vouches case by case**, following the runbook
-  procedure (invalidate both records, then requalify the node). Naming a
-  delegate for later deployments is a future revision; until then each
-  case is an owner act. Track record: `01MATAWERMPDYXFGMYASAET0ST` (Q1–Q9
+  11k Q7 option A): the owner vouches case by case.** For a restored
+  directory, the runbook procedure applies (invalidate both records, then
+  requalify the node). It applies only to the affected restorations, not
+  to legacy directories. Naming a delegate is a future revision; until then
+  each case is an owner act. Track record: `01MATAWERMPDYXFGMYASAET0ST` (Q1–Q9
   option A, committed in 11k-0). (12b) No shipping control path removes a
   member, adds a learner or promotes one. **Still open.** Recommended: a
   separate lot after 11k, with the operator kept status-only; until then
