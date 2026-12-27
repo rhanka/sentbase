@@ -3,10 +3,11 @@
 Date: 2026-12-19 (revision r5, 2026-12-19; see [Review r4 disposition](#22-review-r4-disposition))
 Status: Design proposal, revision r5. No lot is built. Owner decisions of
 2026-12-19 are recorded in §17 (identity, parser crate, leaf lifetime and
-revocation, migration policy). OQ-4 and OQ-13 (2026-12-19) and OQ-11
-(2026-12-21) are decided and recorded in §18. Decisions D-1..D-22 not marked
-"decided by the owner" are the author's recommendations. OQ-1, OQ-3, OQ-6,
-OQ-9 and OQ-12 are open (§18). This branch changes documentation only.
+revocation, migration policy). OQ-4 and OQ-13 (2026-12-19), OQ-11 (2026-12-21)
+and OQ-12a for the first deployments (2026-12-26, 11k Q7) are decided and
+recorded in §18. Decisions D-1..D-22 not marked "decided by the owner" are
+the author's recommendations. OQ-1, OQ-3, OQ-6, OQ-9 and OQ-12b are open
+(§18). This branch changes documentation only.
 Base: `origin/main` at `a6113b1` (lots 09a-09g of ODB-RAFT-09 merged).
 Pinned libraries read: `openraft 0.10.2`, `rustls 0.23.46`,
 `rustls-webpki 0.103.17`, `tokio-rustls 0.26.4`, `rustls-pki-types 1.14.1`,
@@ -853,12 +854,12 @@ shipping binary cannot precede the gate edit. The order is:
   its artifact identity recorded, and are run again after its last change.
   Merge is blocked until they pass. There is no fixture bypass and no later
   untested flip.
-- Whether snapshots may be enabled alone if the forwarding clock contract
-  is not met is OQ-13 (recommended: yes; the two switches are independent
-  in the code).
+- Snapshots may be enabled alone if the forwarding clock contract is not
+  met: OQ-13 decided yes by the owner (2026-12-19, §18); the two switches
+  are independent in the code.
 
-In a shipping build after lot 11k (if OQ-13 lets snapshots ship alone, the
-forwarding rows stay refused until the forwarding candidate):
+In a shipping build after lot 11k (OQ-13 decided yes: the forwarding rows
+stay refused until the forwarding candidate):
 
 | Capability | `off` / `permissive` | `strict`, not enforcing | Enforcing | Fleet confirmed |
 |---|---|---|---|---|
@@ -1291,9 +1292,9 @@ the steady-state soak, using full leader IDs.
   (`r = 0.999`) and Linux `CLOCK_BOOTTIME - CLOCK_MONOTONIC` suspend
   detection (`UNVERIFIED-8`) before enabling forwarding.
   Artifact identity recorded; everything re-run after the final change.
-  If OQ-13 allows snapshots alone, that candidate carries positive
-  snapshot and negative forwarding matrices, and the joint test moves to
-  the forwarding candidate.
+  OQ-13 allows snapshots alone (decided 2026-12-19, §18): that candidate
+  carries positive snapshot and negative forwarding matrices, and the joint
+  test moves to the forwarding candidate.
 
 ## 15. Failure modes and risks
 
@@ -1452,13 +1453,17 @@ Author's recommendations:
   record: `01MATAWEKTMM4H6DBWEZXE999A` (committed in 11k-0).
 - **OQ-12 Adoption authority and membership administration.** Two parts.
   (12a) Who may vouch for a legacy directory and for a restored one, and by
-  what procedure: blocks legacy adoption in 11c and the restore procedures
-  of 11f and 11g. (12b) No shipping control path removes a member, adds a
-  learner or promotes one. Recommended: a separate lot after 11k, with the
-  operator kept status-only; until then operational claims stop at
-  migration, rotation and snapshot catch-up of a retained-state follower.
-  Part 12b blocks no lot of this plan but bounds what 11g and 11j may
-  claim.
+  what procedure. **DECIDED for the first deployments (2026-12-26, owner;
+  11k Q7 option A): the owner vouches case by case**, following the runbook
+  procedure (invalidate both records, then requalify the node). Naming a
+  delegate for later deployments is a future revision; until then each
+  case is an owner act. Track record: `01MATAWERMPDYXFGMYASAET0ST` (Q1–Q9
+  option A, committed in 11k-0). (12b) No shipping control path removes a
+  member, adds a learner or promotes one. **Still open.** Recommended: a
+  separate lot after 11k, with the operator kept status-only; until then
+  operational claims stop at migration, rotation and snapshot catch-up of
+  a retained-state follower. Part 12b blocks no lot of this plan but
+  bounds what 11g and 11j may claim.
 - **OQ-13 Shipping the two features together (DECIDED 2026-12-19, owner).**
   May snapshots be enabled alone if the forwarding clock contract is not
   met? Yes: snapshots may ship alone with forwarding refused. A

@@ -21,7 +21,7 @@ Evidence labels used in this document:
 | Label | Meaning |
 |---|---|
 | no label, with `file:line` | read in the tree at `bbb3d74` |
-| `track-local` | read in the project's local Track log, but not committed on any ref on 2026-12-22, so a reader of the tree cannot check it. Applies to **every** Track ID below |
+| `track-local` | read in the project's local Track log, but not committed on any ref on 2026-12-22, so a reader of the tree cannot check it. The four records committed in 11k-0 on 2026-12-26 (OQ-13, OQ-4, OQ-11 and Q1–Q9, §5.2) are the exception and are marked committed where cited; every other Track ID below is `track-local` |
 | `reported` | stated by a lot 11j report or review, not re-run for this design. Those files are not committed either |
 | `derived` | concluded from reading code, not reproduced by a test |
 | `unverified` | not checked |
@@ -299,9 +299,10 @@ The CRD needs no new field: the operator does not manage the StatefulSet (`deplo
 
 ### 2.8 Text that becomes false
 
-In 11k-0, before any other change, the mTLS spec is aligned with the decision records of §5.2: `:7-8`, which lists OQ-4,
-OQ-11 and OQ-13 as open, `:1429-1433` (OQ-4) and `:1460-1462` (OQ-13). The Track entry for OQ-13 also answers OQ-3 and
-OQ-9, which the spec lists as open too.
+In 11k-0, before any other change, the mTLS spec is aligned with the decision records of §5.2: its header, which listed
+OQ-4, OQ-11 and OQ-13 as open, and §18 (OQ-4, OQ-13). OQ-3 and OQ-9 stay open: the committed OQ-13 Track record
+(`01MATAW7SVTN836PXYFAVE8HKE`) answers OQ-13 only and contains no answer to OQ-3 or OQ-9, and no other committed source
+records an owner decision on them; §18 keeps the author's recommendations for both.
 
 The rest is corrected in the candidate that changes the behavior:
 
@@ -387,9 +388,9 @@ catch up. Two rules follow:
 
 A fleet suspension has the same effect while it lasts, since it also disables sends.
 
-Who may approve a restored directory is question OQ-12a of the mTLS spec (`:1451-1455`). It was still open on
-2026-12-19 and no later decision was found; it is now asked as Q7. Until it is answered, bringing a restored directory
-back into a cluster is an owner act. A trial restore that never rejoins (step 1.2) needs no approval.
+Who may approve a restored directory is question OQ-12a of the mTLS spec (§18). Q7 option A (2026-12-26) decides it
+for the first deployments: the owner vouches case by case. Until a later revision names a delegate, bringing a restored
+directory back into a cluster is an owner act. A trial restore that never rejoins (step 1.2) needs no approval.
 
 ### 3.3 Combinations to avoid
 
@@ -559,7 +560,7 @@ architecture follow the answer to Q6, like the gate of §2.3.
 | Snapshots never converge on a large or busy cluster (K-2, K-3) | Sizing rule in the runbook, S5, soak |
 | Peer TLS adds latency that causes elections (G1) | Decision Q1 |
 | A real defect is dismissed as an intermittent test failure (G3) | Decision Q2 |
-| Restore authority is undefined (OQ-12a) | Decision Q7; until then, bringing a restored directory back is an owner act |
+| Restore authority for the first deployments (OQ-12a) | Decided by Q7 option A (2026-12-26): the owner vouches case by case; naming a delegate is a later revision |
 | A decision this design relies on is not recorded in the tree (OQ-13, OQ-4) | Records committed first in 11k-0 (§5.2) |
 
 ### 5.2 Decisions requested — now recorded
@@ -573,7 +574,7 @@ table below. Each question is marked decided in place.
 | Question | Recorded answer | Record | In the tree |
 |---|---|---|---|
 | OQ-13, snapshots alone | "OQ-13 yes, snapshots may ship alone with forwarding refused" (owner, 2026-12-19) | Track `01MATAW7SVTN836PXYFAVE8HKE` (committed in 11k-0) | **Decided:** mTLS spec header and §18 corrected in 11k-0 |
-| OQ-4, performance gates | "<= +1 ms p50, <= +20% p99, zero extra elections in a 10-minute soak" (owner, 2026-12-19) | Track `01MATAWEEHHFRQP6VGXT26MWM0` (committed in 11k-0) | **Decided:** mTLS spec §18 records the thresholds and the header is corrected in 11k-0. Only the 8 MiB/s link rate is marked as an owner decision, in a code comment (`peer_tls.rs:1012-1013`) |
+| OQ-4, performance gates | "<= +1 ms p50, <= +20% p99, zero extra elections in a 10-minute soak" (owner, 2026-12-19) | Track `01MATAWEEHHFRQP6VGXT26MWM0` (committed in 11k-0) | **Decided:** mTLS spec §18 marks the OQ-4 thresholds as decided by the owner (2026-12-19) and the header is corrected in 11k-0. The 8 MiB/s planning rate is likewise marked as an owner decision, in a code comment (`peer_tls.rs:1012-1013`) |
 | OQ-11, forwarding clock | Linux x86_64 and arm64, `r = 0.999` (owner, 2026-12-21) | mTLS spec `:1439-1450`; Track `01MATAWEKTMM4H6DBWEZXE999A` (committed in 11k-0) | **Decided.** The header is corrected in 11k-0; Q6 option A narrows the 11k-2 gate (see Q6) |
 
 The first change of 11k-0 commits the Track log and corrects the spec (§2.8), as done in this lot. **11k-1 does not
