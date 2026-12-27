@@ -10,6 +10,6 @@ spec:
   replicas: 3
   image: opendb-node:dev
   storageClassName: local-path
-  storageSize: 1Gi
+  storageSize: 10Gi
   pgwirePort: 5432
   healthPort: 8080

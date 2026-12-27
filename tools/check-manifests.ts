@@ -340,7 +340,7 @@ function assertOpenDbCluster(): void {
   expectEqual(spec.replicas, 3, "OpenDbCluster/opendb.spec.replicas");
   expectEqual(spec.image, "opendb-node:dev", "OpenDbCluster/opendb.spec.image");
   expectEqual(spec.storageClassName, "local-path", "OpenDbCluster/opendb.spec.storageClassName");
-  expectEqual(spec.storageSize, "1Gi", "OpenDbCluster/opendb.spec.storageSize");
+  expectEqual(spec.storageSize, "10Gi", "OpenDbCluster/opendb.spec.storageSize");
   expectEqual(spec.pgwirePort, 5432, "OpenDbCluster/opendb.spec.pgwirePort");
   expectEqual(spec.healthPort, 8080, "OpenDbCluster/opendb.spec.healthPort");
 }
@@ -478,8 +478,10 @@ function assertStatefulSet(): void {
 
   const resources = requireRecordField(volumeSpec, "resources", "StatefulSet/opendb.spec.volumeClaimTemplates[0].spec");
   const requests = requireRecordField(resources, "requests", "StatefulSet/opendb.spec.volumeClaimTemplates[0].spec.resources");
-  // Q4-A: the request is 10 GiB while the code floor stays 1 GiB
-  // (DEFAULT_SNAPSHOT_MIN_FREE_BYTES), so a fresh volume satisfies it.
+  // Q4-A: the request is 10 GiB of headroom while the snapshot free-space
+  // floor stays 1 GiB (DEFAULT_SNAPSHOT_MIN_FREE_BYTES), unchanged. This
+  // static request does not prove provisioner enforcement or the free
+  // space available when a snapshot runs.
   expectEqual(requests.storage, "10Gi", "StatefulSet/opendb.spec.volumeClaimTemplates[0].spec.resources.requests.storage");
 
   assertPgwireVerifier(templateSpec, nodeContainer, env);
