@@ -844,9 +844,22 @@ function assertPeerTlsStaging(): void {
   const seccomp = requireRecordField(stagerSecurity, "seccompProfile", `${stagerContext}.securityContext`);
   expectEqual(seccomp.type, "RuntimeDefault", `${stagerContext}.securityContext.seccompProfile.type`);
 
+  // Per ordinal (Q3-A base tier): the pod name selects this pod's
+  // projected pair directory, exactly as the lab mounts its per-pod source.
+  assertFieldRefEnv(
+    requireArrayField(stager, "env", stagerContext),
+    "OPENDB_POD_NAME",
+    "metadata.name",
+    `${stagerContext}.env`
+  );
   const stagerMounts = requireArrayField(stager, "volumeMounts", stagerContext);
   const secretMount = requireNamedRecord(stagerMounts, "peer-tls-secret", `${stagerContext}.volumeMounts`);
   expectEqual(secretMount.mountPath, peerTlsSecretMount, `${stagerContext}.volumeMounts[name=peer-tls-secret].mountPath`);
+  expectEqual(
+    secretMount.subPathExpr,
+    "$(OPENDB_POD_NAME)",
+    `${stagerContext}.volumeMounts[name=peer-tls-secret].subPathExpr (per-ordinal pair directory)`
+  );
   expectEqual(secretMount.readOnly, true, `${stagerContext}.volumeMounts[name=peer-tls-secret].readOnly`);
   const stagingMount = requireNamedRecord(stagerMounts, "peer-tls-staging", `${stagerContext}.volumeMounts`);
   expectEqual(stagingMount.mountPath, peerTlsStagingMount, `${stagerContext}.volumeMounts[name=peer-tls-staging].mountPath`);
@@ -902,22 +915,37 @@ function assertPeerTlsStaging(): void {
     fail(`${nodeContext}.ports must not expose the loopback admin port 7300`);
   }
 
-  // The volumes: the Secret (provisioned out of band, three FLAT keys — a
-  // Secret volume cannot carry symlinks, review P1-3) and the memory-backed
-  // staging volume.
+  // The volumes: the Secret (provisioned out of band; one pair per ordinal
+  // as FLAT keys plus the shared ca.crt, because a Secret volume cannot
+  // carry symlinks, review P1-3) and the memory-backed staging volume. The
+  // items project each pair into its per-pod directory; the stager mount
+  // above selects only this pod's directory.
   const volumes = requireArrayField(templateSpec, "volumes", podContext);
   const volumeContext = `${podContext}.volumes`;
   const secretVolume = requireNamedRecord(volumes, "peer-tls-secret", volumeContext);
   const secretSpec = requireRecordField(secretVolume, "secret", `${volumeContext}[name=peer-tls-secret]`);
   expectEqual(secretSpec.secretName, "opendb-peer-tls", `${volumeContext}[name=peer-tls-secret].secret.secretName`);
   const items = requireArrayField(secretSpec, "items", `${volumeContext}[name=peer-tls-secret].secret.items`);
-  const itemKeys = items
-    .map((item) => requireRecord(item, `${volumeContext}[name=peer-tls-secret].secret.items[]`).key)
+  const itemMappings = items
+    .map((item) => {
+      const record = requireRecord(item, `${volumeContext}[name=peer-tls-secret].secret.items[]`);
+      return `${String(record.key)}=${String(record.path)}`;
+    })
     .sort();
   expectEqual(
-    JSON.stringify(itemKeys),
-    JSON.stringify(["ca.crt", "tls.crt", "tls.key"]),
-    `${volumeContext}[name=peer-tls-secret].secret.items keys (flat layout; no symlink keys)`
+    JSON.stringify(itemMappings),
+    JSON.stringify([
+      "ca.crt=opendb-0/ca.crt",
+      "ca.crt=opendb-1/ca.crt",
+      "ca.crt=opendb-2/ca.crt",
+      "opendb-0-tls.crt=opendb-0/tls.crt",
+      "opendb-0-tls.key=opendb-0/tls.key",
+      "opendb-1-tls.crt=opendb-1/tls.crt",
+      "opendb-1-tls.key=opendb-1/tls.key",
+      "opendb-2-tls.crt=opendb-2/tls.crt",
+      "opendb-2-tls.key=opendb-2/tls.key"
+    ]),
+    `${volumeContext}[name=peer-tls-secret].secret.items key=path mappings (pair per ordinal projected into per-pod directories)`
   );
   const stagingVolume = requireNamedRecord(volumes, "peer-tls-staging", volumeContext);
   const emptyDir = requireRecordField(stagingVolume, "emptyDir", `${volumeContext}[name=peer-tls-staging]`);

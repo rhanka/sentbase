@@ -84,18 +84,25 @@ spec:
         # native sidecar (init container with restartPolicy: Always): it
         # stages the first generation, then keeps watching the source so a
         # rotation (CA overlap, leaf renewal) propagates into the pod's
-        # memory-backed staging volume WITHOUT a pod restart.
+        # memory-backed staging volume. In this base tier the source is a
+        # subPathExpr bind mount (below), so a Secret rotation reaches the
+        # stager only after the pod is deleted and recreated.
         #
         # Source layout (review P1-3): a Secret volume cannot carry
         # symlinks — the kubelet materializes Secret keys as regular files —
-        # so the Secret `opendb-peer-tls` holds three FLAT keys (tls.crt,
-        # tls.key, ca.crt) and THIS stager builds the generation directories
-        # and the `current` pointer itself in the staging volume. The
-        # kubelet switches the whole Secret projection atomically through
-        # its own `..data` symlink; the stager detects a rotation by the
-        # `..data` target changing (SHA-256 of the files without `..data`)
-        # and derives zero-padded generation names (gen-0001, ...) so name
-        # sort stays numeric. The copy goes to a unique temp directory and
+        # so the Secret `opendb-peer-tls` holds FLAT keys and THIS stager
+        # builds the generation directories and the `current` pointer
+        # itself in the staging volume. Per ordinal (base tier, Q3-A): the
+        # Secret holds one pair per pod (flat keys `opendb-<n>-tls.crt` and
+        # `opendb-<n>-tls.key`) plus the shared `ca.crt`; the volume items
+        # project each pair into a per-pod directory (`opendb-<n>/tls.crt`
+        # and friends) and the mount below selects this pod's directory by
+        # subPathExpr, the lab form, so the source still holds flat
+        # tls.crt/tls.key/ca.crt files. Each node verifies its leaf against
+        # its own node ID (the pod name), so the pods must not share a pair.
+        # The stager detects a change by SHA-256 of the files and derives
+        # zero-padded generation names (gen-0001, ...) so name sort stays
+        # numeric. The copy goes to a unique temp directory and
         # is moved into place only after the source re-check, so a failed
         # attempt never deletes the active generation (review P1-6); the
         # pointer switch is a single atomic rename (review P1-7).
@@ -118,7 +125,9 @@ spec:
         # staged material until the operator sets OPENDB_PEER_TLS_MODE.
         # The Secret `opendb-peer-tls` is provisioned out of band (see
         # deploy/k8s/README.md); without it the pods stay in Init rather
-        # than starting a node without staged material.
+        # than starting a node without staged material. It carries one
+        # certificate pair per ordinal plus the shared ca.crt (volume
+        # comment below).
         - name: peer-tls-stager
           image: opendb-node:dev
           imagePullPolicy: IfNotPresent
@@ -134,6 +143,13 @@ spec:
             - peer-tls
             - --source=/run/opendb/peer-tls-secret
             - --staging=/run/opendb/peer-tls
+          # The pod name selects this ordinal's projected pair directory
+          # (subPathExpr below); the lab adds the same env beside its mount.
+          env:
+            - name: OPENDB_POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
           # The stager's own startup probe (ODB-RAFT-11j, §12.2 Staging): a native
           # sidecar init container stays in its startup phase until its
           # startup probe passes, and the kubelet holds every regular
@@ -163,6 +179,7 @@ spec:
           volumeMounts:
             - name: peer-tls-secret
               mountPath: /run/opendb/peer-tls-secret
+              subPathExpr: $(OPENDB_POD_NAME)
               readOnly: true
             - name: peer-tls-staging
               mountPath: /run/opendb/peer-tls
@@ -329,27 +346,46 @@ spec:
           emptyDir:
             medium: Memory
             sizeLimit: 1Mi
-        # Peer TLS Secret and its staging volume (ODB-RAFT-11j). The Secret
-        # is provisioned out of band with three FLAT keys — tls.crt (leaf
-        # first), tls.key (one unencrypted PEM block) and ca.crt (the trust
-        # bundle) — because a Secret volume cannot carry symlinks: the
-        # kubelet materializes keys as regular files and switches the whole
-        # projection atomically through its own `..data` symlink. The
-        # peer-tls-stager sidecar reads the flat keys, builds the generation
-        # directories and the `current` pointer itself in the staging
-        # volume, and keeps them updated across rotations. See
-        # deploy/k8s/README.md for the issuance commands (§12.3).
+        # Peer TLS Secret and its staging volume (ODB-RAFT-11j). Base tier
+        # (Q3-A): ONE Secret provisioned out of band holding a pair per
+        # ordinal as FLAT keys — opendb-0-tls.crt/.key, opendb-1-…,
+        # opendb-2-… (leaf first, one unencrypted PEM block each) — plus
+        # the shared ca.crt trust bundle. The items project each pair into
+        # its own directory (opendb-<n>/tls.crt, tls.key, ca.crt); the
+        # stager mount selects the pod's directory by subPathExpr. A Secret
+        # volume cannot carry symlinks, so the per-pod directories are
+        # projection paths, not links. All keys share one compromise
+        # domain, documented as such (§12.2 Per-pod identity); production
+        # uses per-workload issuance (cert-manager CSI overlay, out of
+        # this base). The three ordinals match replicas: 3. Because the
+        # mount is a subPathExpr bind mount, a Secret rotation is picked
+        # up only when the pod is deleted and recreated. The sidecar
+        # builds the generation directories and the `current` pointer
+        # itself in the staging volume. See deploy/k8s/README.md for the
+        # issuance commands (§12.3).
         - name: peer-tls-secret
           secret:
             secretName: opendb-peer-tls
             defaultMode: 256
             items:
-              - key: tls.crt
-                path: tls.crt
-              - key: tls.key
-                path: tls.key
+              - key: opendb-0-tls.crt
+                path: opendb-0/tls.crt
+              - key: opendb-0-tls.key
+                path: opendb-0/tls.key
               - key: ca.crt
-                path: ca.crt
+                path: opendb-0/ca.crt
+              - key: opendb-1-tls.crt
+                path: opendb-1/tls.crt
+              - key: opendb-1-tls.key
+                path: opendb-1/tls.key
+              - key: ca.crt
+                path: opendb-1/ca.crt
+              - key: opendb-2-tls.crt
+                path: opendb-2/tls.crt
+              - key: opendb-2-tls.key
+                path: opendb-2/tls.key
+              - key: ca.crt
+                path: opendb-2/ca.crt
         - name: peer-tls-staging
           emptyDir:
             medium: Memory
