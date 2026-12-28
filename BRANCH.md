@@ -31,7 +31,6 @@ evidence runs on that candidate and is replayed after any later change.
   - `tools/k3s-smoke.ts`
   - `BRANCH.md`
 - **Forbidden Paths (must not change in this branch)**:
-  - `Makefile`
   - `Cargo.toml`
   - `Cargo.lock`
   - `.github/workflows/**`
