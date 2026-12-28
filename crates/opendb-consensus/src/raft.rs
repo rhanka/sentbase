@@ -24836,7 +24836,7 @@ mod tests {
         assert!(
             local_err
                 .to_string()
-                .contains("snapshots are inactive (build-switch-off)"),
+                .contains("snapshots are inactive (membership-unconfirmed)"),
             "local refusal must carry the concrete inactive reason: {local_err}"
         );
         assert!(policy.lock_cluster().d3_incapable_voters.is_empty());
@@ -24983,10 +24983,7 @@ mod tests {
             data: Vec::new(),
             done: true,
         }));
-        let resp = client_call
-            .call(req)
-            .await
-            .expect("gated-off listener answers JSON Fatal");
+        let resp = client_call.call(req).await.expect("gated-off listener answers JSON Fatal");
         let RootRangeRaftRpcResponse::InstallSnapshot(Err(RaftError::Fatal(fatal))) = &resp
         else {
             panic!("expected JSON Fatal refusal, got {resp:?}");
