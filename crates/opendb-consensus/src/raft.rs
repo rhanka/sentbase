@@ -15321,7 +15321,7 @@ mod tests {
         assert!(
             refusal
                 .to_string()
-                .contains("root range raft snapshots are inactive: gate-not-permitted"),
+                .contains("root range raft snapshots are disabled in milestone 1: snapshots are inactive: gate-not-permitted"),
             "gated-off JSON refusal must carry the inactive reason: {refusal}"
         );
         assert_eq!(
