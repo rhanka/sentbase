@@ -251,9 +251,7 @@ impl NodeConfig {
     /// keeps the listen-address fallback. Never added to the bootstrap
     /// peer list.
     pub fn configured_advertise_addr(&self) -> Option<String> {
-        if self.advertise_addr != DEFAULT_ADVERTISE_ADDR
-            && !self.advertise_addr.trim().is_empty()
-        {
+        if self.advertise_addr != DEFAULT_ADVERTISE_ADDR && !self.advertise_addr.trim().is_empty() {
             Some(self.advertise_addr.clone())
         } else {
             None
@@ -2196,7 +2194,12 @@ pub(crate) mod tests {
         args
     }
 
-    fn fwd_master_refusal_message(found_tls: &str, found_mode: &str, os: &str, arch: &str) -> String {
+    fn fwd_master_refusal_message(
+        found_tls: &str,
+        found_mode: &str,
+        os: &str,
+        arch: &str,
+    ) -> String {
         format!(
             "invalid input: OPENDB_FORWARD_WRITES=on is accepted only on Linux x86_64 in Raft mode with OPENDB_PEER_TLS_MODE=strict; found OPENDB_PEER_TLS_MODE={found_tls}, node mode={found_mode}, platform={os}-{arch}"
         )
