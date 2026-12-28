@@ -177,7 +177,7 @@ test-release-snapshot-path: toolchain npm-ci ## Run 11h/11i release-profile inte
 	  printf '\''[{"user":"opendb","password_b64":"%s"}]'\'' "$$(printf '\''%s'\'' "snapshot-gate-password" | base64 -w0)" | \
 	    VERIFIER_OUT="$$verifier_file" node --import tsx tools/pgwire-verifier-cli.ts >/dev/null; \
 	  for pair in \
-	    "OPENDB_RAFT_SNAPSHOTS:OPENDB_RAFT_SNAPSHOTS=on is refused until ODB-RAFT-11 peer authentication ships" \
+	    "OPENDB_RAFT_SNAPSHOTS:OPENDB_RAFT_SNAPSHOTS=on is accepted only in Raft mode with OPENDB_PEER_TLS_MODE=strict, or in a fixture build with OPENDB_TEST_RAFT_SNAPSHOTS=on; found OPENDB_PEER_TLS_MODE=unset, node mode=standalone" \
 	    "OPENDB_TEST_RAFT_SNAPSHOTS:OPENDB_TEST_RAFT_SNAPSHOTS requires a test-forward-auth fixture build"; do \
 	    flag=$${pair%%:*}; expected=$${pair#*:}; \
 	    if message=$$(timeout 10s env OPENDB_RAFT_SNAPSHOTS=off OPENDB_TEST_RAFT_SNAPSHOTS=off "$$flag=on" \
