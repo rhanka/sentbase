@@ -15529,10 +15529,7 @@ mod tests {
             "static.pod:7000",
             "static members entry keeps precedence over configuration"
         );
-        genesis
-            .shutdown()
-            .await
-            .expect("genesis harness shutdown");
+        genesis.shutdown().await.expect("genesis harness shutdown");
 
         // Prelude-listener path records the bound address as fallback.
         let dir_prelude = tempfile::tempdir().expect("prelude advertised tempdir");
@@ -15546,9 +15543,7 @@ mod tests {
             .await
             .expect("prelude harness"),
         );
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind prelude listener");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind prelude listener");
         let bound = listener.local_addr().expect("prelude local addr").to_string();
         let serving = Arc::clone(&prelude);
         let task = tokio::spawn(async move {
