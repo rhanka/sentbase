@@ -39799,6 +39799,14 @@ mod peer_tls_11h_tests {
         // TLS on the same policy machinery that just failed a dial.
         let follower_idx = (leader_idx + 1) % 3;
         let follower = nodes[follower_idx].clone();
+        // Pre-restart state of the lagging follower: the leader must purge
+        // BEYOND this position, so log entries alone can never catch the
+        // follower up and any progress past it must come from an install.
+        let lag_baseline = follower
+            .published_prefix()
+            .last_applied
+            .map(|id| id.index)
+            .unwrap_or(0);
         {
             let server = servers.remove(follower_idx);
             server.abort();
@@ -39815,12 +39823,17 @@ mod peer_tls_11h_tests {
             .await;
         }
         let snap_idx = wait_snapshot_selected(&leader, "leader builds a snapshot").await;
-        wait_purged_at_least(
+        let purged = wait_purged_at_least(
             &leader,
             snap_idx.saturating_sub(2),
             "leader purged up to the snapshot keep window",
         )
         .await;
+        assert!(
+            purged.index > lag_baseline,
+            "leader purged beyond the lagging follower's pre-restart position (purged {} > lagging {lag_baseline})",
+            purged.index
+        );
         {
             let listener = TcpListener::bind(addrs[follower_idx]).await.unwrap();
             let rt = make_strict_rt(
@@ -39852,16 +39865,45 @@ mod peer_tls_11h_tests {
             nodes[follower_idx] = n;
         }
         let restarted = nodes[follower_idx].clone();
+        // Committed-install evidence: the I4 commit counter (not the
+        // pre-validation call counter alone) plus received bytes, so an
+        // install attempt that never committed cannot satisfy the wait.
         let deadline = Instant::now() + std::time::Duration::from_secs(90);
         loop {
             if restarted.install_snapshot_call_count() >= 1
+                && restarted.install_snapshot_commits() >= 1
                 && restarted.snapshot_transfer_bytes_received() > 0
             {
                 break;
             }
             assert!(
                 Instant::now() < deadline,
-                "timed out waiting for the lagging follower to install a snapshot over TLS"
+                "timed out waiting for the lagging follower to commit a snapshot install over TLS"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let installed_index = restarted
+            .last_committed_install_index()
+            .expect("a committed install records its snapshot index");
+        assert!(
+            installed_index > lag_baseline,
+            "the committed install covers the leader's purge boundary (installed {installed_index} > lagging {lag_baseline})"
+        );
+        // The follower applies past its pre-restart position through the
+        // install: entries below the leader's purge point are gone, so no
+        // log replay can produce this progress.
+        let apply_deadline = Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            if restarted
+                .published_prefix()
+                .last_applied
+                .is_some_and(|id| id.index > lag_baseline)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < apply_deadline,
+                "timed out waiting for the restarted follower to apply past its pre-restart position"
             );
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
@@ -39876,6 +39918,38 @@ mod peer_tls_11h_tests {
             "follower compaction after install",
         )
         .await;
+
+        // Continued progress: a fresh write must still reach the follower
+        // after the install, proving the follower keeps applying.
+        let post_install_applied = restarted
+            .published_prefix()
+            .last_applied
+            .map(|id| id.index)
+            .unwrap_or(0);
+        for tx in 100..103u64 {
+            write_with_retry(
+                &nodes,
+                tx,
+                "post-install",
+                std::time::Duration::from_secs(30),
+            )
+            .await;
+        }
+        let progress_deadline = Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            if restarted
+                .published_prefix()
+                .last_applied
+                .is_some_and(|id| id.index > post_install_applied)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < progress_deadline,
+                "timed out waiting for a fresh write to apply on the restarted follower"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
 
         stop_cluster(&nodes, servers).await;
     }
