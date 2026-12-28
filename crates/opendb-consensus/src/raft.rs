@@ -1501,10 +1501,12 @@ impl SnapshotRuntimePolicy {
     /// Classify a peer JSON RPC response for D-3 suppression (design §9.2,
     /// DEV-4): marks `peer_id` snapshot-incapable for the process lifetime
     /// ONLY on the receiver's explicit JSON `InstallSnapshot` `Fatal`
-    /// refusal carrying the inactive reason (`"snapshots are inactive"`,
-    /// enablement design §2.8) or, from a pre-11k peer, the legacy
-    /// `"disabled in milestone 1"` wording — both explicit receiver
-    /// refusals set D-3 so mixed-version clusters keep the classification.
+    /// refusal. Current receivers preserve the historical
+    /// `"disabled in milestone 1"` marker verbatim ahead of the inactive
+    /// phrase (`"snapshots are inactive"`, enablement design §2.8), so
+    /// the transition is bidirectional: a legacy sender matches the
+    /// marker on a current receiver, and a current sender matches
+    /// either marker on a legacy or current receiver (rev1 point 3).
     /// EOF, connection errors, probe non-responses, explicit capability
     /// `0`, and the sender's local `StreamingError::Unreachable` (which
     /// carries the same inactive phrase but never reaches this matcher)
@@ -4121,15 +4123,21 @@ impl RootRangeRaftHarness {
                     }
                     // Gated-off builds refuse with the inactive reason
                     // (§§9.2, 10.1; enablement §2.8) — the explicit receiver
-                    // `Fatal` the sender classifies as D-3; permitted builds
-                    // require the D-2 binary framing and refuse legacy JSON
-                    // chunks without that trigger phrase.
+                    // `Fatal` the sender classifies as D-3. The historical
+                    // marker `disabled in milestone 1` is preserved
+                    // verbatim (snapshots design §9.2) ahead of the
+                    // inactive phrase, so a pre-11k sender still recognizes
+                    // its D-3 trigger on this receiver and a current sender
+                    // accepts either marker (rev1 point 3, bidirectional
+                    // transition). Permitted builds require the D-2 binary
+                    // framing and refuse legacy JSON chunks without that
+                    // trigger phrase.
                     _ => {
                         let reason = if self.policy.snapshots_permitted() {
                             "root range raft snapshots require binary snapshot framing".to_owned()
                         } else {
                             format!(
-                                "root range raft snapshots are inactive: {}",
+                                "root range raft snapshots are disabled in milestone 1: snapshots are inactive: {}",
                                 self.policy.build_inactive_reason_current()
                             )
                         };
@@ -15081,8 +15089,10 @@ mod tests {
         match &err {
             StreamingError::Unreachable(inner) => {
                 assert!(
-                    inner.to_string().contains("snapshots are inactive"),
-                    "local refusal must carry the inactive reason: {inner}"
+                    inner
+                        .to_string()
+                        .contains("snapshots are inactive (gate-not-permitted)"),
+                    "local refusal must carry the concrete inactive reason: {inner}"
                 );
             }
             other => panic!("expected Unreachable, got {other:?}"),
@@ -24828,8 +24838,10 @@ mod tests {
             "expected local Unreachable, got {local_err:?}"
         );
         assert!(
-            local_err.to_string().contains("snapshots are inactive"),
-            "local refusal must carry the inactive reason: {local_err}"
+            local_err
+                .to_string()
+                .contains("snapshots are inactive (build-switch-off)"),
+            "local refusal must carry the concrete inactive reason: {local_err}"
         );
         assert!(policy.lock_cluster().d3_incapable_voters.is_empty());
 
@@ -24847,7 +24859,7 @@ mod tests {
         let inactive_err = openraft::StorageError::write_snapshot(
             None,
             <RootRangeTypeConfig as openraft::type_config::TypeConfigExt>::err_from_string(
-                "root range raft snapshots are inactive: gate-not-permitted",
+                "root range raft snapshots are disabled in milestone 1: snapshots are inactive: gate-not-permitted",
             ),
         );
         assert!(policy.record_peer_install_snapshot_response(
@@ -24979,10 +24991,19 @@ mod tests {
             .call(req)
             .await
             .expect("gated-off listener answers JSON Fatal");
-        assert!(matches!(
-            resp,
-            RootRangeRaftRpcResponse::InstallSnapshot(Err(RaftError::Fatal(_)))
-        ));
+        let RootRangeRaftRpcResponse::InstallSnapshot(Err(RaftError::Fatal(fatal))) = &resp
+        else {
+            panic!("expected JSON Fatal refusal, got {resp:?}");
+        };
+        let fatal_text = fatal.to_string();
+        assert!(
+            fatal_text.contains("disabled in milestone 1"),
+            "receiver refusal must preserve the historical marker verbatim for legacy senders: {fatal_text}"
+        );
+        assert!(
+            fatal_text.contains("snapshots are inactive: gate-not-permitted"),
+            "receiver refusal must carry the concrete inactive reason: {fatal_text}"
+        );
         assert!(
             policy_call.lock_cluster().d3_incapable_voters.contains(&1),
             "explicit receiver JSON Fatal must set D-3 via TcpRaftNetwork::call"
@@ -25297,7 +25318,12 @@ mod tests {
             .await
             .expect_err("local gate-off must return Unreachable");
         assert!(matches!(local_err, StreamingError::Unreachable(_)));
-        assert!(local_err.to_string().contains("snapshots are inactive"));
+        assert!(
+            local_err
+                .to_string()
+                .contains("snapshots are inactive (build-switch-off)"),
+            "local refusal must carry the concrete inactive reason: {local_err}"
+        );
         assert!(
             policy.lock_cluster().d3_incapable_voters.is_empty(),
             "sender local Unreachable must never set D-3"
