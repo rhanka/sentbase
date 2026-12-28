@@ -8452,12 +8452,21 @@ mod session_txn {
                 .raft_status()
                 .await
                 .expect("raft status");
+            // Only the effective membership read at the new leader:
+            // the shut-down old leader was retired from the voters
+            // above, and fleet confirmation requires fresh PeerHello
+            // evidence for every listed address, which a dead address
+            // can never produce.
+            let mut surviving_members = live_status.voters.clone();
+            surviving_members.extend(live_status.learners.iter().copied());
+            surviving_members.retain(|id| *id != leader_id);
             let real_mem = canonical_membership_record(
                 live_status.membership_log_id.expect("membership log id"),
                 vec![live_status.voters.clone()],
                 live_status.learners.clone(),
                 addrs99
                     .iter()
+                    .filter(|(node_id, _)| surviving_members.contains(node_id))
                     .map(|(node_id, address)| PeerMemberAddress {
                         node_id: *node_id,
                         address: address.clone(),
