@@ -51,6 +51,16 @@ evidence runs on that candidate and is replayed after any later change.
 - subagent/agent: `blocked` / `deferred` / `cancelled` / `attention`
 - conductor/owner: `clarification` / `acknowledge` / `refuse`
 
+### Declared exceptions
+- `BR11k-EX1` (conductor, 28/12, swarm relaying owner-approved recommendations):
+  `Makefile` allowed ONLY to update the expected refusal text in
+  `test-release-snapshot-path` (former « refused until ODB-RAFT-11 peer
+  authentication ships » → new §2.3 refusal wording). Extending that target to
+  the full §4.2 executable matrix is DEFERRED to a following lot (Track item).
+- Deferred to a following lot (Track item): design §2.8 send-refusal text
+  (« disabled in milestone 1 » → carry `buildInactiveReason`, preserving D-3
+  classification). Not in 11k-1; do not reopen `raft.rs` for it here.
+
 ## Plan / Todo (lot-based)
 - [ ] **Lot 0 — Baseline & constraints**
   - [ ] Rebase onto merged 11k-0 main; confirm worktree `tmp/11k1` and `harness check branch`.
