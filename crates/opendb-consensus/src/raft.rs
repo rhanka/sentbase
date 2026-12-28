@@ -25586,7 +25586,15 @@ mod tests {
         // explicit allowlist (DEV-3 non-admitted `snapshots_permitted` guard
         // and §10.1 write-only `set_applied_membership_id` mirror publish) so
         // no helper indirection can read latch or capability state.
-        let allowed_install_policy_methods = ["snapshots_permitted", "set_applied_membership_id"];
+        // Refusal stays gated by `snapshots_permitted()` alone: the
+        // `build_inactive_reason_current` call is a side-effect-free read
+        // supplying only the refusal message text (design §2.8), evaluated
+        // solely on the already-taken refusal path.
+        let allowed_install_policy_methods = [
+            "snapshots_permitted",
+            "set_applied_membership_id",
+            "build_inactive_reason_current",
+        ];
         let mut cursor = install_body;
         let mut seen_install_policy_calls = Vec::new();
         while let Some(idx) = cursor.find(".policy") {
