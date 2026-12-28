@@ -39936,9 +39936,17 @@ mod peer_tls_11h_tests {
         let installed_index = restarted
             .last_committed_install_index()
             .expect("a committed install records its snapshot index");
+        // Boundary (rev2 finding 2): the committed install must cover the
+        // leader's MEASURED purge index, not merely the lagging follower's
+        // pre-restart baseline.
+        assert!(
+            installed_index >= purged.index,
+            "the committed install covers the leader's measured purge index (installed {installed_index} >= purged {})",
+            purged.index
+        );
         assert!(
             installed_index > lag_baseline,
-            "the committed install covers the leader's purge boundary (installed {installed_index} > lagging {lag_baseline})"
+            "the committed install also covers the lagging follower's pre-restart position (installed {installed_index} > lagging {lag_baseline})"
         );
         // The follower applies past its pre-restart position through the
         // install: entries below the leader's purge point are gone, so no
@@ -39970,13 +39978,10 @@ mod peer_tls_11h_tests {
         )
         .await;
 
-        // Continued progress: a fresh write must still reach the follower
-        // after the install, proving the follower keeps applying.
-        let post_install_applied = restarted
-            .published_prefix()
-            .last_applied
-            .map(|id| id.index)
-            .unwrap_or(0);
+        // Continued progress (rev2 finding 2): an ACKNOWLEDGED post-install
+        // write must reach the follower BY LOG ID — not merely past a
+        // sampled baseline, which the install's own apply publication can
+        // satisfy without any fresh write.
         for tx in 100..103u64 {
             write_with_retry(
                 &nodes,
@@ -39986,18 +39991,38 @@ mod peer_tls_11h_tests {
             )
             .await;
         }
+        // The acknowledged write's log ID, read from the live leader's
+        // store fence after the writes committed: any current leader's log
+        // covers every acknowledged write, and the store fence carries the
+        // entry's true term (the metrics vote term can be newer).
+        let leader_now = nodes
+            .iter()
+            .find(|n| n.as_leader_id().is_ok())
+            .expect("leader after post-install writes")
+            .clone();
+        let (acked_log_id, _) = leader_now.sample_store_fence().await;
+        let acked_log_id =
+            acked_log_id.expect("leader store has a last log id after the post-install writes");
+        assert!(
+            acked_log_id.index > installed_index,
+            "the acknowledged write is POST-install (acked {} > installed {installed_index})",
+            acked_log_id.index
+        );
         let progress_deadline = Instant::now() + std::time::Duration::from_secs(60);
         loop {
             if restarted
                 .published_prefix()
                 .last_applied
-                .is_some_and(|id| id.index > post_install_applied)
+                .is_some_and(|id| {
+                    id.index >= acked_log_id.index
+                        && id.leader_id.term >= acked_log_id.leader_id.term
+                })
             {
                 break;
             }
             assert!(
                 Instant::now() < progress_deadline,
-                "timed out waiting for a fresh write to apply on the restarted follower"
+                "timed out waiting for the acknowledged post-install write {acked_log_id:?} to apply on the restarted follower"
             );
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
