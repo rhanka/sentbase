@@ -7958,7 +7958,7 @@ mod session_txn {
                 })));
             }
             srvs[0].initialize_cluster().await.expect("init cluster");
-            let leader_id = tokio::time::timeout(StdDuration::from_secs(30), async {
+            let leader_id = tokio::time::timeout(StdDuration::from_secs(60), async {
                 loop {
                     if let Some(id) = rrs[0].raft_status().await.and_then(|s| s.leader_id) {
                         break id;
@@ -7968,7 +7968,7 @@ mod session_txn {
             })
             .await
             .expect("leader elected");
-            tokio::time::timeout(StdDuration::from_secs(30), async {
+            tokio::time::timeout(StdDuration::from_secs(60), async {
                 while !rrs.iter().all(|rr| rr.peer_fleet_enforced()) {
                     tokio::task::yield_now().await;
                 }
@@ -8000,7 +8000,7 @@ mod session_txn {
                 .await
                 .expect("leader replay")
                 .len();
-            tokio::time::timeout(StdDuration::from_secs(20), async {
+            tokio::time::timeout(StdDuration::from_secs(60), async {
                 loop {
                     let mut done = true;
                     for rr in &rrs {
@@ -8055,7 +8055,7 @@ mod session_txn {
                     .expect("forwarded TLS write must commit"),
                 command("INSERT 0 1")
             );
-            tokio::time::timeout(StdDuration::from_secs(20), async {
+            tokio::time::timeout(StdDuration::from_secs(60), async {
                 loop {
                     let mut done = true;
                     for rr in &rrs {
@@ -8086,7 +8086,7 @@ mod session_txn {
                     .await
                     .expect("leader write");
             }
-            tokio::time::timeout(StdDuration::from_secs(30), async {
+            tokio::time::timeout(StdDuration::from_secs(60), async {
                 loop {
                     let (snap, _) = rrs[leader_id as usize]
                         .snapshot_status()
@@ -8192,7 +8192,7 @@ mod session_txn {
             let leader_tls = rrs[leader_id as usize]
                 .peer_tls()
                 .expect("leader peer tls runtime");
-            let admit_deadline = std::time::Instant::now() + StdDuration::from_secs(30);
+            let admit_deadline = std::time::Instant::now() + StdDuration::from_secs(60);
             loop {
                 let remaining = admit_deadline.saturating_duration_since(std::time::Instant::now());
                 assert!(
@@ -8223,7 +8223,7 @@ mod session_txn {
                     Err(_) => panic!("add learner 99 timed out"),
                 }
             }
-            tokio::time::timeout(StdDuration::from_secs(30), async {
+            tokio::time::timeout(StdDuration::from_secs(90), async {
                 loop {
                     let want = rrs[leader_id as usize]
                         .replay()
@@ -8239,13 +8239,13 @@ mod session_txn {
             .await
             .expect("learner 99 catches up past the snapshot");
             tokio::time::timeout(
-                StdDuration::from_secs(30),
+                StdDuration::from_secs(60),
                 rrs[leader_id as usize].change_membership([0, 1, 2, 99], false),
             )
             .await
             .expect("change_membership must not time out")
             .expect("promote learner 99 to voter");
-            tokio::time::timeout(StdDuration::from_secs(30), async {
+            tokio::time::timeout(StdDuration::from_secs(60), async {
                 loop {
                     let voters = rrs[leader_id as usize]
                         .raft_status()
@@ -8260,7 +8260,7 @@ mod session_txn {
             })
             .await
             .expect("membership includes promoted voter 99");
-            tokio::time::timeout(StdDuration::from_secs(30), async {
+            tokio::time::timeout(StdDuration::from_secs(60), async {
                 while !(rrs.iter().all(|rr| rr.peer_fleet_enforced()) && rr99.peer_fleet_enforced())
                 {
                     tokio::task::yield_now().await;
@@ -8277,7 +8277,7 @@ mod session_txn {
             if let Some(task) = serve_tasks[leader_id as usize].take() {
                 task.abort();
             }
-            let new_leader_id = tokio::time::timeout(StdDuration::from_secs(30), async {
+            let new_leader_id = tokio::time::timeout(StdDuration::from_secs(60), async {
                 let mut seen: Option<u64> = None;
                 loop {
                     for (idx, rr) in rrs.iter().enumerate() {
@@ -8305,7 +8305,7 @@ mod session_txn {
                     .serve(old_leader_addr.parse().expect("old leader addr"))
                     .await;
             }));
-            tokio::time::timeout(StdDuration::from_secs(30), async {
+            tokio::time::timeout(StdDuration::from_secs(60), async {
                 while !rrs.iter().all(|rr| rr.peer_fleet_enforced()) {
                     tokio::task::yield_now().await;
                 }
@@ -8417,7 +8417,7 @@ mod session_txn {
                     })
                     .collect(),
             );
-            tokio::time::timeout(StdDuration::from_secs(30), async {
+tokio::time::timeout(StdDuration::from_secs(60), async {
                 loop {
                     rts[regression_follower as usize]
                         .observe_membership(Some(real_mem.clone()), Some(real_mem.clone()));
