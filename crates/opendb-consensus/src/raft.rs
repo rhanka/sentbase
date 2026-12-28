@@ -1422,6 +1422,18 @@ impl SnapshotRuntimePolicy {
         st.effective_snapshot_build_enabled(permitted, configured, applied_membership_id)
     }
 
+    /// First missing build-and-send condition (§10.1 `buildInactiveReason`)
+    /// for refusal messages (enablement design §2.8): `gate-not-permitted`
+    /// when this node is not permitted, otherwise the cluster predicate's
+    /// first missing condition under the same lock as the decision.
+    fn build_inactive_reason_current(&self) -> &'static str {
+        let permitted = self.snapshots_permitted();
+        let configured = self.snapshot_build_configured();
+        let st = self.lock_cluster();
+        st.build_inactive_reason(permitted, configured, st.applied_membership_id)
+            .unwrap_or("gate-not-permitted")
+    }
+
     #[cfg(any(test, feature = "test-forward-auth"))]
     #[allow(dead_code)]
     fn build_eligible(&self) -> bool {
@@ -1488,20 +1500,26 @@ impl SnapshotRuntimePolicy {
 
     /// Classify a peer JSON RPC response for D-3 suppression (design §9.2,
     /// DEV-4): marks `peer_id` snapshot-incapable for the process lifetime
-    /// ONLY on the receiver's explicit JSON `InstallSnapshot` `Fatal` refusal
-    /// carrying `"disabled in milestone 1"`. EOF, connection errors, probe
-    /// non-responses, explicit capability `0`, and the sender's local
-    /// `StreamingError::Unreachable` MUST NEVER set this flag.
+    /// ONLY on the receiver's explicit JSON `InstallSnapshot` `Fatal`
+    /// refusal carrying the inactive reason (`"snapshots are inactive"`,
+    /// enablement design §2.8) or, from a pre-11k peer, the legacy
+    /// `"disabled in milestone 1"` wording — both explicit receiver
+    /// refusals set D-3 so mixed-version clusters keep the classification.
+    /// EOF, connection errors, probe non-responses, explicit capability
+    /// `0`, and the sender's local `StreamingError::Unreachable` (which
+    /// carries the same inactive phrase but never reaches this matcher)
+    /// MUST NEVER set this flag.
     fn record_peer_install_snapshot_response(
         &self,
         peer_id: OpenDbRaftNodeId,
         response: &RootRangeRaftRpcResponse,
     ) -> bool {
-        if let RootRangeRaftRpcResponse::InstallSnapshot(Err(RaftError::Fatal(fatal))) = response
-            && fatal.to_string().contains("disabled in milestone 1")
-        {
-            self.mark_peer_incapable_d3(peer_id);
-            return true;
+        if let RootRangeRaftRpcResponse::InstallSnapshot(Err(RaftError::Fatal(fatal))) = response {
+            let text = fatal.to_string();
+            if text.contains("disabled in milestone 1") || text.contains("snapshots are inactive") {
+                self.mark_peer_incapable_d3(peer_id);
+                return true;
+            }
         }
         false
     }
@@ -4037,15 +4055,19 @@ impl RootRangeRaftHarness {
                     Ok(Err(openraft::raft::AppendError::HigherVote(vote))) => {
                         Ok(InstallSnapshotResponse { vote })
                     }
-                    // Gated-off builds keep the exact pre-lot JSON refusal verbatim
-                    // (§§9.2, 10.1); permitted builds require the D-2 binary framing
-                    // and refuse legacy JSON chunks without using the pre-lot
-                    // "disabled in milestone 1" trigger string.
+                    // Gated-off builds refuse with the inactive reason
+                    // (§§9.2, 10.1; enablement §2.8) — the explicit receiver
+                    // `Fatal` the sender classifies as D-3; permitted builds
+                    // require the D-2 binary framing and refuse legacy JSON
+                    // chunks without that trigger phrase.
                     _ => {
                         let reason = if self.policy.snapshots_permitted() {
-                            "root range raft snapshots require binary snapshot framing"
+                            "root range raft snapshots require binary snapshot framing".to_owned()
                         } else {
-                            "root range raft snapshots are disabled in milestone 1"
+                            format!(
+                                "root range raft snapshots are inactive: {}",
+                                self.policy.build_inactive_reason_current()
+                            )
                         };
                         let err = openraft::StorageError::write_snapshot(
                             None,
@@ -9227,7 +9249,9 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
         // (Rule S-8). Direct callers without that admission token still honor
         // the live gate as defense-in-depth.
         if !snapshot.install_permitted && !self.policy.snapshots_permitted() {
-            return Err(snapshots_disabled_error());
+            return Err(snapshots_disabled_error(
+                self.policy.build_inactive_reason_current(),
+            ));
         }
         #[cfg(any(test, feature = "test-forward-auth"))]
         self.install_snapshot_calls.fetch_add(1, Ordering::SeqCst);
@@ -10707,8 +10731,10 @@ async fn reclaim_snapshot_orphans(dir: &Path, selected_index: Option<u64>) -> Op
     Ok(())
 }
 
-fn snapshots_disabled_error() -> std::io::Error {
-    storage_io_error("root range raft snapshots are disabled in milestone 1")
+fn snapshots_disabled_error(build_inactive_reason: &'static str) -> std::io::Error {
+    storage_io_error(format!(
+        "root range raft snapshots are inactive: {build_inactive_reason}"
+    ))
 }
 
 #[derive(Clone, Debug)]
@@ -11042,8 +11068,10 @@ impl RaftNetworkV2<RootRangeTypeConfig> for TcpRaftNetwork {
         let gate_open = self.policy.snapshot_build_enabled();
         if !gate_open {
             let message = format!(
-                "root range raft peer {} at {} cannot receive snapshots: snapshots are disabled in milestone 1, vote {vote}",
-                self.target, self.node.addr
+                "root range raft peer {} at {} cannot receive snapshots: snapshots are inactive ({}), vote {vote}",
+                self.target,
+                self.node.addr,
+                self.policy.build_inactive_reason_current()
             );
             return Err(StreamingError::Unreachable(Unreachable::from_string(
                 message,
@@ -11278,7 +11306,7 @@ impl RaftNetworkV2<RootRangeTypeConfig> for TcpRaftNetwork {
                     // by closing the connection (EOF). EOF alone MUST NEVER set
                     // D-3 (§9.2); issue a bounded legacy JSON `InstallSnapshot`
                     // via `self.call()` so only an explicit receiver JSON `Fatal`
-                    // carrying `"disabled in milestone 1"` can set D-3, while EOF,
+                    // carrying the inactive reason can set D-3, while EOF,
                     // connect error, timeout, higher vote, or `"require binary
                     // snapshot framing"` leave D-3 unset.
                     //
@@ -14992,7 +15020,10 @@ mod tests {
             .expect_err("full_snapshot should refuse");
         match &err {
             StreamingError::Unreachable(inner) => {
-                assert!(inner.to_string().contains("snapshots are disabled"));
+                assert!(
+                    inner.to_string().contains("snapshots are inactive"),
+                    "local refusal must carry the inactive reason: {inner}"
+                );
             }
             other => panic!("expected Unreachable, got {other:?}"),
         }
@@ -15072,7 +15103,7 @@ mod tests {
 
                 // On a permitted node, legacy JSON InstallSnapshot still adopts the
                 // leader vote and refuses with a Fatal (requiring binary framing,
-                // without emitting the pre-lot "disabled in milestone 1" D-3 trigger).
+                // without emitting the inactive-reason D-3 trigger phrase).
                 let refusal = match seen {
                     RootRangeRaftRpcResponse::InstallSnapshot(Err(refusal)) => refusal,
                     other => panic!("expected the follower's refusal, got {other:?}"),
@@ -15208,19 +15239,19 @@ mod tests {
         follower.initialize_single_node().await.expect("init");
         let addr = serve_follower_on_free_port(Arc::clone(&follower)).await;
 
-        // Gated-off JSON InstallSnapshot keeps the exact pre-lot refusal verbatim (§9.2).
+        // Gated-off JSON InstallSnapshot refuses with the inactive reason (§9.2, §2.8).
         let leader_vote = RootRangeVote::new_committed(9, 1);
         let seen = send_snapshot_rpc(addr, leader_vote).await;
         let refusal = match seen {
             RootRangeRaftRpcResponse::InstallSnapshot(Err(refusal)) => refusal,
-            other => panic!("expected pre-lot Fatal refusal, got {other:?}"),
+            other => panic!("expected inactive Fatal refusal, got {other:?}"),
         };
         assert!(matches!(refusal, RaftError::Fatal(_)));
         assert!(
             refusal
                 .to_string()
-                .contains("root range raft snapshots are disabled in milestone 1"),
-            "gated-off JSON refusal must stay verbatim: {refusal}"
+                .contains("root range raft snapshots are inactive: gate-not-permitted"),
+            "gated-off JSON refusal must carry the inactive reason: {refusal}"
         );
         assert_eq!(
             follower.raft.metrics().borrow_watched().vote,
@@ -20921,18 +20952,18 @@ mod tests {
         .expect("idle transfer timeout must delete staging file");
         drop(stream);
 
-        // Runtime gate toggle to disabled restores the exact pre-lot JSON refusal.
+        // Runtime gate toggle to disabled restores the inactive-reason JSON refusal.
         follower.set_snapshot_gates(SnapshotGates::disabled());
         let reply = send_snapshot_rpc(addr, RootRangeVote::new_committed(8, 1)).await;
         match reply {
             RootRangeRaftRpcResponse::InstallSnapshot(Err(err)) => {
                 assert!(
                     err.to_string()
-                        .contains("root range raft snapshots are disabled in milestone 1"),
+                        .contains("root range raft snapshots are inactive: gate-not-permitted"),
                     "unexpected gated refusal: {err}"
                 );
             }
-            other => panic!("expected pre-lot Fatal refusal after gate disable, got {other:?}"),
+            other => panic!("expected inactive Fatal refusal after gate disable, got {other:?}"),
         }
 
         follower.shutdown().await.unwrap();
@@ -24613,7 +24644,7 @@ mod tests {
 
         // Negative 4: invoke the REAL `TcpRaftNetwork::full_snapshot` path while
         // `snapshot_build_enabled()` is false; verify it produces the sender's
-        // local `StreamingError::Unreachable` carrying `"disabled in milestone 1"`
+        // local `StreamingError::Unreachable` carrying the inactive reason
         // and leaves D-3 unset.
         let dummy_snap_path = dir.path().join("dummy.odsn");
         std::fs::write(&dummy_snap_path, vec![0_u8; 64]).unwrap();
@@ -24646,8 +24677,8 @@ mod tests {
             "expected local Unreachable, got {local_err:?}"
         );
         assert!(
-            local_err.to_string().contains("disabled in milestone 1"),
-            "local refusal must still carry pre-lot wording: {local_err}"
+            local_err.to_string().contains("snapshots are inactive"),
+            "local refusal must carry the inactive reason: {local_err}"
         );
         assert!(policy.lock_cluster().d3_incapable_voters.is_empty());
 
@@ -24661,19 +24692,34 @@ mod tests {
         assert!(policy.build_eligible());
 
         // Positive: receiver's explicit JSON `InstallSnapshot` `Fatal` carrying
-        // "disabled in milestone 1" sets D-3 immediately for process lifetime!
-        let pre_lot_err = openraft::StorageError::write_snapshot(
+        // the inactive reason sets D-3 immediately for process lifetime!
+        let inactive_err = openraft::StorageError::write_snapshot(
+            None,
+            <RootRangeTypeConfig as openraft::type_config::TypeConfigExt>::err_from_string(
+                "root range raft snapshots are inactive: gate-not-permitted",
+            ),
+        );
+        assert!(policy.record_peer_install_snapshot_response(
+            1,
+            &RootRangeRaftRpcResponse::InstallSnapshot(Err(RaftError::Fatal(Fatal::from(
+                inactive_err
+            )))),
+        ));
+        // Mixed-version preservation (§2.8): a pre-11k peer still refusing
+        // with the legacy milestone wording sets D-3 as well.
+        let legacy_err = openraft::StorageError::write_snapshot(
             None,
             <RootRangeTypeConfig as openraft::type_config::TypeConfigExt>::err_from_string(
                 "root range raft snapshots are disabled in milestone 1",
             ),
         );
         assert!(policy.record_peer_install_snapshot_response(
-            1,
+            2,
             &RootRangeRaftRpcResponse::InstallSnapshot(Err(RaftError::Fatal(Fatal::from(
-                pre_lot_err
+                legacy_err
             )))),
         ));
+        assert!(policy.lock_cluster().d3_incapable_voters.contains(&2));
         assert!(!policy.build_eligible());
         let st_d3 = policy.snapshot_cluster_status(0, clock.now(), prober_cfg.freshness_window);
         assert_eq!(
@@ -24706,7 +24752,7 @@ mod tests {
     async fn d3_suppression_real_listener_explicit_json_fatal_sets_flag() {
         let dir = tempfile::tempdir().expect("d3 real listener positive tempdir");
         // Real gated-off peer listener (node 1) answering JSON `InstallSnapshot`
-        // with the exact pre-lot `Fatal` ("disabled in milestone 1") and closing
+        // with the inactive-reason `Fatal` and closing
         // binary `S` prologues.
         let follower_dir = dir.path().join("follower");
         let follower = Arc::new(
@@ -24801,7 +24847,7 @@ mod tests {
 
         // Path 2: production `TcpRaftNetwork::full_snapshot` against the same
         // real gated-off listener (binary prologue rejected -> JSON check
-        // receives explicit `Fatal("disabled in milestone 1")`) sets D-3 and
+        // receives the explicit inactive-reason `Fatal`) sets D-3 and
         // returns `StreamingError::Unreachable`.
         let snap_path = dir.path().join("valid-len.odsn");
         std::fs::write(&snap_path, vec![0_u8; 64]).unwrap();
@@ -25074,7 +25120,7 @@ mod tests {
         permitted_follower.shutdown().await.unwrap();
 
         // Negative 6 (sender's local `StreamingError::Unreachable` carrying
-        // `"disabled in milestone 1"`): disable `snapshot_build_enabled` and
+        // the inactive reason): disable `snapshot_build_enabled` and
         // call `TcpRaftNetwork::full_snapshot` directly.
         policy.set_gates(SnapshotGates::install_only());
         assert!(!policy.snapshot_build_enabled());
@@ -25100,7 +25146,7 @@ mod tests {
             .await
             .expect_err("local gate-off must return Unreachable");
         assert!(matches!(local_err, StreamingError::Unreachable(_)));
-        assert!(local_err.to_string().contains("disabled in milestone 1"));
+        assert!(local_err.to_string().contains("snapshots are inactive"));
         assert!(
             policy.lock_cluster().d3_incapable_voters.is_empty(),
             "sender local Unreachable must never set D-3"
@@ -26997,8 +27043,8 @@ mod tests {
 
         // Stop node 2 (quorum {0, 1} keeps leader 0 stable) and stand up a
         // real gated-off peer listener on a dedicated port answering binary
-        // `S` with EOF and legacy JSON `InstallSnapshot` with the exact
-        // pre-lot `Fatal` carrying `"disabled in milestone 1"`.
+        // `S` with EOF and legacy JSON `InstallSnapshot` with the
+        // inactive-reason `Fatal`.
         servers[2].abort();
         let _ = servers.remove(2).await;
         nodes[2].shutdown().await.unwrap();
