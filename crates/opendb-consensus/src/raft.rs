@@ -37134,6 +37134,66 @@ mod peer_tls_11h_tests {
         }
     }
 
+    /// Snapshot config for the strict production path: no fixture
+    /// permission bit, arm as given, small log threshold, byte triggers
+    /// off, keep window 2 (the `start_strict_cluster` shape).
+    fn armed_cfg(log_threshold: u64, build_armed: bool) -> SnapshotConfig {
+        let mut cfg = SnapshotConfig::default_for_build();
+        cfg.snapshots_permitted = false;
+        cfg.build_armed = build_armed;
+        cfg.log_threshold = log_threshold;
+        cfg.byte_threshold = 0;
+        cfg.keep_logs = 2;
+        cfg.min_free_bytes = 0;
+        cfg
+    }
+
+    /// Restart one live harness node on its own dir/addr with a replacement
+    /// snapshot config (the h5c pattern): abort the serve task, shut down,
+    /// rebind the same address, reload the durable enforcement latch.
+    /// `servers` stays aligned with `nodes` by position.
+    async fn restart_harness_node(
+        idx: usize,
+        node_dirs: &[PathBuf],
+        addrs: &[std::net::SocketAddr],
+        clock: &Arc<AdjustableTimeProvider>,
+        cfg: SnapshotConfig,
+        nodes: &mut [Arc<RootRangeRaftHarness>],
+        servers: &mut Vec<tokio::task::JoinHandle<OpenDbResult<()>>>,
+    ) {
+        let server = servers.remove(idx);
+        server.abort();
+        let _ = server.await;
+        let _ = nodes[idx].shutdown().await;
+        let listener = TcpListener::bind(addrs[idx]).await.unwrap();
+        let rt = make_strict_rt(
+            idx as u64,
+            &node_dirs[idx],
+            PeerTlsEnforceMode::Confirmed,
+            clock,
+        );
+        let latch = read_and_validate_latch_file(&node_dirs[idx], "prod", idx as u64)
+            .expect("durable latch persisted");
+        rt.initialize_from_durable_latch(&latch).unwrap();
+        let members = members_from_addrs(addrs);
+        let n = Arc::new(
+            RootRangeRaftHarness::new_with_snapshot_config_and_peer_tls(
+                idx as u64,
+                &node_dirs[idx],
+                members,
+                cfg,
+                rt,
+            )
+            .await
+            .unwrap(),
+        );
+        servers.insert(
+            idx,
+            tokio::spawn(Arc::clone(&n).serve_peer_rpc_with_listener(listener)),
+        );
+        nodes[idx] = n;
+    }
+
     // ----- Acceptance item 1: armed node started before its latch takes a
     // log-count snapshot after activation; thresholds crossed before and
     // twice after; byte triggers disabled; again after restart. -----
@@ -37988,8 +38048,9 @@ mod peer_tls_11h_tests {
         );
     }
 
-    // ----- Acceptance item 8: the shipping binary still refuses the
-    // switch. Covered by `config.rs::tests::snapshot_gate_matrix_refuses_all_switches_in_shipping_build`
+    // ----- Acceptance item 8: the shipping binary refuses the switch
+    // outside Raft+strict (11k-1 gate, design §2.3). Covered by
+    // `config.rs::tests::snapshot_gate_matrix_in_shipping_build`
     // (exact refusal strings in non-fixture builds) and the release-binary
     // negative test in `make test-release-snapshot-path` (BR11h-EX1). Here
     // we assert the policy-level arm/permission separation directly. -----
@@ -39571,6 +39632,637 @@ mod peer_tls_11h_tests {
         assert!(
             last_log.is_some() && prefix.last_applied.is_some(),
             "core progress on the promoted joiner"
+        );
+
+        server3.abort();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(15), server3)
+            .await
+            .expect("timed out awaiting aborted server3");
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(15), joiner.shutdown())
+            .await
+            .expect("timed out shutting down joiner");
+        stop_cluster(&nodes, servers).await;
+    }
+
+    // ----- Acceptance item 5 (success half, enablement design §4.2): the
+    // missing successful half of h5b. After a REAL failing TLS snapshot
+    // transfer, a subsequent successful transfer installs on a lagging
+    // follower over TLS and core progress continues. -----
+    #[tokio::test]
+    async fn h5d_successful_install_after_failed_transfer() {
+        let (_dir, clock, node_dirs, addrs, mut nodes, mut servers) = start_strict_cluster(4).await;
+        for n in &nodes {
+            wait_build_enabled(n, "build enabled").await;
+        }
+        let leader_idx = nodes
+            .iter()
+            .position(|n| n.as_leader_id().is_ok())
+            .expect("leader");
+        let leader_node_id = leader_idx as u64;
+        let leader = nodes[leader_idx].clone();
+
+        // Failed transfer first (h5b pattern): dial an unreachable target
+        // through the production `full_snapshot` path; the error must stay
+        // a non-fatal transport classification and not poison the policy.
+        let mut failing_client = TcpRaftNetwork {
+            target: 99,
+            node: BasicNode::new("127.0.0.1:1"),
+            policy: Arc::clone(&leader.policy),
+            peer_tls: Arc::clone(leader.peer_tls()),
+        };
+        let vote = leader.raft.metrics().borrow_watched().vote;
+        let last_log = leader
+            .raft
+            .metrics()
+            .borrow_watched()
+            .last_log_index
+            .map(|idx| {
+                RootRangeLogId::new(
+                    LeaderIdOf::<RootRangeTypeConfig>::new_committed(
+                        vote.leader_id.term,
+                        vote.leader_id.node_id,
+                    ),
+                    idx,
+                )
+            });
+        let Some(last_log_id) = last_log else {
+            panic!("leader has a last log index");
+        };
+        let membership = (*leader.raft.metrics().borrow_watched().membership_config).clone();
+        let replay = SemanticReplay::default();
+        let bootstrap = [0_u64, 1_u64, 2_u64];
+        let source = snapshot::SnapshotSource {
+            last_log_id,
+            last_membership: membership.clone(),
+            bootstrap_replica_node_ids: &bootstrap,
+            builder_node_id: leader_node_id,
+            replay: &replay,
+        };
+        let mut data = Vec::new();
+        snapshot::encode(&source, &mut data).expect("encode snapshot");
+        let staging = tempfile::tempdir().expect("staging dir");
+        let snap_path = staging.path().join("failing.snap");
+        std::fs::write(&snap_path, &data).expect("write snapshot file");
+        let file = fs::File::open(&snap_path)
+            .await
+            .expect("open snapshot file");
+        let snapshot = openraft::storage::Snapshot {
+            meta: openraft::storage::SnapshotMeta {
+                last_log_id: Some(last_log_id),
+                last_membership: membership,
+            },
+            snapshot: SnapshotFile::from_file(file),
+        };
+        let err = failing_client
+            .full_snapshot(
+                vote,
+                snapshot,
+                futures::future::pending(),
+                RPCOption::new(std::time::Duration::from_secs(5)),
+            )
+            .await
+            .expect_err("transfer to an unreachable target must fail");
+        assert!(
+            matches!(err, StreamingError::Unreachable(_)),
+            "failed transfer classifies as non-fatal Unreachable, got {err:?}"
+        );
+        assert!(
+            leader.policy.snapshot_build_enabled(),
+            "policy not poisoned by the failed transfer"
+        );
+
+        // Success half (h5c pattern): lag a follower, let the leader build
+        // and purge past it, restart it, and require a real install over
+        // TLS on the same policy machinery that just failed a dial.
+        let follower_idx = (leader_idx + 1) % 3;
+        let follower = nodes[follower_idx].clone();
+        {
+            let server = servers.remove(follower_idx);
+            server.abort();
+            let _ = server.await;
+            let _ = follower.shutdown().await;
+        }
+        for tx in 1..24u64 {
+            write_with_retry(
+                &nodes,
+                tx,
+                "pre-install",
+                std::time::Duration::from_secs(30),
+            )
+            .await;
+        }
+        let snap_idx = wait_snapshot_selected(&leader, "leader builds a snapshot").await;
+        wait_purged_at_least(
+            &leader,
+            snap_idx.saturating_sub(2),
+            "leader purged up to the snapshot keep window",
+        )
+        .await;
+        {
+            let listener = TcpListener::bind(addrs[follower_idx]).await.unwrap();
+            let rt = make_strict_rt(
+                follower_idx as u64,
+                &node_dirs[follower_idx],
+                PeerTlsEnforceMode::Confirmed,
+                &clock,
+            );
+            let latch =
+                read_and_validate_latch_file(&node_dirs[follower_idx], "prod", follower_idx as u64)
+                    .expect("durable latch persisted");
+            rt.initialize_from_durable_latch(&latch).unwrap();
+            let members = members_from_addrs(&addrs);
+            let n = Arc::new(
+                RootRangeRaftHarness::new_with_snapshot_config_and_peer_tls(
+                    follower_idx as u64,
+                    &node_dirs[follower_idx],
+                    members,
+                    armed_cfg(4, true),
+                    rt,
+                )
+                .await
+                .unwrap(),
+            );
+            servers.insert(
+                follower_idx,
+                tokio::spawn(Arc::clone(&n).serve_peer_rpc_with_listener(listener)),
+            );
+            nodes[follower_idx] = n;
+        }
+        let restarted = nodes[follower_idx].clone();
+        let deadline = Instant::now() + std::time::Duration::from_secs(90);
+        loop {
+            if restarted.install_snapshot_call_count() >= 1
+                && restarted.snapshot_transfer_bytes_received() > 0
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for the lagging follower to install a snapshot over TLS"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let follower_snap = wait_snapshot_selected(&restarted, "follower installed snapshot").await;
+        assert!(
+            follower_snap > 0,
+            "follower installed a snapshot after the failed transfer"
+        );
+        wait_purged_at_least(
+            &restarted,
+            follower_snap,
+            "follower compaction after install",
+        )
+        .await;
+
+        stop_cluster(&nodes, servers).await;
+    }
+
+    // ----- Enablement design §4.2 / §3.1 step 1.4: three enforcing
+    // voters, only one non-leader armed. The armed node selects a snapshot
+    // and purges its own log locally (building/purging are local acts);
+    // the unarmed nodes build nothing and send nothing. Assertions key on
+    // node ids, so a leadership change during the disarm restarts cannot
+    // weaken them. -----
+    #[tokio::test]
+    async fn h10_only_one_nonleader_armed_builds_and_purges_locally() {
+        let (_dir, clock, node_dirs, addrs, mut nodes, mut servers) = start_strict_cluster(4).await;
+        for n in &nodes {
+            wait_build_enabled(n, "build enabled").await;
+        }
+        let leader_idx = nodes
+            .iter()
+            .position(|n| n.as_leader_id().is_ok())
+            .expect("leader");
+        let canary_idx = (leader_idx + 1) % 3;
+        let other_idx = (leader_idx + 2) % 3;
+
+        // Switch off snapshots on the leader and the other follower; the
+        // canary stays armed with its original harness.
+        restart_harness_node(
+            leader_idx,
+            &node_dirs,
+            &addrs,
+            &clock,
+            armed_cfg(4, false),
+            &mut nodes,
+            &mut servers,
+        )
+        .await;
+        restart_harness_node(
+            other_idx,
+            &node_dirs,
+            &addrs,
+            &clock,
+            armed_cfg(4, false),
+            &mut nodes,
+            &mut servers,
+        )
+        .await;
+
+        for tx in 1..24u64 {
+            write_with_retry(&nodes, tx, "canary", std::time::Duration::from_secs(30)).await;
+        }
+
+        let canary = nodes[canary_idx].clone();
+        let snap_idx = wait_snapshot_selected(&canary, "armed node builds a snapshot").await;
+        wait_purged_at_least(
+            &canary,
+            snap_idx.saturating_sub(2),
+            "armed node purges its own log",
+        )
+        .await;
+
+        for idx in [leader_idx, other_idx] {
+            let n = &nodes[idx];
+            assert!(
+                current_snapshot_index(n).await.is_none(),
+                "unarmed node {idx} builds nothing"
+            );
+            assert_eq!(
+                n.snapshot_transfer_bytes_sent(),
+                0,
+                "unarmed node {idx} sends nothing"
+            );
+            assert!(
+                !n.policy.snapshot_build_enabled(),
+                "unarmed node {idx} keeps builds inactive (switch off)"
+            );
+        }
+
+        stop_cluster(&nodes, servers).await;
+    }
+
+    // ----- Enablement design §4.2 / §3.2: snapshots switched off after a
+    // purge strand a lagging follower (the leader refuses to send), and
+    // re-arming the leader lets it install and catch up. Both halves are
+    // asserted. The other follower is disarmed together with the leader
+    // so no armed node can take over sending during the stranded window.
+    // -----
+    #[tokio::test]
+    async fn h11_purge_then_switch_off_strands_follower_until_rearm() {
+        let (_dir, clock, node_dirs, addrs, mut nodes, mut servers) = start_strict_cluster(4).await;
+        for n in &nodes {
+            wait_build_enabled(n, "build enabled").await;
+        }
+        let leader_idx = nodes
+            .iter()
+            .position(|n| n.as_leader_id().is_ok())
+            .expect("leader");
+        let lag_idx = (leader_idx + 1) % 3;
+        let other_idx = (leader_idx + 2) % 3;
+
+        // Lag the follower, then write until the leader builds a snapshot
+        // and purges past the follower's prefix (h5c pattern). A pending
+        // placeholder keeps `servers` position-aligned while it is down.
+        {
+            let lagging = nodes[lag_idx].clone();
+            let server = servers.remove(lag_idx);
+            server.abort();
+            let _ = server.await;
+            let _ = lagging.shutdown().await;
+            servers.insert(
+                lag_idx,
+                tokio::spawn(futures::future::pending::<OpenDbResult<()>>()),
+            );
+        }
+        for tx in 1..24u64 {
+            write_with_retry(
+                &nodes,
+                tx,
+                "pre-switch-off",
+                std::time::Duration::from_secs(30),
+            )
+            .await;
+        }
+        let leader = nodes[leader_idx].clone();
+        let snap_idx = wait_snapshot_selected(&leader, "leader builds a snapshot").await;
+        let purged = wait_purged_at_least(
+            &leader,
+            snap_idx.saturating_sub(2),
+            "leader purged past the lagging follower",
+        )
+        .await;
+        let purged_idx = purged.index;
+
+        // Switch snapshots off on leader + other follower (restart with
+        // build_armed=false), then restart the lagging follower armed.
+        restart_harness_node(
+            leader_idx,
+            &node_dirs,
+            &addrs,
+            &clock,
+            armed_cfg(4, false),
+            &mut nodes,
+            &mut servers,
+        )
+        .await;
+        restart_harness_node(
+            other_idx,
+            &node_dirs,
+            &addrs,
+            &clock,
+            armed_cfg(4, false),
+            &mut nodes,
+            &mut servers,
+        )
+        .await;
+        {
+            let dummy = servers.remove(lag_idx);
+            dummy.abort();
+            let _ = dummy.await;
+            let listener = TcpListener::bind(addrs[lag_idx]).await.unwrap();
+            let rt = make_strict_rt(
+                lag_idx as u64,
+                &node_dirs[lag_idx],
+                PeerTlsEnforceMode::Confirmed,
+                &clock,
+            );
+            let latch = read_and_validate_latch_file(&node_dirs[lag_idx], "prod", lag_idx as u64)
+                .expect("durable latch persisted");
+            rt.initialize_from_durable_latch(&latch).unwrap();
+            let members = members_from_addrs(&addrs);
+            let n = Arc::new(
+                RootRangeRaftHarness::new_with_snapshot_config_and_peer_tls(
+                    lag_idx as u64,
+                    &node_dirs[lag_idx],
+                    members,
+                    armed_cfg(4, true),
+                    rt,
+                )
+                .await
+                .unwrap(),
+            );
+            servers.insert(
+                lag_idx,
+                tokio::spawn(Arc::clone(&n).serve_peer_rpc_with_listener(listener)),
+            );
+            nodes[lag_idx] = n;
+        }
+        let lagging = nodes[lag_idx].clone();
+
+        // Stranded half: with every potential sender disarmed the follower
+        // cannot install past the purge point. The bounded window is far
+        // beyond in-process replication latency, so a send would have
+        // landed long before the assertions run.
+        tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+        assert_eq!(
+            lagging.install_snapshot_call_count(),
+            0,
+            "stranded follower installs nothing while senders are disarmed"
+        );
+        assert_eq!(
+            lagging.snapshot_transfer_bytes_received(),
+            0,
+            "stranded follower receives no snapshot bytes"
+        );
+        let lag_applied = lagging
+            .published_prefix()
+            .last_applied
+            .map(|id| id.index)
+            .unwrap_or(0);
+        assert!(
+            lag_applied < purged_idx,
+            "follower stuck behind the purge point (applied {lag_applied} < purged {purged_idx})"
+        );
+
+        // Recovery half: re-arm the leader; the follower installs a
+        // snapshot and applies past the purge point.
+        restart_harness_node(
+            leader_idx,
+            &node_dirs,
+            &addrs,
+            &clock,
+            armed_cfg(4, true),
+            &mut nodes,
+            &mut servers,
+        )
+        .await;
+        let deadline = Instant::now() + std::time::Duration::from_secs(90);
+        loop {
+            if lagging.install_snapshot_call_count() >= 1
+                && lagging.snapshot_transfer_bytes_received() > 0
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for the stranded follower to install after re-arm"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        wait_snapshot_selected(&lagging, "stranded follower installed snapshot").await;
+        for tx in 100..106u64 {
+            write_with_retry(&nodes, tx, "post-rearm", std::time::Duration::from_secs(30)).await;
+        }
+        let leader_now = nodes
+            .iter()
+            .find(|n| n.as_leader_id().is_ok())
+            .expect("leader after re-arm")
+            .clone();
+        let leader_applied = leader_now.published_prefix().last_applied.unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            if lagging
+                .published_prefix()
+                .last_applied
+                .is_some_and(|id| id.index >= leader_applied.index)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for the recovered follower to apply past the purge point"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+
+        stop_cluster(&nodes, servers).await;
+    }
+
+    // ----- Enablement design §4.2 / decision Q8 option A: a joining
+    // learner armed before admission stays pending (arm recorded, builds
+    // inactive, nothing installed) until the fleet confirms a membership
+    // that contains it; it then receives and installs a snapshot and
+    // builds its own while still a learner. Complements h9 (which follows
+    // the joiner through promotion) by asserting the pre-admission pending
+    // state and the pre-promotion own build. -----
+    #[tokio::test]
+    async fn h12_joining_learner_armed_before_admission_builds_own() {
+        let (dir, clock, _node_dirs, _addrs, nodes, servers) = start_strict_cluster(4).await;
+        for n in &nodes {
+            wait_build_enabled(n, "build enabled").await;
+        }
+        let leader_idx = nodes
+            .iter()
+            .position(|n| n.as_leader_id().is_ok())
+            .expect("leader");
+        let leader = nodes[leader_idx].clone();
+
+        // Write past the snapshot+purge threshold so an empty joiner must
+        // catch up through a snapshot install.
+        for tx in 1..24u64 {
+            write_with_retry(&nodes, tx, "pre-join", std::time::Duration::from_secs(30)).await;
+        }
+        let snap_idx = wait_snapshot_selected(&leader, "leader snapshot").await;
+        wait_purged_at_least(
+            &leader,
+            snap_idx.saturating_sub(2),
+            "leader purged past snapshot",
+        )
+        .await;
+
+        // Empty joiner under new id 3, pre-latched enforced like h9 so the
+        // D-22 reverse probe can dial it back; armed before admission.
+        let joiner_dir = dir.path().join("n3");
+        write_peer_identity_durable(&joiner_dir, "prod", 3).unwrap();
+        let latch3 = PeerEnforcedLatchFile {
+            enforced: true,
+            cluster: "prod".to_owned(),
+            node_id: 3,
+            enforcement_epoch: generate_enforcement_epoch(),
+            enforced_at_unix_ms: T0 * 1000,
+            fleet: PeerFleetState::Unconfirmed {},
+        };
+        write_peer_enforced_latch_durable(
+            &joiner_dir,
+            &latch3,
+            LatchWriteCrashPoint::None,
+            DirSyncFailure::None,
+        )
+        .unwrap();
+        let listener3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr3 = listener3.local_addr().unwrap();
+        let rt3 = make_strict_rt(3, &joiner_dir, PeerTlsEnforceMode::Immediate, &clock);
+        rt3.initialize_from_durable_latch(&latch3).unwrap();
+        let bootstrap_set: BTreeMap<OpenDbRaftNodeId, BasicNode> =
+            BTreeMap::from([(3u64, BasicNode::new(addr3.to_string()))]);
+        let joiner = Arc::new(
+            RootRangeRaftHarness::new_join_with_bootstrap_and_peer_tls(
+                3,
+                &joiner_dir,
+                bootstrap_set,
+                vec![0, 1, 2],
+                armed_cfg(4, true),
+                rt3,
+            )
+            .await
+            .unwrap(),
+        );
+        let server3 = tokio::spawn(Arc::clone(&joiner).serve_peer_rpc_with_listener(listener3));
+
+        // Pending half (Q8): the arm survives, but builds stay inactive and
+        // nothing is installed or built while no confirmed membership
+        // contains the joiner.
+        assert!(
+            joiner.policy.snapshot_build_configured(),
+            "joiner arm recorded before admission"
+        );
+        assert!(
+            !joiner.policy.snapshot_build_enabled(),
+            "joiner stays pending until the fleet confirms a membership containing it"
+        );
+        assert_eq!(joiner.install_snapshot_call_count(), 0);
+        assert!(
+            current_snapshot_index(&joiner).await.is_none(),
+            "pending joiner builds no snapshot"
+        );
+
+        // Admission (h9 pattern): D-22 candidate evidence, then add_learner
+        // on the current leader, re-found on every retry.
+        let admit_deadline = Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let Some(cur_leader_idx) = nodes.iter().position(|n| n.as_leader_id().is_ok()) else {
+                assert!(
+                    Instant::now() < admit_deadline,
+                    "timed out waiting for leader to admit joiner 3"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                continue;
+            };
+            let cur_leader = nodes[cur_leader_idx].clone();
+            let cand_notify = cur_leader.peer_tls().candidate_evidence_notify();
+            let cand_wait = cand_notify.notified();
+            tokio::pin!(cand_wait);
+            cand_wait.as_mut().enable();
+            let _ = cur_leader
+                .probe_candidate_hello(3, &addr3.to_string())
+                .await;
+            while !cur_leader.peer_tls().has_fresh_candidate_evidence(
+                3,
+                &addr3.to_string(),
+                Instant::now(),
+            ) {
+                let remaining = admit_deadline.saturating_duration_since(Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "timed out waiting for D-22 reverse PeerHello from joiner 3"
+                );
+                tokio::time::timeout(remaining, &mut cand_wait)
+                    .await
+                    .expect("timed out waiting for D-22 reverse PeerHello from joiner 3");
+                if !cur_leader.peer_tls().has_fresh_candidate_evidence(
+                    3,
+                    &addr3.to_string(),
+                    Instant::now(),
+                ) {
+                    cand_wait.set(cand_notify.notified());
+                    cand_wait.as_mut().enable();
+                }
+            }
+            match cur_leader.add_learner(3, addr3.to_string(), false).await {
+                Ok(()) => break,
+                Err(err) => {
+                    assert!(
+                        Instant::now() < admit_deadline,
+                        "D-22 admission failed after retries: {err}"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
+        }
+
+        // Install half: the admitted learner receives and installs the
+        // leader snapshot over TLS.
+        let deadline = Instant::now() + std::time::Duration::from_secs(90);
+        loop {
+            if joiner.install_snapshot_call_count() >= 1
+                && joiner.snapshot_transfer_bytes_received() > 0
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for joiner install over TLS"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let installed_idx = wait_snapshot_selected(&joiner, "joiner installed snapshot").await;
+        wait_purged_at_least(&joiner, installed_idx, "joiner compaction after install").await;
+
+        // Own-build half: still a learner (no promotion), the joiner builds
+        // its own next snapshot once its log passes the threshold again.
+        for tx in 100..112u64 {
+            write_with_retry(
+                &nodes,
+                tx,
+                "learner-build",
+                std::time::Duration::from_secs(30),
+            )
+            .await;
+        }
+        let own_idx = wait_snapshot_advanced(
+            &joiner,
+            installed_idx,
+            "joiner builds its own snapshot as learner",
+        )
+        .await;
+        assert!(
+            own_idx > installed_idx,
+            "joiner built its own snapshot past the installed index"
+        );
+        assert!(
+            joiner.ensure_linearizable_leader().await.is_err(),
+            "own build happened while still a learner (pre-promotion)"
         );
 
         server3.abort();
