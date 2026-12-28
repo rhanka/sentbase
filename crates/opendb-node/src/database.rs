@@ -8355,11 +8355,9 @@ mod session_txn {
                 &new_leader_id.to_string(),
                 "--write-deadline-ms=5000",
             ]);
-            let fwd_server2 = crate::build_tls_forward_server(
-                &leader2_cfg,
-                Arc::new(new_leader_shared.clone()),
-            )
-            .expect("build_tls_forward_server for the new leader");
+            let fwd_server2 =
+                crate::build_tls_forward_server(&leader2_cfg, Arc::new(new_leader_shared.clone()))
+                    .expect("build_tls_forward_server for the new leader");
             let fwd_listener2 = tokio::net::TcpListener::bind("127.0.0.1:0")
                 .await
                 .expect("bind fwd2");
@@ -8389,10 +8387,7 @@ mod session_txn {
             // produce fresh PeerHello evidence, so a fleet
             // re-confirmation against a membership still containing
             // it can never finish.
-            let surviving_status = new_leader_rr
-                .raft_status()
-                .await
-                .expect("raft status");
+            let surviving_status = new_leader_rr.raft_status().await.expect("raft status");
             let mut surviving_voters = surviving_status.voters;
             surviving_voters.retain(|id| *id != leader_id);
             tokio::time::timeout(
@@ -8474,10 +8469,7 @@ mod session_txn {
                 matches!(regression_err, OpenDbError::NotLeader { .. }),
                 "fleet regression must be definite NotLeader, got {regression_err:?}"
             );
-            let live_status = new_leader_rr
-                .raft_status()
-                .await
-                .expect("raft status");
+            let live_status = new_leader_rr.raft_status().await.expect("raft status");
             // Only the effective membership read at the new leader:
             // the shut-down old leader was retired from the voters
             // above, and fleet confirmation requires fresh PeerHello
@@ -8611,16 +8603,24 @@ mod session_txn {
 
             // Exactly once: the fake executed nothing, so restoring the
             // real ingress commits the row a single time everywhere.
-            let before_retry = new_leader_rr
-                .replay()
-                .await
-                .expect("leader replay")
-                .len();
+            let before_retry = new_leader_rr.replay().await.expect("leader replay").len();
             shareds[regression_follower as usize].configure_tls_forwarding(
                 regression_follower,
                 fwd_addr2.port(),
                 StdBTreeMap::from([(new_leader_id, fwd_addr2.to_string())]),
             );
+            // The real ingress re-checks fleet enforcement on the
+            // leader, and dispatch forwards at most once: wait for
+            // the new leader's fleet (no-op when already enforced)
+            // rather than assuming its reconfirmation kept pace
+            // with the follower loop above.
+            tokio::time::timeout(StdDuration::from_secs(60), async {
+                while !new_leader_rr.peer_fleet_enforced() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("new leader fleet reconfirms before retry");
             assert_eq!(
                 regression_session
                     .execute_sql("INSERT INTO t_joint VALUES (1010)")
@@ -8652,11 +8652,7 @@ mod session_txn {
             .await
             .expect("retried row applied exactly once on every replica");
             assert_eq!(
-                new_leader_rr
-                    .replay()
-                    .await
-                    .expect("leader replay")
-                    .len(),
+                new_leader_rr.replay().await.expect("leader replay").len(),
                 before_retry + 1
             );
 
