@@ -523,6 +523,15 @@ describe("09g opendb-node join mode and multi-node cluster validation", () => {
         expect(gatedStderr).toContain("node mode=raft (--join)");
         expect(existsSync(gatedJoinDir)).toBe(false);
 
+        // Strict join (Q8): the snapshot gate accepts this cell, and startup
+        // stops at the DOWNSTREAM peer-TLS validation with the intentionally
+        // incomplete TLS material — the missing OPENDB_PEER_TLS_CERT error
+        // under the main.rs "validate peer TLS configuration and startup
+        // classification" context (peer_tls_config.rs require_same_dir_paths).
+        // `--cluster-name` is supplied so classification passes and the
+        // material check is the failure that surfaces; a pgwire verifier
+        // error or any earlier rejection would not produce this context, so
+        // the cell proves the snapshot gate was passed.
         const strictJoinDir = join(tmpRoot, "strict-join");
         const strictJoin = await execFileAsync(
           nodeBinary,
@@ -534,6 +543,8 @@ describe("09g opendb-node join mode and multi-node cluster validation", () => {
             "--initial-peers",
             "0=127.0.0.1:1,1=127.0.0.1:2,2=127.0.0.1:3",
             "--peer-tls-mode=strict",
+            "--cluster-name",
+            "prod",
             "--raft-snapshots=on",
             "--pgwire-verifier-file",
             pgRun.verifierFile
@@ -541,8 +552,13 @@ describe("09g opendb-node join mode and multi-node cluster validation", () => {
           { timeout: 10_000 }
         ).catch((error: unknown) => error);
         expect(strictJoin).toMatchObject({ code: expect.any(Number) });
-        expect(String((strictJoin as { stderr?: unknown }).stderr ?? "")).not.toContain(
-          "OPENDB_RAFT_SNAPSHOTS=on is accepted only"
+        const strictStderr = String((strictJoin as { stderr?: unknown }).stderr ?? "");
+        expect(strictStderr).not.toContain("OPENDB_RAFT_SNAPSHOTS=on is accepted only");
+        expect(strictStderr).toContain(
+          "validate peer TLS configuration and startup classification"
+        );
+        expect(strictStderr).toContain(
+          "OPENDB_PEER_TLS_CERT is required when OPENDB_PEER_TLS_MODE is not off"
         );
         expect(existsSync(strictJoinDir)).toBe(false);
       } finally {
