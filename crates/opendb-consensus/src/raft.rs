@@ -36760,11 +36760,16 @@ mod peer_tls_11h_tests {
         }
     }
 
+    /// Retry `cmd` across the locally reported leaders until one
+    /// `client_write` acknowledges it, and return the log id from THAT
+    /// acknowledged response (rev3 finding 1): callers attribute progress
+    /// to this exact entry, never to a log tail sampled afterwards from a
+    /// node that merely reports itself as leader.
     async fn write_cmd_with_retry(
         nodes: &[Arc<RootRangeRaftHarness>],
         cmd: RootRangeCommand,
         timeout: std::time::Duration,
-    ) {
+    ) -> RootRangeLogId {
         let deadline = Instant::now() + timeout;
         loop {
             let mut forwarded = false;
@@ -36773,7 +36778,7 @@ mod peer_tls_11h_tests {
                     continue;
                 }
                 match n.raft.client_write(cmd.clone()).await {
-                    Ok(_) => return,
+                    Ok(response) => return response.log_id,
                     Err(RaftError::APIError(ClientWriteError::ForwardToLeader(_))) => {
                         forwarded = true;
                     }
@@ -36808,8 +36813,8 @@ mod peer_tls_11h_tests {
         tx: u64,
         tag: &str,
         timeout: std::time::Duration,
-    ) {
-        write_cmd_with_retry(nodes, mk_cmd(tx, tag), timeout).await;
+    ) -> RootRangeLogId {
+        write_cmd_with_retry(nodes, mk_cmd(tx, tag), timeout).await
     }
 
     async fn bootstrap_11h_cluster(nodes: &[Arc<RootRangeRaftHarness>], members: Vec<u64>) {
@@ -39978,36 +39983,36 @@ mod peer_tls_11h_tests {
         )
         .await;
 
-        // Continued progress (rev2 finding 2): an ACKNOWLEDGED post-install
-        // write must reach the follower BY LOG ID — not merely past a
-        // sampled baseline, which the install's own apply publication can
-        // satisfy without any fresh write.
+        // Continued progress (rev2 finding 2, rev3 finding 1): an
+        // ACKNOWLEDGED post-install write must reach the follower BY LOG
+        // ID — the exact log id returned by the successful post-install
+        // `client_write`, never a tail sampled from a locally reported
+        // leader: a former leader can still report itself as leader with
+        // a retained tail above the install index that PRECEDES the fresh
+        // writes its successor committed, and applying that older prefix
+        // would satisfy the wait without any fresh write.
+        let mut acked_log_id = None;
         for tx in 100..103u64 {
-            write_with_retry(
+            let log_id = write_with_retry(
                 &nodes,
                 tx,
                 "post-install",
                 std::time::Duration::from_secs(30),
             )
             .await;
+            acked_log_id = Some(log_id);
         }
-        // The acknowledged write's log ID, read from the live leader's
-        // store fence after the writes committed: any current leader's log
-        // covers every acknowledged write, and the store fence carries the
-        // entry's true term (the metrics vote term can be newer).
-        let leader_now = nodes
-            .iter()
-            .find(|n| n.as_leader_id().is_ok())
-            .expect("leader after post-install writes")
-            .clone();
-        let (acked_log_id, _) = leader_now.sample_store_fence().await;
-        let acked_log_id =
-            acked_log_id.expect("leader store has a last log id after the post-install writes");
+        let acked_log_id = acked_log_id.expect("post-install writes acknowledged");
         assert!(
             acked_log_id.index > installed_index,
             "the acknowledged write is POST-install (acked {} > installed {installed_index})",
             acked_log_id.index
         );
+        // The follower must apply a prefix CONTAINING that exact entry:
+        // the write was acknowledged, so it committed on a quorum, and
+        // leader completeness plus log matching place that entry at its
+        // index in every log that later applies past it; the term check
+        // keeps the rev2 monotonicity assertion on the applied log id.
         let progress_deadline = Instant::now() + std::time::Duration::from_secs(60);
         loop {
             if restarted.published_prefix().last_applied.is_some_and(|id| {
