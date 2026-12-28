@@ -348,9 +348,19 @@ impl NodeConfig {
     /// both-on is refused here, before any bind — never arbitrated by a
     /// bind race. Called before any socket is bound.
     pub fn validate_forwarding_gates(&self) -> OpenDbResult<()> {
+        self.validate_forwarding_gates_for(std::env::consts::OS, std::env::consts::ARCH)
+    }
+
+    /// Platform-injected forwarding gate (rev1 point 7): OS/architecture
+    /// are parameters so the matrix tests every platform cell against an
+    /// oracle independent of the host and of the production platform
+    /// helper. Production passes the compile-time constants via
+    /// [`Self::validate_forwarding_gates`].
+    pub fn validate_forwarding_gates_for(&self, os: &str, arch: &str) -> OpenDbResult<()> {
         let master_on = Self::parse_switch(&self.forward_writes, "OPENDB_FORWARD_WRITES")?;
         if master_on {
-            if let Err(reason) = opendb_consensus::not_leader_retry::validate_forwarding_platform()
+            if let Err(reason) =
+                opendb_consensus::not_leader_retry::validate_forwarding_platform_for(os, arch)
             {
                 return Err(OpenDbError::InvalidInput(format!(
                     "OPENDB_FORWARD_WRITES=on is refused: {reason}"
@@ -373,7 +383,7 @@ impl NodeConfig {
                 } else {
                     "raft (genesis)"
                 };
-                let found_platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+                let found_platform = format!("{os}-{arch}");
                 return Err(OpenDbError::InvalidInput(format!(
                     "OPENDB_FORWARD_WRITES=on is accepted only on Linux x86_64 in Raft mode with OPENDB_PEER_TLS_MODE=strict; found OPENDB_PEER_TLS_MODE={found_tls_mode}, node mode={found_node_mode}, platform={found_platform}"
                 )));
@@ -1570,31 +1580,26 @@ pub(crate) mod tests {
     fn production_forward_switch_fails_startup_gate() {
         // Enablement design §2.3: standalone OPENDB_FORWARD_WRITES=on is
         // refused before bind on an accepted platform (complete message),
-        // and by the platform rule elsewhere (Q6=A).
-        let platform_ok =
-            opendb_consensus::not_leader_retry::validate_forwarding_platform().is_ok();
+        // and by the platform rule elsewhere (Q6=A). Platform cells are
+        // injected (rev1 point 7); expectations are written here, never
+        // derived from the production platform helper.
         let config = parse_config_isolated(["opendb-node", "--node-id=0", "--forward-writes=on"]);
         let error = config
-            .validate_forwarding_gates()
+            .validate_forwarding_gates_for("linux", "x86_64")
             .expect_err("standalone prod forward refused");
-        if platform_ok {
-            assert_eq!(
-                error.to_string(),
-                format!(
-                    "invalid input: OPENDB_FORWARD_WRITES=on is accepted only on Linux x86_64 in Raft mode with OPENDB_PEER_TLS_MODE=strict; found OPENDB_PEER_TLS_MODE=unset, node mode=standalone, platform={}-{}",
-                    std::env::consts::OS,
-                    std::env::consts::ARCH
-                ),
-                "complete refusal message"
-            );
-        } else {
-            assert!(
-                error
-                    .to_string()
-                    .contains("OPENDB_FORWARD_WRITES=on is refused:"),
-                "unexpected error: {error}"
-            );
-        }
+        assert_eq!(
+            error.to_string(),
+            "invalid input: OPENDB_FORWARD_WRITES=on is accepted only on Linux x86_64 in Raft mode with OPENDB_PEER_TLS_MODE=strict; found OPENDB_PEER_TLS_MODE=unset, node mode=standalone, platform=linux-x86_64",
+            "complete refusal message"
+        );
+        assert_eq!(
+            config
+                .validate_forwarding_gates_for("linux", "aarch64")
+                .expect_err("arm64 prod forward refused by platform rule")
+                .to_string(),
+            "invalid input: OPENDB_FORWARD_WRITES=on is refused: production forwarding on Linux arm64 is refused: arm64 evidence is missing (Q6 option A)",
+            "complete arm64 refusal message"
+        );
 
         // Accepted cell: genesis Raft member with strict TLS.
         let peers_arg = format!("--initial-peers={MATRIX_GENESIS_PEERS}");
@@ -1605,13 +1610,17 @@ pub(crate) mod tests {
             "--peer-tls-mode=strict",
             "--forward-writes=on",
         ]);
-        if platform_ok {
+        accepted
+            .validate_forwarding_gates_for("linux", "x86_64")
+            .expect("strict Raft genesis forward accepted under §2.3 on Linux x86_64");
+        assert_eq!(
             accepted
-                .validate_forwarding_gates()
-                .expect("strict Raft genesis forward accepted under §2.3");
-        } else {
-            assert!(accepted.validate_forwarding_gates().is_err());
-        }
+                .validate_forwarding_gates_for("macos", "x86_64")
+                .expect_err("macOS forwarding refused by platform rule")
+                .to_string(),
+            "invalid input: OPENDB_FORWARD_WRITES=on is refused: production forwarding is supported only on Linux x86_64 (Q6 option A)",
+            "complete unsupported-platform refusal message"
+        );
 
         let off = parse_config_isolated(["opendb-node", "--node-id=0"]);
         off.validate_forwarding_gates()
@@ -2104,13 +2113,17 @@ pub(crate) mod tests {
             "--peer-tls-mode=strict",
             "--forward-writes=on",
         ]);
-        if opendb_consensus::not_leader_retry::validate_forwarding_platform().is_ok() {
+        forward_strict
+            .validate_forwarding_gates_for("linux", "x86_64")
+            .expect("forwarding accepted under strict Raft in 11k-2 on Linux x86_64");
+        assert_eq!(
             forward_strict
-                .validate_forwarding_gates()
-                .expect("forwarding accepted under strict Raft in 11k-2");
-        } else {
-            assert!(forward_strict.validate_forwarding_gates().is_err());
-        }
+                .validate_forwarding_gates_for("linux", "aarch64")
+                .expect_err("arm64 forwarding refused under Q6=A")
+                .to_string(),
+            "invalid input: OPENDB_FORWARD_WRITES=on is refused: production forwarding on Linux arm64 is refused: arm64 evidence is missing (Q6 option A)",
+            "complete arm64 platform refusal message"
+        );
     }
 
     #[cfg(feature = "test-forward-auth")]
@@ -2183,11 +2196,9 @@ pub(crate) mod tests {
         args
     }
 
-    fn fwd_master_refusal_message(found_tls: &str, found_mode: &str) -> String {
+    fn fwd_master_refusal_message(found_tls: &str, found_mode: &str, os: &str, arch: &str) -> String {
         format!(
-            "invalid input: OPENDB_FORWARD_WRITES=on is accepted only on Linux x86_64 in Raft mode with OPENDB_PEER_TLS_MODE=strict; found OPENDB_PEER_TLS_MODE={found_tls}, node mode={found_mode}, platform={}-{}",
-            std::env::consts::OS,
-            std::env::consts::ARCH
+            "invalid input: OPENDB_FORWARD_WRITES=on is accepted only on Linux x86_64 in Raft mode with OPENDB_PEER_TLS_MODE=strict; found OPENDB_PEER_TLS_MODE={found_tls}, node mode={found_mode}, platform={os}-{arch}"
         )
     }
 
@@ -2235,7 +2246,8 @@ pub(crate) mod tests {
     fn run_fwd_matrix_cell(
         build: &str,
         fixture_build: bool,
-        platform_ok: bool,
+        os: &str,
+        arch: &str,
         tls: MatrixTls,
         mode: MatrixMode,
         master: bool,
@@ -2243,15 +2255,20 @@ pub(crate) mod tests {
     ) {
         let args = fwd_matrix_args(tls, mode, master, test);
         let cell = format!(
-            "{build} build, TLS={}, mode={}, master={master}, test={test}, platform_ok={platform_ok}",
+            "{build} build, platform={os}-{arch}, TLS={}, mode={}, master={master}, test={test}",
             tls.found(),
             mode.found()
         );
         let config = parse_config_isolated(args.iter().map(String::as_str));
+        // Independent oracle (rev1 point 7): platform acceptance comes
+        // from the design table written here (Linux x86_64 only, Q6=A),
+        // never from the production platform helper under test or the
+        // host platform.
+        let platform_ok = os == "linux" && arch == "x86_64";
         match fwd_expected(fixture_build, platform_ok, tls, mode, master, test) {
             FwdExpect::Accept => {
                 config
-                    .validate_forwarding_gates()
+                    .validate_forwarding_gates_for(os, arch)
                     .unwrap_or_else(|e| panic!("{cell} must be accepted: {e}"));
             }
             FwdExpect::RefuseMaster {
@@ -2259,18 +2276,18 @@ pub(crate) mod tests {
                 found_mode,
             } => {
                 let err = config
-                    .validate_forwarding_gates()
+                    .validate_forwarding_gates_for(os, arch)
                     .expect_err(&format!("{cell} must be refused"))
                     .to_string();
                 assert_eq!(
                     err,
-                    fwd_master_refusal_message(found_tls, found_mode),
+                    fwd_master_refusal_message(found_tls, found_mode, os, arch),
                     "{cell}: complete refusal message"
                 );
             }
             FwdExpect::RefuseFixtureSwitch => {
                 let err = config
-                    .validate_forwarding_gates()
+                    .validate_forwarding_gates_for(os, arch)
                     .expect_err(&format!("{cell} must be refused"))
                     .to_string();
                 assert_eq!(
@@ -2281,7 +2298,7 @@ pub(crate) mod tests {
             }
             FwdExpect::RefuseBothSwitches => {
                 let err = config
-                    .validate_forwarding_gates()
+                    .validate_forwarding_gates_for(os, arch)
                     .expect_err(&format!("{cell} must be refused"))
                     .to_string();
                 assert_eq!(
@@ -2292,24 +2309,18 @@ pub(crate) mod tests {
             }
             FwdExpect::RefusePlatform => {
                 let err = config
-                    .validate_forwarding_gates()
+                    .validate_forwarding_gates_for(os, arch)
                     .expect_err(&format!("{cell} must be refused"))
                     .to_string();
-                assert!(
-                    err.contains("OPENDB_FORWARD_WRITES=on is refused:"),
-                    "{cell}: platform refusal prefix: {err}"
-                );
-                if std::env::consts::OS == "linux" && std::env::consts::ARCH == "aarch64" {
-                    assert!(
-                        err.contains("arm64 evidence is missing"),
-                        "{cell}: arm64 reason: {err}"
-                    );
+                let expected = if os == "linux" && arch == "aarch64" {
+                    "invalid input: OPENDB_FORWARD_WRITES=on is refused: production forwarding on Linux arm64 is refused: arm64 evidence is missing (Q6 option A)"
                 } else {
-                    assert!(
-                        err.contains("only on Linux x86_64"),
-                        "{cell}: platform reason: {err}"
-                    );
-                }
+                    "invalid input: OPENDB_FORWARD_WRITES=on is refused: production forwarding is supported only on Linux x86_64 (Q6 option A)"
+                };
+                assert_eq!(
+                    err, expected,
+                    "{cell}: complete platform refusal message"
+                );
             }
         }
     }
@@ -2317,21 +2328,22 @@ pub(crate) mod tests {
     #[cfg(not(feature = "test-forward-auth"))]
     #[test]
     fn forwarding_gate_matrix_in_shipping_build() {
-        let platform_ok =
-            opendb_consensus::not_leader_retry::validate_forwarding_platform().is_ok();
-        for tls in MatrixTls::ALL {
-            for mode in MatrixMode::ALL {
-                for master in [false, true] {
-                    for test in [false, true] {
-                        run_fwd_matrix_cell(
-                            "shipping",
-                            false,
-                            platform_ok,
-                            tls,
-                            mode,
-                            master,
-                            test,
-                        );
+        // Rev1 point 7: every platform cell runs through the injected
+        // gate; acceptance is decided by the test oracle above.
+        for (os, arch) in [
+            ("linux", "x86_64"),
+            ("linux", "aarch64"),
+            ("macos", "x86_64"),
+            ("windows", "aarch64"),
+        ] {
+            for tls in MatrixTls::ALL {
+                for mode in MatrixMode::ALL {
+                    for master in [false, true] {
+                        for test in [false, true] {
+                            run_fwd_matrix_cell(
+                                "shipping", false, os, arch, tls, mode, master, test,
+                            );
+                        }
                     }
                 }
             }
@@ -2341,13 +2353,20 @@ pub(crate) mod tests {
     #[cfg(feature = "test-forward-auth")]
     #[test]
     fn forwarding_gate_matrix_in_fixture_build() {
-        let platform_ok =
-            opendb_consensus::not_leader_retry::validate_forwarding_platform().is_ok();
-        for tls in MatrixTls::ALL {
-            for mode in MatrixMode::ALL {
-                for master in [false, true] {
-                    for test in [false, true] {
-                        run_fwd_matrix_cell("fixture", true, platform_ok, tls, mode, master, test);
+        for (os, arch) in [
+            ("linux", "x86_64"),
+            ("linux", "aarch64"),
+            ("macos", "x86_64"),
+            ("windows", "aarch64"),
+        ] {
+            for tls in MatrixTls::ALL {
+                for mode in MatrixMode::ALL {
+                    for master in [false, true] {
+                        for test in [false, true] {
+                            run_fwd_matrix_cell(
+                                "fixture", true, os, arch, tls, mode, master, test,
+                            );
+                        }
                     }
                 }
             }

@@ -30,6 +30,7 @@ snapshots (11k-1) and forwarding accepted under the rules above.
   - `crates/opendb-consensus/src/raft.rs`
   - `crates/opendb-consensus/src/peer_tls.rs`
   - `crates/opendb-consensus/src/root_range.rs` (BR11k2-EX5)
+  - `crates/opendb-node/tests/forward_startup_bind.rs` (BR11k2-EX6)
   - `crates/opendb-node/src/health.rs` (BR11k2-EX1)
   - `crates/opendb-consensus/src/forward.rs` (BR11k2-EX2)
   - `crates/opendb-node/tests/fixtures/status-current.json` (BR11k2-EX3)
@@ -85,6 +86,11 @@ snapshots (11k-1) and forwarding accepted under the rules above.
   advertised address is configuration, distinct from the bind address;
   the logic lives in `raft.rs`). Rollback: revert the root_range.rs
   method with the raft/main/config hunks of the same commit.
+- `BR11k2-EX6` — `crates/opendb-node/tests/forward_startup_bind.rs`:
+  one integration test executing the real shipping binary in strict
+  valid Raft configuration on occupied port 7400 (rev1 point 7,
+  enablement design §4.4 startup row). Rollback: delete the test file
+  with the same commit's config hunks.
 
 ## Plan / Todo (lot-based)
 - [x] **Lot 0 — Baseline & constraints**
