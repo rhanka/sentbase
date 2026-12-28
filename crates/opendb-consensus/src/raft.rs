@@ -39873,7 +39873,10 @@ mod peer_tls_11h_tests {
             disarmed_baselines.push((
                 idx,
                 current_snapshot_index(&nodes[idx]).await,
-                nodes[idx].store.snapshot_build_spawns.load(Ordering::SeqCst),
+                nodes[idx]
+                    .store
+                    .snapshot_build_spawns
+                    .load(Ordering::SeqCst),
             ));
         }
 
