@@ -7952,7 +7952,9 @@ mod session_txn {
                 let srv = srvs[idx].clone();
                 let serve_addr = addr.clone();
                 serve_tasks.push(Some(tokio::spawn(async move {
-                    let _ = srv.serve(serve_addr).await;
+                    let _ = srv
+                        .serve(serve_addr.parse().expect("peer serve addr"))
+                        .await;
                 })));
             }
             srvs[0].initialize_cluster().await.expect("init cluster");
@@ -8086,7 +8088,10 @@ mod session_txn {
             }
             tokio::time::timeout(StdDuration::from_secs(30), async {
                 loop {
-                    let (snap, _) = rrs[leader_id as usize].snapshot_status().await;
+                    let (snap, _) = rrs[leader_id as usize]
+                        .snapshot_status()
+                        .await
+                        .expect("leader is raft-backed: snapshot status");
                     if snap.last_log_id.is_some() && snap.purged_log_id.is_some() {
                         break;
                     }
@@ -8164,7 +8169,7 @@ mod session_txn {
             .expect("join node 99");
             let srv99_serve = srv99.clone();
             let t99 = tokio::spawn(async move {
-                let _ = srv99_serve.serve(a99.to_string()).await;
+                let _ = srv99_serve.serve(a99).await;
             });
             tokio::time::timeout(
                 StdDuration::from_secs(30),
@@ -8251,7 +8256,9 @@ mod session_txn {
             let old_leader_srv = srvs[leader_id as usize].clone();
             let old_leader_addr = addrs[leader_id as usize].1.clone();
             serve_tasks[leader_id as usize] = Some(tokio::spawn(async move {
-                let _ = old_leader_srv.serve(old_leader_addr).await;
+                let _ = old_leader_srv
+                    .serve(old_leader_addr.parse().expect("old leader addr"))
+                    .await;
             }));
             tokio::time::timeout(StdDuration::from_secs(30), async {
                 while !rrs.iter().all(|rr| rr.peer_fleet_enforced()) {
@@ -8497,7 +8504,7 @@ mod session_txn {
             tokio::time::timeout(StdDuration::from_secs(30), async {
                 loop {
                     let mut done =
-                        rr99.replay().await.expect("learner replay").len() >= before_retry + 1;
+                        rr99.replay().await.expect("learner replay").len() > before_retry;
                     if done {
                         for rr in &rrs {
                             if rr.replay().await.expect("replay").len() < before_retry + 1 {
