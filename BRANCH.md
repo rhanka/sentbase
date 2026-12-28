@@ -33,6 +33,8 @@ snapshots (11k-1) and forwarding accepted under the rules above.
   - `crates/opendb-consensus/src/forward.rs` (BR11k2-EX2)
   - `crates/opendb-node/tests/fixtures/status-current.json` (BR11k2-EX3)
   - `crates/opendb-operator/tests/fixtures/status-current.json` (BR11k2-EX3)
+  - `crates/opendb-node/tests/fixtures/status-nested-additive.json` (BR11k2-EX4)
+  - `crates/opendb-operator/tests/fixtures/status-nested-additive.json` (BR11k2-EX4)
   - `tests/cluster/forward-writes.test.ts`
   - `tests/cluster/snapshot-join.test.ts`
   - `BRANCH.md`
@@ -69,6 +71,13 @@ snapshots (11k-1) and forwarding accepted under the rules above.
   `crates/opendb-operator/tests/fixtures/status-current.json`: both gain
   the `forwarding` block in the same commit (§3.5). Rollback: revert
   both fixture files together.
+- `BR11k2-EX4` — golden `/status` fixtures
+  `crates/opendb-node/tests/fixtures/status-nested-additive.json` and its
+  byte-for-byte operator copy
+  `crates/opendb-operator/tests/fixtures/status-nested-additive.json`:
+  the nested-additive case derives from the current body in the golden
+  test (`health.rs`), so it gains the same §3.5 `forwarding` block as
+  EX3 (cifix3, PR #172). Rollback: revert both fixture files together.
 
 ## Plan / Todo (lot-based)
 - [x] **Lot 0 — Baseline & constraints**
