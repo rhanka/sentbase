@@ -40076,10 +40076,7 @@ mod peer_tls_11h_tests {
         // since cluster start; the measured window must advance it, and
         // both log indices must advance from their baselines.
         let canary = nodes[canary_idx].clone();
-        assert!(
-            canary.as_leader_id().is_err(),
-            "canary is a follower before the measured writes"
-        );
+        assert!(canary.as_leader_id().is_err(), "canary is a follower before the measured writes");
         let canary_builds_baseline = canary.snapshot_builds_committed();
         let canary_selected_baseline = current_snapshot_index(&canary).await;
         let canary_purged_baseline = last_purged_log_id(&canary).await.map(|id| id.index);
@@ -40147,10 +40144,7 @@ mod peer_tls_11h_tests {
             "armed canary purges its own log past its baseline",
         )
         .await;
-        assert!(
-            canary.as_leader_id().is_err(),
-            "canary remains a follower through its purge"
-        );
+        assert!(canary.as_leader_id().is_err(), "canary remains a follower through its purge");
 
         // Build status active and no snapshot errors on the canary.
         let (canary_status, canary_cluster) = canary.snapshot_status().await;
@@ -40574,6 +40568,13 @@ mod peer_tls_11h_tests {
             .await
             .unwrap(),
         );
+        // Hold the joiner's fleet confirmation back deterministically (h2
+        // pattern) so the interval between admission and fleet confirmation
+        // can be observed: Q8 keeps the armed joiner pending until the
+        // fleet confirms a membership that contains it. A membership change
+        // downgrades any earlier confirmation (observe_membership), so the
+        // pause held from construction covers the post-admission window.
+        joiner.fleet_confirm_paused.store(true, Ordering::SeqCst);
         let server3 = tokio::spawn(Arc::clone(&joiner).serve_peer_rpc_with_listener(listener3));
 
         // Pending half (Q8): the arm survives, but builds stay inactive and
@@ -40582,6 +40583,10 @@ mod peer_tls_11h_tests {
         assert!(
             joiner.policy.snapshot_build_configured(),
             "joiner arm recorded before admission"
+        );
+        assert!(
+            !joiner.peer_fleet_enforced(),
+            "joiner fleet confirmation held back before admission"
         );
         assert!(
             !joiner.policy.snapshot_build_enabled(),
@@ -40647,11 +40652,76 @@ mod peer_tls_11h_tests {
             }
         }
 
+        // Gating window between admission and fleet confirmation: the
+        // membership containing the joiner is applied (admission took
+        // effect) while the fleet is still unconfirmed (pause held), and
+        // the joiner must stay gated — no local build, builds inactive
+        // with the fleet term as the blocking reason.
+        let window_deadline = Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let membership_has_joiner = joiner
+                .raft
+                .metrics()
+                .borrow_watched()
+                .membership_config
+                .membership()
+                .nodes()
+                .any(|(id, _)| *id == 3);
+            if membership_has_joiner && !joiner.peer_fleet_enforced() {
+                break;
+            }
+            assert!(
+                Instant::now() < window_deadline,
+                "timed out waiting for the admitted membership to apply while the fleet stays unconfirmed"
+            );
+            joiner.notify_peer_hello_prober();
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(joiner.policy.snapshot_build_configured(), "joiner arm survives admission");
+        assert!(
+            !joiner.policy.snapshot_build_enabled(),
+            "admitted but unconfirmed joiner stays build-gated"
+        );
+        let (_, window_cluster) = joiner.snapshot_status().await;
+        assert!(
+            !window_cluster.build_active,
+            "admitted but unconfirmed joiner reports buildActive false"
+        );
+        assert_eq!(
+            window_cluster.build_inactive_reason,
+            Some("fleet-not-confirmed"),
+            "fleet confirmation is the blocking prerequisite in the window"
+        );
+        assert_eq!(
+            joiner.snapshot_builds_committed(),
+            0,
+            "admitted but unconfirmed joiner commits no local build"
+        );
+
+        // Release the fleet-confirmation gate; the live prober confirms the
+        // fleet and builds activate on the joiner without any restart.
+        joiner.fleet_confirm_paused.store(false, Ordering::SeqCst);
+        joiner.notify_peer_hello_prober();
+        let confirm_deadline = Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            if joiner.peer_fleet_enforced() {
+                break;
+            }
+            assert!(
+                Instant::now() < confirm_deadline,
+                "timed out waiting for the joiner fleet confirmation after release"
+            );
+            joiner.notify_peer_hello_prober();
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        wait_build_enabled(&joiner, "joiner build enabled once fleet confirmed").await;
+
         // Install half: the admitted learner receives and installs the
         // leader snapshot over TLS.
         let deadline = Instant::now() + std::time::Duration::from_secs(90);
         loop {
             if joiner.install_snapshot_call_count() >= 1
+                && joiner.install_snapshot_commits() >= 1
                 && joiner.snapshot_transfer_bytes_received() > 0
             {
                 break;
@@ -40662,11 +40732,22 @@ mod peer_tls_11h_tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
+        let installed_index = joiner
+            .last_committed_install_index()
+            .expect("a committed install records its snapshot index");
+        assert!(
+            installed_index > 0,
+            "the committed incoming install moved the joiner past its empty start"
+        );
         let installed_idx = wait_snapshot_selected(&joiner, "joiner installed snapshot").await;
         wait_purged_at_least(&joiner, installed_idx, "joiner compaction after install").await;
 
         // Own-build half: still a learner (no promotion), the joiner builds
         // its own next snapshot once its log passes the threshold again.
+        // The committed-build counter is the proof of a LOCAL build: a
+        // second remote install advances the selected index but never this
+        // counter, so it cannot be mistaken for the learner's own build.
+        let own_builds_baseline = joiner.snapshot_builds_committed();
         for tx in 100..112u64 {
             write_with_retry(
                 &nodes,
@@ -40675,6 +40756,17 @@ mod peer_tls_11h_tests {
                 std::time::Duration::from_secs(30),
             )
             .await;
+        }
+        let own_build_deadline = Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            if joiner.snapshot_builds_committed() > own_builds_baseline {
+                break;
+            }
+            assert!(
+                Instant::now() < own_build_deadline,
+                "timed out waiting for the learner to commit its own local build"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
         let own_idx = wait_snapshot_advanced(
             &joiner,
@@ -40690,6 +40782,24 @@ mod peer_tls_11h_tests {
             joiner.ensure_linearizable_leader().await.is_err(),
             "own build happened while still a learner (pre-promotion)"
         );
+
+        // Explicit learner membership with the confirmed voter set: the
+        // joiner's own view lists the three voters and itself as learner,
+        // and the committed membership contains it.
+        let status = joiner.raft_status().await;
+        let mut voters = status.voters.clone();
+        voters.sort_unstable();
+        assert_eq!(voters, vec![0, 1, 2], "joiner sees the confirmed voter set");
+        assert_eq!(status.learners, vec![3], "joiner is explicitly a learner");
+        let committed_has_joiner = joiner
+            .raft
+            .metrics()
+            .borrow_watched()
+            .committed_membership_config
+            .membership()
+            .nodes()
+            .any(|(id, _)| *id == 3);
+        assert!(committed_has_joiner, "the fleet committed a membership containing the joiner");
 
         server3.abort();
         let _ = tokio::time::timeout(std::time::Duration::from_secs(15), server3)
