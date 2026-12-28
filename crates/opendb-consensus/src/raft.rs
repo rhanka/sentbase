@@ -863,6 +863,45 @@ impl SnapshotClusterPolicyState {
     }
 }
 
+/// Test-only evidence of one `full_snapshot` call refused by the local
+/// build-and-send gate (rev3 finding 2): the target, the replication
+/// session vote, and the switch and fleet states from the SAME gate
+/// evaluation, so a refusal can be attributed to the pinned leader and
+/// term with its fleet gate open and build switch off — not to an older
+/// replication session or to a fleet state re-sampled afterwards.
+/// Fields are read only by the cfg(test) matcher and getter, hence the
+/// allow for feature-only non-test builds.
+#[cfg(any(test, feature = "test-forward-auth"))]
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+struct SnapshotSendRefusalEvidence {
+    /// The `full_snapshot` target the gate refused.
+    target: OpenDbRaftNodeId,
+    /// `vote.leader_id.term` of the refused replication session.
+    vote_term: u64,
+    /// `vote.leader_id.node_id` of the refused replication session.
+    vote_node_id: OpenDbRaftNodeId,
+    /// §11.1 `build_armed` switch state at the gate evaluation.
+    build_switch_on: bool,
+    /// §11.1 fleet term (`fleet_build_ok`) at the gate evaluation.
+    fleet_gate_open: bool,
+}
+
+#[cfg(test)]
+impl SnapshotSendRefusalEvidence {
+    /// Whether this recorded refusal matches a pin in the same gate
+    /// evaluation (rev3 finding 2): the target, the session vote leader
+    /// `(vote_node_id, vote_term)`, the fleet gate open and the build
+    /// switch off as recorded at the refusal.
+    fn matches_pin(&self, target: u64, vote_node_id: u64, vote_term: u64) -> bool {
+        self.target == target
+            && self.vote_node_id == vote_node_id
+            && self.vote_term == vote_term
+            && self.fleet_gate_open
+            && !self.build_switch_on
+    }
+}
+
 /// Shared runtime snapshot policy threaded into the harness, store,
 /// and TCP network client so gate flips and transfer knobs stay
 /// consistent across sender, receiver, and state machine.
@@ -923,13 +962,16 @@ struct SnapshotRuntimePolicy {
     transfer_bytes_sent: AtomicU64,
     transfer_bytes_received: AtomicU64,
     learner_snapshot_probe_refusals: AtomicU64,
-    /// Per-target count of `full_snapshot` calls refused by the local
+    /// Evidence log of `full_snapshot` calls refused by the local
     /// build-and-send gate (design §1.2/§2.3): the sender refuses before
     /// dialing, so replication backs off without stopping `RaftCore`.
-    /// Tests use it to prove a disarmed leader ATTEMPTED and refused a
-    /// send to a specific peer, which zero received bytes alone cannot.
+    /// Each record carries the target, the replication session vote and
+    /// the switch/fleet states of the SAME gate evaluation, so tests can
+    /// prove a disarmed leader ATTEMPTED and refused a send to a specific
+    /// peer under a specific term and gate state — which zero received
+    /// bytes alone cannot (rev3 finding 2).
     #[cfg(any(test, feature = "test-forward-auth"))]
-    snapshot_send_refusals: std::sync::Mutex<BTreeMap<OpenDbRaftNodeId, u64>>,
+    snapshot_send_refusals: std::sync::Mutex<Vec<SnapshotSendRefusalEvidence>>,
     active_transfers: std::sync::Mutex<ActiveTransferTelemetry>,
 }
 
@@ -967,7 +1009,7 @@ impl SnapshotRuntimePolicy {
             transfer_bytes_received: AtomicU64::new(0),
             learner_snapshot_probe_refusals: AtomicU64::new(0),
             #[cfg(any(test, feature = "test-forward-auth"))]
-            snapshot_send_refusals: std::sync::Mutex::new(BTreeMap::new()),
+            snapshot_send_refusals: std::sync::Mutex::new(Vec::new()),
             active_transfers: std::sync::Mutex::new(ActiveTransferTelemetry::default()),
         };
         if build {
@@ -1012,7 +1054,7 @@ impl SnapshotRuntimePolicy {
             transfer_bytes_received: AtomicU64::new(0),
             learner_snapshot_probe_refusals: AtomicU64::new(0),
             #[cfg(any(test, feature = "test-forward-auth"))]
-            snapshot_send_refusals: std::sync::Mutex::new(BTreeMap::new()),
+            snapshot_send_refusals: std::sync::Mutex::new(Vec::new()),
             active_transfers: std::sync::Mutex::new(ActiveTransferTelemetry::default()),
         };
         policy.lock_cluster().fixture_permission = config.snapshots_permitted;
@@ -1330,6 +1372,35 @@ impl SnapshotRuntimePolicy {
         st.effective_snapshot_build_enabled(permitted, configured, st.applied_membership_id)
     }
 
+    /// Test-only twin of `snapshot_build_enabled()` for the `full_snapshot`
+    /// send gate (rev3 finding 2): same read order and same decision, but
+    /// the switch and fleet states are captured under the same
+    /// cluster-state lock as the decision, and a refusal is recorded with
+    /// the target and the replication session vote before returning, so
+    /// the recorded evidence describes the same instant as the decision.
+    /// Production keeps `snapshot_build_enabled()`; the two bodies must
+    /// stay in sync — any change to one is mirrored in the other.
+    #[cfg(any(test, feature = "test-forward-auth"))]
+    fn evaluate_send_gate(&self, target: OpenDbRaftNodeId, vote: &RootRangeVote) -> bool {
+        self.revalidate_latch_provenance();
+        let permitted = self.snapshots_permitted();
+        let configured = self.snapshot_build_configured();
+        let st = self.lock_cluster();
+        let fleet_gate_open = st.fleet_build_ok();
+        let enabled = if !permitted {
+            false
+        } else if self.fixture_build_override.load(Ordering::SeqCst) {
+            true
+        } else {
+            st.effective_snapshot_build_enabled(permitted, configured, st.applied_membership_id)
+        };
+        drop(st);
+        if !enabled {
+            self.record_snapshot_send_refusal(target, vote, configured, fleet_gate_open);
+        }
+        enabled
+    }
+
     /// Case 3 direct membership check (design §§6.3, 10.1): compares the
     /// latch membership log ID directly against `*state.last_membership.log_id()`
     /// read under the store mutex rather than the mirrored field.
@@ -1379,26 +1450,40 @@ impl SnapshotRuntimePolicy {
     }
 
     /// Record one `full_snapshot` call refused by the local build-and-send
-    /// gate for `target` (test/fixture builds only).
+    /// gate with the evidence of THAT gate evaluation (test/fixture builds
+    /// only): the target, the replication session vote, and the switch and
+    /// fleet states read under the same cluster-state lock as the decision,
+    /// so a test attributes the refusal to this exact evaluation instead of
+    /// re-sampling live state afterwards (rev3 finding 2).
     #[cfg(any(test, feature = "test-forward-auth"))]
-    fn record_snapshot_send_refusal(&self, target: OpenDbRaftNodeId) {
+    fn record_snapshot_send_refusal(
+        &self,
+        target: OpenDbRaftNodeId,
+        vote: &RootRangeVote,
+        build_switch_on: bool,
+        fleet_gate_open: bool,
+    ) {
         let mut refusals = self
             .snapshot_send_refusals
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        *refusals.entry(target).or_insert(0) += 1;
+        refusals.push(SnapshotSendRefusalEvidence {
+            target,
+            vote_term: vote.leader_id.term,
+            vote_node_id: vote.leader_id.node_id,
+            build_switch_on,
+            fleet_gate_open,
+        });
     }
 
-    /// How many `full_snapshot` calls the local build-and-send gate refused
-    /// for `target` on this node (test only).
+    /// Every `full_snapshot` refusal recorded by the local build-and-send
+    /// gate on this node, oldest first (test only).
     #[cfg(test)]
-    fn snapshot_send_refusals_to(&self, target: OpenDbRaftNodeId) -> u64 {
+    fn snapshot_send_refusal_evidence(&self) -> Vec<SnapshotSendRefusalEvidence> {
         self.snapshot_send_refusals
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&target)
-            .copied()
-            .unwrap_or(0)
+            .clone()
     }
 
     /// Classify a peer JSON RPC response for D-3 suppression (design §9.2,
@@ -10947,10 +11032,15 @@ impl RaftNetworkV2<RootRangeTypeConfig> for TcpRaftNetwork {
         // Gate check (design §§9.2, 10.1): when local build-and-send is
         // off (or snapshots are not permitted), refuse locally with
         // `StreamingError::Unreachable` so replication backs off
-        // without stopping `RaftCore`.
-        if !self.policy.snapshot_build_enabled() {
-            #[cfg(any(test, feature = "test-forward-auth"))]
-            self.policy.record_snapshot_send_refusal(self.target);
+        // without stopping `RaftCore`. Test/fixture builds evaluate the
+        // gate through `evaluate_send_gate`, which records the refusal
+        // evidence (target, session vote, switch and fleet state) from
+        // the SAME evaluation as the decision (rev3 finding 2).
+        #[cfg(any(test, feature = "test-forward-auth"))]
+        let gate_open = self.policy.evaluate_send_gate(self.target, &vote);
+        #[cfg(not(any(test, feature = "test-forward-auth")))]
+        let gate_open = self.policy.snapshot_build_enabled();
+        if !gate_open {
             let message = format!(
                 "root range raft peer {} at {} cannot receive snapshots: snapshots are disabled in milestone 1, vote {vote}",
                 self.target, self.node.addr
@@ -37199,6 +37289,26 @@ mod peer_tls_11h_tests {
         state.last_purged_log_id
     }
 
+    /// Count the send-gate refusal evidence recorded on `node` that matches
+    /// a pin in the SAME gate evaluation (rev3 finding 2): the target, the
+    /// replication session vote leader `(vote_node_id, vote_term)`, and the
+    /// fleet gate open / build switch off states as recorded at the refusal
+    /// — so a refusal from an older replication session, or from a gate
+    /// evaluation with the fleet gate still closed, cannot satisfy the h11
+    /// wait.
+    fn matching_send_refusals(
+        node: &Arc<RootRangeRaftHarness>,
+        target: u64,
+        vote_node_id: u64,
+        vote_term: u64,
+    ) -> u64 {
+        node.policy
+            .snapshot_send_refusal_evidence()
+            .iter()
+            .filter(|e| e.matches_pin(target, vote_node_id, vote_term))
+            .count() as u64
+    }
+
     async fn wait_snapshot_selected(node: &Arc<RootRangeRaftHarness>, what: &str) -> u64 {
         let deadline = Instant::now() + std::time::Duration::from_secs(20);
         loop {
@@ -40500,10 +40610,12 @@ mod peer_tls_11h_tests {
         let disarmed = [leader_idx, other_idx];
         let phase_deadline = Instant::now() + std::time::Duration::from_secs(60);
         // Pin the quorum-checked disarmed leader's ID and committed term
-        // (rev2 finding 3): the refusal observed below must come from THIS
-        // leader and term, with its fleet gate OPEN (the §10.4 fleet term
-        // holds against its live membership) and the build switch off, so
-        // the build-and-send gate refusal is attributable to the switch.
+        // (rev2 finding 3, rev3 finding 2): the refusal observed below must
+        // come from THIS leader and term, with its fleet gate OPEN (the
+        // §10.4 fleet term holds against its live membership) and the build
+        // switch off, so the build-and-send gate refusal is attributable to
+        // the switch — and the gate records that attribution as evidence at
+        // the refusal itself.
         let (pinned_leader_idx, pinned_leader_term, refusals_baseline) = 'pin: loop {
             let current = nodes.iter().position(|n| n.as_leader_id().is_ok());
             if let Some(idx) = current.filter(|i| disarmed.contains(i)) {
@@ -40585,7 +40697,17 @@ mod peer_tls_11h_tests {
                             Some("build-switch-off"),
                             "pinned disarmed leader build gate is closed by the switch"
                         );
-                        let baseline = nodes[idx].policy.snapshot_send_refusals_to(lag_idx as u64);
+                        // Baseline of refusal evidence matching THIS pin in
+                        // the same gate evaluation (rev3 finding 2): an
+                        // older session's refusal, or one recorded while the
+                        // fleet gate was still closed, cannot satisfy the
+                        // wait below.
+                        let baseline = matching_send_refusals(
+                            &nodes[idx],
+                            lag_idx as u64,
+                            idx as u64,
+                            leader_id.term,
+                        );
                         // Re-verify the pin after reading the baseline so
                         // the baseline and the term describe one instant.
                         let leader_id_now = nodes[idx]
@@ -40614,12 +40736,15 @@ mod peer_tls_11h_tests {
         };
         // A send attempt for the lagging peer must be observed and REFUSED
         // during the phase FROM THE PINNED LEADER AND TERM (rev2 finding
-        // 3): only the pinned node's per-target counter counts, and every
-        // sample re-asserts the pinned id+term, the open fleet gate and
-        // the switch-off — a refusal recorded under a different term, by
-        // the other restarted node, or during fleet convergence cannot
-        // satisfy the wait (terms are monotonic, so any term change is
-        // caught at the next sample).
+        // 3, rev3 finding 2): only the pinned node's send-gate refusal
+        // evidence matching the pin in the SAME gate evaluation counts
+        // (target, session vote leader term+node, fleet gate open and build
+        // switch off as recorded at the refusal), and every sample
+        // re-asserts the pinned id+term, the open fleet gate and the
+        // switch-off — a refusal recorded under a different term, by the
+        // other restarted node, or during fleet convergence cannot satisfy
+        // the wait (terms are monotonic, so any term change is caught at
+        // the next sample).
         let refusal_deadline = Instant::now() + std::time::Duration::from_secs(60);
         loop {
             let leader_id = nodes[pinned_leader_idx]
@@ -40638,9 +40763,12 @@ mod peer_tls_11h_tests {
                 !nodes[pinned_leader_idx].policy.snapshot_build_configured(),
                 "pinned leader build switch stays off through the refusal window"
             );
-            let refusals = nodes[pinned_leader_idx]
-                .policy
-                .snapshot_send_refusals_to(lag_idx as u64);
+            let refusals = matching_send_refusals(
+                &nodes[pinned_leader_idx],
+                lag_idx as u64,
+                pinned_leader_idx as u64,
+                pinned_leader_term,
+            );
             if refusals > refusals_baseline {
                 break;
             }
@@ -40650,8 +40778,31 @@ mod peer_tls_11h_tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
-        // The observed refusal is attributable to the build switch: the
-        // pinned leader's gate reason is the switch-off, not the fleet.
+        // Re-verify the pin AFTER observing the matching refusal (rev3
+        // finding 2): the leader id+term, the open fleet gate and the
+        // switch-off must still hold at the observation instant, so the
+        // recorded evidence and the live pin describe one leader.
+        let leader_id_observed = nodes[pinned_leader_idx]
+            .as_leader_id()
+            .expect("pinned disarmed leader still leads after the observed refusal");
+        assert_eq!(
+            (leader_id_observed.node_id, leader_id_observed.term),
+            (pinned_leader_idx as u64, pinned_leader_term),
+            "pinned leader id and term still hold after observing the matching refusal"
+        );
+        assert!(
+            nodes[pinned_leader_idx].peer_fleet_enforced(),
+            "pinned leader fleet gate still open after observing the matching refusal"
+        );
+        assert!(
+            !nodes[pinned_leader_idx].policy.snapshot_build_configured(),
+            "pinned leader build switch still off after observing the matching refusal"
+        );
+        // Supplement to the recorded evidence: the pinned leader's current
+        // gate reason is the switch-off. This status alone cannot attribute
+        // the refusal — `build-switch-off` takes precedence over
+        // `fleet-not-confirmed` — which is why the send gate records the
+        // fleet and switch states of the same evaluation (rev3 finding 2).
         let (_, pinned_cluster) = nodes[pinned_leader_idx].snapshot_status().await;
         assert_eq!(
             pinned_cluster.build_inactive_reason,
