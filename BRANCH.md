@@ -76,6 +76,20 @@ evidence runs on that candidate and is replayed after any later change.
         mode × both switches with exact refusal diagnostics; strict-join
         downstream peer-TLS context in snapshot-join.test.ts. CI replay on the
         pushed head remains the evidence gate.
+  - [x] Review fix round 3 (Codex rev2 findings 1-4): h10 pins the quorum-checked
+        disarmed leader id+committed term and routes the measured writes to that
+        leader only, requiring the same term through the canary's observed local
+        build and purge (monotonic vote-term checks catch transient elections
+        between samples); h5d requires the committed install to cover the leader's
+        measured purge index and the follower to apply an acknowledged post-install
+        write by log id; h11 attributes the send refusal to the pinned leader+term
+        with its fleet gate proven open and the build switch off (recovery re-arms
+        the pinned leader); h12 observes committed admission on the voters and holds
+        the confirmation pause through the bounded sender reconvergence and the
+        joiner's local membership update, then asserts the Q8=A gating (armed,
+        unconfirmed, build-gated, zero committed builds) before release. No local
+        build/test per brief (rustfmt parse/format check only); CI replay on the
+        pushed head remains the evidence gate.
 - [ ] **Lot 2 — Lab evidence on the candidate**
   - [ ] §4.3 scenarios (written in 11k-0, not yet passing with snapshots on) green on the candidate.
   - [ ] Replay all evidence after the last change (candidate rule).
