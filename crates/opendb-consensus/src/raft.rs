@@ -40500,7 +40500,12 @@ mod peer_tls_11h_tests {
         // or replication never attempts a send.
         let disarmed = [leader_idx, other_idx];
         let phase_deadline = Instant::now() + std::time::Duration::from_secs(60);
-        let refusals_baseline = loop {
+        // Pin the quorum-checked disarmed leader's ID and committed term
+        // (rev2 finding 3): the refusal observed below must come from THIS
+        // leader and term, with its fleet gate OPEN (the §10.4 fleet term
+        // holds against its live membership) and the build switch off, so
+        // the build-and-send gate refusal is attributable to the switch.
+        let (pinned_leader_idx, pinned_leader_term, refusals_baseline) = loop {
             let current = nodes.iter().position(|n| n.as_leader_id().is_ok());
             if let Some(idx) = current.filter(|i| disarmed.contains(i)) {
                 if nodes[idx].ensure_linearizable_leader().await.is_ok() {
@@ -40514,10 +40519,41 @@ mod peer_tls_11h_tests {
                         .map(|id| id.index)
                         .unwrap_or(0);
                     if leader_purged > lag_applied_now && leader_purged > lag_baseline {
-                        break disarmed
-                            .iter()
-                            .map(|i| nodes[*i].policy.snapshot_send_refusals_to(lag_idx as u64))
-                            .sum::<u64>();
+                        let leader_id = nodes[idx]
+                            .as_leader_id()
+                            .expect("quorum-checked disarmed leader reports its leader id");
+                        assert_eq!(
+                            leader_id.node_id, idx as u64,
+                            "pinned leader id matches the quorum-checked disarmed node"
+                        );
+                        assert!(
+                            nodes[idx].peer_fleet_enforced(),
+                            "pinned disarmed leader fleet gate is open (fleet confirmed on its live membership)"
+                        );
+                        assert!(
+                            !nodes[idx].policy.snapshot_build_configured(),
+                            "pinned disarmed leader build switch is off"
+                        );
+                        let (_, pinned_cluster) = nodes[idx].snapshot_status().await;
+                        assert_eq!(
+                            pinned_cluster.build_inactive_reason,
+                            Some("build-switch-off"),
+                            "pinned disarmed leader build gate is closed by the switch"
+                        );
+                        let baseline = nodes[idx]
+                            .policy
+                            .snapshot_send_refusals_to(lag_idx as u64);
+                        // Re-verify the pin after reading the baseline so
+                        // the baseline and the term describe one instant.
+                        let leader_id_now = nodes[idx]
+                            .as_leader_id()
+                            .expect("pinned disarmed leader still leads at the baseline read");
+                        assert_eq!(
+                            (leader_id_now.node_id, leader_id_now.term),
+                            (idx as u64, leader_id.term),
+                            "pinned leader id and term hold across the baseline read"
+                        );
+                        break (idx, leader_id.term, baseline);
                     }
                 }
                 // The live disarmed leader has not purged past the lagging
@@ -40534,23 +40570,51 @@ mod peer_tls_11h_tests {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         };
         // A send attempt for the lagging peer must be observed and REFUSED
-        // during the phase: the per-target refusal counter on the disarmed
-        // senders advances past the baseline captured above.
+        // during the phase FROM THE PINNED LEADER AND TERM (rev2 finding
+        // 3): only the pinned node's per-target counter counts, and every
+        // sample re-asserts the pinned id+term, the open fleet gate and
+        // the switch-off — a refusal recorded under a different term, by
+        // the other restarted node, or during fleet convergence cannot
+        // satisfy the wait (terms are monotonic, so any term change is
+        // caught at the next sample).
         let refusal_deadline = Instant::now() + std::time::Duration::from_secs(60);
         loop {
-            let refusals = disarmed
-                .iter()
-                .map(|i| nodes[*i].policy.snapshot_send_refusals_to(lag_idx as u64))
-                .sum::<u64>();
+            let leader_id = nodes[pinned_leader_idx]
+                .as_leader_id()
+                .expect("pinned disarmed leader still leads during the refusal window");
+            assert_eq!(
+                (leader_id.node_id, leader_id.term),
+                (pinned_leader_idx as u64, pinned_leader_term),
+                "pinned leader id and term hold through the refusal window"
+            );
+            assert!(
+                nodes[pinned_leader_idx].peer_fleet_enforced(),
+                "pinned leader fleet gate stays open through the refusal window"
+            );
+            assert!(
+                !nodes[pinned_leader_idx].policy.snapshot_build_configured(),
+                "pinned leader build switch stays off through the refusal window"
+            );
+            let refusals = nodes[pinned_leader_idx]
+                .policy
+                .snapshot_send_refusals_to(lag_idx as u64);
             if refusals > refusals_baseline {
                 break;
             }
             assert!(
                 Instant::now() < refusal_deadline,
-                "timed out waiting for a disarmed leader to attempt and refuse a snapshot send to the lagging peer"
+                "timed out waiting for the pinned disarmed leader to attempt and refuse a snapshot send to the lagging peer"
             );
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
+        // The observed refusal is attributable to the build switch: the
+        // pinned leader's gate reason is the switch-off, not the fleet.
+        let (_, pinned_cluster) = nodes[pinned_leader_idx].snapshot_status().await;
+        assert_eq!(
+            pinned_cluster.build_inactive_reason,
+            Some("build-switch-off"),
+            "pinned leader refusal cause is the build switch, not the fleet gate"
+        );
         assert_eq!(
             lagging.install_snapshot_call_count(),
             0,
@@ -40576,10 +40640,11 @@ mod peer_tls_11h_tests {
             "follower stuck behind the purge point (applied {lag_applied} < purged {purged_idx})"
         );
 
-        // Recovery half: re-arm the leader; the follower installs a
-        // snapshot and applies past the purge point.
+        // Recovery half: re-arm the PINNED leader (the one whose refusal
+        // was observed); the follower installs a snapshot and applies past
+        // the purge point.
         restart_harness_node(
-            leader_idx,
+            pinned_leader_idx,
             &node_dirs,
             &addrs,
             &clock,
