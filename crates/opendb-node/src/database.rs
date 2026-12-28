@@ -7725,10 +7725,22 @@ mod session_txn {
         }
 
         async fn semantic_ids_of(shared: &SharedDatabase) -> Option<Vec<i64>> {
-            let mut session = Session::open(shared.clone()).await.ok()?;
-            let selected = session
-                .execute_sql("SELECT * FROM t_joint ORDER BY id")
-                .await
+            // Local applied-projection read, not a client SELECT: an
+            // autocommit SELECT is leader-served (`execute_read` ->
+            // `ensure_client_query_leader` refuses every OpenRaft node
+            // without a peer server, leader included), so it can never
+            // observe follower state. Attach pins the current semantic
+            // snapshot on each poll (the round-6 sibling pattern:
+            // follower visibility via the local projection, never a
+            // follower autocommit SELECT).
+            let mut database = Database::attach(shared.clone()).await.ok()?;
+            let statement = opendb_sql::parser::parse_at(
+                "SELECT * FROM t_joint ORDER BY id",
+                opendb_sql::executor::now_micros(),
+            )
+            .ok()?;
+            let selected = database
+                .execute_buffered(statement, &mut Vec::new(), &mut |_| Ok(()))
                 .ok()?;
             let QueryResult::Rows { rows, .. } = selected else {
                 return None;
