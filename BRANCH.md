@@ -29,6 +29,10 @@ snapshots (11k-1) and forwarding accepted under the rules above.
   - `crates/opendb-consensus/src/not_leader_retry.rs`
   - `crates/opendb-consensus/src/raft.rs`
   - `crates/opendb-consensus/src/peer_tls.rs`
+  - `crates/opendb-node/src/health.rs` (BR11k2-EX1)
+  - `crates/opendb-consensus/src/forward.rs` (BR11k2-EX2)
+  - `crates/opendb-node/tests/fixtures/status-current.json` (BR11k2-EX3)
+  - `crates/opendb-operator/tests/fixtures/status-current.json` (BR11k2-EX3)
   - `tests/cluster/forward-writes.test.ts`
   - `tests/cluster/snapshot-join.test.ts`
   - `BRANCH.md`
@@ -59,6 +63,12 @@ snapshots (11k-1) and forwarding accepted under the rules above.
   rejection/slot counters and the `ForwardingStatus` type live on
   `TlsForwardServer`, where those rejections happen (§3.5). Rollback:
   revert the forward.rs hunks.
+- `BR11k2-EX3` — golden `/status` fixtures
+  `crates/opendb-node/tests/fixtures/status-current.json` and its
+  byte-for-byte operator copy
+  `crates/opendb-operator/tests/fixtures/status-current.json`: both gain
+  the `forwarding` block in the same commit (§3.5). Rollback: revert
+  both fixture files together.
 
 ## Plan / Todo (lot-based)
 - [x] **Lot 0 — Baseline & constraints**

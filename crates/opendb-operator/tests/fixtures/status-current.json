@@ -1,6 +1,28 @@
 {
   "archiveMetadataReplayed": true,
   "forwardTestMode": false,
+  "forwarding": {
+    "enabled": true,
+    "ingressListening": true,
+    "lastError": null,
+    "leader": {
+      "rejectedDeadline": 5,
+      "rejectedNotEnforced": 1,
+      "rejectedNotLeader": 2,
+      "rejectedNotMember": 3,
+      "rejectedSuspend": 4,
+      "served": 9,
+      "slotsInUse": 6,
+      "slotsRefused": 7
+    },
+    "origin": {
+      "attempted": 11,
+      "committed": 7,
+      "notSent": 1,
+      "outcomeUnknown": 1,
+      "rejected": 2
+    }
+  },
   "lastReplayedTs": 100,
   "lastReplayedTxId": 10,
   "latestRecoveryArtifact": null,

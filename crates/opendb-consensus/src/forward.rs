@@ -38,7 +38,16 @@ use crate::peer_tls::{
 use opendb_common::{OpenDbError, OpenDbResult};
 #[cfg(feature = "test-forward-auth")]
 use std::collections::HashSet;
-use std::{future::Future, net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    net::SocketAddr,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 #[cfg(feature = "test-forward-auth")]
 use tokio::net::TcpStream;
 use tokio::{
@@ -344,6 +353,77 @@ pub enum ForwardClientError {
     AfterSend(String),
 }
 
+/// Enablement design §3.5 `/status` `forwarding` block, present only in
+/// Raft mode. Counters carry no peer-supplied text; `outcomeUnknown` is
+/// the main safety signal and must stay at zero in steady state.
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForwardingStatus {
+    pub enabled: bool,
+    pub ingress_listening: bool,
+    pub last_error: Option<String>,
+    pub origin: ForwardOriginCounters,
+    pub leader: ForwardLeaderCounters,
+}
+
+/// Origin-role counters (this node forwarding writes to the leader),
+/// accumulated by the node database and snapshotted here.
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForwardOriginCounters {
+    pub attempted: u64,
+    pub committed: u64,
+    pub rejected: u64,
+    pub not_sent: u64,
+    pub outcome_unknown: u64,
+}
+
+/// Leader-role counters (this node's TLS forward ingress).
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForwardLeaderCounters {
+    pub served: u64,
+    pub rejected_not_enforced: u64,
+    pub rejected_not_leader: u64,
+    pub rejected_not_member: u64,
+    pub rejected_suspend: u64,
+    pub rejected_deadline: u64,
+    pub slots_in_use: u64,
+    pub slots_refused: u64,
+}
+
+/// Atomic leader counters owned by [`TlsForwardServer`]; the node
+/// registers a clone so `/status` can snapshot them after spawn.
+#[derive(Debug, Default)]
+pub struct TlsForwardCounters {
+    served: AtomicU64,
+    rejected_not_enforced: AtomicU64,
+    rejected_not_leader: AtomicU64,
+    rejected_not_member: AtomicU64,
+    rejected_suspend: AtomicU64,
+    rejected_deadline: AtomicU64,
+    slots_refused: AtomicU64,
+}
+
+impl TlsForwardCounters {
+    fn inc(counter: &AtomicU64) {
+        counter.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn snapshot(&self, slots_in_use: u64) -> ForwardLeaderCounters {
+        ForwardLeaderCounters {
+            served: self.served.load(Ordering::SeqCst),
+            rejected_not_enforced: self.rejected_not_enforced.load(Ordering::SeqCst),
+            rejected_not_leader: self.rejected_not_leader.load(Ordering::SeqCst),
+            rejected_not_member: self.rejected_not_member.load(Ordering::SeqCst),
+            rejected_suspend: self.rejected_suspend.load(Ordering::SeqCst),
+            rejected_deadline: self.rejected_deadline.load(Ordering::SeqCst),
+            slots_in_use,
+            slots_refused: self.slots_refused.load(Ordering::SeqCst),
+        }
+    }
+}
+
 /// Production TLS-only forward ingress (ODB-RAFT-11i, spec §6.2, §8.1–§8.2,
 /// §11.2, §12.1). Uses its own socket and admission pools, separate from Raft
 /// replication.
@@ -356,6 +436,7 @@ pub struct TlsForwardServer {
     max_write_deadline: Duration,
     clock: Arc<dyn MonotonicClock>,
     slots: Arc<Semaphore>,
+    counters: Arc<TlsForwardCounters>,
     handshakes: Arc<Semaphore>,
     decoders: Arc<Semaphore>,
     #[cfg(test)]
@@ -396,6 +477,7 @@ impl TlsForwardServer {
             max_write_deadline,
             clock,
             slots: Arc::new(Semaphore::new(MAX_FORWARD_SLOTS)),
+            counters: Arc::new(TlsForwardCounters::default()),
             handshakes: Arc::new(Semaphore::new(MAX_PENDING_HANDSHAKES)),
             decoders: Arc::new(Semaphore::new(MAX_DECODERS)),
             #[cfg(test)]
@@ -407,6 +489,24 @@ impl TlsForwardServer {
     pub fn with_between_hello_hook(mut self, hook: BetweenHelloAndDispatchHook) -> Self {
         self.between_hello_and_dispatch = Some(hook);
         self
+    }
+
+    /// Leader counters for the §3.5 `/status` block (enablement §2.7 item 6).
+    pub fn counters(&self) -> Arc<TlsForwardCounters> {
+        Arc::clone(&self.counters)
+    }
+
+    /// Forward slot semaphore, used to derive `slotsInUse` for `/status`.
+    pub fn slots_semaphore(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.slots)
+    }
+
+    pub fn slots_in_use(&self) -> u64 {
+        MAX_FORWARD_SLOTS.saturating_sub(self.slots.available_permits()) as u64
+    }
+
+    pub fn leader_counters_snapshot(&self) -> ForwardLeaderCounters {
+        self.counters.snapshot(self.slots_in_use())
     }
 
     /// Convenience wrapper adapting a plain [`ForwardHandler`] to [`TlsForwardServer`].
@@ -510,10 +610,16 @@ impl TlsForwardServer {
             return Ok(());
         }
         // §6.2 & §11.2: only an effective member on a fleet-enforced leader gets a slot.
-        if !self.auth_gate.peer_fleet_enforced()
-            || !self.auth_gate.is_leader()
-            || !self.auth_gate.is_effective_member(peer_id)
-        {
+        if !self.auth_gate.peer_fleet_enforced() {
+            TlsForwardCounters::inc(&self.counters.rejected_not_enforced);
+            return Ok(());
+        }
+        if !self.auth_gate.is_leader() {
+            TlsForwardCounters::inc(&self.counters.rejected_not_leader);
+            return Ok(());
+        }
+        if !self.auth_gate.is_effective_member(peer_id) {
+            TlsForwardCounters::inc(&self.counters.rejected_not_member);
             return Ok(());
         }
         if unit_version != Some(FORWARD_UNIT_VERSION) {
@@ -527,6 +633,7 @@ impl TlsForwardServer {
             .await;
         }
         let Ok(slot) = Arc::clone(&self.slots).try_acquire_owned() else {
+            TlsForwardCounters::inc(&self.counters.slots_refused);
             return Ok(());
         };
         drop(handshake);
@@ -641,16 +748,25 @@ impl TlsForwardServer {
         // and submission cutoff immediately before dispatch (OQ-11 Linux suspend
         // detection via CLOCK_BOOTTIME - CLOCK_MONOTONIC).
         let outcome = if !self.auth_gate.peer_fleet_enforced() {
+            TlsForwardCounters::inc(&self.counters.rejected_not_enforced);
             rejected("57P03", "peer fleet is not enforced")
         } else if !self.auth_gate.is_leader() {
+            TlsForwardCounters::inc(&self.counters.rejected_not_leader);
             rejected("57P03", "not leader")
         } else if !self.auth_gate.is_effective_member(peer_id) {
+            TlsForwardCounters::inc(&self.counters.rejected_not_member);
             rejected("57P03", "forward peer is not an effective member")
         } else if let Err(reason) = anchor.check_before_handoff(&*self.clock) {
+            if reason.contains("suspend") {
+                TlsForwardCounters::inc(&self.counters.rejected_suspend);
+            } else {
+                TlsForwardCounters::inc(&self.counters.rejected_deadline);
+            }
             rejected("57P03", reason)
         } else if unit.statements.len() > MAX_FORWARD_STATEMENTS {
             rejected("54000", "forward unit exceeds the statement limit")
         } else {
+            TlsForwardCounters::inc(&self.counters.served);
             (self.handler)(TlsForwardEnvelope {
                 envelope: ForwardEnvelope {
                     origin_node_id,

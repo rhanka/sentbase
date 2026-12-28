@@ -139,6 +139,16 @@ pub struct ForwardRuntimeConfig {
     self_node_id: std::sync::atomic::AtomicU64,
     forward_port: std::sync::atomic::AtomicU16,
     peers: Mutex<BTreeMap<u64, String>>,
+    // Origin-role counters for the §3.5 `/status` forwarding block.
+    origin_attempted: std::sync::atomic::AtomicU64,
+    origin_committed: std::sync::atomic::AtomicU64,
+    origin_rejected: std::sync::atomic::AtomicU64,
+    origin_not_sent: std::sync::atomic::AtomicU64,
+    origin_outcome_unknown: std::sync::atomic::AtomicU64,
+    // Leader-role snapshot source, registered by `main` when the TLS
+    // ingress is built (enablement design §2.7 items 2 and 6).
+    tls_counters: Mutex<Option<Arc<opendb_consensus::forward::TlsForwardCounters>>>,
+    tls_slots: Mutex<Option<Arc<Semaphore>>>,
 }
 
 impl Default for ForwardRuntimeConfig {
@@ -155,6 +165,13 @@ impl Default for ForwardRuntimeConfig {
             self_node_id: std::sync::atomic::AtomicU64::new(u64::MAX),
             forward_port: std::sync::atomic::AtomicU16::new(7400),
             peers: Mutex::new(BTreeMap::new()),
+            origin_attempted: std::sync::atomic::AtomicU64::new(0),
+            origin_committed: std::sync::atomic::AtomicU64::new(0),
+            origin_rejected: std::sync::atomic::AtomicU64::new(0),
+            origin_not_sent: std::sync::atomic::AtomicU64::new(0),
+            origin_outcome_unknown: std::sync::atomic::AtomicU64::new(0),
+            tls_counters: Mutex::new(None),
+            tls_slots: Mutex::new(None),
         }
     }
 }
@@ -440,6 +457,95 @@ impl SharedDatabase {
         self.forward_config
             .tls_enabled
             .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Registers the leader counters of the TLS forward ingress built by
+    /// `main`, so `/status` can snapshot them (§3.5).
+    pub fn register_tls_forward_counters(
+        &self,
+        counters: Arc<opendb_consensus::forward::TlsForwardCounters>,
+        slots: Arc<Semaphore>,
+    ) {
+        *self
+            .forward_config
+            .tls_counters
+            .lock()
+            .expect("forward counters lock poisoned") = Some(counters);
+        *self
+            .forward_config
+            .tls_slots
+            .lock()
+            .expect("forward slots lock poisoned") = Some(slots);
+    }
+
+    /// §3.5 `/status` `forwarding` block. Present only in Raft mode;
+    /// `ingress_listening`/`last_error` come from `main`, which owns the
+    /// ingress task (enablement design §2.7 items 3 and 6).
+    pub fn forwarding_status(
+        &self,
+        ingress_listening: bool,
+        last_error: Option<String>,
+    ) -> Option<opendb_consensus::forward::ForwardingStatus> {
+        if !self.root_range.is_raft_backed() {
+            return None;
+        }
+        let counters = self
+            .forward_config
+            .tls_counters
+            .lock()
+            .expect("forward counters lock poisoned")
+            .clone();
+        let slots = self
+            .forward_config
+            .tls_slots
+            .lock()
+            .expect("forward slots lock poisoned")
+            .clone();
+        let leader = match (counters, slots) {
+            (Some(counters), Some(slots)) => counters.snapshot(
+                (opendb_consensus::forward::MAX_FORWARD_SLOTS
+                    .saturating_sub(slots.available_permits())) as u64,
+            ),
+            _ => opendb_consensus::forward::ForwardLeaderCounters::default(),
+        };
+        let load = |counter: &std::sync::atomic::AtomicU64| {
+            counter.load(std::sync::atomic::Ordering::SeqCst)
+        };
+        Some(opendb_consensus::forward::ForwardingStatus {
+            enabled: self.tls_forwarding_enabled() || self.test_forwarding_enabled(),
+            ingress_listening,
+            last_error,
+            origin: opendb_consensus::forward::ForwardOriginCounters {
+                attempted: load(&self.forward_config.origin_attempted),
+                committed: load(&self.forward_config.origin_committed),
+                rejected: load(&self.forward_config.origin_rejected),
+                not_sent: load(&self.forward_config.origin_not_sent),
+                outcome_unknown: load(&self.forward_config.origin_outcome_unknown),
+            },
+            leader,
+        })
+    }
+
+    fn inc_origin(&self, counter: &std::sync::atomic::AtomicU64) {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Classifies one returned forward outcome into the origin counters.
+    /// `Completed` (a fenced dry-run/read result) increments only
+    /// `attempted`: nothing was committed.
+    fn record_forward_outcome(&self, outcome: &ForwardOutcome) {
+        match outcome {
+            ForwardOutcome::Committed { .. } => {
+                self.inc_origin(&self.forward_config.origin_committed)
+            }
+            ForwardOutcome::Rejected { .. } => {
+                self.inc_origin(&self.forward_config.origin_rejected)
+            }
+            ForwardOutcome::Unknown { .. } => {
+                self.inc_origin(&self.forward_config.origin_outcome_unknown)
+            }
+            ForwardOutcome::Completed { .. } => {}
+        }
     }
 
     /// The originating-node `(D, S, R)` budgets for one statement
@@ -2648,6 +2754,7 @@ impl Session {
                         implicit: unit.implicit,
                     };
                     self.forward_request_seq = self.forward_request_seq.saturating_add(1);
+                    shared.inc_origin(&shared.forward_config.origin_attempted);
                     match shared
                         .forward_to_leader_tls(
                             leader_id,
@@ -2669,12 +2776,17 @@ impl Session {
                                 } if sqlstate == "57P03"
                             ) =>
                         {
+                            shared.record_forward_outcome(&outcome);
                             Ok(outcome)
                         }
-                        Ok(outcome) => return Ok(outcome),
+                        Ok(outcome) => {
+                            shared.record_forward_outcome(&outcome);
+                            return Ok(outcome);
+                        }
                         Err(ForwardClientError::AfterSend(message))
                             if unit.mode == UnitMode::Commit =>
                         {
+                            shared.inc_origin(&shared.forward_config.origin_outcome_unknown);
                             return Err(OpenDbError::OutcomeUnknown(message));
                         }
                         // Enablement design §2.7 item 4: a dry run writes
@@ -2685,15 +2797,20 @@ impl Session {
                         Err(ForwardClientError::AfterSend(message))
                             if unit.mode == UnitMode::DryRun =>
                         {
+                            shared.inc_origin(&shared.forward_config.origin_rejected);
                             return Err(OpenDbError::Sql(format!(
                                 "57P03: forward transport failed: {}",
                                 bounded_error_text(message)
                             )));
                         }
                         Err(ForwardClientError::IncompatibleVersion(message)) => {
+                            shared.inc_origin(&shared.forward_config.origin_rejected);
                             return Err(OpenDbError::Sql(format!("0A000: {message}")));
                         }
-                        Err(_) => Err(freshest_not_leader(shared, error)),
+                        Err(_) => {
+                            shared.inc_origin(&shared.forward_config.origin_not_sent);
+                            Err(freshest_not_leader(shared, error))
+                        }
                     }
                 }
                 #[cfg(feature = "test-forward-auth")]
@@ -2726,31 +2843,43 @@ impl Session {
                         implicit: unit.implicit,
                     };
                     self.forward_request_seq = self.forward_request_seq.saturating_add(1);
+                    shared.inc_origin(&shared.forward_config.origin_attempted);
                     match shared
                         .forward_to_leader(leader_id, &request, self.forward_request_seq, deadlines)
                         .await
                     {
-                        Ok(outcome) if matches!(&outcome, ForwardOutcome::Rejected { sqlstate, .. } if sqlstate == "57P03") => {
+                        Ok(outcome) if matches!(&outcome, ForwardOutcome::Rejected { sqlstate, .. } if sqlstate == "57P03") =>
+                        {
+                            shared.record_forward_outcome(&outcome);
                             Ok(outcome)
                         }
-                        Ok(outcome) => return Ok(outcome),
+                        Ok(outcome) => {
+                            shared.record_forward_outcome(&outcome);
+                            return Ok(outcome);
+                        }
                         Err(ForwardClientError::AfterSend(message))
                             if unit.mode == UnitMode::Commit =>
                         {
+                            shared.inc_origin(&shared.forward_config.origin_outcome_unknown);
                             return Err(OpenDbError::OutcomeUnknown(message));
                         }
                         Err(ForwardClientError::AfterSend(message))
                             if unit.mode == UnitMode::DryRun =>
                         {
+                            shared.inc_origin(&shared.forward_config.origin_rejected);
                             return Err(OpenDbError::Sql(format!(
                                 "57P03: forward transport failed: {}",
                                 bounded_error_text(message)
                             )));
                         }
                         Err(ForwardClientError::IncompatibleVersion(message)) => {
+                            shared.inc_origin(&shared.forward_config.origin_rejected);
                             return Err(OpenDbError::Sql(format!("0A000: {message}")));
                         }
-                        Err(_) => Err(error),
+                        Err(_) => {
+                            shared.inc_origin(&shared.forward_config.origin_not_sent);
+                            Err(error)
+                        }
                     }
                 }
                 Err(

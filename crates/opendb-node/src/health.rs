@@ -1,4 +1,5 @@
 use anyhow::Context;
+use opendb_consensus::forward::ForwardingStatus;
 use opendb_consensus::peer_tls::{PeerTlsStatus, RaftStatus};
 use opendb_consensus::root_range::{RootRange, SnapshotClusterStatus, SnapshotStatus};
 use std::{
@@ -27,6 +28,12 @@ pub struct HealthState {
     raft_status: Arc<RwLock<Option<RaftStatus>>>,
     /// §13 `/status` `peerTls` block (ODB-RAFT-11e). `None` when not raft-backed.
     peer_tls_status: Arc<RwLock<Option<PeerTlsStatus>>>,
+    /// Enablement design §3.5 `/status` `forwarding` block. `None` when
+    /// not raft-backed; the ingress fields are owned by `main`, which
+    /// runs the ingress task (§2.7 items 3 and 6).
+    forwarding_status: Arc<RwLock<Option<ForwardingStatus>>>,
+    forwarding_ingress_listening: Arc<AtomicBool>,
+    forwarding_last_error: Arc<RwLock<Option<String>>>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize)]
@@ -68,6 +75,9 @@ impl HealthState {
             snapshot_status: Arc::new(RwLock::new(None)),
             raft_status: Arc::new(RwLock::new(None)),
             peer_tls_status: Arc::new(RwLock::new(None)),
+            forwarding_status: Arc::new(RwLock::new(None)),
+            forwarding_ingress_listening: Arc::new(AtomicBool::new(false)),
+            forwarding_last_error: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -155,6 +165,43 @@ impl HealthState {
             .expect("health peer_tls status lock poisoned")
             .clone()
     }
+
+    /// Enablement design §3.5 `/status` `forwarding` block.
+    pub fn set_forwarding_status(&self, status: Option<ForwardingStatus>) {
+        *self
+            .forwarding_status
+            .write()
+            .expect("health forwarding status lock poisoned") = status;
+    }
+
+    pub fn forwarding_status(&self) -> Option<ForwardingStatus> {
+        self.forwarding_status
+            .read()
+            .expect("health forwarding status lock poisoned")
+            .clone()
+    }
+
+    /// Records whether the forward ingress task is listening and its
+    /// last stop error, owned by `main` (§2.7 item 3).
+    pub fn set_forwarding_ingress(&self, listening: bool, last_error: Option<String>) {
+        self.forwarding_ingress_listening
+            .store(listening, Ordering::Release);
+        *self
+            .forwarding_last_error
+            .write()
+            .expect("health forwarding error lock poisoned") = last_error;
+    }
+
+    pub fn forwarding_ingress_listening(&self) -> bool {
+        self.forwarding_ingress_listening.load(Ordering::Acquire)
+    }
+
+    pub fn forwarding_last_error(&self) -> Option<String> {
+        self.forwarding_last_error
+            .read()
+            .expect("health forwarding error lock poisoned")
+            .clone()
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -232,6 +279,10 @@ struct StatusBody {
     /// §13 `/status` `peerTls` block (ODB-RAFT-11e). Absent when not raft-backed.
     #[serde(skip_serializing_if = "Option::is_none")]
     peer_tls: Option<PeerTlsStatus>,
+    /// Enablement design §3.5 `/status` `forwarding` block. Absent when
+    /// not raft-backed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    forwarding: Option<ForwardingStatus>,
 }
 
 fn status_body(state: &HealthState, wal_healthy: bool) -> StatusBody {
@@ -244,6 +295,7 @@ fn status_body(state: &HealthState, wal_healthy: bool) -> StatusBody {
     };
     let raft = state.raft_status();
     let peer_tls = state.peer_tls_status();
+    let forwarding = state.forwarding_status();
     StatusBody {
         wal_healthy,
         recovery,
@@ -251,6 +303,7 @@ fn status_body(state: &HealthState, wal_healthy: bool) -> StatusBody {
         snapshot_cluster,
         raft,
         peer_tls,
+        forwarding,
     }
 }
 
@@ -661,6 +714,7 @@ mod tests {
             learners: vec![3],
         }));
         current.set_peer_tls_status(Some(sample_peer_tls_status()));
+        current.set_forwarding_status(Some(sample_forwarding_status()));
 
         // Case 2: missing optional blocks — not raft-backed, so `snapshot`,
         // `snapshotCluster`, `raft` and `peerTls` are absent from the body.
@@ -750,6 +804,33 @@ mod tests {
                 "fixture {name} drifted from the real /status serialization; \
                  re-run with {REGENERATE_ENV}=1, review the diff and commit it"
             );
+        }
+    }
+
+    fn sample_forwarding_status() -> ForwardingStatus {
+        use opendb_consensus::forward::{ForwardLeaderCounters, ForwardOriginCounters};
+
+        ForwardingStatus {
+            enabled: true,
+            ingress_listening: true,
+            last_error: None,
+            origin: ForwardOriginCounters {
+                attempted: 11,
+                committed: 7,
+                rejected: 2,
+                not_sent: 1,
+                outcome_unknown: 1,
+            },
+            leader: ForwardLeaderCounters {
+                served: 9,
+                rejected_not_enforced: 1,
+                rejected_not_leader: 2,
+                rejected_not_member: 3,
+                rejected_suspend: 4,
+                rejected_deadline: 5,
+                slots_in_use: 6,
+                slots_refused: 7,
+            },
         }
     }
 
@@ -958,6 +1039,48 @@ mod tests {
                     "certNotAfterUnixMs": 1_707_776_000_000_i64,
                     "lastError": null,
                 }],
+            })
+        );
+    }
+
+    #[test]
+    fn status_emits_forwarding_block_field_by_field() {
+        // Enablement design §3.5: the block is present only in Raft mode
+        // (callers set it from `SharedDatabase::forwarding_status`, which
+        // returns `None` standalone) and absent otherwise.
+        let state = HealthState::new(false);
+        let without = response_for_path("/status", &state, true);
+        let json_without: serde_json::Value =
+            serde_json::from_str(&without.body).expect("status json");
+        assert!(json_without.get("forwarding").is_none());
+
+        state.set_forwarding_status(Some(sample_forwarding_status()));
+        let resp = response_for_path("/status", &state, true);
+        assert_eq!(resp.status_code, 200);
+        let json: serde_json::Value = serde_json::from_str(&resp.body).expect("status json");
+        assert_eq!(
+            json["forwarding"],
+            serde_json::json!({
+                "enabled": true,
+                "ingressListening": true,
+                "lastError": null,
+                "origin": {
+                    "attempted": 11,
+                    "committed": 7,
+                    "rejected": 2,
+                    "notSent": 1,
+                    "outcomeUnknown": 1,
+                },
+                "leader": {
+                    "served": 9,
+                    "rejectedNotEnforced": 1,
+                    "rejectedNotLeader": 2,
+                    "rejectedNotMember": 3,
+                    "rejectedSuspend": 4,
+                    "rejectedDeadline": 5,
+                    "slotsInUse": 6,
+                    "slotsRefused": 7,
+                },
             })
         );
     }

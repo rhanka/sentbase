@@ -226,10 +226,16 @@ async fn node_main() -> anyhow::Result<()> {
             std::time::Duration::from_millis(config.write_deadline_ms),
         ));
         let forward_addr = config.forward_addr;
+        health_state.set_forwarding_ingress(true, None);
         tracing::info!(%forward_addr, test_forward_mode = true, "forward ingress listening (test fixture build)");
+        let health_task = health_state.clone();
         tokio::spawn(async move {
             if let Err(error) = server.serve(forward_addr).await {
                 tracing::error!(?error, %forward_addr, "forward ingress stopped");
+                health_task.set_forwarding_ingress(
+                    false,
+                    Some(format!("forward ingress stopped: {error}")),
+                );
             }
         });
     }
@@ -244,11 +250,19 @@ async fn node_main() -> anyhow::Result<()> {
                 "TLS forward ingress unavailable on {forward_addr}: node has no peer TLS runtime or forward auth gate"
             )
         })?;
+        shared.register_tls_forward_counters(server.counters(), server.slots_semaphore());
         let listener = bind_forward_listener(forward_addr).await?;
+        health_state.set_forwarding_ingress(true, None);
+        health_state.set_forwarding_status(shared.forwarding_status(true, None));
         tracing::info!(%forward_addr, "forward ingress listening (production TLS)");
+        let health_task = health_state.clone();
         tokio::spawn(async move {
             if let Err(error) = server.serve_on(listener).await {
                 tracing::error!(?error, %forward_addr, "forward ingress stopped");
+                health_task.set_forwarding_ingress(
+                    false,
+                    Some(format!("forward ingress stopped: {error}")),
+                );
             }
         });
     }
@@ -415,6 +429,12 @@ async fn publish_initial_health_status(
     health_state.set_snapshot_status(opened_database.root_range().snapshot_status().await);
     health_state.set_raft_status(opened_database.root_range().raft_status().await);
     health_state.set_peer_tls_status(opened_database.root_range().peer_tls_status().await);
+    // Enablement design §3.5: `forwarding` block, Raft mode only
+    // (`forwarding_status` returns `None` standalone).
+    health_state.set_forwarding_status(opened_database.forwarding_status(
+        health_state.forwarding_ingress_listening(),
+        health_state.forwarding_last_error(),
+    ));
     Ok(())
 }
 
@@ -432,6 +452,11 @@ async fn refresh_health_status_once(shared: &SharedDatabase, health_state: &Heal
     // §13 `/status` `raft` and `peerTls` blocks (ODB-RAFT-11e).
     health_state.set_raft_status(shared.root_range().raft_status().await);
     health_state.set_peer_tls_status(shared.root_range().peer_tls_status().await);
+    // Enablement design §3.5 `forwarding` block beside the others.
+    health_state.set_forwarding_status(shared.forwarding_status(
+        health_state.forwarding_ingress_listening(),
+        health_state.forwarding_last_error(),
+    ));
 }
 
 async fn maintain_recovery_status(
