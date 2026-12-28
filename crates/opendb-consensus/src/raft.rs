@@ -3269,6 +3269,32 @@ impl RootRangeRaftHarness {
         self.store.install_snapshot_calls.load(Ordering::SeqCst)
     }
 
+    /// Installs that reached the I4 commit (state swap + publish), not
+    /// merely SM entries: the pre-validation call counter above can count
+    /// an install that never committed.
+    #[cfg(test)]
+    pub(crate) fn install_snapshot_commits(&self) -> u64 {
+        self.store.install_snapshot_commits.load(Ordering::SeqCst)
+    }
+
+    /// Snapshot index of the last install that reached the I4 commit
+    /// (`None` when no install has committed on this store instance).
+    #[cfg(test)]
+    pub(crate) fn last_committed_install_index(&self) -> Option<u64> {
+        match self.store.last_committed_install_index.load(Ordering::SeqCst) {
+            0 => None,
+            encoded => Some(encoded - 1),
+        }
+    }
+
+    /// Committed LOCAL snapshot builds on this store instance (both the
+    /// background and the synchronous lane, surviving installs). Zero on
+    /// a fresh store.
+    #[cfg(test)]
+    pub(crate) fn snapshot_builds_committed(&self) -> u64 {
+        self.store.snapshot_builds_committed.load(Ordering::SeqCst)
+    }
+
     #[cfg(any(test, feature = "test-forward-auth"))]
     pub(crate) fn set_snapshot_build_max_bytes(&self, limit: u64) {
         self.store
@@ -5796,6 +5822,15 @@ struct RootRangeRaftStore {
     /// (pins UNVERIFIED-4 against the real openraft core).
     #[cfg(any(test, feature = "test-forward-auth"))]
     install_snapshot_calls: Arc<AtomicU64>,
+    /// Test-only counter of installs that reached the I4 commit (state
+    /// swap + publish), as opposed to `install_snapshot_calls`, which
+    /// increments on SM entry before validation. `last_committed_install_index`
+    /// stores the committed snapshot index + 1 (0 means none), so index 0
+    /// stays representable.
+    #[cfg(any(test, feature = "test-forward-auth"))]
+    install_snapshot_commits: Arc<AtomicU64>,
+    #[cfg(any(test, feature = "test-forward-auth"))]
+    last_committed_install_index: Arc<AtomicU64>,
     #[cfg(test)]
     install_sm_pause: Arc<tokio::sync::Mutex<()>>,
     #[cfg(test)]
@@ -5819,6 +5854,15 @@ struct RootRangeRaftStore {
     try_create_snapshot_builder_calls: Arc<AtomicU64>,
     #[cfg(test)]
     snapshot_build_spawns: Arc<AtomicU64>,
+    /// Test-only counter of committed LOCAL snapshot builds: incremented
+    /// at the B5 selection publish in `build_snapshot_generation`, the
+    /// single routine both the background lane and the synchronous
+    /// builder reach. Monotonic per store instance — an install clears
+    /// `last_built_duration_ms` but never this counter — and zero on a
+    /// fresh store, so tests assert local builds against an absolute
+    /// baseline that no startup build can absorb.
+    #[cfg(test)]
+    snapshot_builds_committed: Arc<AtomicU64>,
     /// Join handles of store-owned background snapshot builds (09g drill
     /// fix): the spawn site retains each handle so `shutdown()` can join
     /// every in-flight build before returning — a build's B5 step persists
@@ -6184,6 +6228,10 @@ impl RootRangeRaftStore {
             install_test_persist_fail_mode: Arc::new(AtomicU8::new(0)),
             #[cfg(any(test, feature = "test-forward-auth"))]
             install_snapshot_calls: Arc::new(AtomicU64::new(0)),
+            #[cfg(any(test, feature = "test-forward-auth"))]
+            install_snapshot_commits: Arc::new(AtomicU64::new(0)),
+            #[cfg(any(test, feature = "test-forward-auth"))]
+            last_committed_install_index: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
             install_sm_pause: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(test)]
@@ -6199,6 +6247,8 @@ impl RootRangeRaftStore {
             try_create_snapshot_builder_calls: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
             snapshot_build_spawns: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            snapshot_builds_committed: Arc::new(AtomicU64::new(0)),
             background_build_handles: Arc::new(std::sync::Mutex::new(Vec::new())),
         };
         // 09f-2 (design §6.1, §9.2, §10.1): arm the byte watchdog and the
@@ -9472,6 +9522,14 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
                 .install_recovered_projection(decoded.replay, new_generation, 0)
                 .await;
             state.publish();
+            // I4 commit evidence for tests: count only installs that
+            // reached this state swap + publish, not SM entries that
+            // failed validation earlier.
+            #[cfg(any(test, feature = "test-forward-auth"))]
+            self.install_snapshot_commits.fetch_add(1, Ordering::SeqCst);
+            #[cfg(any(test, feature = "test-forward-auth"))]
+            self.last_committed_install_index
+                .store(index.saturating_add(1), Ordering::SeqCst);
             tracing::info!(
                 generation_index = index,
                 last_log_id = %format_snapshot_log_id(last_log_id),
@@ -9966,6 +10024,11 @@ async fn build_snapshot_generation(
         );
         state.current_snapshot_index = Some(index);
         state.last_built_duration_ms = Some(built_duration_ms);
+        // Both build lanes (background spawn and the synchronous builder)
+        // commit through this B5 publish, so this counts every local build
+        // exactly once; an install never touches the counter.
+        #[cfg(test)]
+        store.snapshot_builds_committed.fetch_add(1, Ordering::SeqCst);
         tracing::info!(
             generation_index = index,
             last_log_id = %format_snapshot_log_id(last_log_id),
@@ -39818,14 +39881,14 @@ mod peer_tls_11h_tests {
     }
 
     // ----- Enablement design §4.2 / §3.1 step 1.4: three enforcing
-    // voters, only one non-leader armed. The armed node selects a snapshot
-    // and purges its own log locally (building/purging are local acts);
-    // the unarmed nodes build nothing locally and send nothing. Leadership
-    // may migrate to the armed canary during the disarm restarts, and the
-    // canary may then send its snapshot to an unarmed node, which installs
-    // it legitimately (reception is not gated by the build switch,
-    // design §2.3). Assertions therefore key on node ids and on local-build
-    // evidence, never on the selected-snapshot pointer, which both a local
+    // voters, only one non-leader armed, with an UNARMED leader
+    // established before the measured writes. The armed canary must stay
+    // a follower through its own local build and purge; the unarmed
+    // leader and the other unarmed follower build nothing locally and
+    // send nothing. Reception of a snapshot is not gated by the build
+    // switch (design §2.3), so a disarmed node may legitimately install
+    // one — accepted only through committed-install evidence, never
+    // through the selected-snapshot pointer alone, which both a local
     // build and a received install set. -----
     #[tokio::test]
     async fn h10_only_one_nonleader_armed_builds_and_purges_locally() {
@@ -39839,6 +39902,7 @@ mod peer_tls_11h_tests {
             .expect("leader");
         let canary_idx = (leader_idx + 1) % 3;
         let other_idx = (leader_idx + 2) % 3;
+        let disarmed = [leader_idx, other_idx];
 
         // Switch off snapshots on the leader and the other follower; the
         // canary stays armed with its original harness.
@@ -39863,13 +39927,69 @@ mod peer_tls_11h_tests {
         )
         .await;
 
+        // Establish an UNARMED leader with quorum before any measured
+        // write: §3.1 step 1.4 requires the leader still unarmed while
+        // the canary builds. The disarm restarts may have left the armed
+        // canary leading; if so, campaign the disarmed original leader
+        // (its log is as up to date as the canary's) until a disarmed
+        // node leads with quorum and the canary is a follower.
+        let elect_deadline = Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let current = nodes.iter().position(|n| n.as_leader_id().is_ok());
+            let disarmed_leader = current.filter(|idx| disarmed.contains(idx));
+            let quorum_ok = match disarmed_leader {
+                Some(idx) => nodes[idx].ensure_linearizable_leader().await.is_ok(),
+                None => false,
+            };
+            let canary_follower = nodes[canary_idx].as_leader_id().is_err();
+            if disarmed_leader.is_some() && quorum_ok && canary_follower {
+                break;
+            }
+            assert!(
+                Instant::now() < elect_deadline,
+                "timed out establishing an unarmed leader with quorum"
+            );
+            if current == Some(canary_idx) || current.is_none() {
+                let _ = nodes[leader_idx].raft.trigger().elect(false).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        wait_build_enabled(
+            &nodes[canary_idx],
+            "canary build enabled under the unarmed leader",
+        )
+        .await;
+
+        // Canary baselines, captured with the unarmed leader established
+        // and before the measured writes. The canary was never restarted,
+        // so its committed-build counter still holds any build committed
+        // since cluster start; the measured window must advance it, and
+        // both log indices must advance from their baselines.
+        let canary = nodes[canary_idx].clone();
+        assert!(
+            canary.as_leader_id().is_err(),
+            "canary is a follower before the measured writes"
+        );
+        let canary_builds_baseline = canary.snapshot_builds_committed();
+        let canary_selected_baseline = current_snapshot_index(&canary).await;
+        let canary_purged_baseline = last_purged_log_id(&canary).await.map(|id| id.index);
+        let (canary_status_baseline, _) = canary.snapshot_status().await;
+        let canary_failures_baseline = canary_status_baseline.build_failures;
+
         // Baselines for the two disarmed nodes, captured after their
         // restarts and before any write: a snapshot already selected here
         // was restored from disk at recovery, not built during the
-        // disarmed window, and each restarted store starts with a fresh
-        // build-spawn counter.
+        // disarmed window. Each restarted store is FRESH, so its
+        // committed-build counter starts at an absolute zero that the end
+        // assertions compare against directly — no post-restart baseline
+        // capture that a startup build could absorb.
         let mut disarmed_baselines = Vec::new();
-        for idx in [leader_idx, other_idx] {
+        for idx in disarmed {
+            assert_eq!(
+                nodes[idx].snapshot_builds_committed(),
+                0,
+                "disarmed node {idx} fresh store starts at zero committed builds"
+            );
             disarmed_baselines.push((
                 idx,
                 current_snapshot_index(&nodes[idx]).await,
@@ -39884,36 +40004,85 @@ mod peer_tls_11h_tests {
             write_with_retry(&nodes, tx, "canary", std::time::Duration::from_secs(30)).await;
         }
 
-        let canary = nodes[canary_idx].clone();
-        let snap_idx = wait_snapshot_selected(&canary, "armed node builds a snapshot").await;
-        wait_purged_at_least(
+        // Local-build proof on the canary: the per-instance committed-build
+        // counter covers BOTH lanes (background spawn and the synchronous
+        // builder) and survives an install, so its advancement from the
+        // baseline proves a local build no install can mimic.
+        let build_deadline = Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            if canary.snapshot_builds_committed() > canary_builds_baseline {
+                break;
+            }
+            assert!(
+                Instant::now() < build_deadline,
+                "timed out waiting for the armed canary to commit a local snapshot build"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(
+            canary.as_leader_id().is_err(),
+            "canary remains a follower through its local build"
+        );
+        // Both indices advance from their baselines: the selected snapshot
+        // (lastLogId) and the purged log id.
+        wait_snapshot_advanced(
             &canary,
-            snap_idx.saturating_sub(2),
-            "armed node purges its own log",
+            canary_selected_baseline.unwrap_or(0),
+            "armed canary selects its own snapshot past its baseline",
         )
         .await;
+        wait_purged_at_least(
+            &canary,
+            canary_purged_baseline.map(|idx| idx + 1).unwrap_or(0),
+            "armed canary purges its own log past its baseline",
+        )
+        .await;
+        assert!(
+            canary.as_leader_id().is_err(),
+            "canary remains a follower through its purge"
+        );
+
+        // Build status active and no snapshot errors on the canary.
+        let (canary_status, canary_cluster) = canary.snapshot_status().await;
+        assert!(
+            canary.policy.snapshot_build_enabled(),
+            "canary builds stay active (armed, fleet confirmed)"
+        );
+        assert!(
+            canary_cluster.build_active,
+            "canary reports buildActive true in the armed window"
+        );
+        assert_eq!(
+            canary_cluster.build_inactive_reason,
+            None,
+            "canary reports no build inhibition"
+        );
+        assert!(
+            canary_status.last_error.is_none(),
+            "canary reports no snapshot error: {:?}",
+            canary_status.last_error
+        );
+        assert_eq!(
+            canary_status.build_failures,
+            canary_failures_baseline,
+            "canary records no new snapshot build failure"
+        );
 
         for (idx, baseline_snapshot, baseline_spawns) in disarmed_baselines {
             let n = &nodes[idx];
             // Proof of NO local build during the disarmed window — the
-            // property §3.1/1.4 actually requires — replacing the old
-            // `current_snapshot_index().is_none()` assertion, which could
-            // not tell a locally BUILT snapshot from one INSTALLED from
-            // the armed canary: both set the selected-snapshot pointer
-            // (B5 build commit in build_snapshot_generation vs I4 install
-            // commit in install_snapshot). If leadership migrated to the
-            // canary during the disarm restarts, the canary legitimately
-            // sends its snapshot and this node installs it (reception is
-            // not gated by the build switch, design §2.3). What remains
-            // forbidden is a local BUILD and any SEND, asserted per node
-            // id:
-            // - no background build spawned since the restart: the spawn
-            //   counter moves only in try_create_snapshot_builder case 3,
-            //   past the build-enabled preflight;
-            // - no build of either lane (background or synchronous)
-            //   committed a selection: the shared B5 commit sets
-            //   built_duration_ms, which only an install or a recovery
-            //   clears.
+            // property §3.1/1.4 actually requires. The committed-build
+            // counter is asserted against the fresh store's ABSOLUTE zero
+            // (captured at restart, before any write), so a startup build
+            // can no longer hide inside a post-restart baseline; it covers
+            // both lanes (the background spawn and the synchronous builder
+            // share the B5 commit in build_snapshot_generation) and an
+            // install never clears it, unlike built_duration_ms.
+            assert_eq!(
+                n.snapshot_builds_committed(),
+                0,
+                "unarmed node {idx} committed no local snapshot build since its restart"
+            );
             assert_eq!(
                 n.store.snapshot_build_spawns.load(Ordering::SeqCst),
                 baseline_spawns,
@@ -39926,18 +40095,21 @@ mod peer_tls_11h_tests {
             );
             // A snapshot present now is either the one restored from disk
             // at the disarmed restart (the baseline) or one INSTALLED from
-            // the armed canary after a leadership migration: accept the
-            // install explicitly and require the receive-side evidence, so
-            // a locally built snapshot can never satisfy this branch. (No
-            // purge assertion here: an install also advances the purged
+            // an armed sender: accept the install only through
+            // committed-install evidence — the I4 commit counter, received
+            // bytes, and the committed install index matching the selected
+            // pointer — so a locally built snapshot can never satisfy this
+            // branch (the zero committed-build counter above excludes it).
+            // (No purge assertion here: an install also advances the purged
             // pointer, so only the canary's own build+purge is asserted,
             // above.)
             let current = current_snapshot_index(n).await;
             if current.is_some() && current != baseline_snapshot {
                 assert!(
-                    n.install_snapshot_call_count() >= 1
-                        && n.snapshot_transfer_bytes_received() > 0,
-                    "unarmed node {idx} holds a non-local snapshot without install evidence"
+                    n.install_snapshot_commits() >= 1
+                        && n.snapshot_transfer_bytes_received() > 0
+                        && n.last_committed_install_index() == current,
+                    "unarmed node {idx} holds a non-local snapshot without committed install evidence"
                 );
             }
             assert_eq!(
