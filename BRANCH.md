@@ -68,6 +68,13 @@ evidence runs on that candidate and is replayed after any later change.
   - [ ] Builder lane (Muse Ember 1.1 max): `validate_snapshot_gates()` rule of §2.3,
         matrices of §2.3/§4.2 incl. fixture-build strict case and standalone refusal.
   - [ ] Cross-family review (Codex Sol medium) on the builder head.
+  - [ ] Review fix round 2 (Codex rev1 findings 1-7): h10 unarmed-leader canary
+        proof with a committed-local-build counter (both lanes, install-surviving,
+        fresh-store zero baseline); committed-install (I4) evidence in h5d/h11/h12;
+        observed per-target send refusal in h11; admission→fleet-confirmation
+        gating window in h12; complete §4.2 unit matrices over TLS mode × node
+        mode × both switches with exact refusal diagnostics; strict-join
+        downstream peer-TLS context in snapshot-join.test.ts.
 - [ ] **Lot 2 — Lab evidence on the candidate**
   - [ ] §4.3 scenarios (written in 11k-0, not yet passing with snapshots on) green on the candidate.
   - [ ] Replay all evidence after the last change (candidate rule).
