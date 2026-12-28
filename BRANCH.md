@@ -90,6 +90,17 @@ evidence runs on that candidate and is replayed after any later change.
         unconfirmed, build-gated, zero committed builds) before release. No local
         build/test per brief (rustfmt parse/format check only); CI replay on the
         pushed head remains the evidence gate.
+  - [x] Review fix round 4 (rev3 findings 1-2): h5d keeps the exact log id
+        returned by the successful post-install `client_write` and requires the
+        restarted follower to apply a prefix containing that entry (no more log
+        tail sampled from a locally reported leader); h11 records test-only
+        refusal evidence at the send gate (target, session vote, fleet and
+        switch state from the same gate evaluation) and requires a NEW refusal
+        matching the pinned leader+term with the fleet gate open and the switch
+        off, then re-verifies the pin after observation; the bounded fleet-gate
+        poll, zero-reception checks and recovery assertions are unchanged. No
+        local build/test per brief (rustfmt parse/format check only); CI replay
+        on the pushed head remains the evidence gate.
 - [ ] **Lot 2 — Lab evidence on the candidate**
   - [ ] §4.3 scenarios (written in 11k-0, not yet passing with snapshots on) green on the candidate.
   - [ ] Replay all evidence after the last change (candidate rule).
