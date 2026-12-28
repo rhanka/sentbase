@@ -923,6 +923,13 @@ struct SnapshotRuntimePolicy {
     transfer_bytes_sent: AtomicU64,
     transfer_bytes_received: AtomicU64,
     learner_snapshot_probe_refusals: AtomicU64,
+    /// Per-target count of `full_snapshot` calls refused by the local
+    /// build-and-send gate (design §1.2/§2.3): the sender refuses before
+    /// dialing, so replication backs off without stopping `RaftCore`.
+    /// Tests use it to prove a disarmed leader ATTEMPTED and refused a
+    /// send to a specific peer, which zero received bytes alone cannot.
+    #[cfg(any(test, feature = "test-forward-auth"))]
+    snapshot_send_refusals: std::sync::Mutex<BTreeMap<OpenDbRaftNodeId, u64>>,
     active_transfers: std::sync::Mutex<ActiveTransferTelemetry>,
 }
 
@@ -959,6 +966,8 @@ impl SnapshotRuntimePolicy {
             transfer_bytes_sent: AtomicU64::new(0),
             transfer_bytes_received: AtomicU64::new(0),
             learner_snapshot_probe_refusals: AtomicU64::new(0),
+            #[cfg(any(test, feature = "test-forward-auth"))]
+            snapshot_send_refusals: std::sync::Mutex::new(BTreeMap::new()),
             active_transfers: std::sync::Mutex::new(ActiveTransferTelemetry::default()),
         };
         if build {
@@ -1002,6 +1011,8 @@ impl SnapshotRuntimePolicy {
             transfer_bytes_sent: AtomicU64::new(0),
             transfer_bytes_received: AtomicU64::new(0),
             learner_snapshot_probe_refusals: AtomicU64::new(0),
+            #[cfg(any(test, feature = "test-forward-auth"))]
+            snapshot_send_refusals: std::sync::Mutex::new(BTreeMap::new()),
             active_transfers: std::sync::Mutex::new(ActiveTransferTelemetry::default()),
         };
         policy.lock_cluster().fixture_permission = config.snapshots_permitted;
@@ -1365,6 +1376,29 @@ impl SnapshotRuntimePolicy {
     #[allow(dead_code)]
     fn durable_latch(&self) -> Option<SnapshotClusterVersionLatch> {
         self.lock_cluster().latch.clone()
+    }
+
+    /// Record one `full_snapshot` call refused by the local build-and-send
+    /// gate for `target` (test/fixture builds only).
+    #[cfg(any(test, feature = "test-forward-auth"))]
+    fn record_snapshot_send_refusal(&self, target: OpenDbRaftNodeId) {
+        let mut refusals = self
+            .snapshot_send_refusals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *refusals.entry(target).or_insert(0) += 1;
+    }
+
+    /// How many `full_snapshot` calls the local build-and-send gate refused
+    /// for `target` on this node (test only).
+    #[cfg(test)]
+    fn snapshot_send_refusals_to(&self, target: OpenDbRaftNodeId) -> u64 {
+        self.snapshot_send_refusals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&target)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Classify a peer JSON RPC response for D-3 suppression (design §9.2,
@@ -10904,6 +10938,8 @@ impl RaftNetworkV2<RootRangeTypeConfig> for TcpRaftNetwork {
         // `StreamingError::Unreachable` so replication backs off
         // without stopping `RaftCore`.
         if !self.policy.snapshot_build_enabled() {
+            #[cfg(any(test, feature = "test-forward-auth"))]
+            self.policy.record_snapshot_send_refusal(self.target);
             let message = format!(
                 "root range raft peer {} at {} cannot receive snapshots: snapshots are disabled in milestone 1, vote {vote}",
                 self.target, self.node.addr
@@ -40227,6 +40263,13 @@ mod peer_tls_11h_tests {
         // Lag the follower, then write until the leader builds a snapshot
         // and purges past the follower's prefix (h5c pattern). A pending
         // placeholder keeps `servers` position-aligned while it is down.
+        // The pre-shutdown applied position is the stranding baseline: the
+        // leader must purge beyond it.
+        let lag_baseline = nodes[lag_idx]
+            .published_prefix()
+            .last_applied
+            .map(|id| id.index)
+            .unwrap_or(0);
         {
             let lagging = nodes[lag_idx].clone();
             let server = servers.remove(lag_idx);
@@ -40256,6 +40299,10 @@ mod peer_tls_11h_tests {
         )
         .await;
         let purged_idx = purged.index;
+        assert!(
+            purged_idx > lag_baseline,
+            "leader purged beyond the lagging follower's pre-shutdown position (purged {purged_idx} > lagging {lag_baseline})"
+        );
 
         // Switch snapshots off on leader + other follower (restart with
         // build_armed=false), then restart the lagging follower armed.
@@ -40313,15 +40360,73 @@ mod peer_tls_11h_tests {
         }
         let lagging = nodes[lag_idx].clone();
 
-        // Stranded half: with every potential sender disarmed the follower
-        // cannot install past the purge point. The bounded window is far
-        // beyond in-process replication latency, so a send would have
-        // landed long before the assertions run.
-        tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+        // Stranded half: establish a LIVE disarmed leader with quorum whose
+        // purge boundary is beyond the lagging follower, then observe a
+        // snapshot-send attempt REFUSED for that peer during the phase.
+        // Zero received bytes alone would also pass while no leader exists
+        // or replication never attempts a send.
+        let disarmed = [leader_idx, other_idx];
+        let phase_deadline = Instant::now() + std::time::Duration::from_secs(60);
+        let refusals_baseline = loop {
+            let current = nodes.iter().position(|n| n.as_leader_id().is_ok());
+            if let Some(idx) = current.filter(|i| disarmed.contains(i)) {
+                if nodes[idx].ensure_linearizable_leader().await.is_ok() {
+                    let leader_purged = last_purged_log_id(&nodes[idx])
+                        .await
+                        .map(|id| id.index)
+                        .unwrap_or(0);
+                    let lag_applied_now = lagging
+                        .published_prefix()
+                        .last_applied
+                        .map(|id| id.index)
+                        .unwrap_or(0);
+                    if leader_purged > lag_applied_now && leader_purged > lag_baseline {
+                        break disarmed
+                            .iter()
+                            .map(|i| nodes[*i].policy.snapshot_send_refusals_to(lag_idx as u64))
+                            .sum::<u64>();
+                    }
+                }
+                // The live disarmed leader has not purged past the lagging
+                // follower: campaign the original leader, whose purge
+                // boundary was asserted beyond it above.
+                let _ = nodes[leader_idx].raft.trigger().elect(false).await;
+            } else if current.is_none() {
+                let _ = nodes[leader_idx].raft.trigger().elect(false).await;
+            }
+            assert!(
+                Instant::now() < phase_deadline,
+                "timed out establishing a live disarmed leader with quorum and a purge boundary beyond the lagging follower"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
+        // A send attempt for the lagging peer must be observed and REFUSED
+        // during the phase: the per-target refusal counter on the disarmed
+        // senders advances past the baseline captured above.
+        let refusal_deadline = Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let refusals = disarmed
+                .iter()
+                .map(|i| nodes[*i].policy.snapshot_send_refusals_to(lag_idx as u64))
+                .sum::<u64>();
+            if refusals > refusals_baseline {
+                break;
+            }
+            assert!(
+                Instant::now() < refusal_deadline,
+                "timed out waiting for a disarmed leader to attempt and refuse a snapshot send to the lagging peer"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
         assert_eq!(
             lagging.install_snapshot_call_count(),
             0,
             "stranded follower installs nothing while senders are disarmed"
+        );
+        assert_eq!(
+            lagging.install_snapshot_commits(),
+            0,
+            "stranded follower commits no install while senders are disarmed"
         );
         assert_eq!(
             lagging.snapshot_transfer_bytes_received(),
@@ -40353,16 +40458,24 @@ mod peer_tls_11h_tests {
         let deadline = Instant::now() + std::time::Duration::from_secs(90);
         loop {
             if lagging.install_snapshot_call_count() >= 1
+                && lagging.install_snapshot_commits() >= 1
                 && lagging.snapshot_transfer_bytes_received() > 0
             {
                 break;
             }
             assert!(
                 Instant::now() < deadline,
-                "timed out waiting for the stranded follower to install after re-arm"
+                "timed out waiting for the stranded follower to commit an install after re-arm"
             );
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
+        let installed_index = lagging
+            .last_committed_install_index()
+            .expect("a committed install records its snapshot index");
+        assert!(
+            installed_index > lag_baseline,
+            "the committed install covers the purge boundary (installed {installed_index} > lagging {lag_baseline})"
+        );
         wait_snapshot_selected(&lagging, "stranded follower installed snapshot").await;
         for tx in 100..106u64 {
             write_with_retry(&nodes, tx, "post-rearm", std::time::Duration::from_secs(30)).await;
