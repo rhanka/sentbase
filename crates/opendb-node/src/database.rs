@@ -8185,13 +8185,45 @@ mod session_txn {
             })
             .await
             .expect("learner 99 peer port accepts connections before add_learner");
-            tokio::time::timeout(
-                StdDuration::from_secs(30),
-                rrs[leader_id as usize].add_learner(99, a99.to_string(), false),
-            )
-            .await
-            .expect("add_learner must not time out")
-            .expect("add learner 99");
+            // D-22 admission: an `add_learner` attempt's forward probe
+            // triggers the candidate's reverse PeerHello, whose evidence
+            // lands asynchronously on the leader. Wait (bounded) for
+            // fresh bidirectional evidence, then re-attempt until admitted.
+            let leader_tls = rrs[leader_id as usize]
+                .peer_tls()
+                .expect("leader peer tls runtime");
+            let admit_deadline = std::time::Instant::now() + StdDuration::from_secs(30);
+            loop {
+                let remaining =
+                    admit_deadline.saturating_duration_since(std::time::Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "add learner 99: D-22 admission timed out"
+                );
+                match tokio::time::timeout(
+                    remaining,
+                    rrs[leader_id as usize].add_learner(99, a99.to_string(), false),
+                )
+                .await
+                {
+                    Ok(Ok(())) => break,
+                    Ok(Err(err)) => {
+                        while !leader_tls.has_fresh_candidate_evidence(
+                            99,
+                            &a99.to_string(),
+                            std::time::Instant::now(),
+                        ) {
+                            assert!(
+                                std::time::Instant::now() < admit_deadline,
+                                "add learner 99: {err}"
+                            );
+                            tokio::time::sleep(StdDuration::from_millis(50)).await;
+                        }
+                        tokio::time::sleep(StdDuration::from_millis(50)).await;
+                    }
+                    Err(_) => panic!("add learner 99 timed out"),
+                }
+            }
             tokio::time::timeout(StdDuration::from_secs(30), async {
                 loop {
                     let want = rrs[leader_id as usize]
