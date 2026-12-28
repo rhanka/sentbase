@@ -8171,6 +8171,20 @@ mod session_txn {
             let t99 = tokio::spawn(async move {
                 let _ = srv99_serve.serve(a99).await;
             });
+            // `serve` binds inside the spawned task: wait (bounded) until
+            // the peer port accepts a connection before `add_learner`
+            // sends its PeerHello, so a slow spawn cannot exhaust the
+            // candidate PeerHello retry budget (connection refused).
+            tokio::time::timeout(StdDuration::from_secs(30), async {
+                loop {
+                    if tokio::net::TcpStream::connect(a99).await.is_ok() {
+                        break;
+                    }
+                    tokio::time::sleep(StdDuration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("learner 99 peer port accepts connections before add_learner");
             tokio::time::timeout(
                 StdDuration::from_secs(30),
                 rrs[leader_id as usize].add_learner(99, a99.to_string(), false),
