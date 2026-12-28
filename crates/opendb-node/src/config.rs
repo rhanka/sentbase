@@ -1695,132 +1695,204 @@ pub(crate) mod tests {
         }
     }
 
-    // Enablement design §2.3 shipping matrix, asserted cell by cell
-    // (design §4.2 unit row): TLS mode (unset/off/permissive/strict) x node
-    // mode (genesis member, `--join`, standalone) x master switch. The test
-    // switch is refused in every cell of a shipping build. `--join` with
-    // `strict` counts as Raft mode (decision Q8). Accepted cells keep
-    // `snapshots_permitted` false (production permission is runtime) with
-    // `build_armed` true.
+    // Enablement design §2.3/§4.2 unit matrix, exercised cell by cell in
+    // both build types: TLS mode (unset/off/permissive/strict) x node mode
+    // (genesis member, `--join`, standalone) x master switch x test switch.
+    // Every cell carries an explicit expected result, and every refusal is
+    // asserted on its COMPLETE message — both variable names and the exact
+    // labeled found TLS/node modes — never a free substring that could
+    // match the rule text instead of the found values. `--join` with
+    // `strict` counts as Raft mode (decision Q8).
+    const MATRIX_GENESIS_PEERS: &str = "0=127.0.0.1:7001,1=127.0.0.1:7002,2=127.0.0.1:7003";
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum MatrixTls {
+        Unset,
+        Off,
+        Permissive,
+        Strict,
+    }
+
+    impl MatrixTls {
+        const ALL: [MatrixTls; 4] = [Self::Unset, Self::Off, Self::Permissive, Self::Strict];
+
+        fn flag(self) -> Option<&'static str> {
+            match self {
+                Self::Unset => None,
+                Self::Off => Some("--peer-tls-mode=off"),
+                Self::Permissive => Some("--peer-tls-mode=permissive"),
+                Self::Strict => Some("--peer-tls-mode=strict"),
+            }
+        }
+
+        fn found(self) -> &'static str {
+            match self {
+                Self::Unset => "unset",
+                Self::Off => "off",
+                Self::Permissive => "permissive",
+                Self::Strict => "strict",
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum MatrixMode {
+        Genesis,
+        Join,
+        Standalone,
+    }
+
+    impl MatrixMode {
+        const ALL: [MatrixMode; 3] = [Self::Genesis, Self::Join, Self::Standalone];
+
+        fn found(self) -> &'static str {
+            match self {
+                Self::Genesis => "raft (genesis)",
+                Self::Join => "raft (--join)",
+                Self::Standalone => "standalone",
+            }
+        }
+    }
+
+    /// Explicit expected result of one matrix cell.
+    #[allow(dead_code)] // RefuseFixtureSwitch is only constructed in shipping builds.
+    enum MatrixExpect {
+        Accept { permitted: bool, armed: bool },
+        RefuseMaster { found_tls: &'static str, found_mode: &'static str },
+        RefuseFixtureSwitch,
+    }
+
+    fn accept(permitted: bool, armed: bool) -> MatrixExpect {
+        MatrixExpect::Accept { permitted, armed }
+    }
+
+    fn refuse_master(tls: MatrixTls, mode: MatrixMode) -> MatrixExpect {
+        MatrixExpect::RefuseMaster { found_tls: tls.found(), found_mode: mode.found() }
+    }
+
+    fn matrix_args(tls: MatrixTls, mode: MatrixMode, master: bool, test: bool) -> Vec<String> {
+        let mut args = vec![
+            "opendb-node".to_owned(),
+            format!("--node-id={}", if mode == MatrixMode::Join { 3 } else { 0 }),
+            format!("--raft-snapshots={}", if master { "on" } else { "off" }),
+            format!("--test-raft-snapshots={}", if test { "on" } else { "off" }),
+        ];
+        match mode {
+            MatrixMode::Genesis => args.push(format!("--initial-peers={MATRIX_GENESIS_PEERS}")),
+            MatrixMode::Join => {
+                args.push("--join".to_owned());
+                args.push(format!("--initial-peers={MATRIX_GENESIS_PEERS}"));
+            }
+            MatrixMode::Standalone => {}
+        }
+        if let Some(flag) = tls.flag() {
+            args.push(flag.to_owned());
+        }
+        args
+    }
+
+    /// The complete master-rule refusal message for the given found values
+    /// (mirrors `validate_snapshot_gates`; the release target pins the same
+    /// text, so an exact match here is intentional).
+    fn master_refusal_message(found_tls: &str, found_mode: &str) -> String {
+        format!(
+            "invalid input: OPENDB_RAFT_SNAPSHOTS=on is accepted only in Raft mode with OPENDB_PEER_TLS_MODE=strict, or in a fixture build with OPENDB_TEST_RAFT_SNAPSHOTS=on; found OPENDB_PEER_TLS_MODE={found_tls}, node mode={found_mode}"
+        )
+    }
+
+    /// Run one matrix cell and assert its explicit expected result,
+    /// including the complete refusal message where the cell is refused.
+    fn run_matrix_cell(
+        build: &str,
+        fixture_build: bool,
+        tls: MatrixTls,
+        mode: MatrixMode,
+        master: bool,
+        test: bool,
+        expect: MatrixExpect,
+    ) {
+        let args = matrix_args(tls, mode, master, test);
+        let cell = format!(
+            "{build} build, TLS={}, mode={}, master={master}, test={test}",
+            tls.found(),
+            mode.found()
+        );
+        let config = parse_config_isolated(args.iter().map(String::as_str));
+        assert_eq!(
+            config.snapshot_test_enabled().unwrap(),
+            test && fixture_build,
+            "{cell}: test-switch resolution"
+        );
+        match expect {
+            MatrixExpect::Accept { permitted, armed } => {
+                let validated = config
+                    .validate_snapshot_gates()
+                    .unwrap_or_else(|e| panic!("{cell} must be accepted: {e}"));
+                assert_eq!(validated.snapshots_permitted, permitted, "{cell}: permission");
+                assert_eq!(validated.build_armed, armed, "{cell}: arm");
+            }
+            MatrixExpect::RefuseMaster { found_tls, found_mode } => {
+                let msg = format!("{cell} must be refused");
+                let err = config.validate_snapshot_gates().expect_err(&msg).to_string();
+                assert_eq!(
+                    err,
+                    master_refusal_message(found_tls, found_mode),
+                    "{cell}: complete refusal message"
+                );
+            }
+            MatrixExpect::RefuseFixtureSwitch => {
+                let msg = format!("{cell} must be refused");
+                let err = config.validate_snapshot_gates().expect_err(&msg).to_string();
+                assert_eq!(
+                    err,
+                    "invalid input: OPENDB_TEST_RAFT_SNAPSHOTS requires a test-forward-auth fixture build",
+                    "{cell}: fixture-only refusal message"
+                );
+            }
+        }
+    }
+
     #[cfg(not(feature = "test-forward-auth"))]
     #[test]
     fn snapshot_gate_matrix_in_shipping_build() {
-        const GENESIS_PEERS: &str = "0=127.0.0.1:7001,1=127.0.0.1:7002,2=127.0.0.1:7003";
-        let peers_arg = format!("--initial-peers={GENESIS_PEERS}");
-
-        fn snapshot_err(args: &[&str]) -> String {
-            parse_config_isolated(args.iter().copied())
-                .validate_snapshot_gates()
-                .expect_err("cell must be refused")
-                .to_string()
-        }
-
-        fn assert_refusal_names_both_variables(err: &str, found_tls: &str, found_mode: &str) {
-            assert!(
-                err.contains("OPENDB_RAFT_SNAPSHOTS=on"),
-                "refusal must name the master switch: {err}"
-            );
-            assert!(
-                err.contains(&format!("OPENDB_PEER_TLS_MODE={found_tls}")),
-                "refusal must name OPENDB_PEER_TLS_MODE and the mode found ({found_tls}): {err}"
-            );
-            assert!(
-                err.contains(found_mode),
-                "refusal must name the node mode found ({found_mode}): {err}"
-            );
-        }
-
-        // Master on, TLS unset/off/permissive: refused in every node mode.
-        for tls_arg in [
-            None,
-            Some("--peer-tls-mode=off"),
-            Some("--peer-tls-mode=permissive"),
-        ] {
-            let found_tls = match tls_arg {
-                None => "unset",
-                Some("--peer-tls-mode=off") => "off",
-                _ => "permissive",
-            };
-            let mut standalone = vec!["opendb-node", "--node-id=0", "--raft-snapshots=on"];
-            let mut genesis = vec![
-                "opendb-node",
-                "--node-id=0",
-                &peers_arg,
-                "--raft-snapshots=on",
-            ];
-            let mut join = vec![
-                "opendb-node",
-                "--node-id=3",
-                "--join",
-                &peers_arg,
-                "--raft-snapshots=on",
-            ];
-            if let Some(tls) = tls_arg {
-                standalone.push(tls);
-                genesis.push(tls);
-                join.push(tls);
+        // Explicit per-cell expectations for a shipping build (no fixture
+        // permission). The test switch is refused in EVERY cell — including
+        // both-switches-on, where the fixture-only message (not the master
+        // refusal) proves the test switch itself is rejected rather than
+        // masked by the master rule. The master switch is accepted only in
+        // Raft mode with strict TLS (genesis or `--join`, Q8).
+        fn expected(tls: MatrixTls, mode: MatrixMode, master: bool, test: bool) -> MatrixExpect {
+            // Accepted master-on cells: strict TLS in Raft mode — a genesis
+            // member or a `--join` node (Q8), never standalone.
+            let strict_raft = tls == MatrixTls::Strict && mode != MatrixMode::Standalone;
+            match (tls, mode, master, test) {
+                (_, _, _, true) => MatrixExpect::RefuseFixtureSwitch,
+                (_, _, false, false) => accept(false, false),
+                (_, _, true, false) if strict_raft => accept(false, true),
+                (tls, mode, true, false) => refuse_master(tls, mode),
             }
-            assert_refusal_names_both_variables(
-                &snapshot_err(&standalone),
-                found_tls,
-                "standalone",
-            );
-            assert_refusal_names_both_variables(
-                &snapshot_err(&genesis),
-                found_tls,
-                "raft (genesis)",
-            );
-            assert_refusal_names_both_variables(&snapshot_err(&join), found_tls, "raft (--join)");
         }
 
-        // Master on + strict: accepted in Raft mode (genesis and `--join`,
-        // Q8), refused standalone even with strict.
-        for (label, args) in [
-            (
-                "genesis",
-                vec![
-                    "opendb-node",
-                    "--node-id=0",
-                    peers_arg.as_str(),
-                    "--peer-tls-mode=strict",
-                    "--raft-snapshots=on",
-                ],
-            ),
-            (
-                "join",
-                vec![
-                    "opendb-node",
-                    "--node-id=3",
-                    "--join",
-                    peers_arg.as_str(),
-                    "--peer-tls-mode=strict",
-                    "--raft-snapshots=on",
-                ],
-            ),
-        ] {
-            let config = parse_config_isolated(args.iter().copied());
-            let validated = config
-                .validate_snapshot_gates()
-                .unwrap_or_else(|e| panic!("{label} + strict + master on must be accepted: {e}"));
-            assert!(
-                !validated.snapshots_permitted,
-                "{label}: shipping build keeps snapshots_permitted false"
-            );
-            assert!(validated.build_armed, "{label}: master on arms the build");
-            assert!(
-                !config.snapshot_test_enabled().unwrap(),
-                "{label}: test switch off so test permission stays off"
-            );
+        for tls in MatrixTls::ALL {
+            for mode in MatrixMode::ALL {
+                for master in [false, true] {
+                    for test in [false, true] {
+                        run_matrix_cell(
+                            "shipping",
+                            false,
+                            tls,
+                            mode,
+                            master,
+                            test,
+                            expected(tls, mode, master, test),
+                        );
+                    }
+                }
+            }
         }
-        let strict_standalone = snapshot_err(&[
-            "opendb-node",
-            "--node-id=0",
-            "--peer-tls-mode=strict",
-            "--raft-snapshots=on",
-        ]);
-        assert_refusal_names_both_variables(&strict_standalone, "strict", "standalone");
 
-        // Forwarding stays refused in the same strict Raft cell (11k-1).
+        // Forwarding stays refused in the strict Raft cell (11k-1).
+        let peers_arg = format!("--initial-peers={MATRIX_GENESIS_PEERS}");
         let forward_strict = parse_config_isolated([
             "opendb-node",
             "--node-id=0",
@@ -1832,191 +1904,47 @@ pub(crate) mod tests {
             forward_strict.validate_forwarding_gates().is_err(),
             "forwarding stays refused under strict in 11k-1"
         );
-
-        let test_only =
-            parse_config_isolated(["opendb-node", "--node-id=0", "--test-raft-snapshots=on"]);
-        let err = test_only
-            .validate_snapshot_gates()
-            .expect_err("shipping build refuses OPENDB_TEST_RAFT_SNAPSHOTS=on");
-        assert!(
-            err.to_string().contains("test-forward-auth"),
-            "unexpected error: {err}"
-        );
-
-        let both = parse_config_isolated([
-            "opendb-node",
-            "--node-id=0",
-            "--test-raft-snapshots=on",
-            "--raft-snapshots=on",
-        ]);
-        assert!(
-            both.validate_snapshot_gates().is_err(),
-            "shipping build refuses both switches on"
-        );
-
-        let both_off = parse_config_isolated([
-            "opendb-node",
-            "--node-id=0",
-            "--test-raft-snapshots=off",
-            "--raft-snapshots=off",
-        ]);
-        let cfg = both_off
-            .validate_snapshot_gates()
-            .expect("both off allowed");
-        assert!(!cfg.snapshots_permitted);
-        assert!(!cfg.build_armed);
-        assert!(!both_off.snapshot_test_enabled().unwrap());
     }
 
     #[cfg(feature = "test-forward-auth")]
     #[test]
     fn snapshot_gate_matrix_in_fixture_build() {
-        // Master on while test switch off is refused.
-        let master_only =
-            parse_config_isolated(["opendb-node", "--node-id=0", "--raft-snapshots=on"]);
-        let err = master_only
-            .validate_snapshot_gates()
-            .expect_err("master on without test switch must fail");
-        assert!(
-            err.to_string().contains("OPENDB_TEST_RAFT_SNAPSHOTS=on"),
-            "unexpected error: {err}"
-        );
-
-        // Test switch on + master off => permitted (install-capable), build_configured = false.
-        let install_only = parse_config_isolated([
-            "opendb-node",
-            "--node-id=0",
-            "--test-raft-snapshots=on",
-            "--raft-snapshots=off",
-        ]);
-        let cfg = install_only
-            .validate_snapshot_gates()
-            .expect("test on + master off allowed");
-        assert!(cfg.snapshots_permitted);
-        assert!(!cfg.build_armed);
-        assert!(install_only.snapshot_test_enabled().unwrap());
-
-        // Test switch on + master on => permitted + armed (build_configured = true).
-        let armed = parse_config_isolated([
-            "opendb-node",
-            "--node-id=0",
-            "--test-raft-snapshots=on",
-            "--raft-snapshots=on",
-        ]);
-        let cfg = armed
-            .validate_snapshot_gates()
-            .expect("both switches on allowed in fixture build");
-        assert!(cfg.snapshots_permitted);
-        assert!(cfg.build_armed);
-        assert!(armed.snapshot_test_enabled().unwrap());
-
-        // Both off => not permitted.
-        let disabled = parse_config_isolated([
-            "opendb-node",
-            "--node-id=0",
-            "--test-raft-snapshots=off",
-            "--raft-snapshots=off",
-        ]);
-        let cfg = disabled
-            .validate_snapshot_gates()
-            .expect("both off allowed");
-        assert!(!cfg.snapshots_permitted);
-        assert!(!cfg.build_armed);
-        assert!(!disabled.snapshot_test_enabled().unwrap());
-
-        // Enablement design §2.3: the one fixture case that changes. A
-        // fixture build accepts master on with `strict` in Raft mode and
-        // the test switch off, on the production path: permission stays
-        // false, the arm is true. `--join` counts as Raft mode (Q8).
-        let peers_arg = "--initial-peers=0=127.0.0.1:7001,1=127.0.0.1:7002,2=127.0.0.1:7003";
-        for (label, args) in [
-            (
-                "genesis",
-                vec![
-                    "opendb-node",
-                    "--node-id=0",
-                    peers_arg,
-                    "--peer-tls-mode=strict",
-                    "--raft-snapshots=on",
-                ],
-            ),
-            (
-                "join",
-                vec![
-                    "opendb-node",
-                    "--node-id=3",
-                    "--join",
-                    peers_arg,
-                    "--peer-tls-mode=strict",
-                    "--raft-snapshots=on",
-                ],
-            ),
-        ] {
-            let config = parse_config_isolated(args.iter().copied());
-            let cfg = config.validate_snapshot_gates().unwrap_or_else(|e| {
-                panic!("fixture {label} + strict + master on (test off) must pass: {e}")
-            });
-            assert!(
-                !cfg.snapshots_permitted,
-                "{label}: test switch off => no fixture permission"
-            );
-            assert!(cfg.build_armed, "{label}: master on arms the build");
-            assert!(!config.snapshot_test_enabled().unwrap());
+        // Explicit per-cell expectations for a fixture build. The test
+        // switch grants the fixture permission in EVERY cell (the master
+        // switch only adds the arm); with the test switch off, the master
+        // switch is accepted only in Raft mode with strict TLS — the one
+        // §2.3 case that changed — and refused everywhere else, including
+        // `--join` with off/permissive/unset TLS and standalone with strict.
+        fn expected(tls: MatrixTls, mode: MatrixMode, master: bool, test: bool) -> MatrixExpect {
+            // Accepted master-on cells with the test switch off: strict TLS
+            // in Raft mode — a genesis member or a `--join` node (Q8), never
+            // standalone; this is the one §2.3 case that changed.
+            let strict_raft = tls == MatrixTls::Strict && mode != MatrixMode::Standalone;
+            match (tls, mode, master, test) {
+                (_, _, false, true) => accept(true, false),
+                (_, _, true, true) => accept(true, true),
+                (_, _, false, false) => accept(false, false),
+                (_, _, true, false) if strict_raft => accept(false, true),
+                (tls, mode, true, false) => refuse_master(tls, mode),
+            }
         }
 
-        // Without `strict` the fixture build still requires the test
-        // switch in Raft mode (unchanged), and refuses standalone even
-        // with `strict`.
-        let raft_no_strict = parse_config_isolated([
-            "opendb-node",
-            "--node-id=0",
-            peers_arg,
-            "--raft-snapshots=on",
-        ]);
-        let err = raft_no_strict
-            .validate_snapshot_gates()
-            .expect_err("fixture Raft master on without strict or test switch must fail");
-        assert!(
-            err.to_string().contains("OPENDB_PEER_TLS_MODE=unset"),
-            "unexpected error: {err}"
-        );
-
-        let strict_standalone = parse_config_isolated([
-            "opendb-node",
-            "--node-id=0",
-            "--peer-tls-mode=strict",
-            "--raft-snapshots=on",
-        ]);
-        let err = strict_standalone
-            .validate_snapshot_gates()
-            .expect_err("fixture standalone master on must fail even with strict");
-        assert!(
-            err.to_string().contains("OPENDB_PEER_TLS_MODE=strict")
-                && err.to_string().contains("standalone"),
-            "unexpected error: {err}"
-        );
-
-        // Brief matrix cell: a fixture build with the test switch on
-        // accepts the master switch in Raft mode under an explicit
-        // non-strict TLS mode — the fixture path does not read the TLS
-        // mode, so behavior without `strict` is unchanged.
-        for tls_arg in ["--peer-tls-mode=off", "--peer-tls-mode=permissive"] {
-            let config = parse_config_isolated([
-                "opendb-node",
-                "--node-id=0",
-                peers_arg,
-                tls_arg,
-                "--test-raft-snapshots=on",
-                "--raft-snapshots=on",
-            ]);
-            let cfg = config.validate_snapshot_gates().unwrap_or_else(|e| {
-                panic!("fixture test switch on with {tls_arg} must be accepted: {e}")
-            });
-            assert!(
-                cfg.snapshots_permitted,
-                "{tls_arg}: test switch on grants the fixture permission"
-            );
-            assert!(cfg.build_armed, "{tls_arg}: master on arms the build");
+        for tls in MatrixTls::ALL {
+            for mode in MatrixMode::ALL {
+                for master in [false, true] {
+                    for test in [false, true] {
+                        run_matrix_cell(
+                            "fixture",
+                            true,
+                            tls,
+                            mode,
+                            master,
+                            test,
+                            expected(tls, mode, master, test),
+                        );
+                    }
+                }
+            }
         }
     }
 
