@@ -8847,13 +8847,13 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
                     self.effective_snapshot_max_bytes(),
                 );
                 RootRangeRaftSnapshotBuilder::Synchronous(SynchronousSnapshotBuilder {
-                    store: self.clone(),
+                    store: Box::new(self.clone()),
                     job: Some(job),
                     pin_error: None,
                 })
             }
             Err(error) => RootRangeRaftSnapshotBuilder::Synchronous(SynchronousSnapshotBuilder {
-                store: self.clone(),
+                store: Box::new(self.clone()),
                 job: None,
                 pin_error: Some(error.to_string()),
             }),
@@ -10275,7 +10275,12 @@ struct PrebuiltBuilder {
 /// surface only to the startup caller, never at runtime.
 #[derive(Debug)]
 struct SynchronousSnapshotBuilder {
-    store: RootRangeRaftStore,
+    /// Boxed (2026-12-28): the by-value handle (~30 `Arc` fields) pushed
+    /// the `Synchronous` variant of `RootRangeRaftSnapshotBuilder` past
+    /// clippy's `large_enum_variant` threshold (CI denies warnings). Only
+    /// the header moves to the heap; every `Arc` inside still shares the
+    /// same state, so counter semantics are unchanged.
+    store: Box<RootRangeRaftStore>,
     job: Option<SnapshotBuildJob>,
     pin_error: Option<String>,
 }
