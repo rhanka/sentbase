@@ -327,9 +327,13 @@ impl NodeConfig {
     /// platform keeps its specific reason and is checked first. The raw
     /// TLS setting is read: the gates run before the TLS mode is resolved,
     /// and an unset mode never resolves to `strict`. The test switch is
-    /// unchanged: fixture builds only. Called before any socket is bound.
+    /// unchanged: fixture builds only. The two switches are mutually
+    /// exclusive (rev1 point 1): both ingresses share `forward_addr`, so
+    /// both-on is refused here, before any bind — never arbitrated by a
+    /// bind race. Called before any socket is bound.
     pub fn validate_forwarding_gates(&self) -> OpenDbResult<()> {
-        if Self::parse_switch(&self.forward_writes, "OPENDB_FORWARD_WRITES")? {
+        let master_on = Self::parse_switch(&self.forward_writes, "OPENDB_FORWARD_WRITES")?;
+        if master_on {
             if let Err(reason) = opendb_consensus::not_leader_retry::validate_forwarding_platform()
             {
                 return Err(OpenDbError::InvalidInput(format!(
@@ -359,11 +363,16 @@ impl NodeConfig {
                 )));
             }
         }
-        if Self::parse_switch(&self.test_forward_writes, "OPENDB_TEST_FORWARD_WRITES")?
-            && !opendb_consensus::TEST_FORWARD_AUTH_ENABLED
-        {
+        let test_on = Self::parse_switch(&self.test_forward_writes, "OPENDB_TEST_FORWARD_WRITES")?;
+        if test_on && !opendb_consensus::TEST_FORWARD_AUTH_ENABLED {
             return Err(OpenDbError::InvalidInput(
                 "OPENDB_TEST_FORWARD_WRITES requires a test-forward-auth fixture build".to_owned(),
+            ));
+        }
+        if master_on && test_on {
+            return Err(OpenDbError::InvalidInput(
+                "OPENDB_FORWARD_WRITES=on and OPENDB_TEST_FORWARD_WRITES=on must not both be on: the production TLS ingress and the fixture ingress share OPENDB_FORWARD_ADDR and cannot run together; enable only one switch"
+                    .to_owned(),
             ));
         }
         Ok(())
@@ -2135,7 +2144,8 @@ pub(crate) mod tests {
     // mode, in both build types. Every cell carries an explicit expected
     // result and refusals assert the COMPLETE message. Evaluation order
     // mirrors `validate_forwarding_gates`: platform first (master on),
-    // then the master rule, then the fixture-only test switch.
+    // then the master rule, then the fixture-only test switch, then the
+    // both-switches exclusion (rev1 point 1).
     fn fwd_matrix_args(tls: MatrixTls, mode: MatrixMode, master: bool, test: bool) -> Vec<String> {
         let mut args = vec![
             "opendb-node".to_owned(),
@@ -2173,6 +2183,7 @@ pub(crate) mod tests {
         },
         RefuseFixtureSwitch,
         RefusePlatform,
+        RefuseBothSwitches,
     }
 
     fn fwd_expected(
@@ -2195,6 +2206,12 @@ pub(crate) mod tests {
         }
         if test && !fixture_build {
             return FwdExpect::RefuseFixtureSwitch;
+        }
+        // Rev1 point 1: both ingresses share forward_addr, so a fixture
+        // build with both switches on (master already accepted above) is
+        // refused by the rule itself, before any bind.
+        if master && test {
+            return FwdExpect::RefuseBothSwitches;
         }
         FwdExpect::Accept
     }
@@ -2244,6 +2261,17 @@ pub(crate) mod tests {
                     err,
                     "invalid input: OPENDB_TEST_FORWARD_WRITES requires a test-forward-auth fixture build",
                     "{cell}: fixture-only refusal message"
+                );
+            }
+            FwdExpect::RefuseBothSwitches => {
+                let err = config
+                    .validate_forwarding_gates()
+                    .expect_err(&format!("{cell} must be refused"))
+                    .to_string();
+                assert_eq!(
+                    err,
+                    "invalid input: OPENDB_FORWARD_WRITES=on and OPENDB_TEST_FORWARD_WRITES=on must not both be on: the production TLS ingress and the fixture ingress share OPENDB_FORWARD_ADDR and cannot run together; enable only one switch",
+                    "{cell}: both-switches refusal message"
                 );
             }
             FwdExpect::RefusePlatform => {

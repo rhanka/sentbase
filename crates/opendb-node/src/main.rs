@@ -147,8 +147,13 @@ async fn node_main() -> anyhow::Result<()> {
     // whole WAL into a projection nothing uses.
     opened_database.configure_write_deadline(config.write_deadline_ms);
     opened_database.configure_not_leader_retry(config.not_leader_retry_ms);
+    // Rev1 point 1: the gate refuses both switches on before bind; the
+    // test origin and fixture ingress below run only in test-only mode,
+    // the production TLS origin/ingress only in master mode.
     #[cfg(feature = "test-forward-auth")]
-    if config.forward_test_enabled().unwrap_or(false) {
+    if config.forward_test_enabled().unwrap_or(false)
+        && !config.forward_enabled().unwrap_or(false)
+    {
         config
             .validate_forward_peers()
             .context("validate forward peer map")?;
@@ -164,7 +169,10 @@ async fn node_main() -> anyhow::Result<()> {
             .set_write_deadline(std::time::Duration::from_millis(config.write_deadline_ms));
     }
     #[cfg(feature = "test-forward-auth")]
-    health_state.set_forward_test_mode(config.forward_test_enabled().unwrap_or(false));
+    health_state.set_forward_test_mode(
+        config.forward_test_enabled().unwrap_or(false)
+            && !config.forward_enabled().unwrap_or(false),
+    );
     // Enablement design §2.7 item 2: the same production switch enables
     // the follower origin role here and the leader ingress below.
     if config
@@ -204,7 +212,9 @@ async fn node_main() -> anyhow::Result<()> {
     // In the fixture build the dedicated ingress runs beside raft RPC
     // with its own slot bound; the node handler executes units locally.
     #[cfg(feature = "test-forward-auth")]
-    if config.forward_test_enabled().unwrap_or(false) {
+    if config.forward_test_enabled().unwrap_or(false)
+        && !config.forward_enabled().unwrap_or(false)
+    {
         use opendb_consensus::forward::{ForwardHandler, ForwardServer};
         use std::collections::HashSet;
         let handler_shared = Arc::clone(&shared);
@@ -226,11 +236,17 @@ async fn node_main() -> anyhow::Result<()> {
             std::time::Duration::from_millis(config.write_deadline_ms),
         ));
         let forward_addr = config.forward_addr;
+        // Bind before announcing, as the production ingress below: a bind
+        // failure is a startup failure, never a background task racing
+        // the TLS ingress for the same address (rev1 point 1).
+        let listener = tokio::net::TcpListener::bind(forward_addr)
+            .await
+            .with_context(|| format!("bind fixture forward ingress on {forward_addr}"))?;
         health_state.set_forwarding_ingress(true, None);
         tracing::info!(%forward_addr, test_forward_mode = true, "forward ingress listening (test fixture build)");
         let health_task = health_state.clone();
         tokio::spawn(async move {
-            if let Err(error) = server.serve(forward_addr).await {
+            if let Err(error) = server.serve_on(listener).await {
                 tracing::error!(?error, %forward_addr, "forward ingress stopped");
                 health_task.set_forwarding_ingress(
                     false,
