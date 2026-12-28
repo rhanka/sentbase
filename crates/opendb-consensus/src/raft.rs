@@ -1901,6 +1901,10 @@ pub(crate) struct RootRangeRaftHarness {
     join_mode: bool,
     raft: Raft<RootRangeTypeConfig, RootRangeRaftStateMachine>,
     members: BTreeMap<OpenDbRaftNodeId, BasicNode>,
+    /// Listen address recorded by `serve_peer_rpc`; fallback self
+    /// advertised address for nodes absent from the static `members`
+    /// map (join mode, design §8.4).
+    serve_addr: std::sync::RwLock<Option<String>>,
     store: RootRangeRaftStore,
     policy: Arc<SnapshotRuntimePolicy>,
     /// Bounded pending/serving/byte admission controller for the peer RPC
@@ -2425,6 +2429,7 @@ impl RootRangeRaftHarness {
             join_mode,
             raft,
             members,
+            serve_addr: std::sync::RwLock::new(None),
             store: harness_store,
             policy,
             peer_admission,
@@ -2557,11 +2562,7 @@ impl RootRangeRaftHarness {
                 .peer_tls
                 .has_fresh_candidate_evidence(node_id, &addr, Instant::now())
             {
-                let advertised_addr = self
-                    .members
-                    .get(&self.node_id)
-                    .map(|n| n.addr.clone())
-                    .unwrap_or_default();
+                let advertised_addr = self.self_advertised_addr();
                 let probe_res = probe_candidate_peer_hello(
                     node_id,
                     &addr,
@@ -3507,7 +3508,28 @@ impl RootRangeRaftHarness {
             .ok_or_else(|| OpenDbError::Storage("root range leader missing".to_string()))
     }
 
+    /// Self advertised address stamped into outbound `PeerHello`
+    /// payloads: the static `members` entry when present, otherwise
+    /// the listen address recorded by `serve_peer_rpc`. Join-mode
+    /// nodes are absent from `members` by design (design §8.4) but
+    /// must still advertise a dialable address, or the leader can
+    /// never record their D-22 reverse PeerHello evidence (candidate
+    /// inbound records require a non-empty advertised address).
+    fn self_advertised_addr(&self) -> String {
+        if let Some(node) = self.members.get(&self.node_id)
+            && !node.addr.is_empty()
+        {
+            return node.addr.clone();
+        }
+        self.serve_addr
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_default()
+    }
+
     pub(crate) async fn serve_peer_rpc(self: Arc<Self>, addr: SocketAddr) -> OpenDbResult<()> {
+        *self.serve_addr.write().unwrap_or_else(|e| e.into_inner()) = Some(addr.to_string());
         let listener = TcpListener::bind(addr).await.map_err(|err| {
             OpenDbError::Storage(format!(
                 "bind root range raft RPC listener on {addr}: {err}"
@@ -4268,11 +4290,7 @@ impl RootRangeRaftHarness {
                         now,
                     );
                 }
-                let advertised_addr = self
-                    .members
-                    .get(&self.node_id)
-                    .map(|n| n.addr.clone())
-                    .unwrap_or_default();
+                let advertised_addr = self.self_advertised_addr();
                 // D-22 reverse probe: when receiving an authorized PeerHello from a
                 // same-cluster node we hold no fresh outbound evidence for, dial it
                 // back at `req.advertised_addr` expecting EXACTLY `req.node_id` (T-3).
