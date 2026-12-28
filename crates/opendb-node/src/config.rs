@@ -1757,8 +1757,14 @@ pub(crate) mod tests {
     /// Explicit expected result of one matrix cell.
     #[allow(dead_code)] // RefuseFixtureSwitch is only constructed in shipping builds.
     enum MatrixExpect {
-        Accept { permitted: bool, armed: bool },
-        RefuseMaster { found_tls: &'static str, found_mode: &'static str },
+        Accept {
+            permitted: bool,
+            armed: bool,
+        },
+        RefuseMaster {
+            found_tls: &'static str,
+            found_mode: &'static str,
+        },
         RefuseFixtureSwitch,
     }
 
@@ -1767,7 +1773,10 @@ pub(crate) mod tests {
     }
 
     fn refuse_master(tls: MatrixTls, mode: MatrixMode) -> MatrixExpect {
-        MatrixExpect::RefuseMaster { found_tls: tls.found(), found_mode: mode.found() }
+        MatrixExpect::RefuseMaster {
+            found_tls: tls.found(),
+            found_mode: mode.found(),
+        }
     }
 
     fn matrix_args(tls: MatrixTls, mode: MatrixMode, master: bool, test: bool) -> Vec<String> {
@@ -1828,12 +1837,21 @@ pub(crate) mod tests {
                 let validated = config
                     .validate_snapshot_gates()
                     .unwrap_or_else(|e| panic!("{cell} must be accepted: {e}"));
-                assert_eq!(validated.snapshots_permitted, permitted, "{cell}: permission");
+                assert_eq!(
+                    validated.snapshots_permitted, permitted,
+                    "{cell}: permission"
+                );
                 assert_eq!(validated.build_armed, armed, "{cell}: arm");
             }
-            MatrixExpect::RefuseMaster { found_tls, found_mode } => {
+            MatrixExpect::RefuseMaster {
+                found_tls,
+                found_mode,
+            } => {
                 let msg = format!("{cell} must be refused");
-                let err = config.validate_snapshot_gates().expect_err(&msg).to_string();
+                let err = config
+                    .validate_snapshot_gates()
+                    .expect_err(&msg)
+                    .to_string();
                 assert_eq!(
                     err,
                     master_refusal_message(found_tls, found_mode),
@@ -1842,7 +1860,10 @@ pub(crate) mod tests {
             }
             MatrixExpect::RefuseFixtureSwitch => {
                 let msg = format!("{cell} must be refused");
-                let err = config.validate_snapshot_gates().expect_err(&msg).to_string();
+                let err = config
+                    .validate_snapshot_gates()
+                    .expect_err(&msg)
+                    .to_string();
                 assert_eq!(
                     err,
                     "invalid input: OPENDB_TEST_RAFT_SNAPSHOTS requires a test-forward-auth fixture build",

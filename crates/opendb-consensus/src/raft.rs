@@ -3315,7 +3315,11 @@ impl RootRangeRaftHarness {
     /// (`None` when no install has committed on this store instance).
     #[cfg(test)]
     pub(crate) fn last_committed_install_index(&self) -> Option<u64> {
-        match self.store.last_committed_install_index.load(Ordering::SeqCst) {
+        match self
+            .store
+            .last_committed_install_index
+            .load(Ordering::SeqCst)
+        {
             0 => None,
             encoded => Some(encoded - 1),
         }
@@ -10062,7 +10066,9 @@ async fn build_snapshot_generation(
         // commit through this B5 publish, so this counts every local build
         // exactly once; an install never touches the counter.
         #[cfg(test)]
-        store.snapshot_builds_committed.fetch_add(1, Ordering::SeqCst);
+        store
+            .snapshot_builds_committed
+            .fetch_add(1, Ordering::SeqCst);
         tracing::info!(
             generation_index = index,
             last_log_id = %format_snapshot_log_id(last_log_id),
@@ -40080,7 +40086,10 @@ mod peer_tls_11h_tests {
         // since cluster start; the measured window must advance it, and
         // both log indices must advance from their baselines.
         let canary = nodes[canary_idx].clone();
-        assert!(canary.as_leader_id().is_err(), "canary is a follower before the measured writes");
+        assert!(
+            canary.as_leader_id().is_err(),
+            "canary is a follower before the measured writes"
+        );
         let canary_builds_baseline = canary.snapshot_builds_committed();
         let canary_selected_baseline = current_snapshot_index(&canary).await;
         let canary_purged_baseline = last_purged_log_id(&canary).await.map(|id| id.index);
@@ -40148,7 +40157,10 @@ mod peer_tls_11h_tests {
             "armed canary purges its own log past its baseline",
         )
         .await;
-        assert!(canary.as_leader_id().is_err(), "canary remains a follower through its purge");
+        assert!(
+            canary.as_leader_id().is_err(),
+            "canary remains a follower through its purge"
+        );
 
         // Build status active and no snapshot errors on the canary.
         let (canary_status, canary_cluster) = canary.snapshot_status().await;
@@ -40161,8 +40173,7 @@ mod peer_tls_11h_tests {
             "canary reports buildActive true in the armed window"
         );
         assert_eq!(
-            canary_cluster.build_inactive_reason,
-            None,
+            canary_cluster.build_inactive_reason, None,
             "canary reports no build inhibition"
         );
         assert!(
@@ -40171,8 +40182,7 @@ mod peer_tls_11h_tests {
             canary_status.last_error
         );
         assert_eq!(
-            canary_status.build_failures,
-            canary_failures_baseline,
+            canary_status.build_failures, canary_failures_baseline,
             "canary records no new snapshot build failure"
         );
 
@@ -40685,7 +40695,10 @@ mod peer_tls_11h_tests {
             joiner.notify_peer_hello_prober();
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        assert!(joiner.policy.snapshot_build_configured(), "joiner arm survives admission");
+        assert!(
+            joiner.policy.snapshot_build_configured(),
+            "joiner arm survives admission"
+        );
         assert!(
             !joiner.policy.snapshot_build_enabled(),
             "admitted but unconfirmed joiner stays build-gated"
@@ -40811,7 +40824,10 @@ mod peer_tls_11h_tests {
             .membership()
             .nodes()
             .any(|(id, _)| *id == 3);
-        assert!(committed_has_joiner, "the fleet committed a membership containing the joiner");
+        assert!(
+            committed_has_joiner,
+            "the fleet committed a membership containing the joiner"
+        );
 
         server3.abort();
         let _ = tokio::time::timeout(std::time::Duration::from_secs(15), server3)
