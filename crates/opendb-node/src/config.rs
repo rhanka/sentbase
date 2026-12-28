@@ -77,8 +77,9 @@ pub struct NodeConfig {
     #[arg(long, env = "OPENDB_JOIN", default_value_t = false)]
     pub join: bool,
 
-    /// Production forward switch (design §3.10): `on` fails startup
-    /// until ODB-RAFT-11 peer authentication ships.
+    /// Production forward switch (enablement design §2.3): `on` is
+    /// accepted only on Linux x86_64 in Raft mode with
+    /// `OPENDB_PEER_TLS_MODE=strict`; refused before bind otherwise.
     #[arg(long, env = "OPENDB_FORWARD_WRITES", default_value = "")]
     pub forward_writes: String,
 
@@ -318,9 +319,15 @@ impl NodeConfig {
         })
     }
 
-    /// Production gate (design §3.10, OQ-11): forwarding stays off until
-    /// ODB-RAFT-11, non-Linux targets are refused (fail closed), and the test
-    /// switch is refused outside the fixture build. Called before any socket is bound.
+    /// Production gate (enablement design §2.3, Q6=A): `OPENDB_FORWARD_WRITES=on`
+    /// is accepted iff the platform is accepted (Linux x86_64 only, arm64
+    /// evidence missing) AND Raft mode (`--join` counts as Raft mode, Q8)
+    /// AND `OPENDB_PEER_TLS_MODE=strict`. Otherwise refused before bind,
+    /// naming both variables and the modes/platform found; an unsupported
+    /// platform keeps its specific reason and is checked first. The raw
+    /// TLS setting is read: the gates run before the TLS mode is resolved,
+    /// and an unset mode never resolves to `strict`. The test switch is
+    /// unchanged: fixture builds only. Called before any socket is bound.
     pub fn validate_forwarding_gates(&self) -> OpenDbResult<()> {
         if Self::parse_switch(&self.forward_writes, "OPENDB_FORWARD_WRITES")? {
             if let Err(reason) = opendb_consensus::not_leader_retry::validate_forwarding_platform()
@@ -329,10 +336,28 @@ impl NodeConfig {
                     "OPENDB_FORWARD_WRITES=on is refused: {reason}"
                 )));
             }
-            return Err(OpenDbError::InvalidInput(
-                "OPENDB_FORWARD_WRITES=on is refused until ODB-RAFT-11 peer authentication ships"
-                    .to_owned(),
-            ));
+            let raft_mode_strict = self.uses_openraft()
+                && matches!(
+                    self.peer_tls_mode,
+                    Some(opendb_consensus::peer_tls::PeerTlsMode::Strict)
+                );
+            if !raft_mode_strict {
+                let found_tls_mode = match self.peer_tls_mode {
+                    Some(mode) => mode.as_str(),
+                    None => "unset",
+                };
+                let found_node_mode = if !self.uses_openraft() {
+                    "standalone"
+                } else if self.join {
+                    "raft (--join)"
+                } else {
+                    "raft (genesis)"
+                };
+                let found_platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+                return Err(OpenDbError::InvalidInput(format!(
+                    "OPENDB_FORWARD_WRITES=on is accepted only on Linux x86_64 in Raft mode with OPENDB_PEER_TLS_MODE=strict; found OPENDB_PEER_TLS_MODE={found_tls_mode}, node mode={found_node_mode}, platform={found_platform}"
+                )));
+            }
         }
         if Self::parse_switch(&self.test_forward_writes, "OPENDB_TEST_FORWARD_WRITES")?
             && !opendb_consensus::TEST_FORWARD_AUTH_ENABLED
@@ -1518,15 +1543,50 @@ pub(crate) mod tests {
 
     #[test]
     fn production_forward_switch_fails_startup_gate() {
-        // Design §3.10: OPENDB_FORWARD_WRITES=on is refused before bind.
+        // Enablement design §2.3: standalone OPENDB_FORWARD_WRITES=on is
+        // refused before bind on an accepted platform (complete message),
+        // and by the platform rule elsewhere (Q6=A).
+        let platform_ok =
+            opendb_consensus::not_leader_retry::validate_forwarding_platform().is_ok();
         let config = parse_config_isolated(["opendb-node", "--node-id=0", "--forward-writes=on"]);
         let error = config
             .validate_forwarding_gates()
-            .expect_err("prod forward refused");
-        assert!(
-            error.to_string().contains("ODB-RAFT-11"),
-            "unexpected error: {error}"
-        );
+            .expect_err("standalone prod forward refused");
+        if platform_ok {
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "invalid input: OPENDB_FORWARD_WRITES=on is accepted only on Linux x86_64 in Raft mode with OPENDB_PEER_TLS_MODE=strict; found OPENDB_PEER_TLS_MODE=unset, node mode=standalone, platform={}-{}",
+                    std::env::consts::OS,
+                    std::env::consts::ARCH
+                ),
+                "complete refusal message"
+            );
+        } else {
+            assert!(
+                error
+                    .to_string()
+                    .contains("OPENDB_FORWARD_WRITES=on is refused:"),
+                "unexpected error: {error}"
+            );
+        }
+
+        // Accepted cell: genesis Raft member with strict TLS.
+        let peers_arg = format!("--initial-peers={MATRIX_GENESIS_PEERS}");
+        let accepted = parse_config_isolated([
+            "opendb-node",
+            "--node-id=0",
+            peers_arg.as_str(),
+            "--peer-tls-mode=strict",
+            "--forward-writes=on",
+        ]);
+        if platform_ok {
+            accepted
+                .validate_forwarding_gates()
+                .expect("strict Raft genesis forward accepted under §2.3");
+        } else {
+            assert!(accepted.validate_forwarding_gates().is_err());
+        }
 
         let off = parse_config_isolated(["opendb-node", "--node-id=0"]);
         off.validate_forwarding_gates()
@@ -2009,7 +2069,8 @@ pub(crate) mod tests {
             }
         }
 
-        // Forwarding stays refused in the strict Raft cell (11k-1).
+        // Forwarding is accepted in the strict Raft cell on an accepted
+        // platform (11k-2 gate, §2.3) and platform-refused elsewhere.
         let peers_arg = format!("--initial-peers={MATRIX_GENESIS_PEERS}");
         let forward_strict = parse_config_isolated([
             "opendb-node",
@@ -2018,10 +2079,13 @@ pub(crate) mod tests {
             "--peer-tls-mode=strict",
             "--forward-writes=on",
         ]);
-        assert!(
-            forward_strict.validate_forwarding_gates().is_err(),
-            "forwarding stays refused under strict in 11k-1"
-        );
+        if opendb_consensus::not_leader_retry::validate_forwarding_platform().is_ok() {
+            forward_strict
+                .validate_forwarding_gates()
+                .expect("forwarding accepted under strict Raft in 11k-2");
+        } else {
+            assert!(forward_strict.validate_forwarding_gates().is_err());
+        }
     }
 
     #[cfg(feature = "test-forward-auth")]
@@ -2060,6 +2124,186 @@ pub(crate) mod tests {
                             test,
                             expected(tls, mode, master, test),
                         );
+                    }
+                }
+            }
+        }
+    }
+
+    // Enablement design §2.3/§4.4 forwarding matrix: platform x node mode
+    // (genesis member, `--join`, standalone) x both forward switches x TLS
+    // mode, in both build types. Every cell carries an explicit expected
+    // result and refusals assert the COMPLETE message. Evaluation order
+    // mirrors `validate_forwarding_gates`: platform first (master on),
+    // then the master rule, then the fixture-only test switch.
+    fn fwd_matrix_args(tls: MatrixTls, mode: MatrixMode, master: bool, test: bool) -> Vec<String> {
+        let mut args = vec![
+            "opendb-node".to_owned(),
+            format!("--node-id={}", if mode == MatrixMode::Join { 3 } else { 0 }),
+            format!("--forward-writes={}", if master { "on" } else { "off" }),
+            format!("--test-forward-writes={}", if test { "on" } else { "off" }),
+        ];
+        match mode {
+            MatrixMode::Genesis => args.push(format!("--initial-peers={MATRIX_GENESIS_PEERS}")),
+            MatrixMode::Join => {
+                args.push("--join".to_owned());
+                args.push(format!("--initial-peers={MATRIX_GENESIS_PEERS}"));
+            }
+            MatrixMode::Standalone => {}
+        }
+        if let Some(flag) = tls.flag() {
+            args.push(flag.to_owned());
+        }
+        args
+    }
+
+    fn fwd_master_refusal_message(found_tls: &str, found_mode: &str) -> String {
+        format!(
+            "invalid input: OPENDB_FORWARD_WRITES=on is accepted only on Linux x86_64 in Raft mode with OPENDB_PEER_TLS_MODE=strict; found OPENDB_PEER_TLS_MODE={found_tls}, node mode={found_mode}, platform={}-{}",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        )
+    }
+
+    enum FwdExpect {
+        Accept,
+        RefuseMaster {
+            found_tls: &'static str,
+            found_mode: &'static str,
+        },
+        RefuseFixtureSwitch,
+        RefusePlatform,
+    }
+
+    fn fwd_expected(
+        fixture_build: bool,
+        platform_ok: bool,
+        tls: MatrixTls,
+        mode: MatrixMode,
+        master: bool,
+        test: bool,
+    ) -> FwdExpect {
+        let strict_raft = tls == MatrixTls::Strict && mode != MatrixMode::Standalone;
+        if master && !platform_ok {
+            return FwdExpect::RefusePlatform;
+        }
+        if master && !strict_raft {
+            return FwdExpect::RefuseMaster {
+                found_tls: tls.found(),
+                found_mode: mode.found(),
+            };
+        }
+        if test && !fixture_build {
+            return FwdExpect::RefuseFixtureSwitch;
+        }
+        FwdExpect::Accept
+    }
+
+    fn run_fwd_matrix_cell(
+        build: &str,
+        fixture_build: bool,
+        platform_ok: bool,
+        tls: MatrixTls,
+        mode: MatrixMode,
+        master: bool,
+        test: bool,
+    ) {
+        let args = fwd_matrix_args(tls, mode, master, test);
+        let cell = format!(
+            "{build} build, TLS={}, mode={}, master={master}, test={test}, platform_ok={platform_ok}",
+            tls.found(),
+            mode.found()
+        );
+        let config = parse_config_isolated(args.iter().map(String::as_str));
+        match fwd_expected(fixture_build, platform_ok, tls, mode, master, test) {
+            FwdExpect::Accept => {
+                config
+                    .validate_forwarding_gates()
+                    .unwrap_or_else(|e| panic!("{cell} must be accepted: {e}"));
+            }
+            FwdExpect::RefuseMaster {
+                found_tls,
+                found_mode,
+            } => {
+                let err = config
+                    .validate_forwarding_gates()
+                    .expect_err(&format!("{cell} must be refused"))
+                    .to_string();
+                assert_eq!(
+                    err,
+                    fwd_master_refusal_message(found_tls, found_mode),
+                    "{cell}: complete refusal message"
+                );
+            }
+            FwdExpect::RefuseFixtureSwitch => {
+                let err = config
+                    .validate_forwarding_gates()
+                    .expect_err(&format!("{cell} must be refused"))
+                    .to_string();
+                assert_eq!(
+                    err,
+                    "invalid input: OPENDB_TEST_FORWARD_WRITES requires a test-forward-auth fixture build",
+                    "{cell}: fixture-only refusal message"
+                );
+            }
+            FwdExpect::RefusePlatform => {
+                let err = config
+                    .validate_forwarding_gates()
+                    .expect_err(&format!("{cell} must be refused"))
+                    .to_string();
+                assert!(
+                    err.contains("OPENDB_FORWARD_WRITES=on is refused:"),
+                    "{cell}: platform refusal prefix: {err}"
+                );
+                if std::env::consts::OS == "linux" && std::env::consts::ARCH == "aarch64" {
+                    assert!(
+                        err.contains("arm64 evidence is missing"),
+                        "{cell}: arm64 reason: {err}"
+                    );
+                } else {
+                    assert!(
+                        err.contains("only on Linux x86_64"),
+                        "{cell}: platform reason: {err}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(not(feature = "test-forward-auth"))]
+    #[test]
+    fn forwarding_gate_matrix_in_shipping_build() {
+        let platform_ok =
+            opendb_consensus::not_leader_retry::validate_forwarding_platform().is_ok();
+        for tls in MatrixTls::ALL {
+            for mode in MatrixMode::ALL {
+                for master in [false, true] {
+                    for test in [false, true] {
+                        run_fwd_matrix_cell(
+                            "shipping",
+                            false,
+                            platform_ok,
+                            tls,
+                            mode,
+                            master,
+                            test,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "test-forward-auth")]
+    #[test]
+    fn forwarding_gate_matrix_in_fixture_build() {
+        let platform_ok =
+            opendb_consensus::not_leader_retry::validate_forwarding_platform().is_ok();
+        for tls in MatrixTls::ALL {
+            for mode in MatrixMode::ALL {
+                for master in [false, true] {
+                    for test in [false, true] {
+                        run_fwd_matrix_cell("fixture", true, platform_ok, tls, mode, master, test);
                     }
                 }
             }

@@ -75,11 +75,11 @@ snapshots (11k-1) and forwarding accepted under the rules above.
   - [x] Confirm worktree `tmp/11k2` on `origin/main` post-11k-1 (`624bf75a`, branch commit `fb867ebf`); `harness check branch` unavailable on this host (`harness: not found`), recorded in the builder report.
   - [x] Confirm scope boundaries; declare `BR11k2-EXn` exceptions if needed (`BR11k2-EX1`, `BR11k2-EX2` below).
 - [ ] **Lot 1 — Wiring, status block, fixes (pre-gate)**
-  - [ ] Builder lane (Mistral 5 Flash first per swarm consigne): forwarding wiring and
+  - [x] Builder lane (Mistral 5 Flash first per swarm consigne): forwarding wiring and
         status block and fixes from the design, gate edit explicitly LAST.
   - [ ] Cross-family review (different family from builder) on pre-gate head.
 - [ ] **Lot 2 — Forwarding gate edit + §4.4 evidence on the candidate**
-  - [ ] `validate_forwarding_gates()` rule of §2.3; platform narrowed to x86_64 (Q6=A).
+  - [x] `validate_forwarding_gates()` rule of §2.3; platform narrowed to x86_64 (Q6=A).
   - [ ] §4.4 rows: unit matrix (platform/join/standalone, dry-run, bracketed host),
         startup port-7400, SQL/pgwire matrix on production TLS shipping binary,
         joint in-process test, `make measure-forward-tls`, lab evidence (candidate rule).

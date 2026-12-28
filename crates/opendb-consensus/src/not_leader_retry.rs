@@ -17,10 +17,11 @@
 //! default 2000). A deadline of 0 disables the wait: one local attempt, then
 //! the `NotLeader` error.
 //!
-//! Forwarding stays off in production until ODB-RAFT-11 (design §3.10,
-//! owner decision 2026-12-11): `OPENDB_FORWARD_WRITES=on` fails node
-//! startup outright. Only the test-only `OPENDB_TEST_FORWARD_WRITES=on`
-//! in a `test-forward-auth` fixture build opens the forward ingress.
+//! Production forwarding is accepted only on Linux x86_64 in Raft mode
+//! with `OPENDB_PEER_TLS_MODE=strict` (enablement design §2.3, owner
+//! decision Q6 option A: arm64 evidence is missing); every other
+//! `OPENDB_FORWARD_WRITES=on` fails node startup before bind. The
+//! test-only `OPENDB_TEST_FORWARD_WRITES=on` stays fixture-build only.
 //! With forwarding off, a follower runs the bounded unknown-leader retry
 //! below and then fails with `NotLeader` (57P03) carrying the leader hint.
 
@@ -38,12 +39,6 @@ pub const DEFAULT_NOT_LEADER_RETRY_MS: u64 = 2000;
 /// Environment variable that enables forwarding client writes to the leader.
 /// Off unless set to `on` (see [`parse_on_off`]).
 pub const FORWARD_WRITES_ENV: &str = "OPENDB_FORWARD_WRITES";
-
-/// Environment variable with which the operator attests that the peer
-/// network authenticates nodes (for example a private authenticated mesh).
-/// Forwarding requires it because the peer transport itself is not
-/// authenticated yet (ODB-RAFT-11).
-pub const PEER_NETWORK_AUTHENTICATED_ENV: &str = "OPENDB_PEER_NETWORK_AUTHENTICATED";
 
 /// Test-only forward switch (design §3.10): honoured only in a
 /// `test-forward-auth` fixture build; the release binary rejects it.
@@ -107,28 +102,33 @@ pub fn clamp_remote_budgets(
 /// could invalidate forwarding deadlines.
 pub const SUSPEND_OFFSET_TOLERANCE: Duration = Duration::from_millis(10);
 
-/// Error returned on targets outside the OQ-11 supported platform matrix.
+/// Error returned on targets outside the accepted forwarding platform
+/// (enablement design §2.3, Q6 option A: Linux x86_64 only).
 pub const UNSUPPORTED_FORWARD_PLATFORM_REASON: &str =
-    "production forwarding is supported only on Linux x86_64 and arm64 (OQ-11)";
+    "production forwarding is supported only on Linux x86_64 (Q6 option A)";
 
-/// Fails closed on targets outside the OQ-11 supported platform matrix
-/// (owner decision 2026-12-21: Linux x86_64 and arm64 only).
-pub fn validate_forwarding_platform() -> Result<(), &'static str> {
-    #[cfg(target_os = "linux")]
-    {
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        {
-            Ok(())
-        }
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-        {
-            Err(UNSUPPORTED_FORWARD_PLATFORM_REASON)
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
+/// Error returned on Linux arm64 until its clock/suspend evidence exists
+/// (enablement design §2.3, Q6 option A).
+pub const ARM64_FORWARD_EVIDENCE_MISSING_REASON: &str =
+    "production forwarding on Linux arm64 is refused: arm64 evidence is missing (Q6 option A)";
+
+/// Platform decision for production forwarding, as a pure function of OS
+/// and architecture so the arm64 refusal is testable on an x86_64 host
+/// (enablement design §2.3). Fails closed outside Linux x86_64.
+pub fn validate_forwarding_platform_for(os: &str, arch: &str) -> Result<(), &'static str> {
+    if os == "linux" && arch == "x86_64" {
+        Ok(())
+    } else if os == "linux" && arch == "aarch64" {
+        Err(ARM64_FORWARD_EVIDENCE_MISSING_REASON)
+    } else {
         Err(UNSUPPORTED_FORWARD_PLATFORM_REASON)
     }
+}
+
+/// Fails closed outside the accepted forwarding platform (Linux x86_64
+/// only, Q6 option A).
+pub fn validate_forwarding_platform() -> Result<(), &'static str> {
+    validate_forwarding_platform_for(std::env::consts::OS, std::env::consts::ARCH)
 }
 
 #[cfg(target_os = "linux")]
@@ -347,8 +347,8 @@ impl ClockRateBound {
 
     /// Conservative lower bound `r = 0.999` (`999 / 1000`, 1000 ppm — 10x
     /// typical crystal drift) on the leader-to-follower monotonic clock-rate
-    /// ratio on Linux x86_64/arm64 hosts (OQ-11 owner decision, 2026-12-21;
-    /// spec §11.2, §18).
+    /// ratio on Linux x86_64 hosts (OQ-11 owner decision, 2026-12-21, as
+    /// narrowed to x86_64 by Q6 option A; spec §11.2, §18).
     ///
     /// The follower scales both remaining budgets once by this bound after
     /// `HelloAck`, rounding down, and rejects a zero result. Empirical
@@ -1397,8 +1397,34 @@ mod clock_tests {
         let guard = SuspendGuard::capture(&clock);
         assert!(!guard.has_suspended(&clock));
         assert_eq!(clock.suspend_epoch(), 0);
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        #[cfg(target_arch = "x86_64")]
         assert!(validate_forwarding_platform().is_ok());
+    }
+
+    #[test]
+    fn forwarding_platform_matrix_q6a_x86_64_only() {
+        // Enablement design §2.3/§4.4 platform row (Q6 option A): only
+        // Linux x86_64 is accepted; Linux arm64 names the missing evidence.
+        assert!(validate_forwarding_platform_for("linux", "x86_64").is_ok());
+        let arm64 = validate_forwarding_platform_for("linux", "aarch64")
+            .expect_err("arm64 must be refused under Q6=A");
+        assert!(
+            arm64.contains("arm64 evidence is missing"),
+            "unexpected arm64 reason: {arm64}"
+        );
+        for (os, arch) in [
+            ("macos", "x86_64"),
+            ("macos", "aarch64"),
+            ("linux", "riscv64"),
+            ("windows", "x86_64"),
+        ] {
+            let reason = validate_forwarding_platform_for(os, arch)
+                .expect_err("unsupported platform must fail closed");
+            assert!(
+                reason.contains("only on Linux x86_64"),
+                "{os}/{arch} reason: {reason}"
+            );
+        }
     }
 
     // NOTE (Review r1 P1-1): the real-path 08007 single-effect / no-replay test
