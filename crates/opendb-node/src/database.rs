@@ -8210,7 +8210,7 @@ mod session_txn {
                         while !leader_tls.has_fresh_candidate_evidence(
                             99,
                             &a99.to_string(),
-                            std::time::Instant::now(),
+                            tokio::time::Instant::now(),
                         ) {
                             assert!(
                                 std::time::Instant::now() < admit_deadline,
