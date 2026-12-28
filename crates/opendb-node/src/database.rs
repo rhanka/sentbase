@@ -7952,9 +7952,7 @@ mod session_txn {
                 let srv = srvs[idx].clone();
                 let serve_addr = addr.clone();
                 serve_tasks.push(Some(tokio::spawn(async move {
-                    let _ = srv
-                        .serve(serve_addr.parse().expect("peer serve addr"))
-                        .await;
+                    let _ = srv.serve(serve_addr.parse().expect("peer serve addr")).await;
                 })));
             }
             srvs[0].initialize_cluster().await.expect("init cluster");
