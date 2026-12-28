@@ -8278,7 +8278,10 @@ mod session_txn {
             if let Some(task) = serve_tasks[leader_id as usize].take() {
                 task.abort();
             }
-            srvs[leader_id as usize].shutdown().await.expect("old leader shutdown");
+            srvs[leader_id as usize]
+                .shutdown()
+                .await
+                .expect("old leader shutdown");
             let new_leader_id = tokio::time::timeout(StdDuration::from_secs(60), async {
                 let mut seen: Option<u64> = None;
                 loop {
@@ -8353,6 +8356,41 @@ mod session_txn {
                     .expect("promoted voter forwards to the new leader"),
                 command("INSERT 0 1")
             );
+
+            // Retire the shut-down old leader from the voting
+            // membership, by the same change_membership mechanism
+            // used above to promote 99: a dead voter can never
+            // produce fresh PeerHello evidence, so a fleet
+            // re-confirmation against a membership still containing
+            // it can never finish.
+            let surviving_status = rrs[new_leader_id as usize]
+                .raft_status()
+                .await
+                .expect("raft status");
+            let mut surviving_voters = surviving_status.voters;
+            surviving_voters.retain(|id| *id != leader_id);
+            tokio::time::timeout(
+                StdDuration::from_secs(60),
+                rrs[new_leader_id as usize].change_membership(surviving_voters, false),
+            )
+            .await
+            .expect("change_membership must not time out")
+            .expect("retire shut-down old leader from voters");
+            tokio::time::timeout(StdDuration::from_secs(60), async {
+                loop {
+                    let voters = rrs[new_leader_id as usize]
+                        .raft_status()
+                        .await
+                        .expect("raft status")
+                        .voters;
+                    if !voters.contains(&leader_id) {
+                        break;
+                    }
+                    tokio::time::sleep(StdDuration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("effective membership excludes the shut-down old leader");
 
             // Fleet regression: a mismatched observed membership downgrades
             // the follower fleet to unconfirmed; forwarding is a definite
