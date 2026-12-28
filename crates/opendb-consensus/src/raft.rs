@@ -15543,19 +15543,19 @@ mod tests {
             .await
             .expect("prelude harness"),
         );
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind prelude listener");
-        let bound = listener.local_addr().expect("prelude local addr").to_string();
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind prelude listener");
+        let bound = listener
+            .local_addr()
+            .expect("prelude local addr")
+            .to_string();
         let serving = Arc::clone(&prelude);
-        let task = tokio::spawn(async move {
-            serving.serve_peer_rpc_with_listener(listener).await
-        });
+        let task =
+            tokio::spawn(async move { serving.serve_peer_rpc_with_listener(listener).await });
         let deadline = Instant::now() + std::time::Duration::from_secs(10);
         loop {
-            let recorded = prelude
-                .serve_addr
-                .read()
-                .expect("serve_addr lock")
-                .clone();
+            let recorded = prelude.serve_addr.read().expect("serve_addr lock").clone();
             if recorded.as_deref() == Some(bound.as_str()) {
                 break;
             }
@@ -24983,9 +24983,11 @@ mod tests {
             data: Vec::new(),
             done: true,
         }));
-        let resp = client_call.call(req).await.expect("gated-off listener answers JSON Fatal");
-        let RootRangeRaftRpcResponse::InstallSnapshot(Err(RaftError::Fatal(fatal))) = &resp
-        else {
+        let resp = client_call
+            .call(req)
+            .await
+            .expect("gated-off listener answers JSON Fatal");
+        let RootRangeRaftRpcResponse::InstallSnapshot(Err(RaftError::Fatal(fatal))) = &resp else {
             panic!("expected JSON Fatal refusal, got {resp:?}");
         };
         let fatal_text = fatal.to_string();
@@ -25760,10 +25762,7 @@ mod tests {
         // constant reason (rev1 point 4): the dynamic
         // `build_inactive_reason_current` helper belongs to the send path
         // only and must never re-read policy state from install.
-        let allowed_install_policy_methods = [
-            "snapshots_permitted",
-            "set_applied_membership_id",
-        ];
+        let allowed_install_policy_methods = ["snapshots_permitted", "set_applied_membership_id"];
         let mut cursor = install_body;
         let mut seen_install_policy_calls = Vec::new();
         while let Some(idx) = cursor.find(".policy") {
