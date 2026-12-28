@@ -9315,11 +9315,12 @@ impl RaftStateMachine<RootRangeTypeConfig> for RootRangeRaftStore {
         // once before `install_full_snapshot` so a concurrent runtime gate flip
         // between admission and SM execution never returns `Err` to openraft
         // (Rule S-8). Direct callers without that admission token still honor
-        // the live gate as defense-in-depth.
+        // the live gate as defense-in-depth. The refusal reason is constant
+        // (`gate-not-permitted`): permission was already decided above and
+        // no policy state is re-read after that decision (snapshots design
+        // negative space; rev1 point 4).
         if !snapshot.install_permitted && !self.policy.snapshots_permitted() {
-            return Err(snapshots_disabled_error(
-                self.policy.build_inactive_reason_current(),
-            ));
+            return Err(snapshots_disabled_error("gate-not-permitted"));
         }
         #[cfg(any(test, feature = "test-forward-auth"))]
         self.install_snapshot_calls.fetch_add(1, Ordering::SeqCst);
@@ -25763,14 +25764,13 @@ mod tests {
         // explicit allowlist (DEV-3 non-admitted `snapshots_permitted` guard
         // and §10.1 write-only `set_applied_membership_id` mirror publish) so
         // no helper indirection can read latch or capability state.
-        // Refusal stays gated by `snapshots_permitted()` alone: the
-        // `build_inactive_reason_current` call is a side-effect-free read
-        // supplying only the refusal message text (design §2.8), evaluated
-        // solely on the already-taken refusal path.
+        // Refusal stays gated by `snapshots_permitted()` alone with a
+        // constant reason (rev1 point 4): the dynamic
+        // `build_inactive_reason_current` helper belongs to the send path
+        // only and must never re-read policy state from install.
         let allowed_install_policy_methods = [
             "snapshots_permitted",
             "set_applied_membership_id",
-            "build_inactive_reason_current",
         ];
         let mut cursor = install_body;
         let mut seen_install_policy_calls = Vec::new();
