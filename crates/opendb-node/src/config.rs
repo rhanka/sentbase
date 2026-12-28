@@ -244,6 +244,22 @@ impl NodeConfig {
         !self.initial_peers.0.is_empty()
     }
 
+    /// Explicitly configured advertised address (`OPENDB_ADVERTISE_ADDR`
+    /// set to a non-default value), distinct from the bind address
+    /// (`internal_addr`): the address a joiner stamps into its outbound
+    /// `PeerHello` for D-22 candidate evidence (rev1 point 2). `None`
+    /// keeps the listen-address fallback. Never added to the bootstrap
+    /// peer list.
+    pub fn configured_advertise_addr(&self) -> Option<String> {
+        if self.advertise_addr != DEFAULT_ADVERTISE_ADDR
+            && !self.advertise_addr.trim().is_empty()
+        {
+            Some(self.advertise_addr.clone())
+        } else {
+            None
+        }
+    }
+
     pub fn root_range_peers(&self) -> Vec<RootRangePeer> {
         self.initial_peers
             .0

@@ -1905,6 +1905,11 @@ pub(crate) struct RootRangeRaftHarness {
     /// advertised address for nodes absent from the static `members`
     /// map (join mode, design §8.4).
     serve_addr: std::sync::RwLock<Option<String>>,
+    /// Configured advertised address distinct from the bind address
+    /// (D-22, rev1 point 2): stamped into outbound `PeerHello`
+    /// payloads ahead of the listen-address fallback. Never a
+    /// bootstrap peer entry.
+    configured_advertise_addr: std::sync::RwLock<Option<String>>,
     store: RootRangeRaftStore,
     policy: Arc<SnapshotRuntimePolicy>,
     /// Bounded pending/serving/byte admission controller for the peer RPC
@@ -2430,6 +2435,7 @@ impl RootRangeRaftHarness {
             raft,
             members,
             serve_addr: std::sync::RwLock::new(None),
+            configured_advertise_addr: std::sync::RwLock::new(None),
             store: harness_store,
             policy,
             peer_admission,
@@ -3508,18 +3514,42 @@ impl RootRangeRaftHarness {
             .ok_or_else(|| OpenDbError::Storage("root range leader missing".to_string()))
     }
 
+    /// Records the configured advertised address (distinct from the
+    /// bind address) stamped into outbound `PeerHello` payloads
+    /// (D-22, rev1 point 2). Empty input clears it.
+    pub(crate) fn set_configured_advertise_addr(&self, addr: String) {
+        let addr = addr.trim().to_owned();
+        *self
+            .configured_advertise_addr
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = (!addr.is_empty()).then_some(addr);
+    }
+
     /// Self advertised address stamped into outbound `PeerHello`
-    /// payloads: the static `members` entry when present, otherwise
-    /// the listen address recorded by `serve_peer_rpc`. Join-mode
-    /// nodes are absent from `members` by design (design §8.4) but
-    /// must still advertise a dialable address, or the leader can
-    /// never record their D-22 reverse PeerHello evidence (candidate
-    /// inbound records require a non-empty advertised address).
+    /// payloads, in precedence order: the static `members` entry when
+    /// present, then the configured advertised address (rev1 point 2:
+    /// configuration, distinct from the bind address, so a joiner
+    /// listening on `0.0.0.0` still advertises its DNS/pod address),
+    /// otherwise the listen address recorded by `serve_peer_rpc`.
+    /// Join-mode nodes are absent from `members` by design (design
+    /// §8.4) but must still advertise the address the leader passes
+    /// to `add_learner`, or the leader can never join the two
+    /// candidate-evidence halves (keyed by node id and advertised
+    /// address).
     fn self_advertised_addr(&self) -> String {
         if let Some(node) = self.members.get(&self.node_id)
             && !node.addr.is_empty()
         {
             return node.addr.clone();
+        }
+        if let Some(configured) = self
+            .configured_advertise_addr
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            && !configured.is_empty()
+        {
+            return configured;
         }
         self.serve_addr
             .read()
@@ -3592,6 +3622,18 @@ impl RootRangeRaftHarness {
         listener: TcpListener,
         admission: Arc<PeerAdmission>,
     ) -> OpenDbResult<()> {
+        // Prelude-listener path (rev1 point 2): record the bound
+        // listen address as the serve fallback unless `serve_peer_rpc`
+        // already recorded one; a configured advertised address still
+        // takes precedence in `self_advertised_addr`.
+        {
+            let mut slot = self.serve_addr.write().unwrap_or_else(|e| e.into_inner());
+            if slot.is_none()
+                && let Ok(local) = listener.local_addr()
+            {
+                *slot = Some(local.to_string());
+            }
+        }
         loop {
             let (stream, _) = listener.accept().await.map_err(|err| {
                 OpenDbError::Storage(format!("accept root range raft RPC connection: {err}"))
@@ -15428,6 +15470,97 @@ mod tests {
             .await
             .expect("single node elects itself");
         harness
+    }
+
+    #[tokio::test]
+    async fn self_advertised_addr_prefers_static_then_configured_over_bind() {
+        // Rev1 point 2 (D-22): a production joiner may bind `0.0.0.0`
+        // while the leader admits it under a DNS/pod address. The
+        // advertised address stamped into the joiner's PeerHello must
+        // be its configured address — never the bind string — and a
+        // static members entry keeps precedence over configuration.
+        let dir = tempfile::tempdir().expect("advertised addr tempdir");
+        let joiner = RootRangeRaftHarness::new_with_snapshot_gates(
+            99,
+            dir.path(),
+            BTreeMap::from([(0, BasicNode::new("leader.pod:7000"))]),
+            SnapshotGates::disabled(),
+        )
+        .await
+        .expect("join-shaped harness");
+        *joiner.serve_addr.write().expect("serve_addr lock") = Some("0.0.0.0:7000".to_owned());
+        assert_eq!(
+            joiner.self_advertised_addr(),
+            "0.0.0.0:7000",
+            "bind fallback before configuration"
+        );
+        joiner.set_configured_advertise_addr("joiner99.pod:7000".to_owned());
+        assert_eq!(
+            joiner.self_advertised_addr(),
+            "joiner99.pod:7000",
+            "configured advertised address must win over the distinct bind address"
+        );
+        joiner.shutdown().await.expect("joiner harness shutdown");
+
+        let dir_static = tempfile::tempdir().expect("static advertised tempdir");
+        let genesis = RootRangeRaftHarness::new_with_snapshot_gates(
+            0,
+            dir_static.path(),
+            BTreeMap::from([(0, BasicNode::new("static.pod:7000"))]),
+            SnapshotGates::disabled(),
+        )
+        .await
+        .expect("genesis harness");
+        *genesis.serve_addr.write().expect("serve_addr lock") = Some("0.0.0.0:7000".to_owned());
+        genesis.set_configured_advertise_addr("configured.pod:7000".to_owned());
+        assert_eq!(
+            genesis.self_advertised_addr(),
+            "static.pod:7000",
+            "static members entry keeps precedence over configuration"
+        );
+        genesis
+            .shutdown()
+            .await
+            .expect("genesis harness shutdown");
+
+        // Prelude-listener path records the bound address as fallback.
+        let dir_prelude = tempfile::tempdir().expect("prelude advertised tempdir");
+        let prelude = Arc::new(
+            RootRangeRaftHarness::new_with_snapshot_gates(
+                99,
+                dir_prelude.path(),
+                BTreeMap::from([(0, BasicNode::new("leader.pod:7000"))]),
+                SnapshotGates::disabled(),
+            )
+            .await
+            .expect("prelude harness"),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind prelude listener");
+        let bound = listener.local_addr().expect("prelude local addr").to_string();
+        let serving = Arc::clone(&prelude);
+        let task = tokio::spawn(async move {
+            serving.serve_peer_rpc_with_listener(listener).await
+        });
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let recorded = prelude
+                .serve_addr
+                .read()
+                .expect("serve_addr lock")
+                .clone();
+            if recorded.as_deref() == Some(bound.as_str()) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "prelude listener must record serve_addr {bound}, got {recorded:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        task.abort();
+        prelude.shutdown().await.expect("prelude harness shutdown");
     }
 
     async fn submit_snapshot_record(harness: &RootRangeRaftHarness, record: CommitRecord) {

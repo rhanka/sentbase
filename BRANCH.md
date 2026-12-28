@@ -29,6 +29,7 @@ snapshots (11k-1) and forwarding accepted under the rules above.
   - `crates/opendb-consensus/src/not_leader_retry.rs`
   - `crates/opendb-consensus/src/raft.rs`
   - `crates/opendb-consensus/src/peer_tls.rs`
+  - `crates/opendb-consensus/src/root_range.rs` (BR11k2-EX5)
   - `crates/opendb-node/src/health.rs` (BR11k2-EX1)
   - `crates/opendb-consensus/src/forward.rs` (BR11k2-EX2)
   - `crates/opendb-node/tests/fixtures/status-current.json` (BR11k2-EX3)
@@ -78,6 +79,12 @@ snapshots (11k-1) and forwarding accepted under the rules above.
   the nested-additive case derives from the current body in the golden
   test (`health.rs`), so it gains the same §3.5 `forwarding` block as
   EX3 (cifix3, PR #172). Rollback: revert both fixture files together.
+- `BR11k2-EX5` — `crates/opendb-consensus/src/root_range.rs`: one
+  forwarding method (`set_advertised_addr`) so `main.rs` can pass the
+  configured advertised address to the peer server (rev1 point 2, D-22:
+  advertised address is configuration, distinct from the bind address;
+  the logic lives in `raft.rs`). Rollback: revert the root_range.rs
+  method with the raft/main/config hunks of the same commit.
 
 ## Plan / Todo (lot-based)
 - [x] **Lot 0 — Baseline & constraints**

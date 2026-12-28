@@ -2448,6 +2448,14 @@ impl RootRangePeerServer {
         Arc::clone(&self.raft).serve_peer_rpc(addr).await
     }
 
+    /// Sets the configured advertised address stamped into outbound
+    /// `PeerHello` payloads (D-22, rev1 point 2; BR11k2-EX5): distinct
+    /// from the bind address passed to `serve`, never a bootstrap peer
+    /// entry. The precedence logic lives in the raft harness.
+    pub fn set_advertised_addr(&self, addr: String) {
+        self.raft.set_configured_advertise_addr(addr);
+    }
+
     pub async fn is_leader(&self, node_id: OpenDbRaftNodeId) -> bool {
         self.raft.is_leader(node_id).await
     }

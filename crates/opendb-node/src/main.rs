@@ -539,6 +539,12 @@ async fn open_root_range(
                 .await
                 .context("initialize root range raft cluster")?;
         }
+        // D-22 (rev1 point 2): a configured advertised address, distinct
+        // from the bind address, is what this node stamps into outbound
+        // PeerHello payloads; never a bootstrap peer entry.
+        if let Some(advertised) = config.configured_advertise_addr() {
+            peer_server.set_advertised_addr(advertised);
+        }
         return Ok((root_range, Some(peer_server)));
     }
 
