@@ -39820,9 +39820,13 @@ mod peer_tls_11h_tests {
     // ----- Enablement design §4.2 / §3.1 step 1.4: three enforcing
     // voters, only one non-leader armed. The armed node selects a snapshot
     // and purges its own log locally (building/purging are local acts);
-    // the unarmed nodes build nothing and send nothing. Assertions key on
-    // node ids, so a leadership change during the disarm restarts cannot
-    // weaken them. -----
+    // the unarmed nodes build nothing locally and send nothing. Leadership
+    // may migrate to the armed canary during the disarm restarts, and the
+    // canary may then send its snapshot to an unarmed node, which installs
+    // it legitimately (reception is not gated by the build switch,
+    // design §2.3). Assertions therefore key on node ids and on local-build
+    // evidence, never on the selected-snapshot pointer, which both a local
+    // build and a received install set. -----
     #[tokio::test]
     async fn h10_only_one_nonleader_armed_builds_and_purges_locally() {
         let (_dir, clock, node_dirs, addrs, mut nodes, mut servers) = start_strict_cluster(4).await;
@@ -39859,6 +39863,20 @@ mod peer_tls_11h_tests {
         )
         .await;
 
+        // Baselines for the two disarmed nodes, captured after their
+        // restarts and before any write: a snapshot already selected here
+        // was restored from disk at recovery, not built during the
+        // disarmed window, and each restarted store starts with a fresh
+        // build-spawn counter.
+        let mut disarmed_baselines = Vec::new();
+        for idx in [leader_idx, other_idx] {
+            disarmed_baselines.push((
+                idx,
+                current_snapshot_index(&nodes[idx]).await,
+                nodes[idx].store.snapshot_build_spawns.load(Ordering::SeqCst),
+            ));
+        }
+
         for tx in 1..24u64 {
             write_with_retry(&nodes, tx, "canary", std::time::Duration::from_secs(30)).await;
         }
@@ -39872,12 +39890,53 @@ mod peer_tls_11h_tests {
         )
         .await;
 
-        for idx in [leader_idx, other_idx] {
+        for (idx, baseline_snapshot, baseline_spawns) in disarmed_baselines {
             let n = &nodes[idx];
-            assert!(
-                current_snapshot_index(n).await.is_none(),
-                "unarmed node {idx} builds nothing"
+            // Proof of NO local build during the disarmed window — the
+            // property §3.1/1.4 actually requires — replacing the old
+            // `current_snapshot_index().is_none()` assertion, which could
+            // not tell a locally BUILT snapshot from one INSTALLED from
+            // the armed canary: both set the selected-snapshot pointer
+            // (B5 build commit in build_snapshot_generation vs I4 install
+            // commit in install_snapshot). If leadership migrated to the
+            // canary during the disarm restarts, the canary legitimately
+            // sends its snapshot and this node installs it (reception is
+            // not gated by the build switch, design §2.3). What remains
+            // forbidden is a local BUILD and any SEND, asserted per node
+            // id:
+            // - no background build spawned since the restart: the spawn
+            //   counter moves only in try_create_snapshot_builder case 3,
+            //   past the build-enabled preflight;
+            // - no build of either lane (background or synchronous)
+            //   committed a selection: the shared B5 commit sets
+            //   built_duration_ms, which only an install or a recovery
+            //   clears.
+            assert_eq!(
+                n.store.snapshot_build_spawns.load(Ordering::SeqCst),
+                baseline_spawns,
+                "unarmed node {idx} spawned no local snapshot build"
             );
+            let (snap_status, cluster_status) = n.snapshot_status().await;
+            assert!(
+                snap_status.built_duration_ms.is_none(),
+                "unarmed node {idx} committed no local snapshot build"
+            );
+            // A snapshot present now is either the one restored from disk
+            // at the disarmed restart (the baseline) or one INSTALLED from
+            // the armed canary after a leadership migration: accept the
+            // install explicitly and require the receive-side evidence, so
+            // a locally built snapshot can never satisfy this branch. (No
+            // purge assertion here: an install also advances the purged
+            // pointer, so only the canary's own build+purge is asserted,
+            // above.)
+            let current = current_snapshot_index(n).await;
+            if current.is_some() && current != baseline_snapshot {
+                assert!(
+                    n.install_snapshot_call_count() >= 1
+                        && n.snapshot_transfer_bytes_received() > 0,
+                    "unarmed node {idx} holds a non-local snapshot without install evidence"
+                );
+            }
             assert_eq!(
                 n.snapshot_transfer_bytes_sent(),
                 0,
@@ -39886,6 +39945,11 @@ mod peer_tls_11h_tests {
             assert!(
                 !n.policy.snapshot_build_enabled(),
                 "unarmed node {idx} keeps builds inactive (switch off)"
+            );
+            assert_eq!(
+                cluster_status.build_inactive_reason,
+                Some("build-switch-off"),
+                "unarmed node {idx} reports the switch-off build inhibition"
             );
         }
 
