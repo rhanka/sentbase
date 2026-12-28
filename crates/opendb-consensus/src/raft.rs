@@ -40059,7 +40059,11 @@ mod peer_tls_11h_tests {
         // (its log is as up to date as the canary's) until a disarmed
         // node leads with quorum and the canary is a follower.
         let elect_deadline = Instant::now() + std::time::Duration::from_secs(30);
-        loop {
+        // Pin the quorum-checked disarmed leader's ID and committed term
+        // (rev2 finding 1): every measured write below goes to THIS leader,
+        // and the same leadership term must hold through the canary's
+        // observed local build and purge with the canary a follower.
+        let (pinned_leader_idx, pinned_leader_term) = loop {
             let current = nodes.iter().position(|n| n.as_leader_id().is_ok());
             let disarmed_leader = current.filter(|idx| disarmed.contains(idx));
             let quorum_ok = match disarmed_leader {
@@ -40067,8 +40071,18 @@ mod peer_tls_11h_tests {
                 None => false,
             };
             let canary_follower = nodes[canary_idx].as_leader_id().is_err();
-            if disarmed_leader.is_some() && quorum_ok && canary_follower {
-                break;
+            if let Some(idx) = disarmed_leader
+                && quorum_ok
+                && canary_follower
+            {
+                let leader_id = nodes[idx]
+                    .as_leader_id()
+                    .expect("quorum-checked disarmed leader reports its leader id");
+                assert_eq!(
+                    leader_id.node_id, idx as u64,
+                    "pinned leader id matches the quorum-checked disarmed node"
+                );
+                break (idx, leader_id.term);
             }
             assert!(
                 Instant::now() < elect_deadline,
@@ -40078,7 +40092,7 @@ mod peer_tls_11h_tests {
                 let _ = nodes[leader_idx].raft.trigger().elect(false).await;
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
+        };
         wait_build_enabled(
             &nodes[canary_idx],
             "canary build enabled under the unarmed leader",
@@ -40100,6 +40114,24 @@ mod peer_tls_11h_tests {
         let canary_purged_baseline = last_purged_log_id(&canary).await.map(|id| id.index);
         let (canary_status_baseline, _) = canary.snapshot_status().await;
         let canary_failures_baseline = canary_status_baseline.build_failures;
+        // Vote-term baselines (rev2 finding 1): a node's vote term is
+        // monotonic, so ANY election in the cluster during the measured
+        // window — including a transient canary leadership — moves these
+        // terms and is caught by the window assertions below, even between
+        // two samples.
+        let canary_vote_term_baseline =
+            canary.raft.metrics().borrow_watched().vote.leader_id.term;
+        let pinned_vote_term_baseline = nodes[pinned_leader_idx]
+            .raft
+            .metrics()
+            .borrow_watched()
+            .vote
+            .leader_id
+            .term;
+        assert_eq!(
+            pinned_vote_term_baseline, pinned_leader_term,
+            "pinned leader vote term matches its pinned leadership term"
+        );
 
         // Baselines for the two disarmed nodes, captured after their
         // restarts and before any write: a snapshot already selected here
@@ -40125,8 +40157,65 @@ mod peer_tls_11h_tests {
             ));
         }
 
+        // Window assertion (rev2 finding 1): the pinned disarmed leader
+        // keeps its ID and term, and the canary stays a follower with an
+        // unmoved vote term. Sampled at every observation point below; the
+        // monotonic vote-term checks catch transient elections that fall
+        // between two samples.
+        let assert_pinned_window = |what: &str| {
+            let leader_id = nodes[pinned_leader_idx].as_leader_id().unwrap_or_else(|err| {
+                panic!(
+                    "{what}: pinned disarmed leader {pinned_leader_idx} lost leadership: {err:?}"
+                )
+            });
+            assert_eq!(
+                leader_id.node_id, pinned_leader_idx as u64,
+                "{what}: pinned leader identity changed"
+            );
+            assert_eq!(
+                leader_id.term, pinned_leader_term,
+                "{what}: pinned leader term changed (pinned {pinned_leader_term})"
+            );
+            assert_eq!(
+                nodes[pinned_leader_idx]
+                    .raft
+                    .metrics()
+                    .borrow_watched()
+                    .vote
+                    .leader_id
+                    .term,
+                pinned_vote_term_baseline,
+                "{what}: pinned leader vote term moved"
+            );
+            assert!(
+                nodes[canary_idx].as_leader_id().is_err(),
+                "{what}: canary must remain a follower"
+            );
+            assert_eq!(
+                nodes[canary_idx]
+                    .raft
+                    .metrics()
+                    .borrow_watched()
+                    .vote
+                    .leader_id
+                    .term,
+                canary_vote_term_baseline,
+                "{what}: canary vote term moved (transient election in the window)"
+            );
+        };
+
+        // Measured writes go to the PINNED disarmed leader only: a
+        // single-node slice makes the write helper refuse to follow any
+        // subsequently elected leader (rev2 finding 1).
         for tx in 1..24u64 {
-            write_with_retry(&nodes, tx, "canary", std::time::Duration::from_secs(30)).await;
+            write_with_retry(
+                std::slice::from_ref(&nodes[pinned_leader_idx]),
+                tx,
+                "canary",
+                std::time::Duration::from_secs(30),
+            )
+            .await;
+            assert_pinned_window("measured write");
         }
 
         // Local-build proof on the canary: the per-instance committed-build
@@ -40135,6 +40224,7 @@ mod peer_tls_11h_tests {
         // baseline proves a local build no install can mimic.
         let build_deadline = Instant::now() + std::time::Duration::from_secs(60);
         loop {
+            assert_pinned_window("canary local build wait");
             if canary.snapshot_builds_committed() > canary_builds_baseline {
                 break;
             }
@@ -40144,6 +40234,7 @@ mod peer_tls_11h_tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
+        assert_pinned_window("canary local build observed");
         assert!(
             canary.as_leader_id().is_err(),
             "canary remains a follower through its local build"
@@ -40156,12 +40247,14 @@ mod peer_tls_11h_tests {
             "armed canary selects its own snapshot past its baseline",
         )
         .await;
+        assert_pinned_window("canary snapshot selection observed");
         wait_purged_at_least(
             &canary,
             canary_purged_baseline.map(|idx| idx + 1).unwrap_or(0),
             "armed canary purges its own log past its baseline",
         )
         .await;
+        assert_pinned_window("canary purge observed");
         assert!(
             canary.as_leader_id().is_err(),
             "canary remains a follower through its purge"
@@ -40250,6 +40343,8 @@ mod peer_tls_11h_tests {
                 "unarmed node {idx} reports the switch-off build inhibition"
             );
         }
+
+        assert_pinned_window("end of the measured window");
 
         stop_cluster(&nodes, servers).await;
     }
