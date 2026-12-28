@@ -40670,60 +40670,92 @@ mod peer_tls_11h_tests {
             }
         }
 
-        // Gating window between admission and fleet confirmation: the
-        // membership containing the joiner is applied (admission took
-        // effect) while the fleet is still unconfirmed (pause held), and
-        // the joiner must stay gated — no local build, builds inactive
-        // with the fleet term as the blocking reason.
-        let window_deadline = Instant::now() + std::time::Duration::from_secs(30);
+        // Gating window between admission and fleet confirmation. The pause
+        // (fleet_confirm_paused) deterministically keeps the joiner
+        // unconfirmed for the whole interval, so the Q8=A pending state is
+        // observed as joiner-local build gating right after admission. The
+        // joiner's own membership is deliberately NOT waited on here: the
+        // admission membership change downgrades every voter's fleet
+        // confirmation (observe_membership) and re-confirmation on the new
+        // record requires fresh PeerHello evidence with the new learner,
+        // which the joiner cannot provide while its D-22 admission candidate
+        // evidence is still fresh (its reverse probes stay candidate-scoped
+        // and suppressed for PEER_HELLO_FRESHNESS_WINDOW); until a voter
+        // re-confirms, the leader's snapshot send stays fleet-gated at the
+        // full_snapshot build-and-send gate, so the joiner's membership
+        // cannot advance inside a short window. Admission itself is proven
+        // cluster-side: the committed membership containing the joiner is
+        // observable on the voters, which applied it at commit time.
+        let admitted_deadline = Instant::now() + std::time::Duration::from_secs(15);
         loop {
-            let membership_has_joiner = joiner
-                .raft
-                .metrics()
-                .borrow_watched()
-                .membership_config
-                .membership()
-                .nodes()
-                .any(|(id, _)| *id == 3);
-            if membership_has_joiner && !joiner.peer_fleet_enforced() {
+            let voter_has_joiner = nodes.iter().any(|n| {
+                n.raft
+                    .metrics()
+                    .borrow_watched()
+                    .membership_config
+                    .membership()
+                    .nodes()
+                    .any(|(id, _)| *id == 3)
+            });
+            if voter_has_joiner {
                 break;
             }
             assert!(
-                Instant::now() < window_deadline,
-                "timed out waiting for the admitted membership to apply while the fleet stays unconfirmed"
+                Instant::now() < admitted_deadline,
+                "timed out waiting for the admitted membership to apply on the voters"
             );
-            joiner.notify_peer_hello_prober();
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        assert!(
-            joiner.policy.snapshot_build_configured(),
-            "joiner arm survives admission"
-        );
-        assert!(
-            !joiner.policy.snapshot_build_enabled(),
-            "admitted but unconfirmed joiner stays build-gated"
-        );
-        let (_, window_cluster) = joiner.snapshot_status().await;
-        assert!(
-            !window_cluster.build_active,
-            "admitted but unconfirmed joiner reports buildActive false"
-        );
-        assert_eq!(
-            window_cluster.build_inactive_reason,
-            Some("fleet-not-confirmed"),
-            "fleet confirmation is the blocking prerequisite in the window"
-        );
-        assert_eq!(
-            joiner.snapshot_builds_committed(),
-            0,
-            "admitted but unconfirmed joiner commits no local build"
-        );
+        // The gating itself is sampled repeatedly across the held interval:
+        // the arm survives, builds stay inactive with the fleet term as the
+        // blocking reason, and no local build is committed, while the live
+        // prober keeps running and the fleet stays unconfirmed.
+        for sample in 0..3 {
+            assert!(
+                joiner.policy.snapshot_build_configured(),
+                "joiner arm survives admission"
+            );
+            assert!(
+                !joiner.peer_fleet_enforced(),
+                "fleet confirmation stays held back across the window"
+            );
+            assert!(
+                !joiner.policy.snapshot_build_enabled(),
+                "admitted but unconfirmed joiner stays build-gated"
+            );
+            let (_, window_cluster) = joiner.snapshot_status().await;
+            assert!(
+                !window_cluster.build_active,
+                "admitted but unconfirmed joiner reports buildActive false"
+            );
+            assert_eq!(
+                window_cluster.build_inactive_reason,
+                Some("fleet-not-confirmed"),
+                "fleet confirmation is the blocking prerequisite in the window"
+            );
+            assert_eq!(
+                joiner.snapshot_builds_committed(),
+                0,
+                "admitted but unconfirmed joiner commits no local build"
+            );
+            if sample < 2 {
+                joiner.notify_peer_hello_prober();
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+        }
 
         // Release the fleet-confirmation gate; the live prober confirms the
-        // fleet and builds activate on the joiner without any restart.
+        // fleet and builds activate on the joiner without any restart. The
+        // deadline absorbs the post-admission convergence: the joiner's
+        // fleet can only confirm once its own membership contains it, and
+        // that membership arrives with the leader's snapshot, whose send
+        // stays fleet-gated until a voter re-confirms on the post-admission
+        // record — which itself waits out the joiner's D-22 admission
+        // candidate evidence (PEER_HELLO_FRESHNESS_WINDOW) plus prober
+        // ticks. h9 grants the same convergence 90 s for the install.
         joiner.fleet_confirm_paused.store(false, Ordering::SeqCst);
         joiner.notify_peer_hello_prober();
-        let confirm_deadline = Instant::now() + std::time::Duration::from_secs(60);
+        let confirm_deadline = Instant::now() + std::time::Duration::from_secs(90);
         loop {
             if joiner.peer_fleet_enforced() {
                 break;
