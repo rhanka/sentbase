@@ -40499,7 +40499,7 @@ mod peer_tls_11h_tests {
         // leader and term, with its fleet gate OPEN (the §10.4 fleet term
         // holds against its live membership) and the build switch off, so
         // the build-and-send gate refusal is attributable to the switch.
-        let (pinned_leader_idx, pinned_leader_term, refusals_baseline) = loop {
+        let (pinned_leader_idx, pinned_leader_term, refusals_baseline) = 'pin: loop {
             let current = nodes.iter().position(|n| n.as_leader_id().is_ok());
             if let Some(idx) = current.filter(|i| disarmed.contains(i)) {
                 if nodes[idx].ensure_linearizable_leader().await.is_ok() {
@@ -40520,10 +40520,56 @@ mod peer_tls_11h_tests {
                             leader_id.node_id, idx as u64,
                             "pinned leader id matches the quorum-checked disarmed node"
                         );
-                        assert!(
-                            nodes[idx].peer_fleet_enforced(),
-                            "pinned disarmed leader fleet gate is open (fleet confirmed on its live membership)"
-                        );
+                        // The restarted leader re-confirms its fleet over
+                        // PeerHello rounds that land AFTER this purge
+                        // predicate first holds: `peer_fleet_enforced()`
+                        // requires fresh bidirectional tls-ok evidence from
+                        // every member (PEER_HELLO_FRESHNESS_WINDOW-bounded)
+                        // and the prober only polls every
+                        // PEER_HELLO_POLL_INTERVAL, so a single sample here
+                        // races the confirmation. Poll for the gate on the
+                        // SAME pin instead (module pattern: prober
+                        // notification + bounded deadline per iteration).
+                        let pin = (idx as u64, leader_id.term);
+                        let fleet_deadline = Instant::now() + std::time::Duration::from_secs(90);
+                        let fleet_open = loop {
+                            // Re-assert the pin at every sample: the gate must
+                            // open on the SAME leader id + term (terms are
+                            // monotonic, so any re-election is caught at the
+                            // next sample).
+                            if !matches!(
+                                nodes[idx].as_leader_id(),
+                                Ok(id) if (id.node_id, id.term) == pin
+                            ) {
+                                break false;
+                            }
+                            if nodes[idx].peer_fleet_enforced() {
+                                break true;
+                            }
+                            assert!(
+                                Instant::now() < fleet_deadline,
+                                "timed out waiting for the pinned disarmed leader fleet gate to open (fleet confirmed on its live membership)"
+                            );
+                            // Both evidence halves must refresh: this node's
+                            // outbound halves come from its own prober pass,
+                            // its inbound halves from the members' prober
+                            // passes, so notify every live prober.
+                            for n in &nodes {
+                                n.notify_peer_hello_prober();
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        };
+                        if !fleet_open {
+                            // Leadership changed while waiting for the fleet
+                            // gate: re-pin from the top of the phase loop,
+                            // paced and bounded like any other iteration.
+                            assert!(
+                                Instant::now() < phase_deadline,
+                                "timed out re-pinning a live disarmed leader after a leadership change during the fleet-gate wait"
+                            );
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                            continue 'pin;
+                        }
                         assert!(
                             !nodes[idx].policy.snapshot_build_configured(),
                             "pinned disarmed leader build switch is off"
