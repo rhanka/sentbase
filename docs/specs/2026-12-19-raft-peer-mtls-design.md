@@ -1375,7 +1375,9 @@ Not verified; assigned to a lot:
 - **UNVERIFIED-7 (11a).** The `x509-parser` version, tree, licenses and
   field coverage.
 - **UNVERIFIED-8 (11k).** Empirical Kubernetes lab evidence on Linux
-  x86_64 and arm64 confirming the OQ-11 monotonic clock rate premise
+  x86_64 (the only platform the 11k-2 gate accepts under Q6 option A;
+  Linux arm64 forwarding stays refused fail-closed until this evidence
+  exists) confirming the OQ-11 monotonic clock rate premise
   (`r = 0.999`) and `CLOCK_BOOTTIME - CLOCK_MONOTONIC` suspend detection
   behavior before enabling forwarding (the detector, rate constant,
   non-Linux fail-closed gate, and unit/injection tests land in 11i).
@@ -1439,7 +1441,10 @@ Author's recommendations:
   (recommended, accepted by review under the isolation policy), or also an
   explicit operator list? Blocks 11c.
 - **OQ-11 Forwarding clock (DECIDED 2026-12-21, owner).** Supported
-  platforms: Linux x86_64 and arm64 (Kubernetes runtime) only; on any
+  platforms: Linux x86_64 and arm64 (Kubernetes runtime) only. Narrowed
+  by the 11k enablement decision Q6 option A (2026-12-22): the
+  production forwarding gate accepts Linux x86_64 only and refuses
+  Linux arm64 fail-closed until the UNVERIFIED-8 evidence exists; on any
   other platform, production forwarding is refused (fail closed). Rate
   premise: conservative lower bound `r = 0.999` (1000 ppm, 10x typical
   crystal drift) on the leader-to-follower monotonic clock-rate ratio;

@@ -32,6 +32,7 @@ snapshots (11k-1) and forwarding accepted under the rules above.
   - `crates/opendb-consensus/src/root_range.rs` (BR11k2-EX5)
   - `crates/opendb-node/tests/forward_startup_bind.rs` (BR11k2-EX6)
   - `crates/opendb-node/src/pgwire.rs` (BR11k2-EX7)
+  - `docs/specs/2026-12-19-raft-peer-mtls-design.md` (BR11k2-EX8)
   - `crates/opendb-node/src/health.rs` (BR11k2-EX1)
   - `crates/opendb-consensus/src/forward.rs` (BR11k2-EX2)
   - `crates/opendb-node/tests/fixtures/status-current.json` (BR11k2-EX3)
@@ -97,6 +98,22 @@ snapshots (11k-1) and forwarding accepted under the rules above.
   point 8, verdict cites `pgwire.rs:3535,3592,4051`); no production
   pgwire code changes. Rollback: revert the pgwire.rs test hunk with
   the same commit's database.rs hunks.
+- `BR11k2-EX8` — `docs/specs/2026-12-19-raft-peer-mtls-design.md`, two
+  named mentions only (UNVERIFIED-8 and the OQ-11 decision record):
+  align the arm64 platform statements with the 11k-2 gate under Q6
+  option A (enablement design §2.8 lists exactly these two lines for
+  11k-2; rev1 point 9). No other doc text changes. Rollback: revert
+  both hunks with the same commit's BRANCH.md derogation.
+- `BR11k2-DEROGATION-1` (gate order, rev1 point 9): the §2.3 gate
+  edit (`c0700dbd`) closed the initial series, but functional
+  corrections followed on the published branch — the cifix series up
+  to `06bed3e5` (including the production PeerHello and SQLSTATE
+  mapping changes) and the rev1 corrections `7d72ede3`..`3f5f0a74`
+  (rev1 points 1–8). Published history is not rewritten (no force):
+  this derogation records the deviation from the candidate order
+  (enablement design §2.2) for rev2 arbitration. All evidence is
+  replayed by CI on the final head (single push, PR #172 checks);
+  no local build/test stands in for it.
 
 ## Plan / Todo (lot-based)
 - [x] **Lot 0 — Baseline & constraints**
@@ -105,13 +122,22 @@ snapshots (11k-1) and forwarding accepted under the rules above.
 - [ ] **Lot 1 — Wiring, status block, fixes (pre-gate)**
   - [x] Builder lane (Mistral 5 Flash first per swarm consigne): forwarding wiring and
         status block and fixes from the design, gate edit explicitly LAST.
-  - [ ] Cross-family review (different family from builder) on pre-gate head.
+  - [x] Cross-family review (different family from builder) on pre-gate head.
+    Codex rev1 verdict: CHANGES REQUESTED (9 points); rev1 fixes applied
+    in `7d72ede3`..`3f5f0a74`, rev2 arbitration pending (DEROGATION-1).
 - [ ] **Lot 2 — Forwarding gate edit + §4.4 evidence on the candidate**
   - [x] `validate_forwarding_gates()` rule of §2.3; platform narrowed to x86_64 (Q6=A).
-  - [ ] §4.4 rows: unit matrix (platform/join/standalone, dry-run, bracketed host),
-        startup port-7400, SQL/pgwire matrix on production TLS shipping binary,
-        joint in-process test, `make measure-forward-tls`, lab evidence (candidate rule).
-  - [ ] Replay all evidence after the last change.
+  - [x] §4.4 unit matrix (platform/join/standalone, dry-run, bracketed host)
+        — platform-injected with independent oracle (rev1 point 7).
+  - [x] §4.4 startup port-7400 on the real shipping binary (rev1 point 7).
+  - [ ] §4.4 SQL/pgwire matrix on production TLS shipping binary — STOP
+        rev1 point 8: joint in-process TLS rows and the wire ErrorResponse
+        test delivered; a shipping-binary §4 harness is out of lot scope.
+  - [x] §4.4 joint in-process test with causal proofs (rev1 points 5–6).
+  - [ ] `make measure-forward-tls`, lab evidence (candidate rule) —
+        measurements, lab and soak are outside the rev1 verdict scope.
+  - [ ] Replay all evidence after the last change — CI on the final head
+        after the single rev1 push (DEROGATION-1).
 - [ ] **Lot N — Final validation**
   - [ ] `make check`
   - [ ] PR body = this `BRANCH.md`; CI green on the PR.
