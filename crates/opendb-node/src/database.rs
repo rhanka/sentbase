@@ -8272,11 +8272,13 @@ mod session_txn {
                 .await
                 .expect("shared99");
 
-            // Leader change: stop the old leader's listener, let the
-            // remaining quorum elect a new leader, restart the old node.
+            // Leader change: abort the old leader's listener and shut
+            // its Raft core down (09f-2 pattern), then let the
+            // remaining quorum elect a new leader.
             if let Some(task) = serve_tasks[leader_id as usize].take() {
                 task.abort();
             }
+            srvs[leader_id as usize].shutdown().await.expect("old leader shutdown");
             let new_leader_id = tokio::time::timeout(StdDuration::from_secs(60), async {
                 let mut seen: Option<u64> = None;
                 loop {
@@ -8298,15 +8300,19 @@ mod session_txn {
             })
             .await
             .expect("surviving quorum elects a new leader");
-            let old_leader_srv = srvs[leader_id as usize].clone();
-            let old_leader_addr = addrs[leader_id as usize].1.clone();
-            serve_tasks[leader_id as usize] = Some(tokio::spawn(async move {
-                let _ = old_leader_srv
-                    .serve(old_leader_addr.parse().expect("old leader addr"))
-                    .await;
-            }));
+            // Old leader shut down cleanly (09f-2 pattern): survivors only.
             tokio::time::timeout(StdDuration::from_secs(60), async {
-                while !rrs.iter().all(|rr| rr.peer_fleet_enforced()) {
+                loop {
+                    let mut done = true;
+                    for (idx, rr) in rrs.iter().enumerate() {
+                        if idx as u64 != leader_id && !rr.peer_fleet_enforced() {
+                            done = false;
+                            break;
+                        }
+                    }
+                    if done {
+                        break;
+                    }
                     tokio::task::yield_now().await;
                 }
             })
@@ -8351,7 +8357,10 @@ mod session_txn {
             // Fleet regression: a mismatched observed membership downgrades
             // the follower fleet to unconfirmed; forwarding is a definite
             // 57P03 (NotLeader), never 08007. Re-confirmation restores it.
-            let regression_follower = (new_leader_id + 1) % 3;
+            // Surviving follower: alive and not the new leader (old leader shut down).
+            let regression_follower = (0..3u64)
+                .find(|id| *id != leader_id && *id != new_leader_id)
+                .expect("a surviving follower distinct from both leaders");
             shareds[regression_follower as usize].configure_tls_forwarding(
                 regression_follower,
                 fwd_addr2.port(),
@@ -8417,7 +8426,7 @@ mod session_txn {
                     })
                     .collect(),
             );
-tokio::time::timeout(StdDuration::from_secs(60), async {
+            tokio::time::timeout(StdDuration::from_secs(60), async {
                 loop {
                     rts[regression_follower as usize]
                         .observe_membership(Some(real_mem.clone()), Some(real_mem.clone()));
@@ -8551,7 +8560,10 @@ tokio::time::timeout(StdDuration::from_secs(60), async {
                     let mut done =
                         rr99.replay().await.expect("learner replay").len() > before_retry;
                     if done {
-                        for rr in &rrs {
+                        for (idx, rr) in rrs.iter().enumerate() {
+                            if idx as u64 == leader_id {
+                                continue;
+                            }
                             if rr.replay().await.expect("replay").len() < before_retry + 1 {
                                 done = false;
                                 break;
