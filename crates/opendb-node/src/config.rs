@@ -96,7 +96,7 @@ pub struct NodeConfig {
     #[arg(long, env = "OPENDB_NOT_LEADER_RETRY_MS", default_value_t = 2000)]
     pub not_leader_retry_ms: u64,
 
-    /// Dedicated forward ingress listen address (test fixture builds).
+    /// Dedicated forward ingress listen address.
     #[arg(long, env = "OPENDB_FORWARD_ADDR", default_value = "0.0.0.0:7400")]
     pub forward_addr: SocketAddr,
 
@@ -344,6 +344,13 @@ impl NodeConfig {
         Ok(())
     }
 
+    /// Whether production forwarding was requested in this process
+    /// (`OPENDB_FORWARD_WRITES=on`). Startup-gate acceptance is decided
+    /// by [`Self::validate_forwarding_gates`]; this only reports the switch.
+    pub fn forward_enabled(&self) -> OpenDbResult<bool> {
+        Self::parse_switch(&self.forward_writes, "OPENDB_FORWARD_WRITES")
+    }
+
     /// Whether test forwarding is active in this process (fixture build
     /// plus the test switch on). With forwarding off, no forward socket
     /// is opened (design §3.10).
@@ -480,6 +487,22 @@ impl NodeConfig {
             .collect()
     }
 
+    /// Refuses a bracketed non-IP host in the forward peer map
+    /// (enablement design §2.7 item 5): brackets are only valid for IP
+    /// literals, so `[host]:7400` can never be dialed as written.
+    /// Covers the explicit `OPENDB_FORWARD_PEERS` entries and, when no
+    /// explicit map is set, the addresses derived from the initial peers.
+    pub fn validate_forward_peers(&self) -> OpenDbResult<()> {
+        for (node_id, addr) in self.forward_peers() {
+            if let Some(host) = bracketed_non_ip_host(&addr) {
+                return Err(OpenDbError::InvalidInput(format!(
+                    "forward peer address for node {node_id} has bracketed non-IP host {host:?}: {addr:?} (brackets are only valid for IP literals)"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Explicit `OPENDB_FORWARD_PEERS` map (if configured).
     #[allow(dead_code)]
     pub fn explicit_forward_peers(&self) -> BTreeMap<OpenDbRaftNodeId, String> {
@@ -611,19 +634,29 @@ pub fn forward_peer_host_with_port(addr: &str, forward_port: u16) -> String {
     }
 }
 
+/// Returns the host inside a bracketed `[...]` prefix when it is not an
+/// IP literal (enablement design §2.7 item 5). Bare and unbracketed
+/// addresses return `None`.
+pub fn bracketed_non_ip_host(addr: &str) -> Option<&str> {
+    let inner = addr.strip_prefix('[')?.split(']').next()?;
+    (!inner.is_empty() && inner.parse::<std::net::IpAddr>().is_err()).then_some(inner)
+}
+
 /// Resolves the leader's forward ingress address (§11.2):
 /// explicit `OPENDB_FORWARD_PEERS` entries take precedence over the current
 /// effective membership address combined with `forward_port`.
+/// A bracketed non-IP host resolves to `None` (refused, never dialed).
 pub fn resolve_forward_peer_addr(
     leader_id: OpenDbRaftNodeId,
     membership_addr: Option<&str>,
     forward_port: u16,
     explicit: &BTreeMap<OpenDbRaftNodeId, String>,
 ) -> Option<String> {
-    if let Some(addr) = explicit.get(&leader_id) {
-        return Some(addr.clone());
-    }
-    membership_addr.map(|addr| forward_peer_host_with_port(addr, forward_port))
+    let resolved = match explicit.get(&leader_id) {
+        Some(addr) => addr.clone(),
+        None => forward_peer_host_with_port(membership_addr?, forward_port),
+    };
+    (bracketed_non_ip_host(&resolved).is_none()).then_some(resolved)
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -1575,6 +1608,70 @@ pub(crate) mod tests {
             Some("member-c:7401".to_string())
         );
         assert_eq!(resolve_forward_peer_addr(3, None, 7401, &explicit), None);
+    }
+
+    #[test]
+    fn bracketed_non_ip_host_is_refused_in_forward_peer_map() {
+        // Enablement design §2.7 item 5 / §4.4: bracketed non-IP hosts are
+        // refused, bracketed IP literals and plain hosts are accepted.
+        assert_eq!(
+            bracketed_non_ip_host("[opendb-0.peer]:7400"),
+            Some("opendb-0.peer")
+        );
+        assert_eq!(bracketed_non_ip_host("[::1]:7400"), None);
+        assert_eq!(bracketed_non_ip_host("[127.0.0.1]:7400"), None);
+        assert_eq!(bracketed_non_ip_host("opendb-0.peer:7400"), None);
+        assert_eq!(bracketed_non_ip_host("::1"), None);
+
+        let explicit_bad = parse_config_isolated([
+            "opendb-node",
+            "--node-id=1",
+            "--initial-peers",
+            "0=host-a:7000,1=host-b:7000",
+            "--forward-peers",
+            "0=[host-a.peer]:7400",
+        ]);
+        let error = explicit_bad
+            .validate_forward_peers()
+            .expect_err("bracketed non-IP explicit peer must be refused");
+        assert!(
+            error.to_string().contains("bracketed non-IP host")
+                && error.to_string().contains("host-a.peer")
+                && error.to_string().contains("node 0"),
+            "unexpected error: {error}"
+        );
+
+        // Derived from initial peers: the refusal fires before the port swap.
+        let derived_bad = parse_config_isolated([
+            "opendb-node",
+            "--node-id=1",
+            "--initial-peers",
+            "0=[host-a.peer]:7000,1=host-b:7000",
+        ]);
+        assert!(derived_bad.validate_forward_peers().is_err());
+
+        let good = parse_config_isolated([
+            "opendb-node",
+            "--node-id=1",
+            "--initial-peers",
+            "0=[::1]:7000,1=host-b:7000",
+            "--forward-peers",
+            "0=[::1]:7400,1=host-b:7400",
+        ]);
+        good.validate_forward_peers()
+            .expect("IP literals and plain hosts must pass");
+
+        // Runtime resolution refuses instead of dialing a bracketed hostname.
+        assert_eq!(
+            resolve_forward_peer_addr(9, Some("[host-c.peer]:7000"), 7401, &BTreeMap::new()),
+            None
+        );
+        let mut explicit = BTreeMap::new();
+        explicit.insert(9, "[host-c.peer]:7400".to_string());
+        assert_eq!(
+            resolve_forward_peer_addr(9, Some("member-c:7000"), 7401, &explicit),
+            None
+        );
     }
 
     #[test]

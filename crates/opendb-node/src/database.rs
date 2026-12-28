@@ -408,10 +408,11 @@ impl SharedDatabase {
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Enables production TLS forwarding (ODB-RAFT-11i, spec §11.2).
-    /// Startup gates still refuse `OPENDB_FORWARD_WRITES=on` in shipping builds
-    /// until lot 11k (OQ-11 lab evidence). Explicit entries take precedence over
-    /// current effective membership addresses combined with `forward_port`.
+    /// Enables production TLS forwarding (ODB-RAFT-11i, spec §11.2;
+    /// enablement design §2.7 item 2). Called from `main` when
+    /// `OPENDB_FORWARD_WRITES=on` passed the startup gate, together with
+    /// the TLS ingress. Explicit entries take precedence over current
+    /// effective membership addresses combined with `forward_port`.
     #[allow(dead_code)]
     pub fn configure_tls_forwarding(
         &self,
@@ -581,9 +582,10 @@ impl SharedDatabase {
     /// stream admission, and monotonic clock suspend before execution and
     /// through the final enqueue poll.
     ///
-    /// Not yet called from `main()` while `validate_forwarding_gates()` refuses
-    /// `OPENDB_FORWARD_WRITES=on` in shipping builds (enablement belongs to lot 11k);
-    /// exercised directly by the in-process TLS forwarding tests.
+    /// Called from the TLS forward ingress built in `main` when
+    /// `OPENDB_FORWARD_WRITES=on` passed the startup gate (enablement
+    /// design §2.7 item 2); also exercised directly by the in-process
+    /// TLS forwarding tests.
     #[allow(dead_code)]
     pub async fn execute_tls_forward_unit(
         &self,
@@ -2675,6 +2677,19 @@ impl Session {
                         {
                             return Err(OpenDbError::OutcomeUnknown(message));
                         }
+                        // Enablement design §2.7 item 4: a dry run writes
+                        // nothing, so an after-send transport failure is
+                        // definite. Keep SQLSTATE 57P03 and say the forward
+                        // transport failed instead of the generic
+                        // not-leader text.
+                        Err(ForwardClientError::AfterSend(message))
+                            if unit.mode == UnitMode::DryRun =>
+                        {
+                            return Err(OpenDbError::Sql(format!(
+                                "57P03: forward transport failed: {}",
+                                bounded_error_text(message)
+                            )));
+                        }
                         Err(ForwardClientError::IncompatibleVersion(message)) => {
                             return Err(OpenDbError::Sql(format!("0A000: {message}")));
                         }
@@ -2723,6 +2738,14 @@ impl Session {
                             if unit.mode == UnitMode::Commit =>
                         {
                             return Err(OpenDbError::OutcomeUnknown(message));
+                        }
+                        Err(ForwardClientError::AfterSend(message))
+                            if unit.mode == UnitMode::DryRun =>
+                        {
+                            return Err(OpenDbError::Sql(format!(
+                                "57P03: forward transport failed: {}",
+                                bounded_error_text(message)
+                            )));
                         }
                         Err(ForwardClientError::IncompatibleVersion(message)) => {
                             return Err(OpenDbError::Sql(format!("0A000: {message}")));

@@ -55,6 +55,17 @@ fn main() -> std::process::ExitCode {
     }
 }
 
+/// Binds the production TLS forward ingress listener before it is
+/// announced (enablement design §2.7 item 1, §4.4 port-7400 case): a bind
+/// failure fails startup instead of surfacing in a spawned task.
+async fn bind_forward_listener(
+    addr: std::net::SocketAddr,
+) -> anyhow::Result<tokio::net::TcpListener> {
+    tokio::net::TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("bind TLS forward ingress on {addr}"))
+}
+
 async fn node_main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -138,6 +149,9 @@ async fn node_main() -> anyhow::Result<()> {
     opened_database.configure_not_leader_retry(config.not_leader_retry_ms);
     #[cfg(feature = "test-forward-auth")]
     if config.forward_test_enabled().unwrap_or(false) {
+        config
+            .validate_forward_peers()
+            .context("validate forward peer map")?;
         opened_database.configure_test_forwarding(
             config.node_id,
             config
@@ -151,6 +165,21 @@ async fn node_main() -> anyhow::Result<()> {
     }
     #[cfg(feature = "test-forward-auth")]
     health_state.set_forward_test_mode(config.forward_test_enabled().unwrap_or(false));
+    // Enablement design §2.7 item 2: the same production switch enables
+    // the follower origin role here and the leader ingress below.
+    if config
+        .forward_enabled()
+        .context("validate forwarding switch")?
+    {
+        config
+            .validate_forward_peers()
+            .context("validate forward peer map")?;
+        opened_database.configure_tls_forwarding(
+            config.node_id,
+            config.forward_addr.port(),
+            config.explicit_forward_peers(),
+        );
+    }
     // §10.3 `/status` snapshot blocks (09f-2): publish the initial
     // snapshot status alongside the recovery status.
     publish_initial_health_status(
@@ -200,6 +229,25 @@ async fn node_main() -> anyhow::Result<()> {
         tracing::info!(%forward_addr, test_forward_mode = true, "forward ingress listening (test fixture build)");
         tokio::spawn(async move {
             if let Err(error) = server.serve(forward_addr).await {
+                tracing::error!(?error, %forward_addr, "forward ingress stopped");
+            }
+        });
+    }
+
+    // Enablement design §2.7 items 1–2: production TLS forward ingress.
+    // Bind before announcing: a bind failure is a startup failure, and
+    // only a bound listener is handed to `serve_on`.
+    if config.forward_enabled().unwrap_or(false) {
+        let forward_addr = config.forward_addr;
+        let server = build_tls_forward_server(&config, Arc::clone(&shared)).ok_or_else(|| {
+            anyhow::anyhow!(
+                "TLS forward ingress unavailable on {forward_addr}: node has no peer TLS runtime or forward auth gate"
+            )
+        })?;
+        let listener = bind_forward_listener(forward_addr).await?;
+        tracing::info!(%forward_addr, "forward ingress listening (production TLS)");
+        tokio::spawn(async move {
+            if let Err(error) = server.serve_on(listener).await {
                 tracing::error!(?error, %forward_addr, "forward ingress stopped");
             }
         });
@@ -282,9 +330,10 @@ async fn node_main() -> anyhow::Result<()> {
 }
 
 /// Constructs the production TLS-only forward ingress (ODB-RAFT-11i, spec §11.2).
-/// Not called from `main()` while `validate_forwarding_gates()` still refuses
-/// `OPENDB_FORWARD_WRITES=on` in shipping builds (enablement and OQ-11 lab
-/// evidence belong to lot 11k); exercised directly by in-process TLS forwarding tests.
+/// Called from `main()` when `OPENDB_FORWARD_WRITES=on` passed the startup
+/// gate (enablement design §2.7 items 1–2); also exercised directly by
+/// in-process TLS forwarding tests. Returns `None` when this node has no
+/// peer TLS runtime or forward auth gate (standalone mode).
 #[allow(dead_code)]
 pub(crate) fn build_tls_forward_server(
     config: &NodeConfig,
@@ -532,6 +581,32 @@ mod wal_commit_delay_tests {
                 value.parse().unwrap()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn forward_listener_bind_fails_startup_when_port_is_in_use() {
+        // Enablement design §4.4 startup row: port 7400 already in use
+        // must fail with a clear error before the ingress is announced.
+        let held = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind held port");
+        let addr = held.local_addr().expect("held addr");
+        let error = bind_forward_listener(addr)
+            .await
+            .expect_err("bind on an occupied port must fail startup");
+        assert!(
+            error.to_string().contains("bind TLS forward ingress"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            error.to_string().contains(&addr.to_string()),
+            "unexpected error: {error}"
+        );
+        drop(held);
+        let listener = bind_forward_listener(addr)
+            .await
+            .expect("bind must succeed once the port is free");
+        assert_eq!(listener.local_addr().expect("local addr"), addr);
     }
 
     #[test]

@@ -51,10 +51,19 @@ snapshots (11k-1) and forwarding accepted under the rules above.
 - subagent/agent: `blocked` / `deferred` / `cancelled` / `attention`
 - conductor/owner: `clarification` / `acknowledge` / `refuse`
 
+### Scope exceptions (declared before touching the path)
+- `BR11k2-EX1` — `crates/opendb-node/src/health.rs`: the §3.5 `forwarding`
+  `/status` block (design item 6 of §2.7) is serialized by `health.rs`;
+  no other file can emit it. Rollback: revert the health.rs hunks.
+- `BR11k2-EX2` — `crates/opendb-consensus/src/forward.rs`: leader-side
+  rejection/slot counters and the `ForwardingStatus` type live on
+  `TlsForwardServer`, where those rejections happen (§3.5). Rollback:
+  revert the forward.rs hunks.
+
 ## Plan / Todo (lot-based)
-- [ ] **Lot 0 — Baseline & constraints**
-  - [ ] Confirm worktree `tmp/11k2` on `origin/main` post-11k-1; `harness check branch`.
-  - [ ] Confirm scope boundaries; declare `BR11k2-EXn` exceptions if needed.
+- [x] **Lot 0 — Baseline & constraints**
+  - [x] Confirm worktree `tmp/11k2` on `origin/main` post-11k-1 (`624bf75a`, branch commit `fb867ebf`); `harness check branch` unavailable on this host (`harness: not found`), recorded in the builder report.
+  - [x] Confirm scope boundaries; declare `BR11k2-EXn` exceptions if needed (`BR11k2-EX1`, `BR11k2-EX2` below).
 - [ ] **Lot 1 — Wiring, status block, fixes (pre-gate)**
   - [ ] Builder lane (Mistral 5 Flash first per swarm consigne): forwarding wiring and
         status block and fixes from the design, gate edit explicitly LAST.
