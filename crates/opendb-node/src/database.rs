@@ -8194,8 +8194,7 @@ mod session_txn {
                 .expect("leader peer tls runtime");
             let admit_deadline = std::time::Instant::now() + StdDuration::from_secs(30);
             loop {
-                let remaining =
-                    admit_deadline.saturating_duration_since(std::time::Instant::now());
+                let remaining = admit_deadline.saturating_duration_since(std::time::Instant::now());
                 assert!(
                     !remaining.is_zero(),
                     "add learner 99: D-22 admission timed out"
