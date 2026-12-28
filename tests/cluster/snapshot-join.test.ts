@@ -495,28 +495,56 @@ describe("09g opendb-node join mode and multi-node cluster validation", () => {
         });
         expect(existsSync(genesisMissingSelfDir)).toBe(false);
 
-        // D-10 gate stays enforced in join mode on non-fixture builds.
+        // Snapshot gate (enablement design §2.3): master on in join mode is
+        // refused on this non-fixture build while peer TLS is unset, naming
+        // both variables and the modes found. With `strict` the same join
+        // config passes the snapshot gate (Q8) and startup instead stops at
+        // peer-TLS material validation, before creating the data dir.
         const gatedJoinDir = join(tmpRoot, "gated-join");
-        await expect(
-          execFileAsync(
-            nodeBinary,
-            [
-              "--node-id=3",
-              "--join",
-              "--data-dir",
-              gatedJoinDir,
-              "--initial-peers",
-              "0=127.0.0.1:1,1=127.0.0.1:2,2=127.0.0.1:3",
-              "--raft-snapshots=on",
-              "--pgwire-verifier-file",
-              pgRun.verifierFile
-            ],
-            { timeout: 10_000 }
-          )
-        ).rejects.toMatchObject({
-          stderr: expect.stringContaining("OPENDB_RAFT_SNAPSHOTS=on")
-        });
+        const gatedJoin = await execFileAsync(
+          nodeBinary,
+          [
+            "--node-id=3",
+            "--join",
+            "--data-dir",
+            gatedJoinDir,
+            "--initial-peers",
+            "0=127.0.0.1:1,1=127.0.0.1:2,2=127.0.0.1:3",
+            "--raft-snapshots=on",
+            "--pgwire-verifier-file",
+            pgRun.verifierFile
+          ],
+          { timeout: 10_000 }
+        ).catch((error: unknown) => error);
+        expect(gatedJoin).toMatchObject({ code: expect.any(Number) });
+        const gatedStderr = String((gatedJoin as { stderr?: unknown }).stderr ?? "");
+        expect(gatedStderr).toContain("OPENDB_RAFT_SNAPSHOTS=on");
+        expect(gatedStderr).toContain("OPENDB_PEER_TLS_MODE=unset");
+        expect(gatedStderr).toContain("node mode=raft (--join)");
         expect(existsSync(gatedJoinDir)).toBe(false);
+
+        const strictJoinDir = join(tmpRoot, "strict-join");
+        const strictJoin = await execFileAsync(
+          nodeBinary,
+          [
+            "--node-id=3",
+            "--join",
+            "--data-dir",
+            strictJoinDir,
+            "--initial-peers",
+            "0=127.0.0.1:1,1=127.0.0.1:2,2=127.0.0.1:3",
+            "--peer-tls-mode=strict",
+            "--raft-snapshots=on",
+            "--pgwire-verifier-file",
+            pgRun.verifierFile
+          ],
+          { timeout: 10_000 }
+        ).catch((error: unknown) => error);
+        expect(strictJoin).toMatchObject({ code: expect.any(Number) });
+        expect(String((strictJoin as { stderr?: unknown }).stderr ?? "")).not.toContain(
+          "OPENDB_RAFT_SNAPSHOTS=on is accepted only"
+        );
+        expect(existsSync(strictJoinDir)).toBe(false);
       } finally {
         pgRun.cleanup();
       }

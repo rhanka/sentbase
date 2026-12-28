@@ -106,9 +106,10 @@ pub struct NodeConfig {
     pub forward_peers: InitialPeers,
 
     /// Master switch for snapshot build-and-send and D-9 operator arm
-    /// (design §§9.2, 10.1, D-10): refused in shipping builds until
-    /// ODB-RAFT-11, and refused in fixture builds while
-    /// `OPENDB_TEST_RAFT_SNAPSHOTS=off`.
+    /// (design §§9.2, 10.1, D-10; enablement design §2.3): accepted only
+    /// in Raft mode with `OPENDB_PEER_TLS_MODE=strict`, or in a fixture
+    /// build with `OPENDB_TEST_RAFT_SNAPSHOTS=on`; refused before bind
+    /// otherwise.
     #[arg(long, env = "OPENDB_RAFT_SNAPSHOTS", default_value = "")]
     pub raft_snapshots: String,
 
@@ -355,13 +356,19 @@ impl NodeConfig {
     }
 
     /// Production gate and knob validation for Raft snapshots (design §§9.2,
-    /// 10.1, D-6/D-10). Called before any socket is bound.
+    /// 10.1, D-6/D-10; enablement design §2.3). Called before any socket is bound.
     ///
-    /// - Shipping builds refuse `OPENDB_TEST_RAFT_SNAPSHOTS=on` and refuse
-    ///   `OPENDB_RAFT_SNAPSHOTS=on` until ODB-RAFT-11 peer authentication ships.
-    /// - `test-forward-auth` fixture builds accept `OPENDB_TEST_RAFT_SNAPSHOTS=on`
-    ///   alone (install-capable, builds off) and accept `OPENDB_RAFT_SNAPSHOTS=on`
-    ///   only on top of `OPENDB_TEST_RAFT_SNAPSHOTS=on`.
+    /// - `OPENDB_TEST_RAFT_SNAPSHOTS=on` is honoured only in
+    ///   `test-forward-auth` fixture builds; shipping builds refuse it.
+    /// - `OPENDB_RAFT_SNAPSHOTS=on` is accepted iff (Raft mode — `--join`
+    ///   counts as Raft mode, decision Q8 — AND `OPENDB_PEER_TLS_MODE=strict`)
+    ///   OR (fixture build AND `OPENDB_TEST_RAFT_SNAPSHOTS=on`); otherwise it
+    ///   is refused before bind, naming both variables and the mode found.
+    ///   The raw TLS setting is read: the gates run before the TLS mode is
+    ///   resolved, and an unset mode never resolves to `strict`.
+    /// - `snapshots_permitted` stays the fixture permission (test switch in a
+    ///   fixture build); production permission is evaluated at runtime.
+    ///   `build_armed` is the master switch.
     /// - Invalid numeric knobs (zero log threshold, zero transfer timeout, or
     ///   chunk size outside `1..=MAX_SNAPSHOT_CHUNK_BYTES`) fail before bind.
     pub fn validate_snapshot_gates(&self) -> OpenDbResult<SnapshotConfig> {
@@ -375,17 +382,29 @@ impl NodeConfig {
             ));
         }
         let snapshots_permitted = test_switch && opendb_consensus::TEST_FORWARD_AUTH_ENABLED;
-        if master_switch && !snapshots_permitted {
-            if !opendb_consensus::TEST_FORWARD_AUTH_ENABLED {
-                return Err(OpenDbError::InvalidInput(
-                    "OPENDB_RAFT_SNAPSHOTS=on is refused until ODB-RAFT-11 peer authentication ships"
-                        .to_owned(),
-                ));
+        if master_switch {
+            let raft_mode_strict = self.uses_openraft()
+                && matches!(
+                    self.peer_tls_mode,
+                    Some(opendb_consensus::peer_tls::PeerTlsMode::Strict)
+                );
+            let fixture_path = opendb_consensus::TEST_FORWARD_AUTH_ENABLED && test_switch;
+            if !(raft_mode_strict || fixture_path) {
+                let found_tls_mode = match self.peer_tls_mode {
+                    Some(mode) => mode.as_str(),
+                    None => "unset",
+                };
+                let found_node_mode = if !self.uses_openraft() {
+                    "standalone"
+                } else if self.join {
+                    "raft (--join)"
+                } else {
+                    "raft (genesis)"
+                };
+                return Err(OpenDbError::InvalidInput(format!(
+                    "OPENDB_RAFT_SNAPSHOTS=on is accepted only in Raft mode with OPENDB_PEER_TLS_MODE=strict, or in a fixture build with OPENDB_TEST_RAFT_SNAPSHOTS=on; found OPENDB_PEER_TLS_MODE={found_tls_mode}, node mode={found_node_mode}"
+                )));
             }
-            return Err(OpenDbError::InvalidInput(
-                "OPENDB_RAFT_SNAPSHOTS=on requires OPENDB_TEST_RAFT_SNAPSHOTS=on before ODB-RAFT-11 peer authentication ships"
-                    .to_owned(),
-            ));
         }
 
         if self.raft_snapshot_log_threshold == 0 {
@@ -1676,19 +1695,142 @@ pub(crate) mod tests {
         }
     }
 
+    // Enablement design §2.3 shipping matrix, asserted cell by cell
+    // (design §4.2 unit row): TLS mode (unset/off/permissive/strict) x node
+    // mode (genesis member, `--join`, standalone) x master switch. The test
+    // switch is refused in every cell of a shipping build. `--join` with
+    // `strict` counts as Raft mode (decision Q8). Accepted cells keep
+    // `snapshots_permitted` false (production permission is runtime) with
+    // `build_armed` true.
     #[cfg(not(feature = "test-forward-auth"))]
     #[test]
-    fn snapshot_gate_matrix_refuses_all_switches_in_shipping_build() {
-        // D-10: shipping build refuses OPENDB_RAFT_SNAPSHOTS=on,
-        // OPENDB_TEST_RAFT_SNAPSHOTS=on, and both together before bind.
-        let master_only =
-            parse_config_isolated(["opendb-node", "--node-id=0", "--raft-snapshots=on"]);
-        let err = master_only
-            .validate_snapshot_gates()
-            .expect_err("shipping build refuses OPENDB_RAFT_SNAPSHOTS=on");
+    fn snapshot_gate_matrix_in_shipping_build() {
+        const GENESIS_PEERS: &str = "0=127.0.0.1:7001,1=127.0.0.1:7002,2=127.0.0.1:7003";
+        let peers_arg = format!("--initial-peers={GENESIS_PEERS}");
+
+        fn snapshot_err(args: &[&str]) -> String {
+            parse_config_isolated(args.iter().copied())
+                .validate_snapshot_gates()
+                .expect_err("cell must be refused")
+                .to_string()
+        }
+
+        fn assert_refusal_names_both_variables(err: &str, found_tls: &str, found_mode: &str) {
+            assert!(
+                err.contains("OPENDB_RAFT_SNAPSHOTS=on"),
+                "refusal must name the master switch: {err}"
+            );
+            assert!(
+                err.contains(&format!("OPENDB_PEER_TLS_MODE={found_tls}")),
+                "refusal must name OPENDB_PEER_TLS_MODE and the mode found ({found_tls}): {err}"
+            );
+            assert!(
+                err.contains(found_mode),
+                "refusal must name the node mode found ({found_mode}): {err}"
+            );
+        }
+
+        // Master on, TLS unset/off/permissive: refused in every node mode.
+        for tls_arg in [
+            None,
+            Some("--peer-tls-mode=off"),
+            Some("--peer-tls-mode=permissive"),
+        ] {
+            let found_tls = match tls_arg {
+                None => "unset",
+                Some("--peer-tls-mode=off") => "off",
+                _ => "permissive",
+            };
+            let mut standalone = vec!["opendb-node", "--node-id=0", "--raft-snapshots=on"];
+            let mut genesis = vec![
+                "opendb-node",
+                "--node-id=0",
+                &peers_arg,
+                "--raft-snapshots=on",
+            ];
+            let mut join = vec![
+                "opendb-node",
+                "--node-id=3",
+                "--join",
+                &peers_arg,
+                "--raft-snapshots=on",
+            ];
+            if let Some(tls) = tls_arg {
+                standalone.push(tls);
+                genesis.push(tls);
+                join.push(tls);
+            }
+            assert_refusal_names_both_variables(
+                &snapshot_err(&standalone),
+                found_tls,
+                "standalone",
+            );
+            assert_refusal_names_both_variables(
+                &snapshot_err(&genesis),
+                found_tls,
+                "raft (genesis)",
+            );
+            assert_refusal_names_both_variables(&snapshot_err(&join), found_tls, "raft (--join)");
+        }
+
+        // Master on + strict: accepted in Raft mode (genesis and `--join`,
+        // Q8), refused standalone even with strict.
+        for (label, args) in [
+            (
+                "genesis",
+                vec![
+                    "opendb-node",
+                    "--node-id=0",
+                    peers_arg.as_str(),
+                    "--peer-tls-mode=strict",
+                    "--raft-snapshots=on",
+                ],
+            ),
+            (
+                "join",
+                vec![
+                    "opendb-node",
+                    "--node-id=3",
+                    "--join",
+                    peers_arg.as_str(),
+                    "--peer-tls-mode=strict",
+                    "--raft-snapshots=on",
+                ],
+            ),
+        ] {
+            let config = parse_config_isolated(args.iter().copied());
+            let validated = config
+                .validate_snapshot_gates()
+                .unwrap_or_else(|e| panic!("{label} + strict + master on must be accepted: {e}"));
+            assert!(
+                !validated.snapshots_permitted,
+                "{label}: shipping build keeps snapshots_permitted false"
+            );
+            assert!(validated.build_armed, "{label}: master on arms the build");
+            assert!(
+                !config.snapshot_test_enabled().unwrap(),
+                "{label}: test switch off so test permission stays off"
+            );
+        }
+        let strict_standalone = snapshot_err(&[
+            "opendb-node",
+            "--node-id=0",
+            "--peer-tls-mode=strict",
+            "--raft-snapshots=on",
+        ]);
+        assert_refusal_names_both_variables(&strict_standalone, "strict", "standalone");
+
+        // Forwarding stays refused in the same strict Raft cell (11k-1).
+        let forward_strict = parse_config_isolated([
+            "opendb-node",
+            "--node-id=0",
+            peers_arg.as_str(),
+            "--peer-tls-mode=strict",
+            "--forward-writes=on",
+        ]);
         assert!(
-            err.to_string().contains("ODB-RAFT-11"),
-            "unexpected error: {err}"
+            forward_strict.validate_forwarding_gates().is_err(),
+            "forwarding stays refused under strict in 11k-1"
         );
 
         let test_only =
@@ -1781,6 +1923,101 @@ pub(crate) mod tests {
         assert!(!cfg.snapshots_permitted);
         assert!(!cfg.build_armed);
         assert!(!disabled.snapshot_test_enabled().unwrap());
+
+        // Enablement design §2.3: the one fixture case that changes. A
+        // fixture build accepts master on with `strict` in Raft mode and
+        // the test switch off, on the production path: permission stays
+        // false, the arm is true. `--join` counts as Raft mode (Q8).
+        let peers_arg = "--initial-peers=0=127.0.0.1:7001,1=127.0.0.1:7002,2=127.0.0.1:7003";
+        for (label, args) in [
+            (
+                "genesis",
+                vec![
+                    "opendb-node",
+                    "--node-id=0",
+                    peers_arg,
+                    "--peer-tls-mode=strict",
+                    "--raft-snapshots=on",
+                ],
+            ),
+            (
+                "join",
+                vec![
+                    "opendb-node",
+                    "--node-id=3",
+                    "--join",
+                    peers_arg,
+                    "--peer-tls-mode=strict",
+                    "--raft-snapshots=on",
+                ],
+            ),
+        ] {
+            let config = parse_config_isolated(args.iter().copied());
+            let cfg = config.validate_snapshot_gates().unwrap_or_else(|e| {
+                panic!("fixture {label} + strict + master on (test off) must pass: {e}")
+            });
+            assert!(
+                !cfg.snapshots_permitted,
+                "{label}: test switch off => no fixture permission"
+            );
+            assert!(cfg.build_armed, "{label}: master on arms the build");
+            assert!(!config.snapshot_test_enabled().unwrap());
+        }
+
+        // Without `strict` the fixture build still requires the test
+        // switch in Raft mode (unchanged), and refuses standalone even
+        // with `strict`.
+        let raft_no_strict = parse_config_isolated([
+            "opendb-node",
+            "--node-id=0",
+            peers_arg,
+            "--raft-snapshots=on",
+        ]);
+        let err = raft_no_strict
+            .validate_snapshot_gates()
+            .expect_err("fixture Raft master on without strict or test switch must fail");
+        assert!(
+            err.to_string().contains("OPENDB_PEER_TLS_MODE=unset"),
+            "unexpected error: {err}"
+        );
+
+        let strict_standalone = parse_config_isolated([
+            "opendb-node",
+            "--node-id=0",
+            "--peer-tls-mode=strict",
+            "--raft-snapshots=on",
+        ]);
+        let err = strict_standalone
+            .validate_snapshot_gates()
+            .expect_err("fixture standalone master on must fail even with strict");
+        assert!(
+            err.to_string().contains("OPENDB_PEER_TLS_MODE=strict")
+                && err.to_string().contains("standalone"),
+            "unexpected error: {err}"
+        );
+
+        // Brief matrix cell: a fixture build with the test switch on
+        // accepts the master switch in Raft mode under an explicit
+        // non-strict TLS mode — the fixture path does not read the TLS
+        // mode, so behavior without `strict` is unchanged.
+        for tls_arg in ["--peer-tls-mode=off", "--peer-tls-mode=permissive"] {
+            let config = parse_config_isolated([
+                "opendb-node",
+                "--node-id=0",
+                peers_arg,
+                tls_arg,
+                "--test-raft-snapshots=on",
+                "--raft-snapshots=on",
+            ]);
+            let cfg = config.validate_snapshot_gates().unwrap_or_else(|e| {
+                panic!("fixture test switch on with {tls_arg} must be accepted: {e}")
+            });
+            assert!(
+                cfg.snapshots_permitted,
+                "{tls_arg}: test switch on grants the fixture permission"
+            );
+            assert!(cfg.build_armed, "{tls_arg}: master on arms the build");
+        }
     }
 
     fn with_env_var<R>(key: &'static str, value: &str, test: impl FnOnce() -> R) -> R {
