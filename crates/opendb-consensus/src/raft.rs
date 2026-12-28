@@ -21116,7 +21116,7 @@ mod tests {
             RootRangeRaftRpcResponse::InstallSnapshot(Err(err)) => {
                 assert!(
                     err.to_string()
-                        .contains("root range raft snapshots are inactive: gate-not-permitted"),
+                        .contains("root range raft snapshots are disabled in milestone 1: snapshots are inactive: gate-not-permitted"),
                     "unexpected gated refusal: {err}"
                 );
             }
