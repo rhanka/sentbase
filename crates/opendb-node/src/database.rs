@@ -1975,13 +1975,12 @@ pub(crate) fn default_sqlstate(error: &OpenDbError) -> &'static str {
         OpenDbError::NotNullViolation { .. } => "23502",
         OpenDbError::NotFound(_) => "42P01",
         OpenDbError::InvalidInput(_) => "22023",
-        OpenDbError::Sql(message) => {
-            if message.starts_with("57P03: forward transport failed: ") {
-                "57P03"
-            } else {
-                "42601"
-            }
-        }
+        // Generic fallback only (rev1 point 8): errors carrying an
+        // embedded SQLSTATE prefix — e.g. the dispatch dry-run
+        // `57P03: forward transport failed: ...` — are decoded from
+        // that prefix by the protocol before this fallback is ever
+        // consulted, so ordinary Sql errors keep 42601 here.
+        OpenDbError::Sql(_) => "42601",
         OpenDbError::Storage(_) => "XX000",
     }
 }
@@ -8872,7 +8871,14 @@ mod session_txn {
                 matches!(&dry_err, OpenDbError::Sql(message) if message.contains("57P03") && message.contains("forward transport failed")),
                 "dry-run must keep 57P03 and name the transport failure: {dry_err:?}"
             );
-            assert_eq!(crate::database::default_sqlstate(&dry_err), "57P03");
+            // Rev1 point 8: the client SQLSTATE comes from the embedded
+            // prefix the dispatch produced, never from the generic
+            // fallback (restored above: ordinary Sql stays 42601).
+            assert_eq!(
+                crate::database::embedded_sqlstate(&dry_err).map(|(code, _)| code),
+                Some("57P03")
+            );
+            assert_eq!(crate::database::default_sqlstate(&dry_err), "42601");
             let origin_committed_before_loss = shareds[regression_follower as usize]
                 .forwarding_status(false, None)
                 .expect("origin status before lost commit")

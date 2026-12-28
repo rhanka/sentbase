@@ -4056,6 +4056,27 @@ mod tests {
     }
 
     #[test]
+    fn dry_run_forward_transport_failure_encodes_embedded_57p03_error_response() {
+        // Rev1 point 8: the true wire ErrorResponse for the dispatch
+        // dry-run failure carries SQLSTATE 57P03 decoded from the
+        // embedded prefix, with the transport-failure message. The
+        // generic default_sqlstate fallback stays 42601 for ordinary
+        // Sql errors and is never consulted for this error.
+        let error =
+            OpenDbError::Sql("57P03: forward transport failed: connection reset".to_owned());
+        assert_eq!(crate::database::default_sqlstate(&error), "42601");
+        let mut frame = Vec::new();
+        push_open_db_error_response(&mut frame, &error).unwrap();
+        assert_eq!(frame[0], b'E');
+        assert_eq!(error_message_code(&frame[5..]), "57P03");
+        assert!(
+            String::from_utf8_lossy(&frame[5..]).contains("forward transport failed"),
+            "ErrorResponse must name the transport failure: {:?}",
+            String::from_utf8_lossy(&frame[5..])
+        );
+    }
+
+    #[test]
     fn composite_primary_key_violation_encodes_pgwire_sqlstate_message_and_detail() {
         let mut engine = opendb_sql::executor::SqlEngine::default();
         for sql in [

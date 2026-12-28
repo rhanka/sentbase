@@ -31,6 +31,7 @@ snapshots (11k-1) and forwarding accepted under the rules above.
   - `crates/opendb-consensus/src/peer_tls.rs`
   - `crates/opendb-consensus/src/root_range.rs` (BR11k2-EX5)
   - `crates/opendb-node/tests/forward_startup_bind.rs` (BR11k2-EX6)
+  - `crates/opendb-node/src/pgwire.rs` (BR11k2-EX7)
   - `crates/opendb-node/src/health.rs` (BR11k2-EX1)
   - `crates/opendb-consensus/src/forward.rs` (BR11k2-EX2)
   - `crates/opendb-node/tests/fixtures/status-current.json` (BR11k2-EX3)
@@ -91,6 +92,11 @@ snapshots (11k-1) and forwarding accepted under the rules above.
   valid Raft configuration on occupied port 7400 (rev1 point 7,
   enablement design §4.4 startup row). Rollback: delete the test file
   with the same commit's config hunks.
+- `BR11k2-EX7` — `crates/opendb-node/src/pgwire.rs`: one wire-level
+  `ErrorResponse` test for the dry-run 57P03 classification (rev1
+  point 8, verdict cites `pgwire.rs:3535,3592,4051`); no production
+  pgwire code changes. Rollback: revert the pgwire.rs test hunk with
+  the same commit's database.rs hunks.
 
 ## Plan / Todo (lot-based)
 - [x] **Lot 0 — Baseline & constraints**
