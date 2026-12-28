@@ -40010,14 +40010,9 @@ mod peer_tls_11h_tests {
         );
         let progress_deadline = Instant::now() + std::time::Duration::from_secs(60);
         loop {
-            if restarted
-                .published_prefix()
-                .last_applied
-                .is_some_and(|id| {
-                    id.index >= acked_log_id.index
-                        && id.leader_id.term >= acked_log_id.leader_id.term
-                })
-            {
+            if restarted.published_prefix().last_applied.is_some_and(|id| {
+                id.index >= acked_log_id.index && id.leader_id.term >= acked_log_id.leader_id.term
+            }) {
                 break;
             }
             assert!(
@@ -40144,8 +40139,7 @@ mod peer_tls_11h_tests {
         // window — including a transient canary leadership — moves these
         // terms and is caught by the window assertions below, even between
         // two samples.
-        let canary_vote_term_baseline =
-            canary.raft.metrics().borrow_watched().vote.leader_id.term;
+        let canary_vote_term_baseline = canary.raft.metrics().borrow_watched().vote.leader_id.term;
         let pinned_vote_term_baseline = nodes[pinned_leader_idx]
             .raft
             .metrics()
@@ -40540,9 +40534,7 @@ mod peer_tls_11h_tests {
                             Some("build-switch-off"),
                             "pinned disarmed leader build gate is closed by the switch"
                         );
-                        let baseline = nodes[idx]
-                            .policy
-                            .snapshot_send_refusals_to(lag_idx as u64);
+                        let baseline = nodes[idx].policy.snapshot_send_refusals_to(lag_idx as u64);
                         // Re-verify the pin after reading the baseline so
                         // the baseline and the term describe one instant.
                         let leader_id_now = nodes[idx]
