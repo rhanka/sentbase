@@ -7697,6 +7697,94 @@ mod session_txn {
             (dir, rr, shared, srv)
         }
 
+        // Rev1 point 5 causal-proof helpers for the joint test: applied
+        // positions linked to a specific write and semantic row state,
+        // never WAL suffix lengths (which alias across rotation).
+        // Every wait is bounded and its timeout reports the last
+        // applied position and WAL watermark (generation, length).
+        async fn applied_index_of(rr: &RootRange) -> u64 {
+            rr.raft_status()
+                .await
+                .and_then(|status| status.last_applied_index)
+                .unwrap_or(0)
+        }
+
+        async fn wait_applied_of(rr: &RootRange, target: u64, desc: &str) {
+            let deadline = std::time::Instant::now() + StdDuration::from_secs(60);
+            loop {
+                let applied = applied_index_of(rr).await;
+                if applied >= target {
+                    return;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{desc}: timed out waiting applied index >= {target}; last_applied={applied} wal_watermark={:?}",
+                    rr.wal_watermark().await.expect("wal watermark")
+                );
+                tokio::time::sleep(StdDuration::from_millis(50)).await;
+            }
+        }
+
+        async fn semantic_ids_of(shared: &SharedDatabase) -> Option<Vec<i64>> {
+            let mut session = Session::open(shared.clone()).await.ok()?;
+            let selected = session
+                .execute_sql("SELECT * FROM t_joint ORDER BY id")
+                .await
+                .ok()?;
+            let QueryResult::Rows { rows, .. } = selected else {
+                return None;
+            };
+            Some(
+                rows.iter()
+                    .filter_map(|row| match row.first() {
+                        Some(Value::Int64(id)) => Some(*id),
+                        _ => None,
+                    })
+                    .collect(),
+            )
+        }
+
+        async fn wait_semantic_table_of(shared: &SharedDatabase, rr: &RootRange, desc: &str) {
+            let deadline = std::time::Instant::now() + StdDuration::from_secs(60);
+            loop {
+                if semantic_ids_of(shared).await.is_some() {
+                    return;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{desc}: timed out waiting for t_joint to exist semantically; applied={} wal_watermark={:?}",
+                    applied_index_of(rr).await,
+                    rr.wal_watermark().await.expect("wal watermark")
+                );
+                tokio::time::sleep(StdDuration::from_millis(50)).await;
+            }
+        }
+
+        async fn wait_semantic_row_of(
+            shared: &SharedDatabase,
+            rr: &RootRange,
+            id: i64,
+            desc: &str,
+        ) {
+            let deadline = std::time::Instant::now() + StdDuration::from_secs(60);
+            loop {
+                let ids = semantic_ids_of(shared).await;
+                if ids
+                    .as_ref()
+                    .is_some_and(|present| present.iter().filter(|row| **row == id).count() == 1)
+                {
+                    return;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{desc}: timed out waiting semantic row {id} exactly once; ids={ids:?} applied={} wal_watermark={:?}",
+                    applied_index_of(rr).await,
+                    rr.wal_watermark().await.expect("wal watermark")
+                );
+                tokio::time::sleep(StdDuration::from_millis(50)).await;
+            }
+        }
+
         #[tokio::test]
         async fn tls_forwarding_end_to_end_via_node_wiring() {
             // Review r1 P0-1: exercises build_tls_forward_server, configure_tls_forwarding,
@@ -8001,28 +8089,27 @@ mod session_txn {
                 .execute_sql("CREATE TABLE t_joint (id INT PRIMARY KEY)")
                 .await
                 .expect("create table on leader");
-            let baseline = rrs[leader_id as usize]
-                .replay()
-                .await
-                .expect("leader replay")
-                .len();
-            tokio::time::timeout(StdDuration::from_secs(60), async {
-                loop {
-                    let mut done = true;
-                    for rr in &rrs {
-                        if rr.replay().await.expect("replay").len() < baseline {
-                            done = false;
-                            break;
-                        }
-                    }
-                    if done {
-                        break;
-                    }
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("all genesis nodes caught up");
+            // Rev1 point 5: catch-up is proven by the applied position
+            // of the CREATE entry itself plus semantic table presence,
+            // never by WAL suffix lengths (which reset at rotation).
+            let create_target = applied_index_of(&rrs[leader_id as usize]).await;
+            assert!(create_target > 0, "leader applied CREATE TABLE");
+            for (idx, rr) in rrs.iter().enumerate() {
+                wait_applied_of(
+                    rr,
+                    create_target,
+                    &format!("genesis node {idx} applies CREATE TABLE"),
+                )
+                .await;
+            }
+            for (idx, shared) in shareds.iter().enumerate() {
+                wait_semantic_table_of(
+                    shared,
+                    &rrs[idx],
+                    &format!("genesis node {idx} exposes t_joint"),
+                )
+                .await;
+            }
 
             // Real TLS forwarding through the production wiring helpers.
             let follower_id = (leader_id + 1) % 3;
@@ -8061,23 +8148,26 @@ mod session_txn {
                     .expect("forwarded TLS write must commit"),
                 command("INSERT 0 1")
             );
-            tokio::time::timeout(StdDuration::from_secs(60), async {
-                loop {
-                    let mut done = true;
-                    for rr in &rrs {
-                        if rr.replay().await.expect("replay").len() < baseline + 1 {
-                            done = false;
-                            break;
-                        }
-                    }
-                    if done {
-                        break;
-                    }
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("forwarded write applied everywhere");
+            let forwarded_target = applied_index_of(&rrs[leader_id as usize]).await;
+            assert!(
+                forwarded_target > create_target,
+                "leader applied the forwarded write past CREATE"
+            );
+            for (idx, rr) in rrs.iter().enumerate() {
+                wait_applied_of(
+                    rr,
+                    forwarded_target,
+                    &format!("genesis node {idx} applies forwarded 1001"),
+                )
+                .await;
+                wait_semantic_row_of(
+                    &shareds[idx],
+                    rr,
+                    1001,
+                    &format!("genesis node {idx} semantic row 1001"),
+                )
+                .await;
+            }
             let origin_status = shareds[follower_id as usize]
                 .forwarding_status(false, None)
                 .expect("raft mode forwarding status");
@@ -8092,6 +8182,7 @@ mod session_txn {
                     .await
                     .expect("leader write");
             }
+            let snap_deadline = std::time::Instant::now() + StdDuration::from_secs(60);
             tokio::time::timeout(StdDuration::from_secs(60), async {
                 loop {
                     let (snap, _) = rrs[leader_id as usize]
@@ -8101,6 +8192,18 @@ mod session_txn {
                     if snap.last_log_id.is_some() && snap.purged_log_id.is_some() {
                         break;
                     }
+                    assert!(
+                        std::time::Instant::now() < snap_deadline,
+                        "leader selects a real snapshot and purges its log: timed out; last_log_id={:?} purged_log_id={:?} generation_index={:?} applied={} wal_watermark={:?}",
+                        snap.last_log_id,
+                        snap.purged_log_id,
+                        snap.generation_index,
+                        applied_index_of(&rrs[leader_id as usize]).await,
+                        rrs[leader_id as usize]
+                            .wal_watermark()
+                            .await
+                            .expect("wal watermark")
+                    );
                     tokio::time::sleep(StdDuration::from_millis(50)).await;
                 }
             })
@@ -8229,21 +8332,71 @@ mod session_txn {
                     Err(_) => panic!("add learner 99 timed out"),
                 }
             }
-            tokio::time::timeout(StdDuration::from_secs(90), async {
-                loop {
-                    let want = rrs[leader_id as usize]
-                        .replay()
-                        .await
-                        .expect("leader replay")
-                        .len();
-                    if rr99.replay().await.expect("learner replay").len() >= want {
-                        break;
-                    }
-                    tokio::time::sleep(StdDuration::from_millis(50)).await;
+            // Rev1 point 5: before promotion, 99 must prove a causal
+            // catch-up — a snapshot selected at or past the leader's
+            // purged point, received by transfer, applied through the
+            // leader position sampled after the last pre-join write
+            // (1007), with row 1007 visible semantically. Replay
+            // suffix lengths prove none of this after rotation.
+            let snap_index_of = |log_id: &str| -> u64 {
+                log_id
+                    .rsplit(':')
+                    .next()
+                    .and_then(|index| index.parse().ok())
+                    .unwrap_or(0)
+            };
+            let leader_applied_after_writes = applied_index_of(&rrs[leader_id as usize]).await;
+            let shared99 = SharedDatabase::open_with_root_range(Arc::clone(&rr99))
+                .await
+                .expect("shared99");
+            let catchup_deadline = std::time::Instant::now() + StdDuration::from_secs(90);
+            loop {
+                let (snap99, _) = rr99
+                    .snapshot_status()
+                    .await
+                    .expect("learner snapshot status");
+                let (snap_leader, _) = rrs[leader_id as usize]
+                    .snapshot_status()
+                    .await
+                    .expect("leader snapshot status");
+                let leader_purged_idx = snap_leader
+                    .purged_log_id
+                    .as_deref()
+                    .map(snap_index_of)
+                    .unwrap_or(0);
+                let snap99_idx = snap99
+                    .last_log_id
+                    .as_deref()
+                    .map(snap_index_of)
+                    .unwrap_or(0);
+                let installed_transfer = snap99.transfer_bytes_received > 0
+                    && snap99.last_log_id.is_some()
+                    && leader_purged_idx > 0
+                    && snap99_idx >= leader_purged_idx;
+                let applied99 = applied_index_of(&rr99).await;
+                let semantic99 = semantic_ids_of(&shared99).await;
+                let semantic_1007 = semantic99
+                    .as_ref()
+                    .is_some_and(|ids| ids.iter().filter(|id| **id == 1007).count() == 1);
+                if installed_transfer
+                    && applied99 >= leader_applied_after_writes
+                    && semantic_1007
+                {
+                    break;
                 }
-            })
-            .await
-            .expect("learner 99 catches up past the snapshot");
+                assert!(
+                    std::time::Instant::now() < catchup_deadline,
+                    "learner 99 catches up past the snapshot: timed out; installed_transfer={installed_transfer} snap99_last={:?} snap99_idx={snap99_idx} leader_purged_idx={leader_purged_idx} transfer_received={} applied99={applied99} leader_target={leader_applied_after_writes} semantic_1007={semantic_1007} wal99={:?} wal_leader={:?}",
+                    snap99.last_log_id,
+                    snap99.transfer_bytes_received,
+                    rr99.wal_watermark().await.expect("wal99 watermark"),
+                    rrs[leader_id as usize]
+                        .wal_watermark()
+                        .await
+                        .expect("leader wal watermark")
+                );
+                tokio::time::sleep(StdDuration::from_millis(50)).await;
+            }
             tokio::time::timeout(
                 StdDuration::from_secs(60),
                 rrs[leader_id as usize].change_membership([0, 1, 2, 99], false),
@@ -8274,10 +8427,6 @@ mod session_txn {
             })
             .await
             .expect("fleet reconfirms with voter 99");
-            let shared99 = SharedDatabase::open_with_root_range(Arc::clone(&rr99))
-                .await
-                .expect("shared99");
-
             // Leader change: abort the old leader's listener and shut
             // its Raft core down (09f-2 pattern), then let the
             // remaining quorum elect a new leader.
@@ -8603,7 +8752,8 @@ mod session_txn {
 
             // Exactly once: the fake executed nothing, so restoring the
             // real ingress commits the row a single time everywhere.
-            let before_retry = new_leader_rr.replay().await.expect("leader replay").len();
+            // Rev1 point 5: proven below by applied positions and
+            // exactly-one semantic rows, never by replay lengths.
             shareds[regression_follower as usize].configure_tls_forwarding(
                 regression_follower,
                 fwd_addr2.port(),
@@ -8628,33 +8778,41 @@ mod session_txn {
                     .expect("retry after 08007 reconciliation commits once"),
                 command("INSERT 0 1")
             );
-            tokio::time::timeout(StdDuration::from_secs(30), async {
-                loop {
-                    let mut done =
-                        rr99.replay().await.expect("learner replay").len() > before_retry;
-                    if done {
-                        for (idx, rr) in rrs.iter().enumerate() {
-                            if idx as u64 == leader_id {
-                                continue;
-                            }
-                            if rr.replay().await.expect("replay").len() < before_retry + 1 {
-                                done = false;
-                                break;
-                            }
-                        }
-                    }
-                    if done {
-                        break;
-                    }
-                    tokio::task::yield_now().await;
+            let retry_target = applied_index_of(&new_leader_rr).await;
+            assert!(retry_target > 0, "new leader applied the retried write");
+            for (idx, rr) in rrs.iter().enumerate() {
+                if idx as u64 == leader_id {
+                    continue;
                 }
-            })
-            .await
-            .expect("retried row applied exactly once on every replica");
-            assert_eq!(
-                new_leader_rr.replay().await.expect("leader replay").len(),
-                before_retry + 1
-            );
+                wait_applied_of(
+                    rr,
+                    retry_target,
+                    &format!("survivor {idx} applies retried 1010"),
+                )
+                .await;
+                wait_semantic_row_of(
+                    &shareds[idx],
+                    rr,
+                    1010,
+                    &format!("survivor {idx} semantic row 1010 exactly once"),
+                )
+                .await;
+            }
+            wait_applied_of(&rr99, retry_target, "learner 99 applies retried 1010").await;
+            wait_semantic_row_of(
+                &shared99,
+                &rr99,
+                1010,
+                "learner 99 semantic row 1010 exactly once",
+            )
+            .await;
+            wait_semantic_row_of(
+                &new_leader_shared,
+                &new_leader_rr,
+                1010,
+                "new leader semantic row 1010 exactly once",
+            )
+            .await;
 
             fwd_task.abort();
             fwd_task2.abort();
