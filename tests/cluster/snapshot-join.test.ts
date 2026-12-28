@@ -381,18 +381,18 @@ describe("09g k3s snapshot lab isolation and non-destructive smoke guards", () =
 
     // Named fixture operation, counted explicitly instead of being filtered
     // out silently above: the default plan launches tools/pgwire-smoke.ts
-    // exactly once via tsx. That helper deletes only a row from the parent
-    // fixture table it creates for the run and verifies the cascading
-    // deletion of the child row (tools/pgwire-smoke.ts: `DELETE FROM
-    // ${parents} WHERE id = 1`); that fixture-internal deletion is outside
-    // the plan's kubectl-deletion perimeter. Exact coverage is therefore
-    // exactly one explicit kubectl deletion (the whitelisted recreation
-    // asserted above) plus this single named pgwire fixture operation.
-    // Collecting every tsx step and requiring exact equality with the one
-    // expected launch means a missing, duplicated, or altered pgwire step,
-    // or any other tsx helper in the default plan, fails here — no other
-    // deletion, explicit or via a helper known to the default plan, is
-    // allowed without failing this test.
+    // exactly once via tsx. That helper currently creates its own parent
+    // and child tables for the run, deletes one parent row, and verifies
+    // the cascading deletion of the child row (tools/pgwire-smoke.ts:
+    // `DELETE FROM ${parents} WHERE id = 1`); that fixture-internal deletion
+    // is outside the plan's kubectl-deletion perimeter. Exact coverage is
+    // therefore exactly one explicit kubectl deletion (the whitelisted
+    // recreation asserted above) plus this single named pgwire fixture
+    // operation. Collecting every tsx step and requiring exact equality
+    // with the one expected launch means a missing, duplicated, or altered
+    // pgwire invocation, or any other tsx helper added to the default plan,
+    // fails here. This assertion compares only the executable and argv, so
+    // it does not detect a deletion later added inside the helper itself.
     const expectedPgwireFixture = { command: "tsx", args: ["tools/pgwire-smoke.ts"] };
     const pgwireFixtureCommands: { command: string; args: string[] }[] = [];
     for (const step of plan) {
