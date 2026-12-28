@@ -7978,7 +7978,6 @@ mod session_txn {
         #[tokio::test]
         async fn joint_forwarding_and_snapshots_migration_promotion_leader_change_regression_11k2()
         {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
             let mut snap_cfg = SnapshotConfig::default_for_build();
             snap_cfg.snapshots_permitted = false;
@@ -8141,11 +8140,88 @@ mod session_txn {
             let mut follower_session = Session::open(shareds[follower_id as usize].clone())
                 .await
                 .expect("follower session");
+            // Rev1 point 6: enforcement transition with forwarding
+            // armed. Force the follower fleet unconfirmed, prove the
+            // forwarded write is refused definitively and nothing is
+            // written, then reconfirm and prove activation.
+            let bogus_mem = canonical_membership_record(
+                "1:0:999".to_owned(),
+                vec![vec![0, 1, 2]],
+                Vec::new(),
+                addrs
+                    .iter()
+                    .map(|(node_id, address)| PeerMemberAddress {
+                        node_id: *node_id,
+                        address: address.clone(),
+                    })
+                    .collect(),
+            );
+            rts[follower_id as usize]
+                .observe_membership(Some(bogus_mem.clone()), Some(bogus_mem));
+            assert!(
+                !rrs[follower_id as usize].peer_fleet_enforced(),
+                "follower fleet must be unconfirmed for the enforcement transition"
+            );
+            let refused_err = follower_session
+                .execute_sql("INSERT INTO t_joint VALUES (1001)")
+                .await
+                .expect_err("unconfirmed fleet must refuse the armed forward definitively");
+            assert!(
+                matches!(refused_err, OpenDbError::NotLeader { .. }),
+                "enforcement refusal must be definite NotLeader, got {refused_err:?}"
+            );
+            let leader_ids_after_refusal =
+                semantic_ids_of(&shareds[leader_id as usize]).await;
+            assert!(
+                leader_ids_after_refusal
+                    .as_ref()
+                    .is_some_and(|ids| !ids.contains(&1001)),
+                "refused forward must write nothing on the leader: {leader_ids_after_refusal:?}"
+            );
+            let follower_status = rrs[follower_id as usize]
+                .raft_status()
+                .await
+                .expect("follower raft status");
+            let mut genesis_members = follower_status.voters.clone();
+            genesis_members.extend(follower_status.learners.iter().copied());
+            let real_mem = canonical_membership_record(
+                follower_status
+                    .membership_log_id
+                    .expect("membership log id"),
+                vec![follower_status.voters.clone()],
+                follower_status.learners.clone(),
+                addrs
+                    .iter()
+                    .filter(|(node_id, _)| genesis_members.contains(node_id))
+                    .map(|(node_id, address)| PeerMemberAddress {
+                        node_id: *node_id,
+                        address: address.clone(),
+                    })
+                    .collect(),
+            );
+            tokio::time::timeout(StdDuration::from_secs(60), async {
+                loop {
+                    rts[follower_id as usize]
+                        .observe_membership(Some(real_mem.clone()), Some(real_mem.clone()));
+                    let _ = rts[follower_id as usize]
+                        .attempt_fleet_confirm(|| (Some(real_mem.clone()), Some(real_mem.clone())))
+                        .await;
+                    if rrs[follower_id as usize].peer_fleet_enforced() {
+                        break;
+                    }
+                    tokio::time::sleep(StdDuration::from_millis(100)).await;
+                }
+            })
+            .await
+            .expect("follower fleet reconfirms after enforcement transition");
+            let mut follower_session = Session::open(shareds[follower_id as usize].clone())
+                .await
+                .expect("follower session after enforcement transition");
             assert_eq!(
                 follower_session
                     .execute_sql("INSERT INTO t_joint VALUES (1001)")
                     .await
-                    .expect("forwarded TLS write must commit"),
+                    .expect("forwarded TLS write must commit after activation"),
                 command("INSERT 0 1")
             );
             let forwarded_target = applied_index_of(&rrs[leader_id as usize]).await;
@@ -8247,6 +8323,46 @@ mod session_txn {
                 .expect("reload_material");
             assert!(!changed, "same material must not publish a new generation");
             assert!(leader_rt.peer_auth_enforced());
+            // Rev1 point 6: a reload carrying changed material (anchor
+            // bundle extended with the leaf as an extra anchor, same
+            // identity/key) must publish exactly one new generation.
+            let generation_before = leader_rt.material_generation();
+            let changed_cert_chain =
+                crate::pem_file::read_certificates(&src.join(format!("node-{leader_id}.pem")))
+                    .expect("read cert again");
+            let changed_key =
+                crate::pem_file::read_private_key(&key_copy).expect("read key again");
+            let mut changed_anchors =
+                crate::pem_file::read_certificates(&src.join("ca.pem")).expect("read ca again");
+            changed_anchors.extend(changed_cert_chain.clone());
+            let changed_raw = RawLocalMaterial::validate_for_load(
+                changed_cert_chain,
+                changed_key,
+                changed_anchors,
+                CLUSTER,
+                leader_id,
+                None,
+                now,
+            )
+            .expect("validate changed reload material");
+            let changed_attempt_seq = leader_rt.allocate_reload_attempt_seq();
+            let published = leader_rt
+                .reload_material(changed_raw, changed_attempt_seq, now)
+                .expect("reload changed material");
+            assert!(published, "changed material must publish a new generation");
+            assert_eq!(
+                leader_rt.material_generation(),
+                generation_before + 1,
+                "reload must bump the material generation exactly once"
+            );
+            assert!(leader_rt.peer_auth_enforced());
+            tokio::time::timeout(StdDuration::from_secs(60), async {
+                while !rrs[leader_id as usize].peer_fleet_enforced() {
+                    tokio::time::sleep(StdDuration::from_millis(100)).await;
+                }
+            })
+            .await
+            .expect("leader fleet reconfirms after generation-publishing reload");
             assert_eq!(
                 follower_session
                     .execute_sql("INSERT INTO t_joint VALUES (1007)")
@@ -8491,11 +8607,7 @@ mod session_txn {
             } else {
                 shareds[new_leader_id as usize].clone()
             };
-            let new_leader_rt = if new_leader_id == 99 {
-                Arc::clone(&rt99)
-            } else {
-                Arc::clone(&rts[new_leader_id as usize])
-            };
+
 
             // Forwarding through the new leader, from the promoted node.
             let leader2_cfg = crate::config::tests::parse_config_isolated([
@@ -8511,24 +8623,67 @@ mod session_txn {
                 .await
                 .expect("bind fwd2");
             let fwd_addr2 = fwd_listener2.local_addr().expect("fwd addr2");
+            let fwd2_counters = fwd_server2.counters();
+            let served_before = fwd_server2.leader_counters_snapshot().served;
             let fwd_task2 = tokio::spawn(async move {
                 let _ = fwd_server2.serve_on(fwd_listener2).await;
             });
-            shared99.configure_tls_forwarding(
-                99,
+            // Rev1 point 6: the origin is a surviving genesis follower,
+            // distinct from the new leader even when 99 was elected, and
+            // TLS traversal is proven by the leader ingress counter.
+            let origin_id = (0..3u64)
+                .find(|id| *id != leader_id && *id != new_leader_id)
+                .expect("a surviving genesis origin distinct from both leaders");
+            assert_ne!(origin_id, new_leader_id);
+            shareds[origin_id as usize].configure_tls_forwarding(
+                origin_id,
                 fwd_addr2.port(),
                 StdBTreeMap::from([(new_leader_id, fwd_addr2.to_string())]),
             );
-            shared99.configure_write_deadline(5_000);
-            shared99.configure_not_leader_retry(500);
-            let mut session99 = Session::open(shared99.clone()).await.expect("session99");
+            shareds[origin_id as usize].configure_write_deadline(5_000);
+            shareds[origin_id as usize].configure_not_leader_retry(500);
+            let origin_committed_before = shareds[origin_id as usize]
+                .forwarding_status(false, None)
+                .expect("origin forwarding status before 1008")
+                .origin
+                .committed;
+            let mut origin_session = Session::open(shareds[origin_id as usize].clone())
+                .await
+                .expect("origin session");
             assert_eq!(
-                session99
+                origin_session
                     .execute_sql("INSERT INTO t_joint VALUES (1008)")
                     .await
-                    .expect("promoted voter forwards to the new leader"),
+                    .expect("distinct origin forwards to the new leader"),
                 command("INSERT 0 1")
             );
+            let served_deadline = std::time::Instant::now() + StdDuration::from_secs(30);
+            loop {
+                let served = fwd2_counters.snapshot(0).served;
+                if served == served_before + 1 {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < served_deadline,
+                    "leader ingress must serve the 1008 unit over TLS exactly once: served={served} served_before={served_before}"
+                );
+                tokio::time::sleep(StdDuration::from_millis(50)).await;
+            }
+            let origin_status = shareds[origin_id as usize]
+                .forwarding_status(false, None)
+                .expect("origin forwarding status after 1008");
+            assert_eq!(
+                origin_status.origin.committed,
+                origin_committed_before + 1,
+                "distinct origin committed exactly the 1008 forward"
+            );
+            wait_semantic_row_of(
+                &new_leader_shared,
+                &new_leader_rr,
+                1008,
+                "new leader semantic row 1008 from distinct origin",
+            )
+            .await;
 
             // Retire the shut-down old leader from the voting
             // membership, by the same change_membership mechanism
@@ -8656,64 +8811,48 @@ mod session_txn {
             .await
             .expect("fleet reconfirms after regression ack path");
 
-            // 08007 / dry-run classification: a fake leader ingress that
-            // completes Hello and reads the unit, then drops the
-            // connection with no outcome. Commit -> OutcomeUnknown
-            // (08007); DryRun -> definite 57P03 "forward transport failed".
-            let leader_rt2 = Arc::clone(&new_leader_rt);
-            let fake_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            // 08007 / dry-run classification (rev1 point 6, test 11i
+            // pattern): a REAL TLS ingress on the new leader whose
+            // handler executes the unit and then answers only after
+            // the origin outcome deadline (5 s), so the response is
+            // lost after admission+execution. Commit -> OutcomeUnknown
+            // (08007) with the effect applied exactly once and no
+            // automatic resubmission; DryRun -> definite 57P03
+            // "forward transport failed" with no effect.
+            let executed_units = Arc::new(AtomicUsize::new(0));
+            let leader_handler_shared = new_leader_shared.clone();
+            let executed_counter = Arc::clone(&executed_units);
+            let delaying_handler: opendb_consensus::forward::TlsForwardHandler =
+                Arc::new(move |envelope| {
+                    let shared = leader_handler_shared.clone();
+                    let executed = executed_counter.clone();
+                    Box::pin(async move {
+                        executed.fetch_add(1, Ordering::SeqCst);
+                        let outcome = shared.execute_tls_forward_unit(envelope).await;
+                        tokio::time::sleep(StdDuration::from_secs(6)).await;
+                        outcome
+                    })
+                });
+            let delayed_server = Arc::new(TlsForwardServer::new(
+                new_leader_id,
+                new_leader_rr.peer_tls().expect("new leader peer tls"),
+                new_leader_rr
+                    .forward_auth_gate()
+                    .expect("new leader forward auth gate"),
+                delaying_handler,
+                StdDuration::from_millis(5_000),
+            ));
+            let delayed_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
                 .await
-                .expect("bind fake ingress");
-            let fake_addr = fake_listener.local_addr().expect("fake addr");
-            let fake_task = tokio::spawn(async move {
-                for _ in 0..2 {
-                    let Ok((tcp, _)) = fake_listener.accept().await else {
-                        return;
-                    };
-                    let Ok(mut tls_stream) = leader_rt2
-                        .accept_tls(
-                            tcp,
-                            opendb_consensus::peer_tls::PeerChannel::Forward,
-                            Instant::now() + StdDuration::from_secs(10),
-                        )
-                        .await
-                    else {
-                        return;
-                    };
-                    let mut header = [0_u8; 13];
-                    if tls_stream.read_exact(&mut header).await.is_err() {
-                        return;
-                    }
-                    let body_len = u32::from_be_bytes(header[1..5].try_into().unwrap()) as usize;
-                    let mut body = vec![0_u8; body_len];
-                    if tls_stream.read_exact(&mut body).await.is_err() {
-                        return;
-                    }
-                    let is_hello = String::from_utf8_lossy(&body).contains("\"hello\"");
-                    if is_hello {
-                        let payload = format!(
-                            "{{\"kind\":\"hello_ack\",\"node_id\":{new_leader_id},\"unit_version\":2}}"
-                        );
-                        let mut frame = vec![1_u8];
-                        frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-                        frame.extend_from_slice(&0_u32.to_be_bytes());
-                        frame.extend_from_slice(&0_u32.to_be_bytes());
-                        frame.extend_from_slice(payload.as_bytes());
-                        if tls_stream.write_all(&frame).await.is_err() {
-                            return;
-                        }
-                        let _ = tls_stream.flush().await;
-                    } else {
-                        // Unit read in full, then drop with no outcome:
-                        // the client write completed, so this is AfterSend.
-                        drop(tls_stream);
-                    }
-                }
+                .expect("bind delayed-response ingress");
+            let delayed_addr = delayed_listener.local_addr().expect("delayed addr");
+            let delayed_task = tokio::spawn(async move {
+                let _ = delayed_server.serve_on(delayed_listener).await;
             });
             shareds[regression_follower as usize].configure_tls_forwarding(
                 regression_follower,
-                fake_addr.port(),
-                StdBTreeMap::from([(new_leader_id, fake_addr.to_string())]),
+                delayed_addr.port(),
+                StdBTreeMap::from([(new_leader_id, delayed_addr.to_string())]),
             );
             let dry_unit = LeaderUnit {
                 clock_micros: 123,
@@ -8734,6 +8873,11 @@ mod session_txn {
                 "dry-run must keep 57P03 and name the transport failure: {dry_err:?}"
             );
             assert_eq!(crate::database::default_sqlstate(&dry_err), "57P03");
+            let origin_committed_before_loss = shareds[regression_follower as usize]
+                .forwarding_status(false, None)
+                .expect("origin status before lost commit")
+                .origin
+                .committed;
             let commit_unit = LeaderUnit::autocommit(
                 UnitStatement::Sql("INSERT INTO t_joint VALUES (1010)".to_owned()),
                 125,
@@ -8748,38 +8892,47 @@ mod session_txn {
                 "commit after-send must map to 08007, got {commit_err:?}"
             );
             assert_eq!(crate::database::default_sqlstate(&commit_err), "08007");
-            let _ = fake_task.await;
-
-            // Exactly once: the fake executed nothing, so restoring the
-            // real ingress commits the row a single time everywhere.
-            // Rev1 point 5: proven below by applied positions and
-            // exactly-one semantic rows, never by replay lengths.
-            shareds[regression_follower as usize].configure_tls_forwarding(
-                regression_follower,
-                fwd_addr2.port(),
-                StdBTreeMap::from([(new_leader_id, fwd_addr2.to_string())]),
-            );
-            // The real ingress re-checks fleet enforcement on the
-            // leader, and dispatch forwards at most once: wait for
-            // the new leader's fleet (no-op when already enforced)
-            // rather than assuming its reconfirmation kept pace
-            // with the follower loop above.
-            tokio::time::timeout(StdDuration::from_secs(60), async {
-                while !new_leader_rr.peer_fleet_enforced() {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("new leader fleet reconfirms before retry");
             assert_eq!(
-                regression_session
-                    .execute_sql("INSERT INTO t_joint VALUES (1010)")
-                    .await
-                    .expect("retry after 08007 reconciliation commits once"),
-                command("INSERT 0 1")
+                executed_units.load(Ordering::SeqCst),
+                2,
+                "exactly the dry-run and commit units reached the leader handler"
             );
+            // Effect verified without resubmission (11i pattern): the
+            // commit landed exactly once on the new leader, the origin
+            // recorded outcome-unknown without committing, and the
+            // executed count stays put — nothing was resubmitted.
+            wait_semantic_row_of(
+                &new_leader_shared,
+                &new_leader_rr,
+                1010,
+                "new leader semantic row 1010 after lost response",
+            )
+            .await;
+            let origin_after_loss = shareds[regression_follower as usize]
+                .forwarding_status(false, None)
+                .expect("origin status after lost response");
+            assert_eq!(
+                origin_after_loss.origin.outcome_unknown, 1,
+                "exactly one outcome-unknown for the lost commit response"
+            );
+            assert_eq!(
+                origin_after_loss.origin.committed, origin_committed_before_loss,
+                "lost response must not record a second commit"
+            );
+            tokio::time::sleep(StdDuration::from_secs(1)).await;
+            assert_eq!(
+                executed_units.load(Ordering::SeqCst),
+                2,
+                "no automatic resubmission after 08007"
+            );
+            delayed_task.abort();
+
+            // Reconciliation after the lost response is a read, never a
+            // blind resubmission (rev1 point 6): row 1010 is already
+            // applied exactly once; prove the same applied position and
+            // semantic row on every surviving replica (rev1 point 5).
             let retry_target = applied_index_of(&new_leader_rr).await;
-            assert!(retry_target > 0, "new leader applied the retried write");
+            assert!(retry_target > 0, "new leader applied the lost-response write");
             for (idx, rr) in rrs.iter().enumerate() {
                 if idx as u64 == leader_id {
                     continue;
@@ -8787,7 +8940,7 @@ mod session_txn {
                 wait_applied_of(
                     rr,
                     retry_target,
-                    &format!("survivor {idx} applies retried 1010"),
+                    &format!("survivor {idx} applies lost-response 1010"),
                 )
                 .await;
                 wait_semantic_row_of(
@@ -8798,7 +8951,7 @@ mod session_txn {
                 )
                 .await;
             }
-            wait_applied_of(&rr99, retry_target, "learner 99 applies retried 1010").await;
+            wait_applied_of(&rr99, retry_target, "learner 99 applies lost-response 1010").await;
             wait_semantic_row_of(
                 &shared99,
                 &rr99,
