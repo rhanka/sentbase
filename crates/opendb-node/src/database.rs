@@ -1975,7 +1975,13 @@ pub(crate) fn default_sqlstate(error: &OpenDbError) -> &'static str {
         OpenDbError::NotNullViolation { .. } => "23502",
         OpenDbError::NotFound(_) => "42P01",
         OpenDbError::InvalidInput(_) => "22023",
-        OpenDbError::Sql(_) => "42601",
+        OpenDbError::Sql(message) => {
+            if message.starts_with("57P03: forward transport failed: ") {
+                "57P03"
+            } else {
+                "42601"
+            }
+        }
         OpenDbError::Storage(_) => "XX000",
     }
 }
@@ -8322,6 +8328,26 @@ mod session_txn {
             .await
             .expect("fleet reconfirms after leader change");
 
+            // The promoted node 99 sits outside the genesis vectors
+            // (shareds/rrs/rts hold ids 0..2): route every access by
+            // new_leader_id through these locals, so the election of
+            // 99 is a covered path instead of an out-of-bounds panic.
+            let new_leader_rr = if new_leader_id == 99 {
+                Arc::clone(&rr99)
+            } else {
+                Arc::clone(&rrs[new_leader_id as usize])
+            };
+            let new_leader_shared = if new_leader_id == 99 {
+                shared99.clone()
+            } else {
+                shareds[new_leader_id as usize].clone()
+            };
+            let new_leader_rt = if new_leader_id == 99 {
+                Arc::clone(&rt99)
+            } else {
+                Arc::clone(&rts[new_leader_id as usize])
+            };
+
             // Forwarding through the new leader, from the promoted node.
             let leader2_cfg = crate::config::tests::parse_config_isolated([
                 "opendb-node",
@@ -8331,7 +8357,7 @@ mod session_txn {
             ]);
             let fwd_server2 = crate::build_tls_forward_server(
                 &leader2_cfg,
-                Arc::new(shareds[new_leader_id as usize].clone()),
+                Arc::new(new_leader_shared.clone()),
             )
             .expect("build_tls_forward_server for the new leader");
             let fwd_listener2 = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -8363,7 +8389,7 @@ mod session_txn {
             // produce fresh PeerHello evidence, so a fleet
             // re-confirmation against a membership still containing
             // it can never finish.
-            let surviving_status = rrs[new_leader_id as usize]
+            let surviving_status = new_leader_rr
                 .raft_status()
                 .await
                 .expect("raft status");
@@ -8371,14 +8397,14 @@ mod session_txn {
             surviving_voters.retain(|id| *id != leader_id);
             tokio::time::timeout(
                 StdDuration::from_secs(60),
-                rrs[new_leader_id as usize].change_membership(surviving_voters, false),
+                new_leader_rr.change_membership(surviving_voters, false),
             )
             .await
             .expect("change_membership must not time out")
             .expect("retire shut-down old leader from voters");
             tokio::time::timeout(StdDuration::from_secs(60), async {
                 loop {
-                    let voters = rrs[new_leader_id as usize]
+                    let voters = new_leader_rr
                         .raft_status()
                         .await
                         .expect("raft status")
@@ -8448,7 +8474,7 @@ mod session_txn {
                 matches!(regression_err, OpenDbError::NotLeader { .. }),
                 "fleet regression must be definite NotLeader, got {regression_err:?}"
             );
-            let live_status = rrs[new_leader_id as usize]
+            let live_status = new_leader_rr
                 .raft_status()
                 .await
                 .expect("raft status");
@@ -8493,7 +8519,7 @@ mod session_txn {
             // completes Hello and reads the unit, then drops the
             // connection with no outcome. Commit -> OutcomeUnknown
             // (08007); DryRun -> definite 57P03 "forward transport failed".
-            let leader_rt2 = Arc::clone(&rts[new_leader_id as usize]);
+            let leader_rt2 = Arc::clone(&new_leader_rt);
             let fake_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
                 .await
                 .expect("bind fake ingress");
@@ -8585,7 +8611,7 @@ mod session_txn {
 
             // Exactly once: the fake executed nothing, so restoring the
             // real ingress commits the row a single time everywhere.
-            let before_retry = rrs[new_leader_id as usize]
+            let before_retry = new_leader_rr
                 .replay()
                 .await
                 .expect("leader replay")
@@ -8626,7 +8652,7 @@ mod session_txn {
             .await
             .expect("retried row applied exactly once on every replica");
             assert_eq!(
-                rrs[new_leader_id as usize]
+                new_leader_rr
                     .replay()
                     .await
                     .expect("leader replay")
