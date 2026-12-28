@@ -39907,7 +39907,7 @@ mod peer_tls_11h_tests {
         let deadline = Instant::now() + std::time::Duration::from_secs(90);
         loop {
             if restarted.install_snapshot_call_count() >= 1
-                && restarted.install_snapshot_commits() >= 1
+                && restarted.last_committed_install_index().is_some()
                 && restarted.snapshot_transfer_bytes_received() > 0
             {
                 break;
@@ -39918,6 +39918,10 @@ mod peer_tls_11h_tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
+        assert!(
+            restarted.install_snapshot_commits() >= 1,
+            "the committed-install counter advanced with the install"
+        );
         let installed_index = restarted
             .last_committed_install_index()
             .expect("a committed install records its snapshot index");
@@ -40452,7 +40456,7 @@ mod peer_tls_11h_tests {
         let deadline = Instant::now() + std::time::Duration::from_secs(90);
         loop {
             if lagging.install_snapshot_call_count() >= 1
-                && lagging.install_snapshot_commits() >= 1
+                && lagging.last_committed_install_index().is_some()
                 && lagging.snapshot_transfer_bytes_received() > 0
             {
                 break;
@@ -40463,6 +40467,10 @@ mod peer_tls_11h_tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
+        assert!(
+            lagging.install_snapshot_commits() >= 1,
+            "the committed-install counter advanced with the install"
+        );
         let installed_index = lagging
             .last_committed_install_index()
             .expect("a committed install records its snapshot index");
@@ -40721,7 +40729,7 @@ mod peer_tls_11h_tests {
         let deadline = Instant::now() + std::time::Duration::from_secs(90);
         loop {
             if joiner.install_snapshot_call_count() >= 1
-                && joiner.install_snapshot_commits() >= 1
+                && joiner.last_committed_install_index().is_some()
                 && joiner.snapshot_transfer_bytes_received() > 0
             {
                 break;
@@ -40732,6 +40740,10 @@ mod peer_tls_11h_tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
+        assert!(
+            joiner.install_snapshot_commits() >= 1,
+            "the committed-install counter advanced with the install"
+        );
         let installed_index = joiner
             .last_committed_install_index()
             .expect("a committed install records its snapshot index");
