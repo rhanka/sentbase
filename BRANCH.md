@@ -1,0 +1,68 @@
+# Feat: 11k-1 snapshot candidate — strict gate in validate_snapshot_gates
+
+## Objective
+Enable Raft snapshots alone (design `docs/specs/2026-12-22-raft-enable-11k-design.md`
+§2.2/§2.3, owner decisions Q1–Q9 option A): `OPENDB_RAFT_SNAPSHOTS=on` becomes
+accepted iff (Raft mode AND `OPENDB_PEER_TLS_MODE=strict`) OR (fixture build AND
+`OPENDB_TEST_RAFT_SNAPSHOTS=on`); otherwise refused before bind, naming both
+variables and the mode found. Forwarding stays refused. No new variable.
+Candidate rule (mTLS spec :850-855): the gate edit is the last change; all
+evidence runs on that candidate and is replayed after any later change.
+
+## Scope / Guardrails
+- Scope limited to the snapshot gate, its startup matrices, and lab evidence.
+- Make-only workflow; branch work in worktree `tmp/11k1`, branch `feat/raft-11k1-snapshot-gate`, off `origin/main`.
+- Commits via `make commit`; no AI/agent attribution (hook + CI).
+- Zero Python. Builder lane writes code; cross-family review before PR/merge.
+- Prerequisite: 11k-0 merged (decisions §5.2 + G1–G8). Rebase onto the merged
+  main before the builder lane starts; do not build on the pre-#168 base.
+- Heavy trials one at a time; swarm container precautions (2026-12-28 01:24Z):
+  one heavy container, `--tmpfs` test data when possible, `sync` before
+  deletion, nothing new for 40 s after; exit 255 = trial not done.
+- Merge waits for CI green on the reviewed head and owner GO relayed by swarm.
+
+## Branch Scope Boundaries (MANDATORY)
+- **Allowed Paths (implementation scope)**:
+  - `crates/opendb-node/src/config.rs`
+  - `crates/opendb-node/src/main.rs`
+  - `crates/opendb-consensus/src/raft.rs`
+  - `tests/cluster/snapshot-join.test.ts`
+  - `tests/cluster/k3s-smoke.test.ts`
+  - `tools/k3s-smoke.ts`
+  - `BRANCH.md`
+- **Forbidden Paths (must not change in this branch)**:
+  - `Makefile`
+  - `Cargo.toml`
+  - `Cargo.lock`
+  - `.github/workflows/**`
+  - `.githooks/**`
+  - `LICENSE`
+  - `docs/**`
+  - `.track/**`
+  - anything not listed under Allowed Paths
+- **Conditional Paths (allowed only with explicit exception when not already listed in Allowed Paths)**:
+  - `Makefile`
+  - `Dockerfile*`
+  - `.github/workflows/**`
+- **Exception process**:
+  - Declare exception ID `BR11k-EXn` in `## Feedback Loop` before touching any conditional/forbidden path.
+
+## Feedback Loop
+- subagent/agent: `blocked` / `deferred` / `cancelled` / `attention`
+- conductor/owner: `clarification` / `acknowledge` / `refuse`
+
+## Plan / Todo (lot-based)
+- [ ] **Lot 0 — Baseline & constraints**
+  - [ ] Rebase onto merged 11k-0 main; confirm worktree `tmp/11k1` and `harness check branch`.
+  - [ ] Confirm scope boundaries; declare `BR11k-EXn` exceptions if needed.
+- [ ] **Lot 1 — Snapshot gate edit + startup matrices**
+  - [ ] Builder lane (Muse Ember 1.1 max): `validate_snapshot_gates()` rule of §2.3,
+        matrices of §2.3/§4.2 incl. fixture-build strict case and standalone refusal.
+  - [ ] Cross-family review (Codex Sol medium) on the builder head.
+- [ ] **Lot 2 — Lab evidence on the candidate**
+  - [ ] §4.3 scenarios (written in 11k-0, not yet passing with snapshots on) green on the candidate.
+  - [ ] Replay all evidence after the last change (candidate rule).
+- [ ] **Lot N — Final validation**
+  - [ ] `make check`
+  - [ ] PR body = this `BRANCH.md`; CI green on the PR.
+  - [ ] Owner sign-off; remove `BRANCH.md` in the last commit before merge.
