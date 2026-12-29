@@ -161,7 +161,10 @@ snapshots (11k-1) and forwarding accepted under the rules above.
         and forwarding already armed; point 10 startup-bind test bounded
         to Linux x86_64 with child kill/reap on timeout; point 11
         distinct dry-run/commit keys with no-effect proof and real
-        handler outcome.
+        handler outcome. Rev3 point 5 landed here: node 99 selection
+        latched to the published install index via the status
+        `built_duration_ms` witness (cleared only by the install swap,
+        `raft.rs:9727`; set by local builds, `raft.rs:10242`).
   - [ ] `make measure-forward-tls`, lab evidence (candidate rule) —
         measurements, lab and soak are outside the rev1 verdict scope.
   - [ ] Replay all evidence after the last change — CI on the final head

@@ -8546,6 +8546,7 @@ mod session_txn {
                 .await
                 .expect("shared99");
             let catchup_deadline = std::time::Instant::now() + StdDuration::from_secs(90);
+            let mut published_install_idx: Option<u64> = None;
             loop {
                 let (snap99, _) = rr99
                     .snapshot_status()
@@ -8570,21 +8571,31 @@ mod session_txn {
                     .as_deref()
                     .map(snap_index_of)
                     .unwrap_or(0);
-                // Rev2 point 5: provenance, not juxtaposition. The
-                // staging byte counter alone advances at fragment writes,
-                // before validation and installation. The published
-                // install is the state swap that selects the transferred
-                // snapshot and purges to at least its index together:
-                // generation_index is that install index (equal to the
-                // selected last_log_id index) and the local purge reaches
-                // at least it. A fresh learner reaches this state only
-                // through the committed install, never from staging.
-                let installed_transfer = snap99.transfer_bytes_received > 0
+                // Rev3 point 5: provenance from the published install,
+                // not juxtaposition. Within this single snapshot_status
+                // sample (read under one store lock) the selected
+                // generation_index equals the last_log_id index, the
+                // purge reaches it, and built_duration_ms is None: a
+                // local B5 build sets that witness (raft.rs:10242)
+                // while only the install swap + publish clears it
+                // (raft.rs:9727), exposed on the status at
+                // raft.rs:3241. The staging byte counter alone advances
+                // at fragment writes, before validation and
+                // installation. Latch the first such index: it is the
+                // published install index, observed before promotion,
+                // and a later local build superseding the selection
+                // cannot unpublish it.
+                let installed_selection = snap99.transfer_bytes_received > 0
                     && snap99.last_log_id.is_some()
                     && snap99.generation_index == Some(snap99_idx)
                     && snap99_purged_idx >= snap99_idx
                     && leader_purged_idx > 0
-                    && snap99_idx >= leader_purged_idx;
+                    && snap99_idx >= leader_purged_idx
+                    && snap99.built_duration_ms.is_none();
+                if installed_selection {
+                    published_install_idx = Some(snap99_idx);
+                }
+                let installed_transfer = published_install_idx.is_some();
                 let applied99 = applied_index_of(&rr99).await;
                 let semantic99 = semantic_ids_of(&shared99).await;
                 let semantic_1007 = semantic99
@@ -8595,10 +8606,11 @@ mod session_txn {
                 }
                 assert!(
                     std::time::Instant::now() < catchup_deadline,
-                    "learner 99 catches up past the snapshot: timed out; installed_transfer={installed_transfer} snap99_last={:?} snap99_idx={snap99_idx} snap99_generation={:?} snap99_purged_idx={snap99_purged_idx} leader_purged_idx={leader_purged_idx} transfer_received={} applied99={applied99} leader_target={leader_applied_after_writes} semantic_1007={semantic_1007} wal99={:?} wal_leader={:?}",
+                    "learner 99 catches up past the snapshot: timed out; installed_transfer={installed_transfer} published_install_idx={published_install_idx:?} snap99_last={:?} snap99_idx={snap99_idx} snap99_generation={:?} snap99_purged_idx={snap99_purged_idx} leader_purged_idx={leader_purged_idx} transfer_received={} applied99={applied99} leader_target={leader_applied_after_writes} semantic_1007={semantic_1007} built_duration_ms={:?} wal99={:?} wal_leader={:?}",
                     snap99.last_log_id,
                     snap99.generation_index,
                     snap99.transfer_bytes_received,
+                    snap99.built_duration_ms,
                     rr99.wal_watermark().await.expect("wal99 watermark"),
                     rrs[leader_id as usize]
                         .wal_watermark()
