@@ -251,6 +251,10 @@ snapshots (11k-1) and forwarding accepted under the rules above.
           conflicting intervening write is fenced 40001 (replay of a
           previously successful statement fails), appends nothing, keeps
           the session usable, and the conflicting value wins everywhere.
+    - [x] H4c — INSERT…SELECT commits locally and forwarded as one
+          autocommit unit; UPDATE…FROM (outside the parser grammar)
+          refuses 42601 on both cells with no proposal, no forward
+          attempt and no side effect.
   - [ ] H5 — Matrix §4 feature/memory + store mutex/lane + retention/
         bounded-decoding + ID-overflow rows.
   - [ ] H6 — Lab isolé §4.4: clock-rate (≥1 h), suspend/hypervisor pause,

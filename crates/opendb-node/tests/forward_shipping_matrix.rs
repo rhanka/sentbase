@@ -2419,3 +2419,107 @@ async fn shipping_fences_a_transaction_commit_with_40001_after_a_conflicting_wri
         assert_eq!(cluster.wal(node), wal, "node {node}");
     }
 }
+
+/// H4 transactions row, statement shapes: INSERT…SELECT commits locally on
+/// the leader and forwarded from a follower as one autocommit unit.
+/// UPDATE…FROM is outside the parser's UPDATE grammar (literal SET
+/// assignments plus WHERE only), so both cells refuse it at parse time
+/// with 42601 before any proposal or forward attempt.
+#[tokio::test]
+async fn shipping_forwards_insert_select_and_refuses_unsupported_update_from() {
+    if !shipping_release_requested() {
+        return;
+    }
+    let _serial = RELEASE_SCENARIO.lock().await;
+    let cluster = Cluster::start(3, 4_000).await;
+    let leader = cluster.seed().await;
+    let follower = (leader + 1) % 3;
+    cluster.wait_for_tls_fleet(ALL).await;
+
+    // INSERT…SELECT runs locally on the leader.
+    let mut local = cluster.pg(leader).await;
+    local
+        .query("CREATE TABLE h4_select (id INT PRIMARY KEY, hits INT)")
+        .await
+        .expect_tag("CREATE TABLE");
+    local
+        .query("INSERT INTO h4_select SELECT n, 7 FROM generate_series(1, 3) AS g(n)")
+        .await
+        .expect_tag("INSERT 0 3");
+    cluster
+        .expect_applied_rows(ALL, "SELECT id FROM h4_select ORDER BY id", &[1, 2, 3])
+        .await;
+    cluster
+        .expect_applied_rows(ALL, "SELECT hits FROM h4_select WHERE id = 2", &[7])
+        .await;
+
+    // The same shape forwarded from a follower commits as one unit.
+    let mut forwarded = cluster.pg(follower).await;
+    let attempted_before = wait_for("origin attempt counter sample", || async {
+        cluster.status(follower).await["forwarding"]["origin"]["attempted"].as_u64()
+    })
+    .await;
+    forwarded
+        .query("INSERT INTO h4_select SELECT n, 8 FROM generate_series(4, 6) AS g(n)")
+        .await
+        .expect_tag("INSERT 0 3");
+    cluster
+        .expect_applied_rows(
+            ALL,
+            "SELECT id FROM h4_select ORDER BY id",
+            &[1, 2, 3, 4, 5, 6],
+        )
+        .await;
+    cluster
+        .expect_applied_rows(ALL, "SELECT hits FROM h4_select WHERE id = 5", &[8])
+        .await;
+    wait_for("forwarded insert-select attempt counter", || async {
+        (cluster.status(follower).await["forwarding"]["origin"]["attempted"].as_u64()
+            == Some(attempted_before + 1))
+        .then_some(())
+    })
+    .await;
+    let wal = cluster.wal(leader);
+    for &node in ALL {
+        assert_eq!(cluster.wal(node), wal, "node {node}");
+    }
+
+    // UPDATE…FROM refuses at parse time on both cells: no proposal, no
+    // forward attempt, no side effect.
+    let update_from = "UPDATE h4_select SET hits = 9 FROM h4_select AS b WHERE h4_select.id = b.id";
+    let before_logs = cluster.raft_state(leader)["logs"].clone();
+    let before_wals: Vec<Vec<u8>> = ALL.iter().map(|&node| cluster.wal(node)).collect();
+    local.query(update_from).await.expect_state("42601");
+    forwarded.query(update_from).await.expect_state("42601");
+    assert_eq!(
+        cluster.raft_state(leader)["logs"],
+        before_logs,
+        "refused UPDATE…FROM appended an entry"
+    );
+    for (index, &node) in ALL.iter().enumerate() {
+        assert_eq!(cluster.wal(node), before_wals[index], "node {node}");
+    }
+    cluster
+        .expect_applied_rows(ALL, "SELECT hits FROM h4_select WHERE id = 2", &[7])
+        .await;
+    // The refusal happens before dispatch, so the origin records no forward
+    // attempt: observe the counter across two health snapshot intervals.
+    let attempted_after = wait_for("origin attempt counter after refusals", || async {
+        cluster.status(follower).await["forwarding"]["origin"]["attempted"].as_u64()
+    })
+    .await;
+    assert_eq!(attempted_after, attempted_before + 1);
+    let deadline = Instant::now() + 2 * HEALTH_SAMPLE_INTERVAL;
+    loop {
+        let current = cluster.status(follower).await["forwarding"]["origin"]["attempted"].as_u64();
+        assert_eq!(
+            current,
+            Some(attempted_after),
+            "refused UPDATE…FROM recorded a forward attempt"
+        );
+        if Instant::now() >= deadline {
+            break;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+}
