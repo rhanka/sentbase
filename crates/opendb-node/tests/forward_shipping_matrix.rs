@@ -2288,3 +2288,134 @@ async fn shipping_commits_a_forwarded_transaction_across_a_leader_change() {
         assert_eq!(cluster.wal(node), wal, "node {node}");
     }
 }
+
+/// H4 transactions row, fence half: the same open transaction meets a
+/// conflicting intervening write on the successor. The COMMIT replay of
+/// the first statement now fails, which fences the whole commit with
+/// 40001, appends nothing and leaves the session usable.
+#[tokio::test]
+async fn shipping_fences_a_transaction_commit_with_40001_after_a_conflicting_write() {
+    if !shipping_release_requested() {
+        return;
+    }
+    let _serial = RELEASE_SCENARIO.lock().await;
+    let voters: Vec<usize> = (0..5).collect();
+    let cluster = Cluster::start(voters.len(), 4_000).await;
+    let old = cluster.seed().await;
+    let origin = (old + 1) % voters.len();
+    let others: Vec<usize> = voters
+        .iter()
+        .copied()
+        .filter(|&node| node != old && node != origin)
+        .collect();
+    cluster.wait_for_tls_fleet(&voters).await;
+    let mut client = cluster.pg(origin).await;
+
+    // Open the transaction and record the first statement's result as
+    // evidence on the current leader.
+    client.query("BEGIN").await.expect_tag("BEGIN");
+    client
+        .query("INSERT INTO h2_items VALUES (4, 9)")
+        .await
+        .expect_tag("INSERT 0 1");
+
+    // Replace the leader while the transaction is open, then commit a
+    // conflicting write on the same key through the successor.
+    cluster.raft[old].set(LinkMode::Cut);
+    cluster.raft[origin].set(LinkMode::Cut);
+    cluster.signal(old, "-STOP");
+    cluster.signal(origin, "-STOP");
+    let next = cluster.leader(&others).await;
+    cluster
+        .pg(next)
+        .await
+        .query("INSERT INTO h2_items VALUES (4, 77)")
+        .await
+        .expect_tag("INSERT 0 1");
+    cluster
+        .expect_applied_rows(&others, "SELECT hits FROM h2_items WHERE id = 4", &[77])
+        .await;
+
+    // Heal the origin and let it adopt the successor.
+    cluster.signal(origin, "-CONT");
+    cluster.raft[origin].set(LinkMode::Open);
+    cluster
+        .expect_applied_rows(&[origin], "SELECT id FROM h2_items ORDER BY id", &[1, 4])
+        .await;
+    let running: Vec<usize> = voters.iter().copied().filter(|&node| node != old).collect();
+    let commit_target = cluster.wait_for_stable_leader(&running).await;
+    cluster.wait_for_tls_fleet(&[origin]).await;
+    let before_logs = cluster.raft_state(commit_target)["logs"].clone();
+    let count_before = cluster.raft_state(commit_target)["applied_normal_count"]
+        .as_u64()
+        .unwrap();
+
+    // The COMMIT replay of the first statement now hits the conflicting
+    // row: a previously successful statement failed during replay, which
+    // fences the commit with 40001 through Rule N.
+    let reply = client.query("COMMIT").await;
+    reply.expect_state("40001");
+    assert!(
+        reply
+            .message
+            .as_deref()
+            .is_some_and(|message| message.contains("replay")),
+        "{reply:?}"
+    );
+    let forwarded = commit_target != origin;
+    let zero =
+        json!({"attempted": 0, "committed": 0, "rejected": 0, "notSent": 0, "outcomeUnknown": 0});
+    let mut expected = zero.clone();
+    expected["attempted"] = json!(if forwarded { 2 } else { 1 });
+    expected["rejected"] = json!(if forwarded { 1 } else { 0 });
+    wait_for("fenced commit counters on the origin", || async {
+        let status = cluster.status(origin).await;
+        (status["forwarding"]["origin"].clone() == expected).then_some(())
+    })
+    .await;
+
+    // Nothing was appended and the conflicting value won everywhere.
+    assert_eq!(
+        cluster.raft_state(commit_target)["logs"],
+        before_logs,
+        "fenced COMMIT appended an entry"
+    );
+    cluster.assert_record_count(&running, count_before);
+    cluster
+        .expect_applied_rows(&running, "SELECT hits FROM h2_items WHERE id = 4", &[77])
+        .await;
+    let wal = cluster.wal(commit_target);
+    for &node in &running {
+        assert_eq!(cluster.wal(node), wal, "node {node}");
+    }
+
+    // 40001 is definite and non-fatal: the session returned to idle and
+    // the next write commits normally, locally or forwarded like the COMMIT.
+    client
+        .query("INSERT INTO h2_items VALUES (5, 1)")
+        .await
+        .expect_tag("INSERT 0 1");
+    let mut expected = zero.clone();
+    expected["attempted"] = json!(if forwarded { 3 } else { 1 });
+    expected["committed"] = json!(if forwarded { 1 } else { 0 });
+    expected["rejected"] = json!(if forwarded { 1 } else { 0 });
+    wait_for("recovery write counters on the origin", || async {
+        let status = cluster.status(origin).await;
+        (status["forwarding"]["origin"].clone() == expected).then_some(())
+    })
+    .await;
+    cluster
+        .expect_applied_rows(&running, "SELECT id FROM h2_items ORDER BY id", &[1, 4, 5])
+        .await;
+
+    // Healing the old leader converges every replica on identical bytes.
+    cluster.signal(old, "-CONT");
+    cluster.raft[old].set(LinkMode::Open);
+    cluster
+        .expect_applied_rows(&voters, "SELECT id FROM h2_items ORDER BY id", &[1, 4, 5])
+        .await;
+    let wal = cluster.wal(commit_target);
+    for &node in &voters {
+        assert_eq!(cluster.wal(node), wal, "node {node}");
+    }
+}

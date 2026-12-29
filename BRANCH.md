@@ -247,6 +247,10 @@ snapshots (11k-1) and forwarding accepted under the rules above.
           commits exactly once across a leader change: per-statement dry-run
           prefix evidence, disjoint intervening write, single Raft group,
           origin counters, convergence on identical WALs.
+    - [x] H4b — Transaction COMMIT across a leader change with a
+          conflicting intervening write is fenced 40001 (replay of a
+          previously successful statement fails), appends nothing, keeps
+          the session usable, and the conflicting value wins everywhere.
   - [ ] H5 — Matrix §4 feature/memory + store mutex/lane + retention/
         bounded-decoding + ID-overflow rows.
   - [ ] H6 — Lab isolé §4.4: clock-rate (≥1 h), suspend/hypervisor pause,
