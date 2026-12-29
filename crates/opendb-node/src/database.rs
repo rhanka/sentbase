@@ -8141,7 +8141,7 @@ mod session_txn {
             let follower_id = (leader_id + 1) % 3;
             let fwd_counters = Arc::clone(&fwd_counters_all[leader_id as usize]);
             let fwd_addr = fwd_addrs[leader_id as usize];
-            let mut follower_session = &mut sessions[follower_id as usize];
+            let follower_session = &mut sessions[follower_id as usize];
 
             // Rev3 point 6: initial transition with both features
             // already armed (snapshots via snap_cfg, forwarding above).
