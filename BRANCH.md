@@ -302,6 +302,45 @@ snapshots (11k-1) and forwarding accepted under the rules above.
           STOPs plus the carried-forward H2/H2b/H3 inventory.
   - [ ] H5 — Matrix §4 feature/memory + store mutex/lane + retention/
         bounded-decoding + ID-overflow rows.
+    - [x] H5 feature/memory — snapshot enable flags refused before any bind
+          on the release binary (fixture snapshot switch, wrong-mode
+          production arm, invalid switch value; the H4 suite had covered
+          the forwarding switches), plus an accepted strict-mode arm cell.
+          Forwarded units crossing the 64 MiB execution-accounting cap with
+          results far under the 3 MiB replay bound are fenced 54000
+          "SQL execution exceeds 64 MiB" before any proposal (sorted UPDATE
+          scan, join INSERT…SELECT, joined count(*) dry run inside a
+          transaction) with log/WAL/applied-count unchanged, exact origin
+          counters, and continued replication afterwards. Fixture
+          authentication in a feature-on build is compile-time only: STOP.
+    - [x] H5 store mutex/lane — 20 concurrent real pgwire clients x 3
+          sequenced literal forwarded writes: every write commits exactly
+          once or refuses with a definite 57P03 (never 08007, 23505 or a
+          closed session), origin counters account for every outcome
+          exactly, forward slots drain back to 0, and a fresh write
+          proceeds. Mutex-resample, waiter-expiry-at-S and
+          reservation-expiry sub-lines need internal hooks: STOPs.
+    - [x] H5 retention/bounded decoding — with the production snapshot arm
+          on (log threshold 4, keep 2) the shipping binary builds and purges;
+          every surviving retained entry is byte-identical across the purge
+          and a restart recovers through snapshot plus retained suffix.
+          Offline purge-marker / retained-gap / wrong full last_applied
+          inputs fail startup before mutation with both files
+          byte-unchanged; frame-length overflow, undersized v2 frame,
+          count mismatch and nested-payload injections inside W are refused
+          before the CRC check with files unchanged. Oversized legacy
+          lengths: STOP (v1 frames are deliberately uncapped).
+    - [x] H5 ID overflow — tails seeded offline at the representable limits
+          (last applied record IDs edited in raft-state.json plus a
+          group-by-group WAL re-encode): the last fitting range stamps
+          tx_id = ts = u64::MAX and commits, the next write fences 22003 on
+          the TX endpoint, and a ts-at-MAX tail with fitting tx_id fences
+          22003 on the timestamp endpoint alone — both with log, WAL and
+          applied count unchanged, reads still serving, and restored inputs
+          recovering cleanly.
+    - [ ] Replay in CI. The H5 report records the new STOPs plus the full
+          carried-forward H2/H2b/H3/H4 inventory. Report:
+          .h2a/h5-report.md.
   - [ ] H6 — Lab isolé §4.4: clock-rate (≥1 h), suspend/hypervisor pause,
         connection-cut faults 100×3 unique keys, `measure-forward-tls`
         recorded; soak 24 h mixed writes.

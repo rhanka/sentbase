@@ -13,7 +13,10 @@ use std::{
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use opendb_sql::{ast::QueryResult, executor::SqlEngine, parser};
-use opendb_storage::{commit_stream::Value as SqlValue, wal::Wal};
+use opendb_storage::{
+    commit_stream::{CommitRecord, Value as SqlValue},
+    wal::Wal,
+};
 use ring::{digest, hmac, pbkdf2};
 use serde_json::{Value, json};
 use tokio::{
@@ -307,6 +310,9 @@ struct NodeLaunch {
     forward: SocketAddr,
     tls: PeerTlsMaterial,
     deadline_ms: u64,
+    /// Extra CLI arguments appended after the standard set (H5 snapshot
+    /// arming). Empty for every pre-H5 scenario.
+    extra_args: Vec<String>,
 }
 
 impl NodeLaunch {
@@ -342,6 +348,7 @@ impl NodeLaunch {
                 format!("--forward-addr={}", self.forward),
                 format!("--forward-peers={forward_peers}"),
             ])
+            .args(&self.extra_args)
             .stdout(Stdio::from(
                 fs::File::create(&stdout_path).expect("create stdout log"),
             ))
@@ -431,6 +438,7 @@ fn startup_fails_with_bind_error_when_forward_port_7400_is_occupied() {
         forward: held_forward.local_addr().unwrap(),
         tls: write_fresh_peer_tls_material(temp_dir.path(), 0),
         deadline_ms: 10_000,
+        extra_args: Vec::new(),
     };
     drop(peer);
     let mut node = launch.spawn(
@@ -810,6 +818,22 @@ impl Cluster {
     }
 
     async fn start_with_raft(size: usize, deadline_ms: u64, mode: LinkMode) -> Self {
+        Self::start_inner(size, deadline_ms, mode, &[]).await
+    }
+
+    /// Start a cluster whose nodes carry extra CLI arguments (H5 snapshot
+    /// arming). The arguments persist across `restart` because they live on
+    /// the launch descriptors.
+    async fn start_with_args(size: usize, deadline_ms: u64, extra_args: &[&str]) -> Self {
+        Self::start_inner(size, deadline_ms, LinkMode::Open, extra_args).await
+    }
+
+    async fn start_inner(
+        size: usize,
+        deadline_ms: u64,
+        mode: LinkMode,
+        extra_args: &[&str],
+    ) -> Self {
         let dir = tempfile::tempdir().expect("scenario directory");
         write_valid_verifier_file(dir.path());
         let mut launch = Vec::new();
@@ -829,6 +853,7 @@ impl Cluster {
                 forward: ingress,
                 tls: write_fresh_peer_tls_material(dir.path(), id as u32),
                 deadline_ms,
+                extra_args: extra_args.iter().map(|arg| arg.to_string()).collect(),
             });
             ports.push(listeners);
             let link = Link::start(peer).await;
@@ -3124,4 +3149,950 @@ async fn shipping_replay_publishes_in_order_and_applies_each_group_once() {
     cluster
         .expect_applied_rows(ALL, "SELECT v FROM h4_heap ORDER BY v", &[2])
         .await;
+}
+
+// ----- H5 rows (note §4 feature/memory, store mutex/lane, retention/
+// bounded decoding, ID overflow) -----
+
+/// Spawn a node that must refuse startup, and assert the refusal before
+/// mutation: non-zero exit, the diagnostic on stderr, no pgwire
+/// announcement, and both input files byte-unchanged (design §3.4 R1:
+/// validation fails before the caller mutates storage).
+fn expect_refused_restart(
+    cluster: &Cluster,
+    node: usize,
+    diagnostic: &str,
+    meta_path: &Path,
+    wal_path: &Path,
+    expected_meta: &[u8],
+    expected_wal: &[u8],
+) {
+    let mut child = cluster.launch[node].spawn(&cluster.peer_map, &cluster.forward_map);
+    assert!(
+        !child.wait_exit(STARTUP_TIMEOUT).success(),
+        "refused input must fail startup: {}",
+        child.stderr()
+    );
+    let stderr = child.stderr();
+    assert!(
+        stderr.contains(diagnostic),
+        "missing {diagnostic:?}: {stderr}"
+    );
+    assert!(
+        !child.stdout().contains("pgwire listener ready"),
+        "refused input announced pgwire: {}",
+        child.stdout()
+    );
+    assert_eq!(fs::read(wal_path).unwrap(), expected_wal, "WAL mutated");
+    assert_eq!(
+        fs::read(meta_path).unwrap(),
+        expected_meta,
+        "metadata mutated"
+    );
+}
+
+/// Wait until the persisted applied boundary is clean (last_applied equals
+/// committed), so offline edits see no unpublished suffix.
+async fn wait_clean_boundary(cluster: &Cluster, node: usize) {
+    wait_for("clean applied boundary", || async {
+        let state = cluster.raft_state(node);
+        (state["last_applied"]["index"].is_u64() && state["last_applied"] == state["committed"])
+            .then_some(())
+    })
+    .await;
+}
+
+/// Offline seed of the applied ID tail at the representable limit (note §4
+/// ID overflow). The tail is the last applied record's (tx_id, ts), rebuilt
+/// at startup from the retained entries and the WAL records, so the seed
+/// rewrites both consistently: the last applied record's IDs are edited in
+/// raft-state.json and the WAL is re-encoded group by group through the
+/// storage encoder (fresh CRCs), with applied_wal_len moved to the new
+/// length. Replay only requires strictly increasing tx_id and ts
+/// (root_range.rs validate_replay_sequence), so a tail at u64::MAX bounds
+/// is accepted at startup.
+async fn seed_applied_tail(
+    cluster: &Cluster,
+    node: usize,
+    new_tx: Option<u64>,
+    new_ts: Option<u64>,
+) {
+    let meta_path = cluster.store_path(node, "raft-state.json");
+    let wal_path = cluster.store_path(node, "commit.wal");
+    let mut state = cluster.raft_state(node);
+    let applied = state["last_applied"]["index"].as_u64().unwrap();
+    assert_eq!(
+        state["committed"]["index"].as_u64(),
+        Some(applied),
+        "seed requires a clean applied boundary"
+    );
+    let wal_len = state["applied_wal_len"].as_u64().unwrap();
+    assert_eq!(
+        wal_len,
+        cluster.wal(node).len() as u64,
+        "seed requires no unpublished WAL suffix"
+    );
+
+    // Retained Normal groups in log index order, up to last_applied.
+    let mut entries: Vec<(u64, Value)> = state["logs"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(key, entry)| (key.parse::<u64>().unwrap(), entry.clone()))
+        .collect();
+    entries.sort_by_key(|(index, _)| *index);
+    let mut groups: Vec<(u64, Vec<CommitRecord>)> = Vec::new();
+    for (index, entry) in &entries {
+        if *index > applied {
+            continue;
+        }
+        if let Some(normal) = entry["payload"].get("Normal") {
+            let records: Vec<CommitRecord> =
+                serde_json::from_value(normal["records"].clone()).expect("decode retained records");
+            groups.push((*index, records));
+        }
+    }
+    let total: usize = groups.iter().map(|(_, group)| group.len()).sum();
+    assert_eq!(
+        total as u64,
+        state["applied_normal_count"].as_u64().unwrap(),
+        "retained groups must cover the applied record count"
+    );
+    let flat = Wal::new(&wal_path)
+        .read_strict_prefix(wal_len)
+        .await
+        .expect("decode original WAL prefix");
+    assert_eq!(flat.len(), total, "WAL must match the retained groups");
+
+    // Edit the last applied record's IDs.
+    let (_, last_group) = groups.last_mut().expect("at least one applied group");
+    let last = last_group.last_mut().expect("non-empty group");
+    if let Some(tx) = new_tx {
+        last.tx_id.0 = tx;
+    }
+    if let Some(ts) = new_ts {
+        last.ts.0 = ts;
+    }
+
+    // Re-encode the WAL group by group through the storage encoder.
+    let tmp = cluster._dir.path().join(format!("h5-seeded-{node}.wal"));
+    let _ = fs::remove_file(&tmp);
+    let wal = Wal::new(&tmp);
+    for (_, group) in &groups {
+        wal.append_many_with_len(group)
+            .await
+            .expect("re-encode group");
+    }
+    let new_wal = fs::read(&tmp).unwrap();
+    fs::write(&wal_path, &new_wal).unwrap();
+
+    // Mirror the edit in the retained entry and move the WAL boundary.
+    let (last_index, _) = groups.last().unwrap();
+    let key = last_index.to_string();
+    let records = state["logs"][key.as_str()]["payload"]["Normal"]["records"]
+        .as_array_mut()
+        .expect("retained records array");
+    let last_record = records.last_mut().expect("non-empty records");
+    if let Some(tx) = new_tx {
+        last_record["tx_id"] = json!(tx);
+    }
+    if let Some(ts) = new_ts {
+        last_record["ts"] = json!(ts);
+    }
+    state["applied_wal_len"] = json!(new_wal.len() as u64);
+    write_state(&meta_path, &state);
+}
+
+/// H5 feature/memory row, gate half (note §4 "Feature and execution
+/// memory"): the feature-off release binary refuses each snapshot enable
+/// flag before any socket bind, with no data directory and no listener.
+/// The forwarding switches were covered by the H4 gate suite; the snapshot
+/// switches are new. Fixture authentication itself is compile-time only
+/// (a release build cannot enable test-forward-auth), so the feature-on
+/// half of the row is a STOP recorded in the H5 report.
+#[tokio::test]
+async fn shipping_feature_gates_refuse_snapshot_switches_before_any_bind() {
+    if !shipping_release_requested() {
+        return;
+    }
+    let _serial = RELEASE_SCENARIO.lock().await;
+
+    // Accepted cell: the production snapshot arm is valid in strict Raft
+    // mode, so the cell starts and serves pgwire.
+    let accepted = spawn_gate_cell(
+        Some("strict"),
+        true,
+        false,
+        &[("OPENDB_RAFT_SNAPSHOTS", "on")],
+    );
+    wait_gate_cell_ready(&accepted);
+    drop(accepted);
+
+    // Fixture snapshot switch: refused in the release binary.
+    let mut fixture = spawn_gate_cell(
+        Some("strict"),
+        true,
+        false,
+        &[("OPENDB_TEST_RAFT_SNAPSHOTS", "on")],
+    );
+    expect_refused_gate_cell(
+        &mut fixture,
+        "OPENDB_TEST_RAFT_SNAPSHOTS requires a test-forward-auth fixture build",
+    );
+
+    // Production arm in a wrong mode (peer TLS off): refused before bind.
+    let mut wrong_mode =
+        spawn_gate_cell(Some("off"), true, false, &[("OPENDB_RAFT_SNAPSHOTS", "on")]);
+    expect_refused_gate_cell(
+        &mut wrong_mode,
+        "OPENDB_RAFT_SNAPSHOTS=on is accepted only in Raft mode with OPENDB_PEER_TLS_MODE=strict",
+    );
+
+    // Invalid switch value: refused at parse, before bind.
+    let mut invalid = spawn_gate_cell(
+        Some("strict"),
+        true,
+        false,
+        &[("OPENDB_RAFT_SNAPSHOTS", "maybe")],
+    );
+    expect_refused_gate_cell(&mut invalid, "OPENDB_RAFT_SNAPSHOTS must be on or off");
+}
+
+/// H5 feature/memory row, execution half: forwarded units whose execution
+/// crosses the 64 MiB accounting cap (execution_budget.rs SQL_UNIT_MEMORY)
+/// while their result would fit the 3 MiB replay bound are fenced 54000
+/// "SQL execution exceeds 64 MiB" before any proposal — log, WAL and
+/// applied count unchanged, origin counters exact — and replication
+/// continues afterwards. The scan and the join both charge intermediate
+/// rows before allocation (executor.rs scan row charge, join output charge),
+/// so the fence is a pre-allocation refusal. Cells: a sorted UPDATE with a
+/// small RETURNING (sort materializes before the limit), an INSERT…SELECT
+/// over a join (source materialized first), and a joined count(*) read
+/// replayed as a dry run inside a transaction.
+#[tokio::test]
+async fn shipping_execution_memory_cap_fences_forwarded_units_with_small_results() {
+    if !shipping_release_requested() {
+        return;
+    }
+    let _serial = RELEASE_SCENARIO.lock().await;
+    let cluster = Cluster::start(3, 10_000).await;
+    let leader = cluster.seed().await;
+    let follower = (leader + 1) % 3;
+    cluster.wait_for_tls_fleet(ALL).await;
+    cluster.wait_for_stable_leader(ALL).await;
+
+    let mut local = cluster.pg(leader).await;
+    local
+        .query("CREATE TABLE h5_mem (id INT PRIMARY KEY, matching INT, payload TEXT)")
+        .await
+        .expect_tag("CREATE TABLE");
+    local
+        .query("CREATE TABLE h5_j2 (mid INT PRIMARY KEY, matching INT)")
+        .await
+        .expect_tag("CREATE TABLE");
+    local
+        .query("CREATE TABLE h5_j3 (id INT PRIMARY KEY)")
+        .await
+        .expect_tag("CREATE TABLE");
+    // 120 rows x 700 KB of heap payload: the scan and the join each charge
+    // ~84 MB of intermediate memory, crossing the 64 MiB cap, while every
+    // result below stays far under the 3 MiB replay bound. 700 KB literals
+    // are the proven shipping frame size (H3 oversized row).
+    let payload = "x".repeat(700_000);
+    for id in 1..=120u64 {
+        local
+            .query(&format!(
+                "INSERT INTO h5_mem VALUES ({id}, {id}, '{payload}')"
+            ))
+            .await
+            .expect_tag("INSERT 0 1");
+        local
+            .query(&format!("INSERT INTO h5_j2 VALUES ({id}, {id})"))
+            .await
+            .expect_tag("INSERT 0 1");
+    }
+
+    let baseline_logs = cluster.raft_state(leader)["logs"].clone();
+    let baseline_wals: Vec<Vec<u8>> = ALL.iter().map(|&node| cluster.wal(node)).collect();
+    let baseline_count = cluster.raft_state(leader)["applied_normal_count"]
+        .as_u64()
+        .unwrap();
+    let baseline_origin = cluster.status(follower).await["forwarding"]["origin"].clone();
+
+    let mut forwarded = cluster.pg(follower).await;
+
+    // Sort cell: the scan charges every row before the sort and the limit.
+    let reply = forwarded
+        .query("UPDATE h5_mem SET payload = 'y' WHERE id >= 1 RETURNING id")
+        .await;
+    reply.expect_state("54000");
+    assert!(
+        reply
+            .message
+            .as_deref()
+            .is_some_and(|m| m.contains("SQL execution exceeds 64 MiB")),
+        "{reply:?}"
+    );
+
+    // Join cell: the joined source is materialized before any target write.
+    let reply = forwarded
+        .query("INSERT INTO h5_j3 SELECT id FROM h5_mem JOIN h5_j2 ON h5_mem.matching = h5_j2.matching")
+        .await;
+    reply.expect_state("54000");
+    assert!(
+        reply
+            .message
+            .as_deref()
+            .is_some_and(|m| m.contains("SQL execution exceeds 64 MiB")),
+        "{reply:?}"
+    );
+
+    // Replay cell: a joined read replayed as a dry run inside a transaction.
+    forwarded.query("BEGIN").await.expect_tag("BEGIN");
+    let reply = forwarded
+        .query("SELECT count(*) FROM h5_mem JOIN h5_j2 ON h5_mem.matching = h5_j2.matching")
+        .await;
+    reply.expect_state("54000");
+    assert!(
+        reply
+            .message
+            .as_deref()
+            .is_some_and(|m| m.contains("SQL execution exceeds 64 MiB")),
+        "{reply:?}"
+    );
+    forwarded.query("COMMIT").await.expect_tag("ROLLBACK");
+
+    // No proposal from any refused cell: log, WAL and applied count hold.
+    assert_eq!(
+        cluster.raft_state(leader)["logs"],
+        baseline_logs,
+        "a fenced unit appended an entry"
+    );
+    for (index, &node) in ALL.iter().enumerate() {
+        assert_eq!(cluster.wal(node), baseline_wals[index], "node {node}");
+    }
+    assert_eq!(
+        cluster.raft_state(leader)["applied_normal_count"].as_u64(),
+        Some(baseline_count)
+    );
+
+    // Origin counters: three attempts, three rejections, nothing else.
+    let origin = wait_for("origin counters after fenced units", || async {
+        let origin = cluster.status(follower).await["forwarding"]["origin"].clone();
+        (origin["attempted"].as_u64()
+            == baseline_origin["attempted"]
+                .as_u64()
+                .map(|attempted| attempted + 3))
+        .then_some(origin)
+    })
+    .await;
+    assert_eq!(
+        origin["rejected"].as_u64(),
+        baseline_origin["rejected"]
+            .as_u64()
+            .map(|rejected| rejected + 3)
+    );
+    assert_eq!(origin["committed"], baseline_origin["committed"]);
+    assert_eq!(origin["notSent"], baseline_origin["notSent"]);
+    assert_eq!(origin["outcomeUnknown"], baseline_origin["outcomeUnknown"]);
+
+    // Continued replication: a small forwarded write commits as one record.
+    // Value convergence is checked on the leader over pgwire (the offline
+    // WAL replay helper would re-read the 84 MB seeded WAL on every poll).
+    forwarded
+        .query("UPDATE h2_items SET hits = 1 WHERE id = 1")
+        .await
+        .expect_tag("UPDATE 1");
+    cluster.expect_rows(leader, HITS, &["1"]).await;
+    cluster.assert_record_count(ALL, baseline_count + 1);
+    let wal = cluster.wal(leader);
+    for &node in ALL {
+        assert_eq!(cluster.wal(node), wal, "node {node}");
+    }
+    let origin = wait_for("origin counters after recovery write", || async {
+        let origin = cluster.status(follower).await["forwarding"]["origin"].clone();
+        (origin["attempted"].as_u64()
+            == baseline_origin["attempted"]
+                .as_u64()
+                .map(|attempted| attempted + 4))
+        .then_some(origin)
+    })
+    .await;
+    assert_eq!(
+        origin["committed"].as_u64(),
+        baseline_origin["committed"]
+            .as_u64()
+            .map(|committed| committed + 1)
+    );
+
+    // The big table is intact and point reads still serve.
+    cluster
+        .expect_rows(leader, "SELECT id FROM h5_mem WHERE id = 1", &["1"])
+        .await;
+}
+
+/// H5 store mutex/lane row, black-box half: 20 real pgwire clients at a
+/// follower issue 60 sequenced literal writes concurrently. Every write
+/// either commits exactly once or refuses with a definite 57P03 — never
+/// 08007, never a duplicate (23505), never a closed session — and the
+/// origin counters account for every outcome exactly. The proposal lane
+/// (1 active + 16 waiters), the single query worker and the 16 forward
+/// slots all engage under this contention; reservations are released
+/// (slotsInUse returns to 0) and a fresh write proceeds afterwards. The
+/// mutex-resample and waiter-expiry sub-lines need internal hooks and are
+/// STOPs in the H5 report.
+#[tokio::test]
+async fn shipping_concurrent_forwarded_writes_keep_lane_discipline_and_exactly_once() {
+    if !shipping_release_requested() {
+        return;
+    }
+    let _serial = RELEASE_SCENARIO.lock().await;
+    let cluster = Cluster::start(3, 15_000).await;
+    let leader = cluster.seed().await;
+    let follower = (leader + 1) % 3;
+    cluster.wait_for_tls_fleet(ALL).await;
+    cluster.wait_for_stable_leader(ALL).await;
+    cluster
+        .pg(leader)
+        .await
+        .query("CREATE TABLE h5_lane (id INT PRIMARY KEY, seq INT)")
+        .await
+        .expect_tag("CREATE TABLE");
+    let baseline_count = cluster.raft_state(leader)["applied_normal_count"]
+        .as_u64()
+        .unwrap();
+
+    const CLIENTS: u64 = 20;
+    const WRITES: u64 = 3;
+    let mut clients = Vec::new();
+    for _ in 0..CLIENTS {
+        clients.push(cluster.pg(follower).await);
+    }
+    let mut set = JoinSet::new();
+    for (client, mut pg) in clients.into_iter().enumerate() {
+        set.spawn(async move {
+            let mut replies = Vec::new();
+            for k in 1..=WRITES {
+                let id = client as u64 * 10 + k;
+                replies.push((
+                    id,
+                    pg.query(&format!("INSERT INTO h5_lane VALUES ({id}, {k})"))
+                        .await,
+                ));
+            }
+            replies
+        });
+    }
+    let mut succeeded: Vec<u64> = Vec::new();
+    let mut refused = 0usize;
+    while let Some(result) = set.join_next().await {
+        for (id, reply) in result.expect("storm task") {
+            match (&reply.error, &reply.tag) {
+                (None, Some(tag)) if tag == "INSERT 0 1" => succeeded.push(id),
+                (Some(state), _) if state == "57P03" => {
+                    refused += 1;
+                    assert!(reply.message.is_some(), "{reply:?}");
+                }
+                _ => panic!("unexpected storm reply for id {id}: {reply:?}"),
+            }
+            assert!(
+                !reply.closed,
+                "storm connection closed for id {id}: {reply:?}"
+            );
+        }
+    }
+    assert_eq!(succeeded.len() + refused, (CLIENTS * WRITES) as usize);
+    succeeded.sort_unstable();
+
+    // Every acknowledged write applied exactly once, and only those.
+    let expected: Vec<String> = succeeded.iter().map(u64::to_string).collect();
+    let expected_refs: Vec<&str> = expected.iter().map(String::as_str).collect();
+    cluster
+        .expect_rows(leader, "SELECT id FROM h5_lane ORDER BY id", &expected_refs)
+        .await;
+    cluster.assert_record_count(ALL, baseline_count + succeeded.len() as u64);
+    let wal = cluster.wal(leader);
+    for &node in ALL {
+        assert_eq!(cluster.wal(node), wal, "node {node}");
+    }
+
+    // Origin counters account for every outcome exactly: each write was
+    // attempted once, committed iff it succeeded, and every refusal is
+    // definite (rejected or not-sent), never outcome-unknown.
+    let origin = wait_for("origin counters after the storm", || async {
+        let origin = cluster.status(follower).await["forwarding"]["origin"].clone();
+        (origin["attempted"].as_u64() == Some(CLIENTS * WRITES)).then_some(origin)
+    })
+    .await;
+    assert_eq!(origin["committed"].as_u64(), Some(succeeded.len() as u64));
+    assert_eq!(
+        origin["rejected"].as_u64().unwrap() + origin["notSent"].as_u64().unwrap(),
+        refused as u64
+    );
+    assert_eq!(origin["outcomeUnknown"].as_u64(), Some(0));
+
+    // All forward slots are released once the storm drains.
+    wait_for("forward slots released", || async {
+        (cluster.status(leader).await["forwarding"]["leader"]["slotsInUse"].as_u64() == Some(0))
+            .then_some(())
+    })
+    .await;
+
+    // A fresh write proceeds and is never a resubmission of a storm write.
+    cluster
+        .pg(follower)
+        .await
+        .query("INSERT INTO h5_lane VALUES (999, 1)")
+        .await
+        .expect_tag("INSERT 0 1");
+    cluster
+        .expect_rows(leader, "SELECT seq FROM h5_lane WHERE id = 999", &["1"])
+        .await;
+    cluster.assert_record_count(ALL, baseline_count + succeeded.len() as u64 + 1);
+}
+
+/// H5 retention row, positive half (note §4 "Retention and bounded
+/// decoding"): with the production snapshot arm on and a small log
+/// threshold, the shipping binary builds snapshots and purges. The purge
+/// drops only the covered prefix: every surviving retained entry is
+/// byte-identical to its pre-purge value, the purge marker and the snapshot
+/// selection are persisted, and a restart recovers through the snapshot
+/// plus retained suffix with writes continuing.
+#[tokio::test]
+async fn shipping_snapshot_purge_preserves_the_retained_suffix_and_restart_recovers() {
+    if !shipping_release_requested() {
+        return;
+    }
+    let _serial = RELEASE_SCENARIO.lock().await;
+    let mut cluster = Cluster::start_with_args(
+        1,
+        10_000,
+        &[
+            "--raft-snapshots=on",
+            "--raft-snapshot-log-threshold=4",
+            "--raft-snapshot-keep-logs=2",
+            "--raft-snapshot-min-free-bytes=0",
+        ],
+    )
+    .await;
+    cluster.seed().await;
+    cluster.wait_for_tls_fleet(&[0]).await;
+    let mut pg = cluster.pg(0).await;
+    for hits in 1..=12u64 {
+        pg.query(&format!("UPDATE h2_items SET hits = {hits} WHERE id = 1"))
+            .await
+            .expect_tag("UPDATE 1");
+    }
+    wait_clean_boundary(&cluster, 0).await;
+    let before = cluster.raft_state(0);
+
+    // Wait for an automatic purge (no force-purge knob exists on the
+    // shipping binary; the armed snapshot policy drives it).
+    timeout(Duration::from_secs(90), async {
+        loop {
+            if cluster.raft_state(0)["last_purged_log_id"].is_object() {
+                return;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("armed snapshot policy never purged");
+    let after = cluster.raft_state(0);
+
+    let purged = after["last_purged_log_id"]["index"].as_u64().unwrap();
+    assert!(purged > 0, "purge marker must cover a real prefix");
+    assert!(
+        after["current_snapshot"].is_object(),
+        "purge requires a covering snapshot selection"
+    );
+    let mut survivors = 0usize;
+    for (key, entry) in before["logs"].as_object().unwrap() {
+        let index: u64 = key.parse().unwrap();
+        if index > purged {
+            assert_eq!(
+                after["logs"].get(key.as_str()),
+                Some(entry),
+                "surviving retained entry {index} changed across the purge"
+            );
+            survivors += 1;
+        } else {
+            assert!(
+                after["logs"].get(key.as_str()).is_none(),
+                "covered entry {index} survived the purge"
+            );
+        }
+    }
+    assert!(survivors > 0, "purge must leave a retained suffix");
+
+    // Restart recovers through the snapshot plus the retained suffix.
+    cluster.restart(0, 10_000).await;
+    cluster.leader(&[0]).await;
+    cluster.expect_rows(0, HITS, &["12"]).await;
+    let count = after["applied_normal_count"].as_u64().unwrap();
+    cluster
+        .pg(0)
+        .await
+        .query("UPDATE h2_items SET hits = 13 WHERE id = 1")
+        .await
+        .expect_tag("UPDATE 1");
+    cluster.expect_rows(0, HITS, &["13"]).await;
+    cluster.assert_record_count(&[0], count + 1);
+}
+
+/// H5 retention row, refusal half: offline edits that inject a purge marker
+/// ahead of its snapshot selection, a gap in the required retained suffix,
+/// or a wrong full last_applied ID must fail startup before any mutation —
+/// non-zero exit, no pgwire announcement, and both input files
+/// byte-unchanged (design §3.4 R1; raft.rs validate_persisted_state_matches_wal).
+#[tokio::test]
+async fn shipping_restart_refuses_purge_marker_gap_and_wrong_applied_id_before_mutation() {
+    if !shipping_release_requested() {
+        return;
+    }
+    let _serial = RELEASE_SCENARIO.lock().await;
+    let mut cluster = Cluster::start(1, 4_000).await;
+    cluster.seed().await;
+    cluster
+        .pg(0)
+        .await
+        .query(FIRST_HIT)
+        .await
+        .expect_tag("UPDATE 1");
+    wait_clean_boundary(&cluster, 0).await;
+    cluster.nodes[0].shutdown();
+    let meta_path = cluster.store_path(0, "raft-state.json");
+    let wal_path = cluster.store_path(0, "commit.wal");
+    let original_meta = fs::read(&meta_path).unwrap();
+    let original_wal = fs::read(&wal_path).unwrap();
+    let baseline: Value = serde_json::from_slice(&original_meta).unwrap();
+    let applied = baseline["last_applied"]["index"].as_u64().unwrap();
+
+    // Purge marker with no covering selection: the earliest validation
+    // check refuses it (raft.rs "has purge marker ... ahead of its
+    // snapshot selection").
+    let mut state = baseline.clone();
+    state["last_purged_log_id"] = json!({
+        "leader_id": state["last_applied"]["leader_id"].clone(),
+        "index": applied + 1000,
+    });
+    write_state(&meta_path, &state);
+    expect_refused_restart(
+        &cluster,
+        0,
+        "has purge marker",
+        &meta_path,
+        &wal_path,
+        &fs::read(&meta_path).unwrap(),
+        &original_wal,
+    );
+
+    // Gap in the required retained suffix: remove a middle non-Normal
+    // entry (genesis blank/membership carry no WAL frame, so the WAL
+    // cross-check is untouched and the contiguity check fires).
+    fs::write(&meta_path, &original_meta).unwrap();
+    fs::write(&wal_path, &original_wal).unwrap();
+    let mut state = baseline.clone();
+    let mut entries: Vec<(u64, Value)> = state["logs"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(key, entry)| (key.parse::<u64>().unwrap(), entry.clone()))
+        .collect();
+    entries.sort_by_key(|(index, _)| *index);
+    let first = entries.first().unwrap().0;
+    let gap = entries
+        .iter()
+        .find(|(index, entry)| {
+            *index > first
+                && *index < applied
+                && !(entry["payload"].is_object() && entry["payload"].get("Normal").is_some())
+        })
+        .map(|(index, _)| *index)
+        .expect("genesis must retain a middle non-Normal entry");
+    assert!(
+        state["logs"]
+            .as_object_mut()
+            .unwrap()
+            .remove(&gap.to_string())
+            .is_some()
+    );
+    write_state(&meta_path, &state);
+    expect_refused_restart(
+        &cluster,
+        0,
+        "root range raft state",
+        &meta_path,
+        &wal_path,
+        &fs::read(&meta_path).unwrap(),
+        &original_wal,
+    );
+
+    // Wrong full last_applied ID: same index, wrong leader term (the
+    // internal recovery_requires_initial_entry_exact_applied_id_and_v2_rejections
+    // constructs the same shape).
+    fs::write(&meta_path, &original_meta).unwrap();
+    fs::write(&wal_path, &original_wal).unwrap();
+    let mut state = baseline.clone();
+    let term = state["last_applied"]["leader_id"]["term"].as_u64().unwrap();
+    state["last_applied"]["leader_id"]["term"] = json!(term + 1);
+    write_state(&meta_path, &state);
+    expect_refused_restart(
+        &cluster,
+        0,
+        "root range raft state",
+        &meta_path,
+        &wal_path,
+        &fs::read(&meta_path).unwrap(),
+        &original_wal,
+    );
+
+    // Restored inputs recover cleanly.
+    fs::write(&meta_path, &original_meta).unwrap();
+    fs::write(&wal_path, &original_wal).unwrap();
+    cluster.restart(0, 4_000).await;
+    cluster.leader(&[0]).await;
+    cluster.expect_rows(0, HITS, &["1"]).await;
+    assert_eq!(cluster.wal(0), original_wal);
+}
+
+/// H5 bounded-decoding row (note §4): frame fields inside the verified
+/// prefix W are injected offline and startup must refuse before allocation
+/// from the bad field, before the CRC check, and before any mutation. The
+/// retained verifier checks boundary, v2 size and count before decoding and
+/// checks the CRC last (wal.rs verify_group), so each injection fires its
+/// own diagnostic with the input files byte-unchanged. Oversized legacy
+/// lengths are a STOP (v1 frames are deliberately not subject to the v2 cap).
+#[tokio::test]
+async fn shipping_bounded_decoding_refuses_bad_frame_fields_before_mutation() {
+    if !shipping_release_requested() {
+        return;
+    }
+    let _serial = RELEASE_SCENARIO.lock().await;
+    let mut cluster = Cluster::start(1, 4_000).await;
+    cluster.seed().await;
+    cluster
+        .pg(0)
+        .await
+        .query(FIRST_HIT)
+        .await
+        .expect_tag("UPDATE 1");
+    // A guaranteed-large frame for the nesting injection below.
+    cluster
+        .pg(0)
+        .await
+        .query("CREATE TABLE h5_frames (id INT PRIMARY KEY, payload TEXT)")
+        .await
+        .expect_tag("CREATE TABLE");
+    cluster
+        .pg(0)
+        .await
+        .query(&format!(
+            "INSERT INTO h5_frames VALUES (1, '{}')",
+            "x".repeat(1024)
+        ))
+        .await
+        .expect_tag("INSERT 0 1");
+    wait_clean_boundary(&cluster, 0).await;
+    cluster.nodes[0].shutdown();
+    let meta_path = cluster.store_path(0, "raft-state.json");
+    let wal_path = cluster.store_path(0, "commit.wal");
+    let original_meta = fs::read(&meta_path).unwrap();
+    let original_wal = fs::read(&wal_path).unwrap();
+
+    // Frame 0 layout sanity: magic, v2 version, count word.
+    assert_eq!(&original_wal[0..4], b"ODW1");
+    assert_eq!(
+        u16::from_le_bytes(original_wal[4..6].try_into().unwrap()),
+        2,
+        "group frames must be v2"
+    );
+    assert!(u32::from_le_bytes(original_wal[16..20].try_into().unwrap()) >= 1);
+
+    // Overflowing frame length: the boundary check fires before the CRC.
+    let mut corrupt = original_wal.clone();
+    corrupt[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+    fs::write(&wal_path, &corrupt).unwrap();
+    expect_refused_restart(
+        &cluster,
+        0,
+        "frame crosses prefix boundary",
+        &meta_path,
+        &wal_path,
+        &original_meta,
+        &corrupt,
+    );
+
+    // Undersized v2 payload (shorter than the count word).
+    fs::write(&wal_path, &original_wal).unwrap();
+    let mut corrupt = original_wal.clone();
+    corrupt[8..12].copy_from_slice(&2u32.to_le_bytes());
+    fs::write(&wal_path, &corrupt).unwrap();
+    expect_refused_restart(
+        &cluster,
+        0,
+        "invalid v2 frame size",
+        &meta_path,
+        &wal_path,
+        &original_meta,
+        &corrupt,
+    );
+
+    // Count word that disagrees with the retained group.
+    fs::write(&wal_path, &original_wal).unwrap();
+    let mut corrupt = original_wal.clone();
+    corrupt[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+    fs::write(&wal_path, &corrupt).unwrap();
+    expect_refused_restart(
+        &cluster,
+        0,
+        "v2 frame count differs from retained group",
+        &meta_path,
+        &wal_path,
+        &original_meta,
+        &corrupt,
+    );
+
+    // Nested values inside W: deep nesting past the count word fails the
+    // streaming decode before the CRC check (operation label asserted,
+    // serde wording is not pinned). The walk finds a frame with enough
+    // payload (the seeded TEXT row guarantees one).
+    fs::write(&wal_path, &original_wal).unwrap();
+    let mut offset = 0usize;
+    let mut target = None;
+    while offset + 16 <= original_wal.len() {
+        let len =
+            u32::from_le_bytes(original_wal[offset + 8..offset + 12].try_into().unwrap()) as usize;
+        if len >= 4 + 300 {
+            target = Some(offset);
+            break;
+        }
+        offset += 16 + len;
+    }
+    let target = target.expect("no frame large enough for the nesting injection");
+    let mut corrupt = original_wal.clone();
+    for (index, byte) in corrupt[target + 20..target + 20 + 300]
+        .iter_mut()
+        .enumerate()
+    {
+        *byte = if index < 150 { b'[' } else { b']' };
+    }
+    fs::write(&wal_path, &corrupt).unwrap();
+    expect_refused_restart(
+        &cluster,
+        0,
+        "verify WAL prefix",
+        &meta_path,
+        &wal_path,
+        &original_meta,
+        &corrupt,
+    );
+
+    // Restored inputs recover cleanly.
+    fs::write(&wal_path, &original_wal).unwrap();
+    cluster.restart(0, 4_000).await;
+    cluster.leader(&[0]).await;
+    cluster.expect_rows(0, HITS, &["1"]).await;
+    assert_eq!(cluster.wal(0), original_wal);
+}
+
+/// H5 ID overflow row (note §4): tails seeded offline at the representable
+/// limits. The last fitting range stamps and commits (tx_id = ts =
+/// u64::MAX); the next write fences 22003 on the TX endpoint with log, WAL
+/// and applied count unchanged. Separately, a tail with ts at u64::MAX and
+/// a fitting tx_id fences 22003 on the timestamp endpoint alone. Reads
+/// keep serving after each fence, and restored inputs recover cleanly.
+#[tokio::test]
+async fn shipping_id_overflow_fences_tx_and_timestamp_at_the_representable_limit() {
+    if !shipping_release_requested() {
+        return;
+    }
+    let _serial = RELEASE_SCENARIO.lock().await;
+    let mut cluster = Cluster::start(1, 4_000).await;
+    cluster.seed().await;
+    cluster
+        .pg(0)
+        .await
+        .query(FIRST_HIT)
+        .await
+        .expect_tag("UPDATE 1");
+    wait_clean_boundary(&cluster, 0).await;
+    cluster.nodes[0].shutdown();
+    let meta_path = cluster.store_path(0, "raft-state.json");
+    let wal_path = cluster.store_path(0, "commit.wal");
+    let original_meta = fs::read(&meta_path).unwrap();
+    let original_wal = fs::read(&wal_path).unwrap();
+
+    // Phase TX: tail (MAX-1, MAX-1). The last fitting range stamps
+    // (MAX, MAX) and commits; the next write overflows the TX endpoint.
+    seed_applied_tail(&cluster, 0, Some(u64::MAX - 1), Some(u64::MAX - 1)).await;
+    cluster.restart(0, 4_000).await;
+    cluster.leader(&[0]).await;
+    let mut pg = cluster.pg(0).await;
+    pg.query("UPDATE h2_items SET hits = 2 WHERE id = 1")
+        .await
+        .expect_tag("UPDATE 1");
+    let state = cluster.raft_state(0);
+    let applied = state["last_applied"]["index"].as_u64().unwrap();
+    let stamped = &state["logs"][applied.to_string()]["payload"]["Normal"]["records"][0];
+    assert_eq!(stamped["tx_id"], json!(u64::MAX), "last fitting tx_id");
+    assert_eq!(stamped["ts"], json!(u64::MAX), "last fitting ts");
+    let before_logs = state["logs"].clone();
+    let before_wal = cluster.wal(0);
+    let before_count = state["applied_normal_count"].as_u64().unwrap();
+    let reply = pg.query("UPDATE h2_items SET hits = 3 WHERE id = 1").await;
+    reply.expect_state("22003");
+    assert!(
+        reply.message.as_deref().is_some_and(|m| {
+            m.contains("tx_id allocation overflow at tail") && m.contains("18446744073709551615")
+        }),
+        "{reply:?}"
+    );
+    assert_eq!(cluster.raft_state(0)["logs"], before_logs);
+    assert_eq!(cluster.wal(0), before_wal);
+    assert_eq!(
+        cluster.raft_state(0)["applied_normal_count"].as_u64(),
+        Some(before_count)
+    );
+    cluster.expect_rows(0, HITS, &["2"]).await;
+    cluster.nodes[0].shutdown();
+
+    // Phase TS: tail (original tx_id, MAX). The TX endpoint fits; only the
+    // timestamp endpoint overflows.
+    fs::write(&meta_path, &original_meta).unwrap();
+    fs::write(&wal_path, &original_wal).unwrap();
+    seed_applied_tail(&cluster, 0, None, Some(u64::MAX)).await;
+    cluster.restart(0, 4_000).await;
+    cluster.leader(&[0]).await;
+    let mut pg = cluster.pg(0).await;
+    let before_logs = cluster.raft_state(0)["logs"].clone();
+    let before_wal = cluster.wal(0);
+    let before_count = cluster.raft_state(0)["applied_normal_count"]
+        .as_u64()
+        .unwrap();
+    let reply = pg.query("UPDATE h2_items SET hits = 2 WHERE id = 1").await;
+    reply.expect_state("22003");
+    assert!(
+        reply.message.as_deref().is_some_and(|m| {
+            m.contains("timestamp allocation overflow at tail")
+                && m.contains("18446744073709551615")
+        }),
+        "{reply:?}"
+    );
+    assert_eq!(cluster.raft_state(0)["logs"], before_logs);
+    assert_eq!(cluster.wal(0), before_wal);
+    assert_eq!(
+        cluster.raft_state(0)["applied_normal_count"].as_u64(),
+        Some(before_count)
+    );
+    cluster.expect_rows(0, HITS, &["1"]).await;
+    cluster.nodes[0].shutdown();
+
+    // Restored inputs recover cleanly.
+    fs::write(&meta_path, &original_meta).unwrap();
+    fs::write(&wal_path, &original_wal).unwrap();
+    cluster.restart(0, 4_000).await;
+    cluster.leader(&[0]).await;
+    cluster.expect_rows(0, HITS, &["1"]).await;
+    assert_eq!(cluster.wal(0), original_wal);
 }
