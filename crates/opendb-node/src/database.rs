@@ -8135,6 +8135,7 @@ mod session_txn {
                 Arc::new(shareds[leader_id as usize].clone()),
             )
             .expect("build_tls_forward_server must return Some in OpenRaft mode");
+            let fwd_counters = fwd_server.counters();
             let fwd_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
                 .await
                 .expect("bind fwd");
@@ -8653,7 +8654,7 @@ mod session_txn {
             );
             shared99.configure_write_deadline(5_000);
             shared99.configure_not_leader_retry(500);
-            let fwd_counters99 = fwd_server.counters();
+            let fwd_counters99 = fwd_counters;
             let served99_before = fwd_counters99.snapshot(0).served;
             let pre_promotion_mem = canonical_membership_record(
                 "1:0:999".to_owned(),
@@ -8667,10 +8668,7 @@ mod session_txn {
                     })
                     .collect(),
             );
-            rt99.observe_membership(
-                Some(pre_promotion_mem.clone()),
-                Some(pre_promotion_mem),
-            );
+            rt99.observe_membership(Some(pre_promotion_mem.clone()), Some(pre_promotion_mem));
             assert!(
                 !rr99.peer_fleet_enforced(),
                 "99 fleet must be unconfirmed while the promotion membership is unconfirmed"
@@ -8716,14 +8714,12 @@ mod session_txn {
             );
             tokio::time::timeout(StdDuration::from_secs(60), async {
                 loop {
-                    rt99.observe_membership(
-                        Some(promoted_mem.clone()),
-                        Some(promoted_mem.clone()),
-                    );
-                    let _ = rt99.attempt_fleet_confirm(|| {
-                        (Some(promoted_mem.clone()), Some(promoted_mem.clone()))
-                    })
-                    .await;
+                    rt99.observe_membership(Some(promoted_mem.clone()), Some(promoted_mem.clone()));
+                    let _ = rt99
+                        .attempt_fleet_confirm(|| {
+                            (Some(promoted_mem.clone()), Some(promoted_mem.clone()))
+                        })
+                        .await;
                     if rr99.peer_fleet_enforced() {
                         break;
                     }
@@ -9140,8 +9136,7 @@ mod session_txn {
             // unit (real outcome recorded: Completed, no log entry),
             // yet neither its key 1011 nor the commit key 1010 exists
             // on the new leader.
-            let dry_outcomes_deadline =
-                std::time::Instant::now() + StdDuration::from_secs(30);
+            let dry_outcomes_deadline = std::time::Instant::now() + StdDuration::from_secs(30);
             loop {
                 let recorded = handler_outcomes
                     .lock()
@@ -9200,8 +9195,7 @@ mod session_txn {
             // only the counter and the surviving row — it must be a
             // Committed INSERT 0 1, never a rejection (for example a
             // duplicate key) hidden behind the lost response.
-            let commit_outcomes_deadline =
-                std::time::Instant::now() + StdDuration::from_secs(30);
+            let commit_outcomes_deadline = std::time::Instant::now() + StdDuration::from_secs(30);
             loop {
                 let recorded = handler_outcomes
                     .lock()
@@ -9230,9 +9224,9 @@ mod session_txn {
                     )),
                     "lost-response commit must really insert once, got results={results:?}"
                 ),
-                other => panic!(
-                    "lost-response commit handler outcome must be Committed, got {other:?}"
-                ),
+                other => {
+                    panic!("lost-response commit handler outcome must be Committed, got {other:?}")
+                }
             }
             // Effect verified without resubmission (11i pattern): the
             // commit landed exactly once on the new leader, the origin

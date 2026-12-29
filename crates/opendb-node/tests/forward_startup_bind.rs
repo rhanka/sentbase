@@ -277,7 +277,9 @@ fn strict_valid_binary_fails_startup_when_port_7400_is_occupied() {
             // reap it first so the test cannot leak the binary.
             let _ = child.kill();
             let _ = child.wait();
-            panic!("binary must fail startup promptly on occupied 7400 (timed out; child killed and reaped)");
+            panic!(
+                "binary must fail startup promptly on occupied 7400 (timed out; child killed and reaped)"
+            );
         }
         std::thread::sleep(Duration::from_millis(50));
     };

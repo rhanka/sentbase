@@ -1417,7 +1417,8 @@ pub(crate) mod tests {
             Some("127.0.0.1:7000".to_owned())
         );
         assert_eq!(
-            explicit.root_range_peers()[1].addr, "127.0.0.1:7000",
+            explicit.root_range_peers()[1].addr,
+            "127.0.0.1:7000",
             "explicit advertise substitutes the genesis self entry"
         );
 
@@ -1430,7 +1431,8 @@ pub(crate) mod tests {
         assert_eq!(absent.configured_advertise_addr(), None);
         assert_eq!(absent.effective_advertise_addr(), "127.0.0.1:7000");
         assert_eq!(
-            absent.root_range_peers()[1].addr, "placeholder-self:7000",
+            absent.root_range_peers()[1].addr,
+            "placeholder-self:7000",
             "absent advertise keeps the static self entry verbatim"
         );
     }
