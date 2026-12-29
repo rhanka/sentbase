@@ -971,6 +971,13 @@ impl RootRange {
         self.range_id
     }
 
+    /// The first record in the validated Raft prefix is the root descriptor.
+    /// The cumulative count also covers records retained in a snapshot.
+    pub fn raft_bootstrap_pending(&self) -> bool {
+        matches!(&self.proposal_path, RootRangeProposalPath::OpenRaft(raft)
+            if raft.published_prefix().records == 0)
+    }
+
     pub async fn ensure_bootstrapped(&self) -> OpenDbResult<()> {
         self.check_wal_health()?;
         match &self.proposal_path {

@@ -216,11 +216,16 @@ async fn node_main() -> anyhow::Result<()> {
         health_state.clone(),
         std::time::Duration::from_secs(1),
     );
-    let health_server = health::serve(config.health_addr, health_state.clone(), root_range);
+    let health_server = health::serve(
+        config.health_addr,
+        health_state.clone(),
+        Arc::clone(&root_range),
+    );
 
     if let Some(peer_server) = peer_server {
         let readiness = maintain_root_range_readiness(
             Arc::clone(&peer_server),
+            root_range,
             config.node_id,
             health_state.clone(),
         );
@@ -313,11 +318,9 @@ pub(crate) fn build_tls_forward_server(
 ///
 /// In OpenRaft mode, the initial call at open time can race with leader
 /// election: every replica may see "NotLeader" before any leader is elected,
-/// and the result is swallowed. Without a retry, the cluster would stay Ready
-/// (kube sense) with no root descriptor in any WAL, and every user write would
-/// be rejected as "bootstrap missing". This loop keeps trying every replica;
-/// the leader eventually succeeds and the bootstrap is replicated to followers
-/// via Raft.
+/// and startup continues with writes gated. This loop keeps trying on every
+/// replica so the elected leader can commit the bootstrap and replicate it
+/// to followers via Raft.
 async fn maintain_root_range_bootstrap(
     shared: Arc<SharedDatabase>,
     retry_interval: std::time::Duration,
@@ -463,11 +466,14 @@ async fn open_root_range(
 
 async fn maintain_root_range_readiness(
     peer_server: Arc<RootRangePeerServer>,
+    root_range: Arc<RootRange>,
     node_id: u64,
     health_state: HealthState,
 ) -> anyhow::Result<()> {
     loop {
-        health_state.set_ready(peer_server.is_leader(node_id).await);
+        health_state.set_ready(
+            peer_server.is_leader(node_id).await && !root_range.raft_bootstrap_pending(),
+        );
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
 }
