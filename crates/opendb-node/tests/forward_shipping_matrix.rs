@@ -1093,6 +1093,97 @@ async fn shipping_fences_stale_answers_across_failover_and_leadership_recovery()
 }
 
 #[tokio::test]
+async fn shipping_queue_times_out_then_applies_once_with_and_without_a_client() {
+    if !shipping_release_requested() {
+        return;
+    }
+    let _serial = RELEASE_SCENARIO.lock().await;
+    let deadline = Duration::from_millis(1_800);
+    let cluster = Cluster::start(3, deadline.as_millis() as u64).await;
+    cluster.seed().await;
+    let leader = cluster.leader(ALL).await;
+    let stopped = (leader + 1) % 3;
+    let quorum = ALL
+        .iter()
+        .copied()
+        .filter(|&id| id != stopped)
+        .collect::<Vec<_>>();
+    let mut client = cluster.pg(leader).await;
+    let mut waiting = Vec::new();
+    for _ in 0..24 {
+        waiting.push(cluster.pg(leader).await);
+    }
+    let initial = cluster.raft_state(leader);
+    let wal = cluster.wal(leader);
+
+    // Withhold replication quorum while pgwire, the proposal coordinator
+    // and local Raft append continue running.
+    cluster.signal(stopped, "-STOP");
+    cluster.set_raft(LinkMode::Cut);
+    let sent = Instant::now();
+    client.submit(ONE_HIT).await;
+    cluster.append_after(leader, &initial).await;
+    let appended = cluster.raft_state(leader);
+
+    let mut waiters = JoinSet::new();
+    for mut pg in waiting {
+        waiters.spawn(async move { pg.query("INSERT INTO h2_items VALUES (20, 5)").await });
+    }
+    let mut full = false;
+    let mut expired = false;
+    while let Some(result) = waiters.join_next().await {
+        let reply = result.expect("waiter task");
+        reply.expect_state("57P03");
+        let message = reply.message.as_deref().unwrap_or_default();
+        full |= message.contains("proposal lane waiter limit");
+        expired |= message.contains("proposal preparation expired");
+    }
+    assert!(
+        full && expired,
+        "expected both lane saturation and pre-enqueue expiry"
+    );
+    let reply = client.response().await;
+    reply.expect_state("08007");
+    assert!(reply.closed, "{reply:?}");
+    assert!(sent.elapsed() >= deadline);
+    assert_eq!(cluster.raft_state(leader)["logs"], appended["logs"]);
+    assert_eq!(cluster.wal(leader), wal);
+
+    cluster.set_raft(LinkMode::Open);
+    cluster.expect_rows(&quorum, HITS, &["1"]).await;
+    cluster.signal(stopped, "-CONT");
+    cluster.expect_rows(ALL, HITS, &["1"]).await;
+    cluster
+        .expect_rows(ALL, "SELECT id FROM h2_items ORDER BY id", &["1"])
+        .await;
+
+    let leader = cluster.leader(ALL).await;
+    let stopped = (leader + 1) % 3;
+    let quorum = ALL
+        .iter()
+        .copied()
+        .filter(|&id| id != stopped)
+        .collect::<Vec<_>>();
+    let mut client = cluster.pg(leader).await;
+    let initial = cluster.raft_state(leader);
+    let wal = cluster.wal(leader);
+    cluster.signal(stopped, "-STOP");
+    cluster.set_raft(LinkMode::Cut);
+    client.submit(ONE_HIT).await;
+    cluster.append_after(leader, &initial).await;
+    assert_eq!(cluster.wal(leader), wal);
+    drop(client);
+
+    cluster.set_raft(LinkMode::Open);
+    cluster.expect_rows(&quorum, HITS, &["2"]).await;
+    cluster.signal(stopped, "-CONT");
+    cluster.expect_rows(ALL, HITS, &["2"]).await;
+    for &node in ALL {
+        assert_eq!(cluster.wal(node), cluster.wal(leader));
+    }
+}
+
+#[tokio::test]
 async fn shipping_discards_an_uncommitted_entry_on_a_successor_append() {
     if !shipping_release_requested() {
         return;

@@ -213,7 +213,7 @@ snapshots (11k-1) and forwarding accepted under the rules above.
     - [x] Control Raft and forwarding traffic between shipping processes.
     - [x] Observe elections, persisted Raft entries, WAL and replica publication.
     - [x] Exercise stale results across failover and replacement of an uncommitted entry.
-    - [ ] Exercise proposal-lane saturation, a connected timeout and disconnect after append.
+    - [x] Exercise proposal-lane saturation, a connected timeout and disconnect after append.
     - [ ] Exercise 500 ms TLS transit, exhausted submission budget and zero retry.
     - [ ] Exercise SQL scan cancellation and record the deterministic gaps in the H2 report.
   - [ ] H3 — Matrix §4 durability (power-loss fault layer) + dispositions
