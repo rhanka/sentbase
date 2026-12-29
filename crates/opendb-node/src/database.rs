@@ -8564,8 +8564,24 @@ mod session_txn {
                     .as_deref()
                     .map(snap_index_of)
                     .unwrap_or(0);
+                let snap99_purged_idx = snap99
+                    .purged_log_id
+                    .as_deref()
+                    .map(snap_index_of)
+                    .unwrap_or(0);
+                // Rev2 point 5: provenance, not juxtaposition. The
+                // staging byte counter alone advances at fragment writes,
+                // before validation and installation. The published
+                // install is the state swap that selects the transferred
+                // snapshot and purges to at least its index together:
+                // generation_index is that install index (equal to the
+                // selected last_log_id index) and the local purge reaches
+                // at least it. A fresh learner reaches this state only
+                // through the committed install, never from staging.
                 let installed_transfer = snap99.transfer_bytes_received > 0
                     && snap99.last_log_id.is_some()
+                    && snap99.generation_index == Some(snap99_idx)
+                    && snap99_purged_idx >= snap99_idx
                     && leader_purged_idx > 0
                     && snap99_idx >= leader_purged_idx;
                 let applied99 = applied_index_of(&rr99).await;
@@ -8578,8 +8594,9 @@ mod session_txn {
                 }
                 assert!(
                     std::time::Instant::now() < catchup_deadline,
-                    "learner 99 catches up past the snapshot: timed out; installed_transfer={installed_transfer} snap99_last={:?} snap99_idx={snap99_idx} leader_purged_idx={leader_purged_idx} transfer_received={} applied99={applied99} leader_target={leader_applied_after_writes} semantic_1007={semantic_1007} wal99={:?} wal_leader={:?}",
+                    "learner 99 catches up past the snapshot: timed out; installed_transfer={installed_transfer} snap99_last={:?} snap99_idx={snap99_idx} snap99_generation={:?} snap99_purged_idx={snap99_purged_idx} leader_purged_idx={leader_purged_idx} transfer_received={} applied99={applied99} leader_target={leader_applied_after_writes} semantic_1007={semantic_1007} wal99={:?} wal_leader={:?}",
                     snap99.last_log_id,
+                    snap99.generation_index,
                     snap99.transfer_bytes_received,
                     rr99.wal_watermark().await.expect("wal99 watermark"),
                     rrs[leader_id as usize]
