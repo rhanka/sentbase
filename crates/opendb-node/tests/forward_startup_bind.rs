@@ -45,8 +45,14 @@ fn strict_valid_binary_fails_startup_when_port_7400_is_occupied() {
     let verifier_file = write_valid_verifier_file(temp_dir.path());
     let fixture_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../opendb-consensus/src/fixtures/peer_tls/cluster");
+    // CERT, KEY and CA must reside in the same directory (production
+    // strict-mode validation), so copy all three into the temp dir.
+    let cert_copy = temp_dir.path().join("node-0.pem");
+    fs::copy(fixture_dir.join("node-0.pem"), &cert_copy).expect("copy cert");
     let key_copy = temp_dir.path().join("node-0-key.pem");
     fs::copy(fixture_dir.join("node-0-key.pem"), &key_copy).expect("copy key");
+    let ca_copy = temp_dir.path().join("ca.pem");
+    fs::copy(fixture_dir.join("ca.pem"), &ca_copy).expect("copy ca");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -72,12 +78,9 @@ fn strict_valid_binary_fails_startup_when_port_7400_is_occupied() {
             &format!("--pgwire-verifier-file={}", verifier_file.display()),
             "--peer-tls-mode=strict",
             "--cluster-name=prod-cluster",
-            &format!(
-                "--peer-tls-cert={}",
-                fixture_dir.join("node-0.pem").display()
-            ),
+            &format!("--peer-tls-cert={}", cert_copy.display()),
             &format!("--peer-tls-key={}", key_copy.display()),
-            &format!("--peer-tls-ca={}", fixture_dir.join("ca.pem").display()),
+            &format!("--peer-tls-ca={}", ca_copy.display()),
             "--forward-writes=on",
             "--forward-addr=127.0.0.1:7400",
         ])
