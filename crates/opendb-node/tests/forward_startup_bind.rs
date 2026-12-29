@@ -50,8 +50,7 @@ fn strict_valid_binary_fails_startup_when_port_7400_is_occupied() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&key_copy, fs::Permissions::from_mode(0o600))
-            .expect("chmod 0600 key");
+        fs::set_permissions(&key_copy, fs::Permissions::from_mode(0o600)).expect("chmod 0600 key");
     }
     let peer_addr = format!("127.0.0.1:{}", free_loopback_port());
     let stdout_path = temp_dir.path().join("node-stdout.log");
@@ -70,10 +69,7 @@ fn strict_valid_binary_fails_startup_when_port_7400_is_occupied() {
             "--admin-addr=127.0.0.1:0",
             &format!("--internal-addr={peer_addr}"),
             &format!("--initial-peers=0={peer_addr}"),
-            &format!(
-                "--pgwire-verifier-file={}",
-                verifier_file.display()
-            ),
+            &format!("--pgwire-verifier-file={}", verifier_file.display()),
             "--peer-tls-mode=strict",
             "--cluster-name=prod-cluster",
             &format!(

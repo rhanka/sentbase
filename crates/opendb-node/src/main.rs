@@ -151,8 +151,7 @@ async fn node_main() -> anyhow::Result<()> {
     // test origin and fixture ingress below run only in test-only mode,
     // the production TLS origin/ingress only in master mode.
     #[cfg(feature = "test-forward-auth")]
-    if config.forward_test_enabled().unwrap_or(false)
-        && !config.forward_enabled().unwrap_or(false)
+    if config.forward_test_enabled().unwrap_or(false) && !config.forward_enabled().unwrap_or(false)
     {
         config
             .validate_forward_peers()
@@ -212,8 +211,7 @@ async fn node_main() -> anyhow::Result<()> {
     // In the fixture build the dedicated ingress runs beside raft RPC
     // with its own slot bound; the node handler executes units locally.
     #[cfg(feature = "test-forward-auth")]
-    if config.forward_test_enabled().unwrap_or(false)
-        && !config.forward_enabled().unwrap_or(false)
+    if config.forward_test_enabled().unwrap_or(false) && !config.forward_enabled().unwrap_or(false)
     {
         use opendb_consensus::forward::{ForwardHandler, ForwardServer};
         use std::collections::HashSet;

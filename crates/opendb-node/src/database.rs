@@ -7733,7 +7733,7 @@ mod session_txn {
             // snapshot on each poll (the round-6 sibling pattern:
             // follower visibility via the local projection, never a
             // follower autocommit SELECT).
-            let mut database = Database::attach(shared.clone()).await.ok()?;
+            let mut database = crate::database::Database::attach(shared.clone()).await.ok()?;
             let statement = opendb_sql::parser::parse_at(
                 "SELECT * FROM t_joint ORDER BY id",
                 opendb_sql::executor::now_micros(),
@@ -7989,7 +7989,6 @@ mod session_txn {
         #[tokio::test]
         async fn joint_forwarding_and_snapshots_migration_promotion_leader_change_regression_11k2()
         {
-
             let mut snap_cfg = SnapshotConfig::default_for_build();
             snap_cfg.snapshots_permitted = false;
             snap_cfg.build_armed = true;
@@ -8167,8 +8166,7 @@ mod session_txn {
                     })
                     .collect(),
             );
-            rts[follower_id as usize]
-                .observe_membership(Some(bogus_mem.clone()), Some(bogus_mem));
+            rts[follower_id as usize].observe_membership(Some(bogus_mem.clone()), Some(bogus_mem));
             assert!(
                 !rrs[follower_id as usize].peer_fleet_enforced(),
                 "follower fleet must be unconfirmed for the enforcement transition"
@@ -8181,8 +8179,7 @@ mod session_txn {
                 matches!(refused_err, OpenDbError::NotLeader { .. }),
                 "enforcement refusal must be definite NotLeader, got {refused_err:?}"
             );
-            let leader_ids_after_refusal =
-                semantic_ids_of(&shareds[leader_id as usize]).await;
+            let leader_ids_after_refusal = semantic_ids_of(&shareds[leader_id as usize]).await;
             assert!(
                 leader_ids_after_refusal
                     .as_ref()
@@ -8341,8 +8338,7 @@ mod session_txn {
             let changed_cert_chain =
                 crate::pem_file::read_certificates(&src.join(format!("node-{leader_id}.pem")))
                     .expect("read cert again");
-            let changed_key =
-                crate::pem_file::read_private_key(&key_copy).expect("read key again");
+            let changed_key = crate::pem_file::read_private_key(&key_copy).expect("read key again");
             let mut changed_anchors =
                 crate::pem_file::read_certificates(&src.join("ca.pem")).expect("read ca again");
             changed_anchors.extend(changed_cert_chain.clone());
@@ -8505,10 +8501,7 @@ mod session_txn {
                 let semantic_1007 = semantic99
                     .as_ref()
                     .is_some_and(|ids| ids.iter().filter(|id| **id == 1007).count() == 1);
-                if installed_transfer
-                    && applied99 >= leader_applied_after_writes
-                    && semantic_1007
-                {
+                if installed_transfer && applied99 >= leader_applied_after_writes && semantic_1007 {
                     break;
                 }
                 assert!(
@@ -8618,7 +8611,6 @@ mod session_txn {
             } else {
                 shareds[new_leader_id as usize].clone()
             };
-
 
             // Forwarding through the new leader, from the promoted node.
             let leader2_cfg = crate::config::tests::parse_config_isolated([
@@ -8950,7 +8942,10 @@ mod session_txn {
             // applied exactly once; prove the same applied position and
             // semantic row on every surviving replica (rev1 point 5).
             let retry_target = applied_index_of(&new_leader_rr).await;
-            assert!(retry_target > 0, "new leader applied the lost-response write");
+            assert!(
+                retry_target > 0,
+                "new leader applied the lost-response write"
+            );
             for (idx, rr) in rrs.iter().enumerate() {
                 if idx as u64 == leader_id {
                     continue;

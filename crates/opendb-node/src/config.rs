@@ -2320,10 +2320,7 @@ pub(crate) mod tests {
                 } else {
                     "invalid input: OPENDB_FORWARD_WRITES=on is refused: production forwarding is supported only on Linux x86_64 (Q6 option A)"
                 };
-                assert_eq!(
-                    err, expected,
-                    "{cell}: complete platform refusal message"
-                );
+                assert_eq!(err, expected, "{cell}: complete platform refusal message");
             }
         }
     }
@@ -2366,9 +2363,7 @@ pub(crate) mod tests {
                 for mode in MatrixMode::ALL {
                     for master in [false, true] {
                         for test in [false, true] {
-                            run_fwd_matrix_cell(
-                                "fixture", true, os, arch, tls, mode, master, test,
-                            );
+                            run_fwd_matrix_cell("fixture", true, os, arch, tls, mode, master, test);
                         }
                     }
                 }
