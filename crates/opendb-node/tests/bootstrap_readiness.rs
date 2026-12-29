@@ -1,17 +1,22 @@
 #![cfg(target_os = "linux")]
 
 use std::{
-    fs::{self, File, Permissions},
-    io::ErrorKind,
+    fs::{self, File, OpenOptions, Permissions},
+    io::{ErrorKind, Write},
     net::{SocketAddr, TcpListener},
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::Duration,
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use ring::{digest, hmac, pbkdf2};
+use chrono::{DateTime, Datelike, TimeDelta, Utc};
+use ring::{
+    digest, hmac, pbkdf2,
+    rand::SystemRandom,
+    signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair},
+};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -24,97 +29,156 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 
-fn openssl(dir: &Path, args: &[&str]) {
-    let output = Command::new("openssl")
-        .current_dir(dir)
-        .args(args)
-        .output()
-        .expect("openssl CLI is required for fresh peer TLS material");
+// This test certificate encoder follows opendb-consensus's peer_tls::test_x509.
+fn der(tag: u8, body: &[u8]) -> Vec<u8> {
+    let len = u16::try_from(body.len()).expect("test DER element fits in two length bytes");
+    let [high, low] = len.to_be_bytes();
+    let mut result = match len {
+        0..=127 => vec![tag, low],
+        128..=255 => vec![tag, 0x81, low],
+        _ => vec![tag, 0x82, high, low],
+    };
+    result.extend_from_slice(body);
+    result
+}
+
+fn sequence(parts: &[&[u8]]) -> Vec<u8> {
+    der(0x30, &parts.concat())
+}
+
+fn name(common_name: &str) -> Vec<u8> {
+    let common_name_oid = der(0x06, &[0x55, 0x04, 0x03]);
+    let attribute = sequence(&[&common_name_oid, &der(0x0c, common_name.as_bytes())]);
+    sequence(&[&der(0x31, &attribute)])
+}
+
+fn certificate_time(time: DateTime<Utc>) -> Vec<u8> {
+    if (1950..2050).contains(&time.year()) {
+        der(0x17, time.format("%y%m%d%H%M%SZ").to_string().as_bytes())
+    } else {
+        der(0x18, time.format("%Y%m%d%H%M%SZ").to_string().as_bytes())
+    }
+}
+
+fn extension(id: u8, critical: bool, value: &[u8]) -> Vec<u8> {
+    let oid = der(0x06, &[0x55, 0x1d, id]);
+    let value = der(0x04, value);
+    if critical {
+        sequence(&[&oid, &[0x01, 0x01, 0xff], &value])
+    } else {
+        sequence(&[&oid, &value])
+    }
+}
+
+fn bit_string(bytes: &[u8]) -> Vec<u8> {
+    der(0x03, &[&[0][..], bytes].concat())
+}
+
+fn issue_certificate(
+    subject: &str,
+    issuer: &str,
+    serial: u8,
+    validity: &[u8],
+    subject_key: &EcdsaKeyPair,
+    issuer_key: &EcdsaKeyPair,
+    extensions: &[&[u8]],
+) -> Vec<u8> {
     assert!(
-        output.status.success(),
-        "openssl {args:?}: {}",
-        String::from_utf8_lossy(&output.stderr)
+        (1..128).contains(&serial),
+        "positive single-byte DER serial"
     );
+    let ecdsa_sha256 = sequence(&[&der(0x06, &[0x2a, 0x86, 0x48, 0xce, 0x3d, 4, 3, 2])]);
+    let ec_public_key = der(0x06, &[0x2a, 0x86, 0x48, 0xce, 0x3d, 2, 1]);
+    let prime256v1 = der(0x06, &[0x2a, 0x86, 0x48, 0xce, 0x3d, 3, 1, 7]);
+    let spki = sequence(&[
+        &sequence(&[&ec_public_key, &prime256v1]),
+        &bit_string(subject_key.public_key().as_ref()),
+    ]);
+    let tbs = sequence(&[
+        &der(0xa0, &[0x02, 0x01, 0x02]), // X.509 version 3.
+        &der(0x02, &[serial]),
+        &ecdsa_sha256,
+        &name(issuer),
+        validity,
+        &name(subject),
+        &spki,
+        &der(0xa3, &sequence(extensions)),
+    ]);
+    let signature = issuer_key.sign(&SystemRandom::new(), &tbs).unwrap();
+    sequence(&[&tbs, &ecdsa_sha256, &bit_string(signature.as_ref())])
+}
+
+fn generate_key() -> (ring::pkcs8::Document, EcdsaKeyPair) {
+    let rng = SystemRandom::new();
+    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+    let key =
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+    (pkcs8, key)
+}
+
+fn pem(label: &str, bytes: &[u8]) -> String {
+    let mut result = format!("-----BEGIN {label}-----\n");
+    for line in STANDARD.encode(bytes).as_bytes().chunks(64) {
+        result.push_str(std::str::from_utf8(line).unwrap());
+        result.push('\n');
+    }
+    result.push_str(&format!("-----END {label}-----\n"));
+    result
 }
 
 fn write_tls(dir: &Path, voters: usize) {
-    openssl(
-        dir,
+    const CA_NAME: &str = "bootstrap-test-ca";
+    let (_, ca_key) = generate_key();
+    let now = Utc::now();
+    let not_before = certificate_time(now - TimeDelta::minutes(1));
+    let validity = |days| sequence(&[&not_before, &certificate_time(now + TimeDelta::days(days))]);
+    let ca = issue_certificate(
+        CA_NAME,
+        CA_NAME,
+        1,
+        &validity(365),
+        &ca_key,
+        &ca_key,
         &[
-            "req",
-            "-new",
-            "-x509",
-            "-newkey",
-            "ec",
-            "-pkeyopt",
-            "ec_paramgen_curve:P-256",
-            "-nodes",
-            "-subj",
-            "/CN=bootstrap-test-ca",
-            "-days",
-            "365",
-            "-addext",
-            "basicConstraints=critical,CA:TRUE",
-            "-addext",
-            "keyUsage=critical,keyCertSign",
-            "-keyout",
-            "ca-key.pem",
-            "-out",
-            "ca.pem",
+            &extension(19, true, &sequence(&[&[0x01, 0x01, 0xff]])), // CA:TRUE.
+            &extension(15, true, &der(0x03, &[2, 0x04])),            // keyCertSign.
         ],
     );
+    fs::write(dir.join("ca.pem"), pem("CERTIFICATE", &ca)).unwrap();
+
+    let leaf_validity = validity(7);
+    let server_auth = der(0x06, &[0x2b, 6, 1, 5, 5, 7, 3, 1]);
+    let client_auth = der(0x06, &[0x2b, 6, 1, 5, 5, 7, 3, 2]);
     for id in 0..voters {
-        let key = format!("node-{id}-key.pem");
-        let cert = format!("node-{id}.pem");
-        openssl(
-            dir,
+        let (pkcs8, key) = generate_key();
+        let uri = format!("opendb://bootstrap-test/node/{id}");
+        let leaf = issue_certificate(
+            &format!("node-{id}"),
+            CA_NAME,
+            u8::try_from(id + 2).unwrap(),
+            &leaf_validity,
+            &key,
+            &ca_key,
             &[
-                "req",
-                "-new",
-                "-newkey",
-                "ec",
-                "-pkeyopt",
-                "ec_paramgen_curve:P-256",
-                "-nodes",
-                "-subj",
-                &format!("/CN=node-{id}"),
-                "-keyout",
-                &key,
-                "-out",
-                "leaf.csr",
+                &extension(19, true, &sequence(&[])),         // CA:FALSE.
+                &extension(15, true, &der(0x03, &[7, 0x80])), // digitalSignature.
+                &extension(37, false, &sequence(&[&server_auth, &client_auth])),
+                &extension(17, false, &sequence(&[&der(0x86, uri.as_bytes())])),
             ],
         );
-        fs::set_permissions(dir.join(&key), Permissions::from_mode(0o600)).unwrap();
         fs::write(
-            dir.join("leaf.ext"),
-            format!(
-                "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n\
-                 extendedKeyUsage=serverAuth,clientAuth\n\
-                 subjectAltName=URI:opendb://bootstrap-test/node/{id}\n"
-            ),
+            dir.join(format!("node-{id}.pem")),
+            pem("CERTIFICATE", &leaf),
         )
         .unwrap();
-        openssl(
-            dir,
-            &[
-                "x509",
-                "-req",
-                "-in",
-                "leaf.csr",
-                "-CA",
-                "ca.pem",
-                "-CAkey",
-                "ca-key.pem",
-                "-set_serial",
-                &(id + 1).to_string(),
-                "-days",
-                "7",
-                "-extfile",
-                "leaf.ext",
-                "-out",
-                &cert,
-            ],
-        );
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dir.join(format!("node-{id}-key.pem")))
+            .unwrap()
+            .write_all(pem("PRIVATE KEY", pkcs8.as_ref()).as_bytes())
+            .unwrap();
     }
 }
 

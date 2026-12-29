@@ -63,6 +63,8 @@ Bounded in time; no indefinite block.
   - [x] Resolve leadership and TLS submission guards before refusing local
         execution while bootstrap is pending. Cover the unbootstrapped follower
         in the TLS single-forward guard test.
+  - [x] Generate fresh P-256 peer certificates in the readiness integration
+        test using existing dependencies.
   - [ ] Lot gate: CI green on the branch (push series by conductor).
 - [ ] **Lot N — Final validation**
   - [ ] Cross-family review APPROVE (different family from builder).
