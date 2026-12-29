@@ -1316,3 +1316,61 @@ async fn shipping_forwarded_budget_survives_or_expires_under_500ms_transit() {
     assert_eq!(cluster.raft_state(0)["logs"], log);
     assert_eq!(cluster.wal(0), wal);
 }
+
+#[tokio::test]
+async fn shipping_large_sql_scan_expires_without_appending_and_releases_the_worker() {
+    if !shipping_release_requested() {
+        return;
+    }
+    let _serial = RELEASE_SCENARIO.lock().await;
+    let mut cluster = Cluster::start(1, 4_000).await;
+    cluster.seed().await;
+    let scan = "INSERT INTO h2_items SELECT n, 9 FROM generate_series(1, 1000000) AS g(n) \
+                WHERE n > 0 AND n < 1000000 AND n >= 900000 LIMIT 1";
+    let mut pg = cluster.pg(0).await;
+    pg.query(scan).await.expect_tag("INSERT 0 1");
+    pg.query("DELETE FROM h2_items WHERE id = 900000")
+        .await
+        .expect_tag("DELETE 1");
+    drop(pg);
+
+    cluster.restart(0, 25).await;
+    cluster.leader(&[0]).await;
+    wait_for("new leader blank applied", || async {
+        let state = cluster.raft_state(0);
+        let last = state["logs"]
+            .as_object()?
+            .keys()
+            .filter_map(|key| key.parse::<u64>().ok())
+            .max()?;
+        (state["last_applied"]["index"].as_u64() == Some(last)).then_some(())
+    })
+    .await;
+    let before = cluster.raft_state(0)["logs"].clone();
+    let wal = cluster.wal(0);
+    let mut pg = cluster.pg(0).await;
+    let refused = pg.query(scan).await;
+    refused.expect_state("57P03");
+    let message = refused.message.as_deref().unwrap_or_default();
+    assert!(
+        message.contains("SQL preparation deadline expired")
+            || message.contains("SQL execution expired or was cancelled"),
+        "{refused:?}"
+    );
+    assert_eq!(cluster.raft_state(0)["logs"], before);
+    assert_eq!(cluster.wal(0), wal);
+    cluster
+        .expect_rows(&[0], "SELECT id FROM h2_items ORDER BY id", &["1"])
+        .await;
+
+    let resumed = wait_for("a write after scan cancellation", || async {
+        let reply = cluster.pg(0).await.query(ONE_HIT).await;
+        match reply.error.as_deref() {
+            Some("57P03") => None,
+            _ => Some(reply),
+        }
+    })
+    .await;
+    resumed.expect_tag("UPDATE 1");
+    cluster.expect_rows(&[0], HITS, &["1"]).await;
+}
