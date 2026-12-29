@@ -3358,17 +3358,32 @@ async fn shipping_feature_gates_refuse_snapshot_switches_before_any_bind() {
     expect_refused_gate_cell(&mut invalid, "OPENDB_RAFT_SNAPSHOTS must be on or off");
 }
 
-/// H5 feature/memory row, execution half: forwarded units whose execution
-/// crosses the 64 MiB accounting cap (execution_budget.rs SQL_UNIT_MEMORY)
-/// while their result would fit the 3 MiB replay bound are fenced 54000
-/// "SQL execution exceeds 64 MiB" before any proposal — log, WAL and
-/// applied count unchanged, origin counters exact — and replication
-/// continues afterwards. The scan and the join both charge intermediate
-/// rows before allocation (executor.rs scan row charge, join output charge),
-/// so the fence is a pre-allocation refusal. Cells: a sorted UPDATE with a
-/// small RETURNING (sort materializes before the limit), an INSERT…SELECT
-/// over a join (source materialized first), and a joined count(*) read
-/// replayed as a dry run inside a transaction.
+/// H5 feature/memory row, execution half: forwarded units whose intermediate
+/// execution memory crosses the 64 MiB accounting cap (execution_budget.rs
+/// SQL_UNIT_MEMORY) while their results stay far under the 3 MiB replay
+/// bound (database.rs:27-28 MAX_REPLAY_BYTES) are fenced 54000 "SQL execution
+/// exceeds 64 MiB" before any proposal — log, WAL and applied count
+/// unchanged, origin counters exact — and replication continues afterwards.
+///
+/// H5fix (CI run 52627021778, "pgwire query deadline" at Pg::response): the
+/// first version seeded 120 x 700 KB rows (~84 MB) into the retained log
+/// with snapshots off. Every append, save_committed and apply rewrites the
+/// ENTIRE raft-state.json document including all retained payloads
+/// (raft.rs RaftLogStorage::append/save_committed and the apply S4 persist
+/// -> persist -> write_state_file_atomic), and the commit waits on follower
+/// append persists — so with an unpurged ~84 MB log each later write
+/// re-serialized and rewrote ~84 MB per node per operation and late queries
+/// exceeded the 5 s client IO timeout before any fence cell ran. The
+/// redesign crosses the same cap with ~10 MB stored: a many-to-many join
+/// charges the full left row (all columns — select_joined builds the left
+/// input from left_state.column_names(), no projection pushdown) per
+/// matched pair, so K x K pairs amplify K x payload stored into
+/// K^2 x payload charged (heap_size(Text) = len, execution_budget.rs).
+/// 14 rows x 700 KB per side give 196 pairs and ~137 MB charged; the cap
+/// fires at pair ~96, inside the join loop, before aggregation, sort,
+/// projection or target materialization. Both dry-run and commit units
+/// prepare at the leader with a fresh ExecutionBudget (database.rs
+/// execute-forwarded-unit handler), so the read cells fence identically.
 #[tokio::test]
 async fn shipping_execution_memory_cap_fences_forwarded_units_with_small_results() {
     if !shipping_release_requested() {
@@ -3394,20 +3409,18 @@ async fn shipping_execution_memory_cap_fences_forwarded_units_with_small_results
         .query("CREATE TABLE h5_j3 (id INT PRIMARY KEY)")
         .await
         .expect_tag("CREATE TABLE");
-    // 120 rows x 700 KB of heap payload: the scan and the join each charge
-    // ~84 MB of intermediate memory, crossing the 64 MiB cap, while every
-    // result below stays far under the 3 MiB replay bound. 700 KB literals
-    // are the proven shipping frame size (H3 oversized row).
+    // 14 rows x 700 KB per side, all sharing matching = 1: the join matches
+    // all 196 pairs and charges the full left row (payload included) per
+    // pair, so ~137 MB is charged against ~10 MB stored — small enough that
+    // the full-document persists stay far under the client IO timeout.
     let payload = "x".repeat(700_000);
-    for id in 1..=120u64 {
+    for id in 1..=14u64 {
         local
-            .query(&format!(
-                "INSERT INTO h5_mem VALUES ({id}, {id}, '{payload}')"
-            ))
+            .query(&format!("INSERT INTO h5_mem VALUES ({id}, 1, '{payload}')"))
             .await
             .expect_tag("INSERT 0 1");
         local
-            .query(&format!("INSERT INTO h5_j2 VALUES ({id}, {id})"))
+            .query(&format!("INSERT INTO h5_j2 VALUES ({id}, 1)"))
             .await
             .expect_tag("INSERT 0 1");
     }
@@ -3421,9 +3434,11 @@ async fn shipping_execution_memory_cap_fences_forwarded_units_with_small_results
 
     let mut forwarded = cluster.pg(follower).await;
 
-    // Sort cell: the scan charges every row before the sort and the limit.
+    // Join write cell: the source join charges ~137 MB over 196 matched
+    // pairs and is fenced inside the join loop, before any target row is
+    // materialized; the command tag would be INSERT 0 196 (far under 3 MiB).
     let reply = forwarded
-        .query("UPDATE h5_mem SET payload = 'y' WHERE id >= 1 RETURNING id")
+        .query("INSERT INTO h5_j3 SELECT h5_mem.id FROM h5_mem JOIN h5_j2 ON h5_mem.matching = h5_j2.matching")
         .await;
     reply.expect_state("54000");
     assert!(
@@ -3434,23 +3449,27 @@ async fn shipping_execution_memory_cap_fences_forwarded_units_with_small_results
         "{reply:?}"
     );
 
-    // Join cell: the joined source is materialized before any target write.
-    let reply = forwarded
-        .query("INSERT INTO h5_j3 SELECT id FROM h5_mem JOIN h5_j2 ON h5_mem.matching = h5_j2.matching")
-        .await;
-    reply.expect_state("54000");
-    assert!(
-        reply
-            .message
-            .as_deref()
-            .is_some_and(|m| m.contains("SQL execution exceeds 64 MiB")),
-        "{reply:?}"
-    );
-
-    // Replay cell: a joined read replayed as a dry run inside a transaction.
+    // Join read cell: a joined count(*) replayed as a dry run inside a
+    // transaction; the result would be a single row.
     forwarded.query("BEGIN").await.expect_tag("BEGIN");
     let reply = forwarded
         .query("SELECT count(*) FROM h5_mem JOIN h5_j2 ON h5_mem.matching = h5_j2.matching")
+        .await;
+    reply.expect_state("54000");
+    assert!(
+        reply
+            .message
+            .as_deref()
+            .is_some_and(|m| m.contains("SQL execution exceeds 64 MiB")),
+        "{reply:?}"
+    );
+    forwarded.query("COMMIT").await.expect_tag("ROLLBACK");
+
+    // Sorted join read cell: the same cap inside the join loop, before the
+    // ORDER BY / LIMIT window runs; the result would be one row.
+    forwarded.query("BEGIN").await.expect_tag("BEGIN");
+    let reply = forwarded
+        .query("SELECT h5_mem.id FROM h5_mem JOIN h5_j2 ON h5_mem.matching = h5_j2.matching ORDER BY h5_mem.id LIMIT 1")
         .await;
     reply.expect_state("54000");
     assert!(
@@ -3675,9 +3694,33 @@ async fn shipping_snapshot_purge_preserves_the_retained_suffix_and_restart_recov
         ],
     )
     .await;
-    cluster.seed().await;
+    // H5fix (CI run 52627021778, left 2 / right 1 at the wal_generation
+    // assert in applied_rows): cluster.seed() verifies replicas through the
+    // offline WAL-replay helper, which asserts wal_generation == 1 ("Snapshots
+    // are off in H2"). On this armed node the WAL rotates (generation 2) and
+    // the applied prefix lives in the snapshot, so the offline replay cannot
+    // reconstruct state from the live WAL suffix alone — the helper's
+    // generation-1 contract does not hold here by product semantics, not by
+    // bad luck. Seed through pgwire instead: the single node is the leader
+    // and serves reads, and the WAL non-empty check is kept.
+    let leader = cluster.leader(&[0]).await;
+    let mut pg = cluster.pg(leader).await;
+    // write() (not query()) retries the exact retryable 57P03
+    // root-range-bootstrap-pending reply while the genesis bootstrap commit
+    // is still landing (H3fix), exactly like cluster.seed() did.
+    pg.write(
+        "CREATE TABLE h2_items (id INT PRIMARY KEY, hits INT)",
+        "CREATE TABLE",
+    )
+    .await;
+    pg.write("INSERT INTO h2_items VALUES (1, 0)", "INSERT 0 1")
+        .await;
+    cluster.expect_rows(0, HITS, &["0"]).await;
+    assert!(
+        !cluster.wal(0).is_empty(),
+        "missing initialized WAL on node 0"
+    );
     cluster.wait_for_tls_fleet(&[0]).await;
-    let mut pg = cluster.pg(0).await;
     for hits in 1..=12u64 {
         pg.query(&format!("UPDATE h2_items SET hits = {hits} WHERE id = 1"))
             .await
