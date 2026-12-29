@@ -8052,6 +8052,68 @@ mod session_txn {
                 assert!(!rr.peer_fleet_enforced(), "fleet must start unconfirmed");
             }
 
+            // Rev3 point 6 prep: open shareds, sessions and real TLS
+            // forwarding ingresses on every genesis node and arm
+            // forwarding everywhere BEFORE the peer servers run, so at
+            // election time nothing remains between the follower
+            // learning its leader and the initial-window attempt
+            // below. (Arming only after the election loses the window:
+            // the fleet confirms within a few hundred ms of the
+            // committed membership, before shared opens complete.)
+            let mut shareds: Vec<SharedDatabase> = Vec::new();
+            for rr in &rrs {
+                shareds.push(
+                    SharedDatabase::open_with_root_range(Arc::clone(rr))
+                        .await
+                        .expect("shared genesis"),
+                );
+            }
+            let mut sessions: Vec<Session> = Vec::new();
+            for shared in &shareds {
+                sessions.push(
+                    Session::open(shared.clone())
+                        .await
+                        .expect("genesis session"),
+                );
+            }
+            let mut fwd_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+            let mut fwd_addrs: Vec<std::net::SocketAddr> = Vec::new();
+            let mut fwd_counters_all: Vec<Arc<opendb_consensus::forward::TlsForwardCounters>> =
+                Vec::new();
+            for (idx, shared) in shareds.iter().enumerate() {
+                let node_cfg = crate::config::tests::parse_config_isolated([
+                    "opendb-node",
+                    "--node-id",
+                    &idx.to_string(),
+                    "--write-deadline-ms=5000",
+                ]);
+                let fwd_server =
+                    crate::build_tls_forward_server(&node_cfg, Arc::new(shared.clone()))
+                        .expect("build_tls_forward_server must return Some in OpenRaft mode");
+                fwd_counters_all.push(fwd_server.counters());
+                let fwd_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind fwd");
+                fwd_addrs.push(fwd_listener.local_addr().expect("fwd addr"));
+                fwd_tasks.push(tokio::spawn(async move {
+                    let _ = fwd_server.serve_on(fwd_listener).await;
+                }));
+            }
+            let fwd_map: StdBTreeMap<u64, String> = fwd_addrs
+                .iter()
+                .enumerate()
+                .map(|(idx, addr)| (idx as u64, addr.to_string()))
+                .collect();
+            for (idx, shared) in shareds.iter().enumerate() {
+                shared.configure_tls_forwarding(idx as u64, fwd_addrs[idx].port(), fwd_map.clone());
+                shared.configure_write_deadline(5_000);
+                // Zero discovery budget until the initial attempt below
+                // completes: its refusal is then a single-attempt
+                // definite NotLeader with no retry window in which
+                // confirmation could land.
+                shared.configure_not_leader_retry(0);
+            }
+
             let mut serve_tasks: Vec<Option<tokio::task::JoinHandle<()>>> = Vec::new();
             for (idx, (_, addr)) in addrs.iter().enumerate() {
                 let srv = srvs[idx].clone();
@@ -8073,51 +8135,13 @@ mod session_txn {
             })
             .await
             .expect("leader elected");
-            let mut shareds: Vec<SharedDatabase> = Vec::new();
-            for rr in &rrs {
-                shareds.push(
-                    SharedDatabase::open_with_root_range(Arc::clone(rr))
-                        .await
-                        .expect("shared genesis"),
-                );
-            }
-
-            // Real TLS forwarding through the production wiring helpers,
-            // armed immediately after the election, before the first
-            // fleet confirmation below.
+            // Forwarding was armed on every node before the election
+            // (prep above); select the elected leader's ingress and
+            // the follower origin session without any further setup.
             let follower_id = (leader_id + 1) % 3;
-            let leader_cfg = crate::config::tests::parse_config_isolated([
-                "opendb-node",
-                "--node-id",
-                &leader_id.to_string(),
-                "--write-deadline-ms=5000",
-            ]);
-            let fwd_server = crate::build_tls_forward_server(
-                &leader_cfg,
-                Arc::new(shareds[leader_id as usize].clone()),
-            )
-            .expect("build_tls_forward_server must return Some in OpenRaft mode");
-            let fwd_counters = fwd_server.counters();
-            let fwd_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                .await
-                .expect("bind fwd");
-            let fwd_addr = fwd_listener.local_addr().expect("fwd addr");
-            let fwd_task = tokio::spawn(async move {
-                let _ = fwd_server.serve_on(fwd_listener).await;
-            });
-            shareds[follower_id as usize].configure_tls_forwarding(
-                follower_id,
-                fwd_addr.port(),
-                StdBTreeMap::from([(leader_id, fwd_addr.to_string())]),
-            );
-            shareds[follower_id as usize].configure_write_deadline(5_000);
-            // Zero discovery budget for the initial attempt below: the
-            // refusal is then a single-attempt definite NotLeader with
-            // no retry window in which confirmation could land.
-            shareds[follower_id as usize].configure_not_leader_retry(0);
-            let mut follower_session = Session::open(shareds[follower_id as usize].clone())
-                .await
-                .expect("follower session");
+            let fwd_counters = Arc::clone(&fwd_counters_all[leader_id as usize]);
+            let fwd_addr = fwd_addrs[leader_id as usize];
+            let mut follower_session = &mut sessions[follower_id as usize];
 
             // Rev3 point 6: initial transition with both features
             // already armed (snapshots via snap_cfg, forwarding above).
@@ -9407,7 +9431,9 @@ mod session_txn {
             )
             .await;
 
-            fwd_task.abort();
+            for task in &fwd_tasks {
+                task.abort();
+            }
             fwd_task2.abort();
             t99.abort();
             for task in serve_tasks.into_iter().flatten() {
