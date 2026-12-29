@@ -231,6 +231,8 @@ snapshots (11k-1) and forwarding accepted under the rules above.
           partition heals, before stopping the original successor.
     - [x] H3d — Log the isolated forwarding reply before polling exact
           origin outcomes and retain dispatch evidence for CI diagnosis.
+    - [x] H3e — Verify recovery on the stable leader of the surviving
+          quorum and compare its applied WAL with every healed voter.
     - [ ] Replay in CI. The H3 report records the remaining power-loss,
           reader timing, rejection redelivery and shipping frame STOPs.
   - [ ] H4 — Matrix §4 transactions + promotion + gate/isolation +

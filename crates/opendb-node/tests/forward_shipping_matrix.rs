@@ -903,28 +903,35 @@ impl Cluster {
         .await
     }
 
-    async fn wait_for_stable_leader(&self, voters: &[usize]) {
-        let mut samples = [Vec::new(), Vec::new()];
+    async fn wait_for_stable_leader(&self, voters: &[usize]) -> usize {
+        let started = Instant::now();
+        let mut samples = [(Duration::ZERO, Vec::new()), (Duration::ZERO, Vec::new())];
         timeout(STARTUP_TIMEOUT, async {
             loop {
                 samples.swap(0, 1);
-                let [previous, latest] = &mut samples;
+                let [(_, previous), (sample_time, latest)] = &mut samples;
+                *sample_time = started.elapsed();
                 latest.clear();
                 for &node in voters {
+                    // /status has no term. Reject a sample if the persisted
+                    // vote changes while the health snapshot is fetched.
+                    let before = self.raft_state(node)["vote"].clone();
                     let leader = self.status(node).await["raft"]["leaderId"].as_u64();
-                    // /status has no term; pair its leader with the persisted vote.
-                    let state = self.raft_state(node);
-                    let vote = &state["vote"];
-                    latest.push((node, leader, vote.clone()));
+                    let after = self.raft_state(node)["vote"].clone();
+                    latest.push((node, leader, before, after));
                 }
-                let (_, leader, vote) = &latest[0];
-                let agreed = leader.is_some_and(|leader| voters.contains(&(leader as usize)))
+                let (_, leader, vote, _) = &latest[0];
+                if let Some(leader) = *leader
+                    && voters.contains(&(leader as usize))
                     && vote["leader_id"]["term"].is_u64()
-                    && vote["leader_id"]["node_id"].as_u64() == *leader
+                    && vote["leader_id"]["node_id"].as_u64() == Some(leader)
                     && vote["committed"] == true
-                    && latest.iter().all(|(_, id, v)| id == leader && v == vote);
-                if agreed && latest == previous {
-                    break;
+                    && latest.iter().all(|(_, id, before, after)| {
+                        *id == Some(leader) && before == vote && after == vote
+                    })
+                    && latest == previous
+                {
+                    return leader as usize;
                 }
                 sleep(HEALTH_SAMPLE_INTERVAL).await;
             }
@@ -932,10 +939,10 @@ impl Cluster {
         .await
         .unwrap_or_else(|_| {
             panic!(
-                "rows and WAL converged but voters {voters:?} did not agree on a stable leader; \
-                 samples (node, reported leader, persisted vote): {samples:?}"
+                "voters {voters:?} did not agree on a stable leader; samples \
+                 (elapsed, [(node, reported leader, vote before, vote after)]): {samples:?}"
             )
-        });
+        })
     }
 
     fn signal(&self, node: usize, signal: &str) {
@@ -1215,27 +1222,29 @@ async fn shipping_fences_stale_answers_across_failover_and_leadership_recovery()
     for &node in ALL {
         assert_eq!(cluster.wal(node), cluster.wal(next));
     }
-    let before_regain = cluster.raft_state(old);
-
     // Wait for leadership to settle after healing before stopping the original
-    // successor. The other active voter cannot campaign through the old ingress.
+    // successor. Keep both remaining voters connected so either can lead.
     cluster.wait_for_stable_leader(ALL).await;
-    cluster.raft[old].set(LinkMode::Cut);
+    cluster.raft[next].set(LinkMode::Cut);
     cluster.signal(next, "-STOP");
     let remaining = ALL
         .iter()
         .copied()
         .filter(|&node| node != next)
         .collect::<Vec<_>>();
-    assert_eq!(cluster.leader(&remaining).await, old);
-    let mut recovered = cluster.pg(old).await;
+    let leader = cluster.wait_for_stable_leader(&remaining).await;
+    let before_regain = cluster.raft_state(leader);
+    let mut recovered = cluster.pg(leader).await;
     recovered.query(duplicate).await.expect_tag("INSERT 0 1");
-    cluster.append_after(old, &before_regain).await;
+    cluster.append_after(leader, &before_regain).await;
     cluster.signal(next, "-CONT");
     cluster.set_raft(LinkMode::Open);
     cluster
         .expect_applied_rows(ALL, "SELECT id FROM h2_items ORDER BY id", &[1, 3])
         .await;
+    for &node in ALL {
+        assert_eq!(cluster.wal(node), cluster.wal(leader));
+    }
 }
 
 #[tokio::test]
