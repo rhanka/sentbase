@@ -20,6 +20,7 @@ Bounded in time; no indefinite block.
   - `crates/opendb-node/src/health.rs`
   - `crates/opendb-consensus/src/root_range.rs`
   - `crates/opendb-node/tests/bootstrap_readiness.rs`
+  - `.github/workflows/no-coauthor-trailer.yml` (BRBS-EX1)
   - `BRANCH.md`
 - **Forbidden Paths (must not change in this branch)**:
   - `Makefile`
@@ -41,7 +42,12 @@ Bounded in time; no indefinite block.
 - conductor/owner: `clarification` / `acknowledge` / `refuse`
 
 ### Scope exceptions (declared before touching the path)
-- None yet.
+- `BRBS-EX1` — `.github/workflows/no-coauthor-trailer.yml`, pin line only:
+  the pinned upstream commit `43038a55` no longer exists on any branch
+  after the rhanka/h2a history rewrite (2026-12-28), so GitHub refuses to
+  start the reusable workflow (0-job failures on PRs #172/#173). Repin to
+  the exact equivalent `91c8ca91` on swarm's explicit order. Rollback:
+  restore the previous pin line.
 
 ## Plan / Todo (lot-based)
 - [x] **Lot 0 — Baseline & constraints**
