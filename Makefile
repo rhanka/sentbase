@@ -152,6 +152,11 @@ test-release-forward-gates: toolchain npm-ci ## Check both forward flags against
 	    test ! -e "$$test_dir/data"; \
 	  done'
 
+.PHONY: test-shipping-forward-matrix
+test-shipping-forward-matrix: toolchain ## Run the shipping forward matrix scaffold on the release opendb-node artifact (BR11k2-EX11)
+	$(TOOLCHAIN_RUN) env OPENDB_SHIPPING_BUILD=1 $(CARGO) build -p opendb-node --release --locked
+	$(TOOLCHAIN_RUN) bash -ec 'env OPENDB_SHIPPING_BIN=$$PWD/target/release/opendb-node $(CARGO) test -p opendb-node --locked --test forward_shipping_matrix -- --nocapture'
+
 .PHONY: test-release-fixture-rejection
 test-release-fixture-rejection: toolchain ## Verify release refuses the forwarding fixture in the feature-owning crate and in the node
 	$(TOOLCHAIN_RUN) bash -ec '\

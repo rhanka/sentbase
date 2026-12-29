@@ -197,9 +197,13 @@ snapshots (11k-1) and forwarding accepted under the rules above.
 - [ ] **Lot H — Shipping harness + lab (owner option B, before merge)**
   - [x] H0 — Cadrage: this section + `BR11k2-EX11`; rev4 APPROVE-BORNÉ on
         bounded points (5/6 closed, `4f50597d`).
-  - [ ] H1 — Shipping runner scaffold: release-binary scenario launcher
+  - [x] H1 — Shipping runner scaffold: release-binary scenario launcher
         (production TLS material generated fresh, isolated env) +
         startup-7400 row on the release artifact (rev2 point 7 volet).
+        Scaffold `forward_shipping_matrix.rs`, target
+        `test-shipping-forward-matrix`, bounded CI job (EX12); the
+        release-artifact proof itself runs in CI at the conductor's
+        single push.
   - [ ] H2 — Matrix §4 fences + queue/clock rows on the shipping binary
         (manual elections, controllable network, paused clock as needed).
   - [ ] H3 — Matrix §4 durability (power-loss fault layer) + dispositions
