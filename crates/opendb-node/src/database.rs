@@ -26,6 +26,7 @@ use tokio::time::Instant;
 
 const MAX_REPLAY_BYTES: usize = 3 * 1024 * 1024;
 const MAX_REPLAY_STATEMENTS: usize = 128;
+const ROOT_BOOTSTRAP_PENDING: &str = "root range bootstrap is pending. Retry the write.";
 
 #[derive(Clone, Copy)]
 pub(crate) struct UnitDeadlines {
@@ -713,6 +714,9 @@ impl SharedDatabase {
         deadlines: UnitDeadlines,
         submission_guard: Option<opendb_consensus::root_range::ForwardSubmissionGuard>,
     ) -> ForwardOutcome {
+        if self.root_range.raft_bootstrap_pending() {
+            return rejected_outcome("57P03", ROOT_BOOTSTRAP_PENDING, None);
+        }
         let remaining = match unit.validate() {
             Ok(remaining) => remaining,
             Err(error) => return error_to_rejected(&error, None),
@@ -2573,6 +2577,9 @@ impl Session {
     ) -> OpenDbResult<ForwardOutcome> {
         use opendb_consensus::not_leader_retry::{NotLeaderRetryPolicy, SingleForwardGuard};
         unit.validate()?;
+        if self.database.shared.root_range.raft_bootstrap_pending() {
+            return Ok(rejected_outcome("57P03", ROOT_BOOTSTRAP_PENDING, None));
+        }
         let policy = NotLeaderRetryPolicy::new(deadlines.retry);
         let discovery_deadline = deadlines.discovery();
         let mut attempt = 0;

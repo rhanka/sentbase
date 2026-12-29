@@ -56,9 +56,10 @@ Bounded in time; no indefinite block.
         commits the same write succeeds. Restart-before-bootstrap and
         leader-change-before-bootstrap variants. Baseline defect observed in
         run 52490744799. Execution of this fixture is pending CI.
-  - [ ] Minimal production fix: write acceptance requires validated
+  - [x] Minimal production fix: write acceptance requires validated
         bootstrap; early writes get definitive `57P03` not-ready; bounded
         (no indefinite wait); pgwire listener behaviour otherwise unchanged.
+        HTTP `/ready` also requires the locally applied descriptor in Raft mode.
   - [ ] Lot gate: CI green on the branch (push series by conductor).
 - [ ] **Lot N — Final validation**
   - [ ] Cross-family review APPROVE (different family from builder).
