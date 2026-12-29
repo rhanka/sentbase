@@ -1009,3 +1009,140 @@ fn shipping_release_requested() -> bool {
 const ONE_HIT: &str = "UPDATE h2_items SET hits = hits + 1 WHERE id = 1";
 const HITS: &str = "SELECT hits FROM h2_items WHERE id = 1";
 const ALL: &[usize] = &[0, 1, 2];
+
+#[tokio::test]
+async fn shipping_fences_stale_answers_across_failover_and_leadership_recovery() {
+    if !shipping_release_requested() {
+        return;
+    }
+    let _serial = RELEASE_SCENARIO.lock().await;
+    let cluster = Cluster::start(3, 1_200).await;
+    let old = cluster.seed().await;
+    let others = ALL
+        .iter()
+        .copied()
+        .filter(|&node| node != old)
+        .collect::<Vec<_>>();
+    let duplicate = "INSERT INTO h2_items VALUES (1, 0)";
+    let zero = "UPDATE h2_items SET hits = 7 WHERE id = 2";
+    let dry_run = "INSERT INTO h2_items VALUES (2, 7)";
+    let mut pg = cluster.pg(old).await;
+    pg.query(duplicate).await.expect_state("23505");
+    pg.query(zero).await.expect_tag("UPDATE 0");
+    pg.query("BEGIN").await.expect_tag("BEGIN");
+    pg.query(dry_run).await.expect_tag("INSERT 0 1");
+    pg.query("ROLLBACK").await.expect_tag("ROLLBACK");
+    let old_wal = cluster.wal(old);
+    let old_log = cluster.raft_state(old)["logs"].clone();
+
+    // Isolate the old leader in two phases. While the other two elect and
+    // commit, it cannot consume messages even on already-established sockets.
+    cluster.raft[old].set(LinkMode::Cut);
+    cluster.signal(old, "-STOP");
+    let next = cluster.leader(&others).await;
+    let mut successor = cluster.pg(next).await;
+    successor
+        .query("DELETE FROM h2_items WHERE id = 1")
+        .await
+        .expect_tag("DELETE 1");
+    successor
+        .query("INSERT INTO h2_items VALUES (3, 8)")
+        .await
+        .expect_tag("INSERT 0 1");
+    cluster
+        .expect_rows(&others, "SELECT id FROM h2_items ORDER BY id", &["3"])
+        .await;
+
+    // Cut the remaining Raft paths before letting the old process answer SQL.
+    cluster.set_raft(LinkMode::Cut);
+    cluster.signal(old, "-CONT");
+    cluster.expect_rows(&[old], HITS, &["0"]).await;
+    assert_eq!(cluster.status(old).await["raft"]["leaderId"], old as u64);
+    pg.query(duplicate).await.expect_state("57P03");
+    pg.query(zero).await.expect_state("57P03");
+    pg.query("BEGIN").await.expect_tag("BEGIN");
+    pg.query(dry_run).await.expect_state("57P03");
+    assert_eq!(cluster.wal(old), old_wal);
+    assert_eq!(cluster.raft_state(old)["logs"], old_log);
+
+    cluster.set_raft(LinkMode::Open);
+    cluster
+        .expect_rows(ALL, "SELECT id FROM h2_items ORDER BY id", &["3"])
+        .await;
+    let before_regain = cluster.raft_state(old);
+
+    // The current successor goes offline. Only the old node can reach the
+    // other active voter. That voter cannot campaign through the old ingress.
+    assert_eq!(cluster.leader(ALL).await, next);
+    cluster.raft[old].set(LinkMode::Cut);
+    cluster.signal(next, "-STOP");
+    let remaining = ALL
+        .iter()
+        .copied()
+        .filter(|&node| node != next)
+        .collect::<Vec<_>>();
+    assert_eq!(cluster.leader(&remaining).await, old);
+    let mut recovered = cluster.pg(old).await;
+    recovered.query(duplicate).await.expect_tag("INSERT 0 1");
+    cluster.append_after(old, &before_regain).await;
+    cluster.signal(next, "-CONT");
+    cluster.set_raft(LinkMode::Open);
+    cluster
+        .expect_rows(ALL, "SELECT id FROM h2_items ORDER BY id", &["1", "3"])
+        .await;
+}
+
+#[tokio::test]
+async fn shipping_discards_an_uncommitted_entry_on_a_successor_append() {
+    if !shipping_release_requested() {
+        return;
+    }
+    let _serial = RELEASE_SCENARIO.lock().await;
+    let cluster = Cluster::start(3, 900).await;
+    let old = cluster.seed().await;
+    let before = cluster.raft_state(old);
+    let wal = cluster.wal(old);
+    let mut client = cluster.pg(old).await;
+    cluster.set_raft(LinkMode::Cut);
+    client.submit(ONE_HIT).await;
+    let (index, discarded) = cluster.append_after(old, &before).await;
+    let reply = client.response().await;
+    reply.expect_state("08007");
+    assert!(reply.closed, "{reply:?}");
+    assert_eq!(cluster.wal(old), wal);
+
+    cluster.signal(old, "-STOP");
+    let others = ALL
+        .iter()
+        .copied()
+        .filter(|&node| node != old)
+        .collect::<Vec<_>>();
+    for &node in &others {
+        cluster.raft[node].set(LinkMode::Open);
+    }
+    let next = cluster.leader(&others).await;
+    cluster
+        .pg(next)
+        .await
+        .query("INSERT INTO h2_items VALUES (3, 8)")
+        .await
+        .expect_tag("INSERT 0 1");
+    cluster.expect_rows(&others, HITS, &["0"]).await;
+    cluster.set_raft(LinkMode::Open);
+    cluster.signal(old, "-CONT");
+    cluster
+        .expect_rows(ALL, "SELECT id FROM h2_items ORDER BY id", &["1", "3"])
+        .await;
+    let replacement = cluster.raft_state(next)["logs"][&index].clone();
+    assert!(!replacement.is_null());
+    assert_ne!(replacement, discarded);
+    for &node in ALL {
+        assert_eq!(
+            cluster.raft_state(node)["logs"][&index],
+            replacement,
+            "node {node}"
+        );
+        assert_eq!(cluster.wal(node), cluster.wal(next));
+    }
+    cluster.expect_rows(ALL, HITS, &["0"]).await;
+}
