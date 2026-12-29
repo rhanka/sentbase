@@ -714,9 +714,6 @@ impl SharedDatabase {
         deadlines: UnitDeadlines,
         submission_guard: Option<opendb_consensus::root_range::ForwardSubmissionGuard>,
     ) -> ForwardOutcome {
-        if self.root_range.raft_bootstrap_pending() {
-            return rejected_outcome("57P03", ROOT_BOOTSTRAP_PENDING, None);
-        }
         let remaining = match unit.validate() {
             Ok(remaining) => remaining,
             Err(error) => return error_to_rejected(&error, None),
@@ -751,6 +748,13 @@ impl SharedDatabase {
             } else {
                 deadlines.submission
             };
+            if self.root_range.raft_bootstrap_pending() {
+                // Preserve the leader hint before refusing local execution.
+                return match self.root_range.check_proposal_leader() {
+                    Ok(()) => rejected_outcome("57P03", ROOT_BOOTSTRAP_PENDING, None),
+                    Err(error) => error_to_rejected(&error, None),
+                };
+            }
             let mut proposal = match self
                 .root_range
                 .begin_proposal_until(submission_deadline)
@@ -2577,9 +2581,6 @@ impl Session {
     ) -> OpenDbResult<ForwardOutcome> {
         use opendb_consensus::not_leader_retry::{NotLeaderRetryPolicy, SingleForwardGuard};
         unit.validate()?;
-        if self.database.shared.root_range.raft_bootstrap_pending() {
-            return Ok(rejected_outcome("57P03", ROOT_BOOTSTRAP_PENDING, None));
-        }
         let policy = NotLeaderRetryPolicy::new(deadlines.retry);
         let discovery_deadline = deadlines.discovery();
         let mut attempt = 0;
@@ -7874,6 +7875,7 @@ mod session_txn {
             let fshared = SharedDatabase::open_with_root_range(follower_rr)
                 .await
                 .expect("fshared");
+            assert!(fshared.root_range.raft_bootstrap_pending());
             fshared.configure_tls_forwarding(
                 follower_id,
                 fwd_addr2.port(),

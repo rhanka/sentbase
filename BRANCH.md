@@ -60,6 +60,9 @@ Bounded in time; no indefinite block.
         bootstrap; early writes get definitive `57P03` not-ready; bounded
         (no indefinite wait); pgwire listener behaviour otherwise unchanged.
         HTTP `/ready` also requires the locally applied descriptor in Raft mode.
+  - [x] Resolve leadership and TLS submission guards before refusing local
+        execution while bootstrap is pending. Cover the unbootstrapped follower
+        in the TLS single-forward guard test.
   - [ ] Lot gate: CI green on the branch (push series by conductor).
 - [ ] **Lot N — Final validation**
   - [ ] Cross-family review APPROVE (different family from builder).
