@@ -29,14 +29,16 @@ export BUILDX_CONFIG := $(WORKTREE)/tmp/toolchain/buildx
 # cmd:cargo-fmt); gcc, binutils and glibc-dev are only there to link (ring, build scripts); make is
 # what `make vitest` and `make test-workflow` spawn inside the container (tools/workflow.test.mjs,
 # tests/tools/makefile-paths.test.ts); grep is GNU grep because the audit targets pass `--include`,
-# which the base's busybox grep does not know. Each of these six direct packages carries an exact
-# version, so none of them resolves live; the Wolfi packages they pull in transitively are not
-# pinned and still resolve at build time, so two builds under one tag can differ there. Wolfi is
-# rolling and prunes old builds, so a dropped version fails `apk add` instead of installing
-# something else, and that failure is the bump signal. No rustup, no Python interpreter or package —
-# the 11 `.py` files in the image are node-gyp's gyp scripts shipped inside npm. Bump procedure:
+# which the base's busybox grep does not know. openssl provides the CLI the startup-bind
+# integration test spawns to generate fresh peer TLS material inside this container. Each of
+# these seven direct packages carries an exact version, so none of them resolves live; the
+# Wolfi packages they pull in transitively are not pinned and still resolve at build time, so
+# two builds under one tag can differ there. Wolfi is rolling and prunes old builds, so a
+# dropped version fails `apk add` instead of installing something else, and that failure is
+# the bump signal. No rustup, no Python interpreter or package — the 11 `.py` files in the
+# image are node-gyp's gyp scripts shipped inside npm. Bump procedure:
 # docs/notes/toolchain-image-2026-12-14.md, "Pinned inputs, the rolling Wolfi repository".
-TOOLCHAIN_APK := rust-1.100=1.100.1-r1 gcc=16.2.0-r5 binutils=2.47-r4 glibc-dev=2.44-r25 make=4.4.1-r14 grep=3.12-r12
+TOOLCHAIN_APK := rust-1.100=1.100.1-r1 gcc=16.2.0-r5 binutils=2.47-r4 glibc-dev=2.44-r25 make=4.4.1-r14 grep=3.12-r12 openssl=3.6.5-r10
 # The toolchain image has no Dockerfile of its own: TOOLCHAIN_RECIPE is its definition, written on
 # one line with `\n` between the Dockerfile lines, and the tag hashes that definition — the
 # `nodedev` digest, every apk package and version, the recipe lines — plus this repo's

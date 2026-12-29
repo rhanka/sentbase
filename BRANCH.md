@@ -33,6 +33,7 @@ snapshots (11k-1) and forwarding accepted under the rules above.
   - `crates/opendb-node/tests/forward_startup_bind.rs` (BR11k2-EX6)
   - `crates/opendb-node/src/pgwire.rs` (BR11k2-EX7)
   - `docs/specs/2026-12-19-raft-peer-mtls-design.md` (BR11k2-EX8)
+  - `Makefile` (BR11k2-EX9)
   - `crates/opendb-node/src/health.rs` (BR11k2-EX1)
   - `crates/opendb-consensus/src/forward.rs` (BR11k2-EX2)
   - `crates/opendb-node/tests/fixtures/status-current.json` (BR11k2-EX3)
@@ -104,6 +105,15 @@ snapshots (11k-1) and forwarding accepted under the rules above.
   option A (enablement design §2.8 lists exactly these two lines for
   11k-2; rev1 point 9). No other doc text changes. Rollback: revert
   both hunks with the same commit's BRANCH.md derogation.
+- `BR11k2-EX9` — `Makefile`, the `TOOLCHAIN_APK` line and its comment
+  only: add exact-pinned `openssl=3.6.5-r10` (verified to exist in the
+  current Wolfi index, `https://packages.wolfi.dev/os/x86_64/APKINDEX.tar.gz`)
+  so the startup-bind integration test (rev1 point 7, `BR11k2-EX6`) can
+  spawn the `openssl` CLI inside the toolchain container to generate
+  fresh peer TLS material at the system date (fix-rev1h: CI `test` failed
+  with `openssl CLI is required ... No such file or directory`).
+  Rollback: remove the package from `TOOLCHAIN_APK` (the image tag
+  changes back).
 - `BR11k2-DEROGATION-1` (gate order, rev1 point 9): the §2.3 gate
   edit (`c0700dbd`) closed the initial series, but functional
   corrections followed on the published branch — the cifix series up
