@@ -8073,14 +8073,6 @@ mod session_txn {
             })
             .await
             .expect("leader elected");
-            tokio::time::timeout(StdDuration::from_secs(60), async {
-                while !rrs.iter().all(|rr| rr.peer_fleet_enforced()) {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("fleet confirmed via real PeerHello (migration complete)");
-
             let mut shareds: Vec<SharedDatabase> = Vec::new();
             for rr in &rrs {
                 shareds.push(
@@ -8089,6 +8081,97 @@ mod session_txn {
                         .expect("shared genesis"),
                 );
             }
+
+            // Real TLS forwarding through the production wiring helpers,
+            // armed immediately after the election, before the first
+            // fleet confirmation below.
+            let follower_id = (leader_id + 1) % 3;
+            let leader_cfg = crate::config::tests::parse_config_isolated([
+                "opendb-node",
+                "--node-id",
+                &leader_id.to_string(),
+                "--write-deadline-ms=5000",
+            ]);
+            let fwd_server = crate::build_tls_forward_server(
+                &leader_cfg,
+                Arc::new(shareds[leader_id as usize].clone()),
+            )
+            .expect("build_tls_forward_server must return Some in OpenRaft mode");
+            let fwd_counters = fwd_server.counters();
+            let fwd_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind fwd");
+            let fwd_addr = fwd_listener.local_addr().expect("fwd addr");
+            let fwd_task = tokio::spawn(async move {
+                let _ = fwd_server.serve_on(fwd_listener).await;
+            });
+            shareds[follower_id as usize].configure_tls_forwarding(
+                follower_id,
+                fwd_addr.port(),
+                StdBTreeMap::from([(leader_id, fwd_addr.to_string())]),
+            );
+            shareds[follower_id as usize].configure_write_deadline(5_000);
+            // Zero discovery budget for the initial attempt below: the
+            // refusal is then a single-attempt definite NotLeader with
+            // no retry window in which confirmation could land.
+            shareds[follower_id as usize].configure_not_leader_retry(0);
+            let mut follower_session = Session::open(shareds[follower_id as usize].clone())
+                .await
+                .expect("follower session");
+
+            // Rev3 point 6: initial transition with both features
+            // already armed (snapshots via snap_cfg, forwarding above).
+            // The follower knows the elected leader but its fleet is
+            // not yet confirmed: the armed forward is refused
+            // definitively, no forward is attempted at the origin and
+            // nothing traverses the leader ingress.
+            tokio::time::timeout(StdDuration::from_secs(60), async {
+                loop {
+                    if rrs[follower_id as usize]
+                        .raft_status()
+                        .await
+                        .and_then(|s| s.leader_id)
+                        == Some(leader_id)
+                    {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("follower learns the elected leader during the initial window");
+            assert!(
+                !rrs[follower_id as usize].peer_fleet_enforced(),
+                "initial window: follower fleet must still be unconfirmed"
+            );
+            let served_initial_before = fwd_counters.snapshot(0).served;
+            let refused_initial = follower_session
+                .execute_sql("INSERT INTO t_joint VALUES (1000)")
+                .await
+                .expect_err("initial unconfirmed fleet must refuse the armed forward");
+            assert!(
+                matches!(refused_initial, OpenDbError::NotLeader { leader_id: Some(id), .. } if id == leader_id),
+                "initial refusal must be definite NotLeader naming the leader, got {refused_initial:?}"
+            );
+            assert_eq!(
+                fwd_counters.snapshot(0).served,
+                served_initial_before,
+                "refused initial forward must not traverse the leader ingress"
+            );
+            let initial_origin = shareds[follower_id as usize]
+                .forwarding_status(false, None)
+                .expect("initial forwarding status");
+            assert_eq!(initial_origin.origin.attempted, 0);
+            assert_eq!(initial_origin.origin.committed, 0);
+            shareds[follower_id as usize].configure_not_leader_retry(500);
+            tokio::time::timeout(StdDuration::from_secs(60), async {
+                while !rrs.iter().all(|rr| rr.peer_fleet_enforced()) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("fleet confirmed via real PeerHello (migration complete)");
+
             shareds[leader_id as usize]
                 .ensure_root_range_bootstrapped()
                 .await
@@ -8122,37 +8205,46 @@ mod session_txn {
                 .await;
             }
 
-            // Real TLS forwarding through the production wiring helpers.
-            let follower_id = (leader_id + 1) % 3;
-            let leader_cfg = crate::config::tests::parse_config_isolated([
-                "opendb-node",
-                "--node-id",
-                &leader_id.to_string(),
-                "--write-deadline-ms=5000",
-            ]);
-            let fwd_server = crate::build_tls_forward_server(
-                &leader_cfg,
-                Arc::new(shareds[leader_id as usize].clone()),
-            )
-            .expect("build_tls_forward_server must return Some in OpenRaft mode");
-            let fwd_counters = fwd_server.counters();
-            let fwd_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                .await
-                .expect("bind fwd");
-            let fwd_addr = fwd_listener.local_addr().expect("fwd addr");
-            let fwd_task = tokio::spawn(async move {
-                let _ = fwd_server.serve_on(fwd_listener).await;
-            });
-            shareds[follower_id as usize].configure_tls_forwarding(
-                follower_id,
-                fwd_addr.port(),
-                StdBTreeMap::from([(leader_id, fwd_addr.to_string())]),
+            // Rev3 point 6 (cont.): after the initial fleet
+            // confirmation and CREATE TABLE propagation, the same
+            // armed forwarding commits the initially refused write
+            // (1000) on the same session, without any restart.
+            assert!(
+                rrs[follower_id as usize].peer_fleet_enforced(),
+                "follower fleet must be confirmed for the initial-window retry"
             );
-            shareds[follower_id as usize].configure_write_deadline(5_000);
-            shareds[follower_id as usize].configure_not_leader_retry(500);
-            let mut follower_session = Session::open(shareds[follower_id as usize].clone())
-                .await
-                .expect("follower session");
+            assert_eq!(
+                follower_session
+                    .execute_sql("INSERT INTO t_joint VALUES (1000)")
+                    .await
+                    .expect("initially refused write must commit after confirmation"),
+                command("INSERT 0 1")
+            );
+            let initial_target = applied_index_of(&rrs[leader_id as usize]).await;
+            assert!(
+                initial_target > create_target,
+                "leader applied the initial-window retry past CREATE"
+            );
+            for (idx, rr) in rrs.iter().enumerate() {
+                wait_applied_of(
+                    rr,
+                    initial_target,
+                    &format!("genesis node {idx} applies initial-window 1000"),
+                )
+                .await;
+                wait_semantic_row_of(
+                    &shareds[idx],
+                    rr,
+                    1000,
+                    &format!("genesis node {idx} semantic row 1000"),
+                )
+                .await;
+            }
+            let initial_retry_status = shareds[follower_id as usize]
+                .forwarding_status(false, None)
+                .expect("forwarding status after initial-window retry");
+            assert_eq!(initial_retry_status.origin.attempted, 1);
+            assert_eq!(initial_retry_status.origin.committed, 1);
             // Rev1 point 6: enforcement transition with forwarding
             // armed. Force the follower fleet unconfirmed, prove the
             // forwarded write is refused definitively and nothing is
@@ -8259,7 +8351,9 @@ mod session_txn {
                 .forwarding_status(false, None)
                 .expect("raft mode forwarding status");
             assert!(origin_status.enabled);
-            assert_eq!(origin_status.origin.committed, 1);
+            // Two committed forwards on this origin: the rev3
+            // initial-window retry (1000) and the 1001 retry above.
+            assert_eq!(origin_status.origin.committed, 2);
             assert_eq!(origin_status.origin.outcome_unknown, 0);
 
             // Real compaction: armed builds select and purge on the leader.

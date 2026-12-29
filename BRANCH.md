@@ -152,7 +152,7 @@ snapshots (11k-1) and forwarding accepted under the rules above.
         rev1 point 8: joint in-process TLS rows and the wire ErrorResponse
         test delivered; a shipping-binary §4 harness is out of lot scope.
   - [x] §4.4 joint in-process test with causal proofs (rev1 points 5–6).
-  - [ ] rev2 bounded corrections (points 1, 2, 5, 6, 10, 11) and PR body
+  - [x] rev2 bounded corrections (points 1, 2, 5, 6, 10, 11) and PR body
         refresh (point 12): point 1 design §2.3 cell exclusion (EX10);
         point 2 explicit advertise equal to the default preserved plus a
         real in-process admission with bind distinct from the announced
@@ -165,6 +165,11 @@ snapshots (11k-1) and forwarding accepted under the rules above.
         latched to the published install index via the status
         `built_duration_ms` witness (cleared only by the install swap,
         `raft.rs:9727`; set by local builds, `raft.rs:10242`).
+        Rev3 point 6 landed here: initial-window armed-forward refusal
+        (key 1000, zero discovery budget) before the first fleet
+        confirmation, same write commits after confirmation and CREATE
+        propagation without restart; the 1020 block is unchanged. The
+        rev3 point 12 PR-body alignment follows the single push.
   - [ ] `make measure-forward-tls`, lab evidence (candidate rule) —
         measurements, lab and soak are outside the rev1 verdict scope.
   - [ ] Replay all evidence after the last change — CI on the final head
