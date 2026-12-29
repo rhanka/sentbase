@@ -1,3 +1,9 @@
+// Rev2 point 10: the positive startup-bind scenario requires the
+// accepted platform (Linux x86_64, Q6=A); on every other platform the
+// gate refuses before this bind by construction, and those platform
+// refusals stay covered by the config gate matrix.
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+
 use std::{
     fs,
     net::TcpListener,
@@ -266,10 +272,13 @@ fn strict_valid_binary_fails_startup_when_port_7400_is_occupied() {
         if let Some(status) = child.try_wait().expect("poll child") {
             break status;
         }
-        assert!(
-            Instant::now() < deadline,
-            "binary must fail startup promptly on occupied 7400"
-        );
+        if Instant::now() >= deadline {
+            // Rev2 point 10: never panic past a live child — kill and
+            // reap it first so the test cannot leak the binary.
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("binary must fail startup promptly on occupied 7400 (timed out; child killed and reaped)");
+        }
         std::thread::sleep(Duration::from_millis(50));
     };
 
