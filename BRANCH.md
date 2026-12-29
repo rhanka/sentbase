@@ -229,6 +229,8 @@ snapshots (11k-1) and forwarding accepted under the rules above.
           the shipping health snapshots after CI run 52484378917.
     - [x] H3d — Require stable leader and term agreement after the fences
           partition heals, before stopping the original successor.
+    - [x] H3d — Log the isolated forwarding reply before polling exact
+          origin outcomes and retain dispatch evidence for CI diagnosis.
     - [ ] Replay in CI. The H3 report records the remaining power-loss,
           reader timing, rejection redelivery and shipping frame STOPs.
   - [ ] H4 — Matrix §4 transactions + promotion + gate/isolation +

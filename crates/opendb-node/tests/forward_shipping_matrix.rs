@@ -460,6 +460,7 @@ struct Pg(TcpStream);
 struct Reply {
     error: Option<String>,
     message: Option<String>,
+    hint: Option<String>,
     tag: Option<String>,
     rows: Vec<String>,
     closed: bool,
@@ -628,6 +629,7 @@ impl Pg {
                             match field[0] {
                                 b'C' => reply.error = Some(value()),
                                 b'M' => reply.message = Some(value()),
+                                b'H' => reply.hint = Some(value()),
                                 _ => {}
                             }
                         }
@@ -1277,39 +1279,114 @@ async fn shipping_forward_to_an_old_leader_cannot_acknowledge_a_discarded_write(
         cluster.expect_applied_rows(&[node], rows, &[1]).await;
         assert_eq!(cluster.status(node).await["raft"]["leaderId"], old as u64);
     }
+    let origin_before = cluster.status(origin).await;
     let reply = client.query("INSERT INTO h2_items VALUES (4, 9)").await;
-    let status = wait_for(
-        "one forward attempt and its outcome at the origin",
-        || async {
-            let status = cluster.status(origin).await;
-            let counters = &status["forwarding"]["origin"];
-            // A refresh can publish the attempt while the forward is still in flight.
-            let has_outcome = ["committed", "rejected", "notSent", "outcomeUnknown"]
-                .into_iter()
-                .any(|name| counters[name].as_u64() == Some(1));
-            (counters["attempted"].as_u64() == Some(1) && has_outcome).then_some(status)
-        },
-    )
-    .await;
-    let counters = &status["forwarding"]["origin"];
-    assert_eq!(counters["notSent"], 0, "{reply:?}");
-    match reply.error.as_deref() {
-        Some("57P03") => assert_eq!(cluster.raft_state(old)["logs"], before["logs"]),
-        Some("08007") => {
-            assert!(reply.closed, "{reply:?}");
+    let reply_context = format!("old_leader SQL reply (error is SQLSTATE): {reply:?}");
+    eprintln!("{reply_context}");
+
+    // Preserve the write reply even when a helper panics during the checks below.
+    tokio::spawn(async move {
+        let outcome = match reply.error.as_deref() {
+            Some("57P03") => "rejected",
+            Some("08007") if reply.closed => "outcomeUnknown",
+            _ => panic!("STOP: expected a definite refusal or a fatal unknown outcome"),
+        };
+        assert!(
+            reply.tag.is_none(),
+            "STOP: isolated write returned a success tag"
+        );
+
+        let zero = json!({"attempted": 0, "committed": 0, "rejected": 0,
+                          "notSent": 0, "outcomeUnknown": 0});
+        let mut expected = zero.clone();
+        expected["attempted"] = json!(1);
+        expected[outcome] = json!(1);
+        let not_leader = outcome == "rejected"
+            && reply.message.as_deref() == Some("the database system is starting up");
+        let fleet_blocks_forward = |status: &Value| {
+            status["peerTls"]["enforced"] == false
+                || matches!(
+                    status["peerTls"]["fleetState"].as_str(),
+                    Some("unconfirmed" | "suspended")
+                )
+        };
+        let dispatch_sample = |status: &Value| {
+            json!({"raft": status["raft"], "enforced": status["peerTls"]["enforced"],
+                   "fleetState": status["peerTls"]["fleetState"],
+                   "forwardingEnabled": status["forwarding"]["enabled"],
+                   "originCounters": status["forwarding"]["origin"]})
+        };
+        let mut samples = [Value::Null, Value::Null];
+        let mut zero_since = None;
+        let dispatch = timeout(STARTUP_TIMEOUT, async {
+            loop {
+                let origin_status = cluster.status(origin).await;
+                let old_status = cluster.status(old).await;
+                samples.swap(0, 1);
+                samples[1] = json!({"originNode": origin, "origin": dispatch_sample(&origin_status),
+                                    "oldNode": old, "old": dispatch_sample(&old_status)});
+                let counters = &origin_status["forwarding"]["origin"];
+                if *counters == expected {
+                    break "TLS handoff with the recorded outcome";
+                }
+
+                // A cached zero alone can predate the reply. Require evidence of a
+                // closed dispatch gate and keep observing across two health intervals.
+                let no_hint = reply.hint.is_none()
+                    && origin_status["raft"].get("leaderId") == Some(&Value::Null);
+                let fleet_closed =
+                    fleet_blocks_forward(&origin_before) && fleet_blocks_forward(&origin_status);
+                let forwarding_enabled = origin_before["forwarding"]["enabled"] == true
+                    && origin_status["forwarding"]["enabled"] == true;
+                if not_leader
+                    && *counters == zero
+                    && forwarding_enabled
+                    && (no_hint || fleet_closed)
+                {
+                    let since = zero_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= HEALTH_SAMPLE_INTERVAL * 2 {
+                        break if no_hint {
+                            "refused before TLS handoff, no leader hint"
+                        } else {
+                            "refused before TLS handoff, fleet gate closed"
+                        };
+                    }
+                } else {
+                    zero_since = None;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "STOP: expected exact origin counters {expected} or a corroborated pre-handoff \
+                 refusal; SQL reply={reply:?}; origin before SQL={}; last samples={samples:?}",
+                dispatch_sample(&origin_before)
+            )
+        });
+        eprintln!(
+            "old_leader {dispatch}; origin before SQL={}; last sample={}",
+            dispatch_sample(&origin_before),
+            samples[1]
+        );
+
+        if outcome == "rejected" {
+            assert_eq!(cluster.raft_state(old)["logs"], before["logs"]);
+        } else {
             cluster.append_after(old, &before).await;
         }
-        _ => panic!("forwarding to the isolated leader acknowledged a write: {reply:?}"),
-    }
-    assert!(reply.tag.is_none(), "{reply:?}");
-    assert_eq!(cluster.wal(old), old_wal);
-    assert_eq!(cluster.status(old).await["raft"]["leaderId"], old as u64);
+        assert_eq!(cluster.wal(old), old_wal);
+        assert_eq!(cluster.status(old).await["raft"]["leaderId"], old as u64);
 
-    cluster.set_raft(LinkMode::Open);
-    cluster.expect_applied_rows(&voters, rows, &[1, 3]).await;
-    for node in voters {
-        assert_eq!(cluster.wal(node), cluster.wal(next));
-    }
+        cluster.set_raft(LinkMode::Open);
+        cluster.expect_applied_rows(&voters, rows, &[1, 3]).await;
+        for node in voters {
+            assert_eq!(cluster.wal(node), cluster.wal(next));
+        }
+    })
+    .await
+    .unwrap_or_else(|error| panic!("{reply_context}; {error}"));
 }
 
 #[tokio::test]
