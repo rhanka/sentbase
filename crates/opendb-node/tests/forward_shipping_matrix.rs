@@ -12,6 +12,8 @@ use std::{
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
+use opendb_sql::{ast::QueryResult, executor::SqlEngine, parser};
+use opendb_storage::{commit_stream::Value as SqlValue, wal::Wal};
 use ring::{digest, hmac, pbkdf2};
 use serde_json::{Value, json};
 use tokio::{
@@ -968,7 +970,8 @@ impl Cluster {
         pg.query("INSERT INTO h2_items VALUES (1, 0)")
             .await
             .expect_tag("INSERT 0 1");
-        self.expect_rows(&voters, HITS, &["0"]).await;
+        self.expect_rows(leader, HITS, &["0"]).await;
+        self.expect_applied_rows(&voters, HITS, &[0]).await;
         for node in voters {
             assert!(
                 !self.wal(node).is_empty(),
@@ -978,26 +981,96 @@ impl Cluster {
         leader
     }
 
-    async fn expect_rows(&self, nodes: &[usize], sql: &str, expected: &[&str]) {
+    async fn expect_rows(&self, node: usize, sql: &str, expected: &[&str]) {
+        let mut pg = self.pg(node).await;
+        let mut last = None;
+        let exposed = timeout(STARTUP_TIMEOUT, async {
+            loop {
+                let reply = pg.query(sql).await;
+                let matches = reply.error.is_none()
+                    && !reply.closed
+                    && reply
+                        .rows
+                        .iter()
+                        .map(String::as_str)
+                        .eq(expected.iter().copied());
+                let closed = reply.closed;
+                last = Some(reply);
+                if matches || closed {
+                    return matches;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .is_ok_and(|matches| matches);
+        assert!(
+            exposed,
+            "node {node} did not expose {expected:?} for {sql}; last pgwire reply: {last:?}"
+        );
+    }
+
+    async fn applied_rows(&self, node: usize, sql: &str) -> Result<QueryResult, String> {
+        let state = self.raft_state(node);
+        let index = state["last_applied"]["index"].as_u64();
+        let len = state["applied_wal_len"].as_u64();
+        let applied = self.status(node).await["raft"]["lastAppliedIndex"].as_u64();
+        let (Some(index), Some(len), Some(applied)) = (index, len, applied) else {
+            return Err(format!(
+                "persisted index={index:?}, WAL len={len:?}, live applied={applied:?}"
+            ));
+        };
+        if applied < index {
+            return Err(format!(
+                "live applied index {applied} is behind WAL index {index}"
+            ));
+        }
+
+        // Snapshots are off in H2. Read the metadata-bounded prefix of the
+        // live WAL, after Raft reports applying it, without opening a store.
+        assert_eq!(state["wal_generation"].as_u64().unwrap_or(1), 1);
+        let wal = Wal::new(self.launch[node].root.join("data/root-range/commit.wal"));
+        let rows = async {
+            let records = wal.read_strict_prefix(len).await?;
+            SqlEngine::from_commits(records)?.execute(parser::parse(sql)?)
+        }
+        .await;
+        rows.map_err(|error| format!("at applied index {index}, WAL len {len}: {error}"))
+    }
+
+    async fn expect_applied_rows(&self, nodes: &[usize], sql: &str, expected: &[i64]) {
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|&value| vec![SqlValue::Int64(value)])
+            .collect();
         for &node in nodes {
-            let mut pg = self.pg(node).await;
+            let mut last = None;
             timeout(STARTUP_TIMEOUT, async {
                 loop {
-                    let reply = pg.query(sql).await;
-                    if reply.error.is_none()
-                        && reply
-                            .rows
-                            .iter()
-                            .map(String::as_str)
-                            .eq(expected.iter().copied())
-                    {
+                    let result = self.applied_rows(node, sql).await;
+                    let matches =
+                        matches!(&result, Ok(QueryResult::Rows { rows, .. }) if rows == &expected);
+                    last = Some(result);
+                    if matches {
                         break;
                     }
                     sleep(Duration::from_millis(20)).await;
                 }
             })
             .await
-            .unwrap_or_else(|_| panic!("node {node} did not expose {expected:?} for {sql}"));
+            .unwrap_or_else(|_| {
+                panic!("node {node} did not apply {expected:?} for {sql}; last WAL query: {last:?}")
+            });
+        }
+    }
+
+    fn assert_record_count(&self, nodes: &[usize], expected: u64) {
+        for &node in nodes {
+            assert_eq!(
+                self.raft_state(node)["applied_normal_count"],
+                expected,
+                "node {node}"
+            );
         }
     }
 }
@@ -1006,7 +1079,8 @@ fn shipping_release_requested() -> bool {
     std::env::var_os("OPENDB_SHIPPING_BIN").is_some_and(|path| !path.is_empty())
 }
 
-const ONE_HIT: &str = "UPDATE h2_items SET hits = hits + 1 WHERE id = 1";
+const FIRST_HIT: &str = "UPDATE h2_items SET hits = 1 WHERE id = 1";
+const SECOND_HIT: &str = "UPDATE h2_items SET hits = 2 WHERE id = 1";
 const HITS: &str = "SELECT hits FROM h2_items WHERE id = 1";
 const ALL: &[usize] = &[0, 1, 2];
 
@@ -1050,13 +1124,13 @@ async fn shipping_fences_stale_answers_across_failover_and_leadership_recovery()
         .await
         .expect_tag("INSERT 0 1");
     cluster
-        .expect_rows(&others, "SELECT id FROM h2_items ORDER BY id", &["3"])
+        .expect_applied_rows(&others, "SELECT id FROM h2_items ORDER BY id", &[3])
         .await;
 
     // Cut the remaining Raft paths before letting the old process answer SQL.
     cluster.set_raft(LinkMode::Cut);
     cluster.signal(old, "-CONT");
-    cluster.expect_rows(&[old], HITS, &["0"]).await;
+    cluster.expect_applied_rows(&[old], HITS, &[0]).await;
     assert_eq!(cluster.status(old).await["raft"]["leaderId"], old as u64);
     pg.query(duplicate).await.expect_state("57P03");
     pg.query(zero).await.expect_state("57P03");
@@ -1067,7 +1141,7 @@ async fn shipping_fences_stale_answers_across_failover_and_leadership_recovery()
 
     cluster.set_raft(LinkMode::Open);
     cluster
-        .expect_rows(ALL, "SELECT id FROM h2_items ORDER BY id", &["3"])
+        .expect_applied_rows(ALL, "SELECT id FROM h2_items ORDER BY id", &[3])
         .await;
     let before_regain = cluster.raft_state(old);
 
@@ -1088,7 +1162,7 @@ async fn shipping_fences_stale_answers_across_failover_and_leadership_recovery()
     cluster.signal(next, "-CONT");
     cluster.set_raft(LinkMode::Open);
     cluster
-        .expect_rows(ALL, "SELECT id FROM h2_items ORDER BY id", &["1", "3"])
+        .expect_applied_rows(ALL, "SELECT id FROM h2_items ORDER BY id", &[1, 3])
         .await;
 }
 
@@ -1114,6 +1188,7 @@ async fn shipping_queue_times_out_then_applies_once_with_and_without_a_client() 
         waiting.push(cluster.pg(leader).await);
     }
     let initial = cluster.raft_state(leader);
+    let seed_records = initial["applied_normal_count"].as_u64().unwrap();
     let wal = cluster.wal(leader);
 
     // Withhold replication quorum while pgwire, the proposal coordinator
@@ -1121,7 +1196,7 @@ async fn shipping_queue_times_out_then_applies_once_with_and_without_a_client() 
     cluster.signal(stopped, "-STOP");
     cluster.set_raft(LinkMode::Cut);
     let sent = Instant::now();
-    client.submit(ONE_HIT).await;
+    client.submit(FIRST_HIT).await;
     cluster.append_after(leader, &initial).await;
     let appended = cluster.raft_state(leader);
 
@@ -1150,11 +1225,13 @@ async fn shipping_queue_times_out_then_applies_once_with_and_without_a_client() 
     assert_eq!(cluster.wal(leader), wal);
 
     cluster.set_raft(LinkMode::Open);
-    cluster.expect_rows(&quorum, HITS, &["1"]).await;
+    cluster.expect_applied_rows(&quorum, HITS, &[1]).await;
     cluster.signal(stopped, "-CONT");
-    cluster.expect_rows(ALL, HITS, &["1"]).await;
+    cluster.expect_applied_rows(ALL, HITS, &[1]).await;
+    // Repeating a literal assignment would leave the same row value.
+    cluster.assert_record_count(ALL, seed_records + 1);
     cluster
-        .expect_rows(ALL, "SELECT id FROM h2_items ORDER BY id", &["1"])
+        .expect_applied_rows(ALL, "SELECT id FROM h2_items ORDER BY id", &[1])
         .await;
 
     let leader = cluster.leader(ALL).await;
@@ -1169,15 +1246,16 @@ async fn shipping_queue_times_out_then_applies_once_with_and_without_a_client() 
     let wal = cluster.wal(leader);
     cluster.signal(stopped, "-STOP");
     cluster.set_raft(LinkMode::Cut);
-    client.submit(ONE_HIT).await;
+    client.submit(SECOND_HIT).await;
     cluster.append_after(leader, &initial).await;
     assert_eq!(cluster.wal(leader), wal);
     drop(client);
 
     cluster.set_raft(LinkMode::Open);
-    cluster.expect_rows(&quorum, HITS, &["2"]).await;
+    cluster.expect_applied_rows(&quorum, HITS, &[2]).await;
     cluster.signal(stopped, "-CONT");
-    cluster.expect_rows(ALL, HITS, &["2"]).await;
+    cluster.expect_applied_rows(ALL, HITS, &[2]).await;
+    cluster.assert_record_count(ALL, seed_records + 2);
     for &node in ALL {
         assert_eq!(cluster.wal(node), cluster.wal(leader));
     }
@@ -1195,7 +1273,7 @@ async fn shipping_discards_an_uncommitted_entry_on_a_successor_append() {
     let wal = cluster.wal(old);
     let mut client = cluster.pg(old).await;
     cluster.set_raft(LinkMode::Cut);
-    client.submit(ONE_HIT).await;
+    client.submit(FIRST_HIT).await;
     let (index, discarded) = cluster.append_after(old, &before).await;
     let reply = client.response().await;
     reply.expect_state("08007");
@@ -1218,11 +1296,11 @@ async fn shipping_discards_an_uncommitted_entry_on_a_successor_append() {
         .query("INSERT INTO h2_items VALUES (3, 8)")
         .await
         .expect_tag("INSERT 0 1");
-    cluster.expect_rows(&others, HITS, &["0"]).await;
+    cluster.expect_applied_rows(&others, HITS, &[0]).await;
     cluster.set_raft(LinkMode::Open);
     cluster.signal(old, "-CONT");
     cluster
-        .expect_rows(ALL, "SELECT id FROM h2_items ORDER BY id", &["1", "3"])
+        .expect_applied_rows(ALL, "SELECT id FROM h2_items ORDER BY id", &[1, 3])
         .await;
     let replacement = cluster.raft_state(next)["logs"][&index].clone();
     assert!(!replacement.is_null());
@@ -1235,7 +1313,7 @@ async fn shipping_discards_an_uncommitted_entry_on_a_successor_append() {
         );
         assert_eq!(cluster.wal(node), cluster.wal(next));
     }
-    cluster.expect_rows(ALL, HITS, &["0"]).await;
+    cluster.expect_applied_rows(ALL, HITS, &[0]).await;
 }
 
 #[tokio::test]
@@ -1246,6 +1324,9 @@ async fn shipping_forwarded_budget_survives_or_expires_under_500ms_transit() {
     let _serial = RELEASE_SCENARIO.lock().await;
     let mut cluster = Cluster::start(3, 4_000).await;
     let leader = cluster.seed().await;
+    let seed_records = cluster.raft_state(leader)["applied_normal_count"]
+        .as_u64()
+        .unwrap();
     let follower = (leader + 1) % 3;
     let transit = Duration::from_millis(500);
     let delay = LinkMode::UplinkDelay(transit);
@@ -1256,9 +1337,10 @@ async fn shipping_forwarded_budget_survives_or_expires_under_500ms_transit() {
     cluster.forward[leader].set(delay);
     let mut pg = cluster.pg(follower).await;
     let started = Instant::now();
-    pg.query(ONE_HIT).await.expect_tag("UPDATE 1");
+    pg.query(FIRST_HIT).await.expect_tag("UPDATE 1");
     assert!(started.elapsed() >= 2 * transit);
-    cluster.expect_rows(ALL, HITS, &["1"]).await;
+    cluster.expect_applied_rows(ALL, HITS, &[1]).await;
+    cluster.assert_record_count(ALL, seed_records + 1);
     wait_for("forwarded commit counter", || async {
         (cluster.status(follower).await["forwarding"]["origin"]["committed"].as_u64() == Some(1))
             .then_some(())
@@ -1274,7 +1356,7 @@ async fn shipping_forwarded_budget_survives_or_expires_under_500ms_transit() {
     let before = cluster.raft_state(leader)["logs"].clone();
     let wal = cluster.wal(leader);
     let mut pg = cluster.pg(follower).await;
-    pg.query(ONE_HIT).await.expect_state("57P03");
+    pg.query(SECOND_HIT).await.expect_state("57P03");
     wait_for("one forward attempt without a unit send (R=0)", || async {
         let status = cluster.status(follower).await;
         let origin = &status["forwarding"]["origin"];
@@ -1284,11 +1366,12 @@ async fn shipping_forwarded_budget_survives_or_expires_under_500ms_transit() {
     .await;
     assert_eq!(cluster.raft_state(leader)["logs"], before);
     assert_eq!(cluster.wal(leader), wal);
-    cluster.expect_rows(ALL, HITS, &["1"]).await;
+    cluster.expect_applied_rows(ALL, HITS, &[1]).await;
 
     cluster.forward[leader].set(LinkMode::Open);
-    pg.query(ONE_HIT).await.expect_tag("UPDATE 1");
-    cluster.expect_rows(ALL, HITS, &["2"]).await;
+    pg.query(SECOND_HIT).await.expect_tag("UPDATE 1");
+    cluster.expect_applied_rows(ALL, HITS, &[2]).await;
+    cluster.assert_record_count(ALL, seed_records + 2);
 
     drop(pg);
     drop(cluster);
@@ -1346,7 +1429,7 @@ async fn shipping_large_sql_scan_expires_without_appending_and_releases_the_work
         (state["last_applied"]["index"].as_u64() == Some(last)).then_some(())
     })
     .await;
-    let before = cluster.raft_state(0)["logs"].clone();
+    let before = cluster.raft_state(0);
     let wal = cluster.wal(0);
     let mut pg = cluster.pg(0).await;
     let refused = pg.query(scan).await;
@@ -1357,14 +1440,14 @@ async fn shipping_large_sql_scan_expires_without_appending_and_releases_the_work
             || message.contains("SQL execution expired or was cancelled"),
         "{refused:?}"
     );
-    assert_eq!(cluster.raft_state(0)["logs"], before);
+    assert_eq!(cluster.raft_state(0)["logs"], before["logs"]);
     assert_eq!(cluster.wal(0), wal);
     cluster
-        .expect_rows(&[0], "SELECT id FROM h2_items ORDER BY id", &["1"])
+        .expect_rows(0, "SELECT id FROM h2_items ORDER BY id", &["1"])
         .await;
 
     let resumed = wait_for("a write after scan cancellation", || async {
-        let reply = cluster.pg(0).await.query(ONE_HIT).await;
+        let reply = cluster.pg(0).await.query(FIRST_HIT).await;
         match reply.error.as_deref() {
             Some("57P03") => None,
             _ => Some(reply),
@@ -1372,5 +1455,6 @@ async fn shipping_large_sql_scan_expires_without_appending_and_releases_the_work
     })
     .await;
     resumed.expect_tag("UPDATE 1");
-    cluster.expect_rows(&[0], HITS, &["1"]).await;
+    cluster.expect_rows(0, HITS, &["1"]).await;
+    cluster.assert_record_count(&[0], before["applied_normal_count"].as_u64().unwrap() + 1);
 }

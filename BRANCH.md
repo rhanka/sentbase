@@ -216,6 +216,8 @@ snapshots (11k-1) and forwarding accepted under the rules above.
     - [x] Exercise proposal-lane saturation, a connected timeout and disconnect after append.
     - [x] Exercise 500 ms TLS transit, exhausted submission budget and zero retry.
     - [x] Exercise SQL scan cancellation and record the deterministic gaps in the H2 report.
+  - [x] H2b — Fix replica row observation and sequence literal updates while
+        retaining exact applied-record counts. Shipping CI replay is pending.
   - [ ] H3 — Matrix §4 durability (power-loss fault layer) + dispositions
         + limits/IDs rows.
   - [ ] H4 — Matrix §4 transactions + promotion + gate/isolation +
