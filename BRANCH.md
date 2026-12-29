@@ -273,6 +273,9 @@ snapshots (11k-1) and forwarding accepted under the rules above.
           counts/boundaries, one more write applies once), and 0A000
           fences for DO/DDL/auto-rowid inserts inside an explicit
           transaction (no proposal, failed block, zero side effects).
+    - [ ] Replay in CI. The H4 report records the membership, hot-reload,
+          apply-hold promotion, positive UPDATE…FROM and changed-default
+          STOPs plus the carried-forward H2/H2b/H3 inventory.
   - [ ] H5 — Matrix §4 feature/memory + store mutex/lane + retention/
         bounded-decoding + ID-overflow rows.
   - [ ] H6 — Lab isolé §4.4: clock-rate (≥1 h), suspend/hypervisor pause,
