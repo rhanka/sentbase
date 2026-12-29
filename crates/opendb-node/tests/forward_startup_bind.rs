@@ -33,6 +33,190 @@ fn free_loopback_port() -> u16 {
         .port()
 }
 
+fn run_openssl(args: &[&str], step: &str) {
+    let output = Command::new("openssl")
+        .args(args)
+        .output()
+        .unwrap_or_else(|err| {
+            panic!(
+                "openssl CLI is required to generate fresh peer TLS material \
+             ({step}); install openssl or run on a CI runner with openssl: {err}"
+            )
+        });
+    assert!(
+        output.status.success(),
+        "openssl {step} failed with status {}: stdout={} stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Generate ephemeral peer TLS material valid at system time.
+///
+/// The shared cluster fixtures expired on 2026-04-01 and suit only
+/// in-process tests with a deterministic `TimeProvider`; the real
+/// binary verifies webpki against the system clock. Profiles mirror
+/// those fixtures: P-256 CA (`CA:TRUE`, `keyCertSign`) and a node-0
+/// leaf (CN=node-0, SAN URI `opendb://prod-cluster/node/0`,
+/// `digitalSignature`, serverAuth+clientAuth). The CA gets 3650 days;
+/// the leaf gets 89 days because `validate_leaf_profile` in
+/// `peer_tls.rs` rejects lifetimes over 90 days.
+fn write_fresh_peer_tls_material(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let ca_key = dir.join("fresh-ca-key.pem");
+    let ca_csr = dir.join("fresh-ca.csr");
+    let ca_ext = dir.join("fresh-ca-ext.cnf");
+    let ca_cert = dir.join("ca.pem");
+    let node_key_ec = dir.join("node-0-ec.pem");
+    let node_key = dir.join("node-0-key.pem");
+    let node_csr = dir.join("node-0.csr");
+    let leaf_ext = dir.join("fresh-node-0-ext.cnf");
+    let node_cert = dir.join("node-0.pem");
+
+    fs::write(
+        &ca_ext,
+        concat!(
+            "basicConstraints=critical,CA:TRUE\n",
+            "keyUsage=critical,keyCertSign\n",
+            "subjectKeyIdentifier=hash\n",
+        ),
+    )
+    .expect("write CA extensions file");
+    fs::write(
+        &leaf_ext,
+        concat!(
+            "basicConstraints=critical,CA:FALSE\n",
+            "keyUsage=critical,digitalSignature\n",
+            "extendedKeyUsage=serverAuth,clientAuth\n",
+            "subjectAltName=URI:opendb://prod-cluster/node/0\n",
+        ),
+    )
+    .expect("write leaf extensions file");
+
+    let ca_key_arg = ca_key.display().to_string();
+    let ca_csr_arg = ca_csr.display().to_string();
+    let ca_ext_arg = ca_ext.display().to_string();
+    let ca_cert_arg = ca_cert.display().to_string();
+    let node_key_ec_arg = node_key_ec.display().to_string();
+    let node_key_arg = node_key.display().to_string();
+    let node_csr_arg = node_csr.display().to_string();
+    let leaf_ext_arg = leaf_ext.display().to_string();
+    let node_cert_arg = node_cert.display().to_string();
+
+    run_openssl(
+        &[
+            "ecparam",
+            "-name",
+            "prime256v1",
+            "-genkey",
+            "-noout",
+            "-out",
+            &ca_key_arg,
+        ],
+        "ecparam CA key",
+    );
+    run_openssl(
+        &[
+            "req",
+            "-new",
+            "-key",
+            &ca_key_arg,
+            "-subj",
+            "/CN=opendb-11c-cluster-ca",
+            "-out",
+            &ca_csr_arg,
+        ],
+        "CA CSR",
+    );
+    run_openssl(
+        &[
+            "x509",
+            "-req",
+            "-in",
+            &ca_csr_arg,
+            "-signkey",
+            &ca_key_arg,
+            "-days",
+            "3650",
+            "-set_serial",
+            "0x100",
+            "-extfile",
+            &ca_ext_arg,
+            "-out",
+            &ca_cert_arg,
+        ],
+        "self-signed CA certificate",
+    );
+    run_openssl(
+        &[
+            "ecparam",
+            "-name",
+            "prime256v1",
+            "-genkey",
+            "-noout",
+            "-out",
+            &node_key_ec_arg,
+        ],
+        "ecparam node-0 key",
+    );
+    run_openssl(
+        &[
+            "pkcs8",
+            "-topk8",
+            "-nocrypt",
+            "-in",
+            &node_key_ec_arg,
+            "-out",
+            &node_key_arg,
+        ],
+        "pkcs8 node-0 key",
+    );
+    run_openssl(
+        &[
+            "req",
+            "-new",
+            "-key",
+            &node_key_arg,
+            "-subj",
+            "/CN=node-0",
+            "-out",
+            &node_csr_arg,
+        ],
+        "node-0 CSR",
+    );
+    run_openssl(
+        &[
+            "x509",
+            "-req",
+            "-in",
+            &node_csr_arg,
+            "-CA",
+            &ca_cert_arg,
+            "-CAkey",
+            &ca_key_arg,
+            "-days",
+            "89",
+            "-set_serial",
+            "0x110",
+            "-extfile",
+            &leaf_ext_arg,
+            "-out",
+            &node_cert_arg,
+        ],
+        "node-0 certificate",
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for key in [&node_key, &ca_key] {
+            fs::set_permissions(key, fs::Permissions::from_mode(0o600)).expect("chmod 0600 key");
+        }
+    }
+
+    (node_cert, node_key, ca_cert)
+}
+
 #[test]
 fn strict_valid_binary_fails_startup_when_port_7400_is_occupied() {
     // Enablement design §4.4 startup row (rev1 point 7): the real
@@ -43,21 +227,9 @@ fn strict_valid_binary_fails_startup_when_port_7400_is_occupied() {
     let held_forward = TcpListener::bind("127.0.0.1:7400").expect("reserve port 7400");
     let temp_dir = tempfile::tempdir().expect("create temp dir");
     let verifier_file = write_valid_verifier_file(temp_dir.path());
-    let fixture_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../opendb-consensus/src/fixtures/peer_tls/cluster");
     // CERT, KEY and CA must reside in the same directory (production
-    // strict-mode validation), so copy all three into the temp dir.
-    let cert_copy = temp_dir.path().join("node-0.pem");
-    fs::copy(fixture_dir.join("node-0.pem"), &cert_copy).expect("copy cert");
-    let key_copy = temp_dir.path().join("node-0-key.pem");
-    fs::copy(fixture_dir.join("node-0-key.pem"), &key_copy).expect("copy key");
-    let ca_copy = temp_dir.path().join("ca.pem");
-    fs::copy(fixture_dir.join("ca.pem"), &ca_copy).expect("copy ca");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&key_copy, fs::Permissions::from_mode(0o600)).expect("chmod 0600 key");
-    }
+    // strict-mode validation), so generate all three into the temp dir.
+    let (cert_copy, key_copy, ca_copy) = write_fresh_peer_tls_material(temp_dir.path());
     let peer_addr = format!("127.0.0.1:{}", free_loopback_port());
     let stdout_path = temp_dir.path().join("node-stdout.log");
     let stderr_path = temp_dir.path().join("node-stderr.log");
