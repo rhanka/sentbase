@@ -38777,19 +38777,37 @@ mod peer_tls_11h_tests {
         // The follower must actually install a snapshot over TLS: install
         // call count and received transfer bytes are the production-path
         // evidence (Rule S-8 transport, production receive gate).
+        // Committed-install evidence: the I4 commit record (not the
+        // pre-validation call counter alone) plus received bytes, so an
+        // install attempt that never committed cannot satisfy the wait.
+        // The commit evidence is load-bearing for the sample below:
+        // recovery can pre-fill the live current_snapshot_index with an
+        // older pre-stop selection (a genesis-era build covers index 3 in
+        // this scenario) before the install's I4 swap overwrites it, and
+        // the call counter plus transfer bytes fire before that swap —
+        // waiting on them alone let the sample read the stale value
+        // (CI run 52606597373: left 23, right 3, both attempts).
         let deadline = Instant::now() + std::time::Duration::from_secs(90);
         loop {
             if restarted.install_snapshot_call_count() >= 1
+                && restarted.last_committed_install_index().is_some()
                 && restarted.snapshot_transfer_bytes_received() > 0
             {
                 break;
             }
             assert!(
                 Instant::now() < deadline,
-                "timed out waiting for the lagging follower to install a snapshot over TLS"
+                "timed out waiting for the lagging follower to commit a snapshot install over TLS"
             );
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
+        assert!(
+            restarted.install_snapshot_commits() >= 1,
+            "the committed-install counter advanced with the install"
+        );
+        // Sample the live selection only after the I4 swap: it now holds
+        // the installed index (or a newer build's), never the stale
+        // pre-stop value recovery restored.
         let follower_snap = wait_snapshot_selected(&restarted, "follower installed snapshot").await;
         assert!(
             follower_snap > 0,
@@ -38852,13 +38870,21 @@ mod peer_tls_11h_tests {
         }
         let restarted2 = nodes[follower_idx].clone();
         // The restarted follower recovers the installed snapshot from disk.
-        let recovered_idx = current_snapshot_index(&restarted2)
-            .await
-            .expect("installed snapshot recovered after restart");
-        assert_eq!(
-            recovered_idx, follower_snap,
-            "restart recovers the same installed snapshot index"
-        );
+        // Poll the exact expected value instead of sampling once: the bound
+        // reports the last observation, so a recovery that restores a
+        // different index still fails loudly.
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let seen = current_snapshot_index(&restarted2).await;
+            if seen == Some(follower_snap) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "restart did not recover the installed snapshot index {follower_snap}; last observed {seen:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
         // Core progress continues: writes commit and the restarted follower
         // applies past the recovered snapshot index.
         for tx in 100..106u64 {

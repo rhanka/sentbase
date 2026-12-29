@@ -282,6 +282,21 @@ snapshots (11k-1) and forwarding accepted under the rules above.
           __opendb_rowid column takes its AutoRowId default
           (executor.rs:4613 materialize_insert_values). H4fix section in
           .h2a/h4-report.md.
+    - [x] H5c-diag — Isolated diagnostic of
+          `raft::peer_tls_11h_tests::h5c_installed_snapshot_restart_progresses`
+          (CI run 52606597373, attempts 1+2 identical: left 23 / right 3).
+          Decision (a), test sampling race, not a product regression: the
+          pre-restart wait used pre-commit evidence (install call count +
+          transfer bytes fire before the I4 state swap), so the live
+          current_snapshot_index sample read the genesis-era selection
+          recovery had restored (index 3; genesis = 4 entries against
+          LogsSinceLast(4)) while the install then committed at 23 and
+          the second restart correctly recovered 23. Test-only hardening
+          in raft.rs: the wait now requires the I4 commit record
+          (last_committed_install_index) and install_snapshot_commits()
+          >= 1 before sampling the live field, and the post-restart check
+          polls the exact expected index with a bound reporting the last
+          observation. Report: .h2a/h5c-diag-report.md.
     - [ ] Replay in CI. The H4 report records the membership, hot-reload,
           apply-hold promotion, positive UPDATE…FROM and changed-default
           STOPs plus the carried-forward H2/H2b/H3 inventory.
