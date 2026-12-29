@@ -225,6 +225,8 @@ snapshots (11k-1) and forwarding accepted under the rules above.
           bad-base replay across all voters and v1 migration.
     - [x] Exercise concurrent local/forwarded writes, gapless IDs, oversized
           results and transaction replay, plus the internal Raft frame cap.
+    - [x] H3b — Wait for the exact successor and forward attempt count in
+          the shipping health snapshots after CI run 52484378917.
     - [ ] Replay in CI. The H3 report records the remaining power-loss,
           reader timing, rejection redelivery and shipping frame STOPs.
   - [ ] H4 — Matrix §4 transactions + promotion + gate/isolation +

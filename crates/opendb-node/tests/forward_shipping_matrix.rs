@@ -884,9 +884,17 @@ impl Cluster {
     }
 
     async fn leader(&self, voters: &[usize]) -> usize {
-        wait_for("elected leader for active quorum", || async {
+        self.wait_for_leader(voters, None).await
+    }
+
+    async fn wait_for_leader(&self, voters: &[usize], expected: Option<usize>) -> usize {
+        let label = match expected {
+            Some(leader) => format!("voters {voters:?} to report leader {leader}"),
+            None => "elected leader for active quorum".to_owned(),
+        };
+        wait_for(&label, || async {
             let leader = self.status(voters[0]).await["raft"]["leaderId"].as_u64()? as usize;
-            if !voters.contains(&leader) {
+            if !voters.contains(&leader) || expected.is_some_and(|expected| leader != expected) {
                 return None;
             }
             for &voter in &voters[1..] {
@@ -1180,7 +1188,7 @@ async fn shipping_fences_stale_answers_across_failover_and_leadership_recovery()
 
     // The current successor goes offline. Only the old node can reach the
     // other active voter. That voter cannot campaign through the old ingress.
-    assert_eq!(cluster.leader(ALL).await, next);
+    cluster.wait_for_leader(ALL, Some(next)).await;
     cluster.raft[old].set(LinkMode::Cut);
     cluster.signal(next, "-STOP");
     let remaining = ALL
@@ -1241,9 +1249,20 @@ async fn shipping_forward_to_an_old_leader_cannot_acknowledge_a_discarded_write(
         assert_eq!(cluster.status(node).await["raft"]["leaderId"], old as u64);
     }
     let reply = client.query("INSERT INTO h2_items VALUES (4, 9)").await;
-    let status = cluster.status(origin).await;
+    let status = wait_for(
+        "one forward attempt and its outcome at the origin",
+        || async {
+            let status = cluster.status(origin).await;
+            let counters = &status["forwarding"]["origin"];
+            // A refresh can publish the attempt while the forward is still in flight.
+            let has_outcome = ["committed", "rejected", "notSent", "outcomeUnknown"]
+                .into_iter()
+                .any(|name| counters[name].as_u64() == Some(1));
+            (counters["attempted"].as_u64() == Some(1) && has_outcome).then_some(status)
+        },
+    )
+    .await;
     let counters = &status["forwarding"]["origin"];
-    assert_eq!(counters["attempted"], 1);
     assert_eq!(counters["notSent"], 0, "{reply:?}");
     match reply.error.as_deref() {
         Some("57P03") => assert_eq!(cluster.raft_state(old)["logs"], before["logs"]),
@@ -1849,10 +1868,11 @@ async fn shipping_rejects_oversized_forwarded_results_and_transaction_then_repli
             .is_some_and(|m| m.contains("encoded value exceeds")),
         "{reply:?}"
     );
-    assert_eq!(
-        cluster.status(follower).await["forwarding"]["origin"]["attempted"],
-        1
-    );
+    wait_for("one forward attempt for oversized RETURNING", || async {
+        (cluster.status(follower).await["forwarding"]["origin"]["attempted"].as_u64() == Some(1))
+            .then_some(())
+    })
+    .await;
 
     client.query("BEGIN").await.expect_tag("BEGIN");
     for id in 1..=5 {
