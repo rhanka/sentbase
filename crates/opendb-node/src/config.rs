@@ -2246,16 +2246,28 @@ pub(crate) mod tests {
         FwdExpect::Accept
     }
 
-    fn run_fwd_matrix_cell(
-        build: &str,
+    struct FwdMatrixCell {
+        build: &'static str,
         fixture_build: bool,
-        os: &str,
-        arch: &str,
+        os: &'static str,
+        arch: &'static str,
         tls: MatrixTls,
         mode: MatrixMode,
         master: bool,
         test: bool,
-    ) {
+    }
+
+    fn run_fwd_matrix_cell(cell: FwdMatrixCell) {
+        let FwdMatrixCell {
+            build,
+            fixture_build,
+            os,
+            arch,
+            tls,
+            mode,
+            master,
+            test,
+        } = cell;
         let args = fwd_matrix_args(tls, mode, master, test);
         let cell = format!(
             "{build} build, platform={os}-{arch}, TLS={}, mode={}, master={master}, test={test}",
@@ -2340,9 +2352,16 @@ pub(crate) mod tests {
                 for mode in MatrixMode::ALL {
                     for master in [false, true] {
                         for test in [false, true] {
-                            run_fwd_matrix_cell(
-                                "shipping", false, os, arch, tls, mode, master, test,
-                            );
+                            run_fwd_matrix_cell(FwdMatrixCell {
+                                build: "shipping",
+                                fixture_build: false,
+                                os,
+                                arch,
+                                tls,
+                                mode,
+                                master,
+                                test,
+                            });
                         }
                     }
                 }
@@ -2363,7 +2382,16 @@ pub(crate) mod tests {
                 for mode in MatrixMode::ALL {
                     for master in [false, true] {
                         for test in [false, true] {
-                            run_fwd_matrix_cell("fixture", true, os, arch, tls, mode, master, test);
+                            run_fwd_matrix_cell(FwdMatrixCell {
+                                build: "fixture",
+                                fixture_build: true,
+                                os,
+                                arch,
+                                tls,
+                                mode,
+                                master,
+                                test,
+                            });
                         }
                     }
                 }
