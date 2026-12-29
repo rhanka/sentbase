@@ -8636,6 +8636,139 @@ mod session_txn {
             })
             .await
             .expect("fleet reconfirms with voter 99");
+
+            // Rev2 point 6: migration with both functions already armed.
+            // 99 is a promoted voter whose promotion membership is not
+            // yet confirmed on 99 (it still observes the pre-promotion
+            // membership, 99 as learner), fleet enforcement stays armed
+            // by the latch, and forwarding is armed on 99 toward the
+            // still-serving leader ingress. A forwarded write during
+            // the transition is refused definitively, writes nothing
+            // and never traverses the ingress; after reconfirmation
+            // against the promoted membership the same write activates.
+            shared99.configure_tls_forwarding(
+                99,
+                fwd_addr.port(),
+                StdBTreeMap::from([(leader_id, fwd_addr.to_string())]),
+            );
+            shared99.configure_write_deadline(5_000);
+            shared99.configure_not_leader_retry(500);
+            let fwd_counters99 = fwd_server.counters();
+            let served99_before = fwd_counters99.snapshot(0).served;
+            let pre_promotion_mem = canonical_membership_record(
+                "1:0:999".to_owned(),
+                vec![vec![0, 1, 2]],
+                vec![99],
+                addrs99
+                    .iter()
+                    .map(|(node_id, address)| PeerMemberAddress {
+                        node_id: *node_id,
+                        address: address.clone(),
+                    })
+                    .collect(),
+            );
+            rt99.observe_membership(
+                Some(pre_promotion_mem.clone()),
+                Some(pre_promotion_mem),
+            );
+            assert!(
+                !rr99.peer_fleet_enforced(),
+                "99 fleet must be unconfirmed while the promotion membership is unconfirmed"
+            );
+            let mut session99 = Session::open(shared99.clone())
+                .await
+                .expect("99 session during migration transition");
+            let refused99 = session99
+                .execute_sql("INSERT INTO t_joint VALUES (1020)")
+                .await
+                .expect_err("migration transition must refuse the armed forward definitively");
+            assert!(
+                matches!(refused99, OpenDbError::NotLeader { .. }),
+                "migration refusal must be definite NotLeader, got {refused99:?}"
+            );
+            let leader_ids99 = semantic_ids_of(&shareds[leader_id as usize]).await;
+            assert!(
+                leader_ids99
+                    .as_ref()
+                    .is_some_and(|ids| !ids.contains(&1020)),
+                "refused migration forward must write nothing on the leader: {leader_ids99:?}"
+            );
+            assert_eq!(
+                fwd_counters99.snapshot(0).served,
+                served99_before,
+                "refused migration forward must not traverse the leader ingress"
+            );
+            let status99 = rr99.raft_status().await.expect("99 raft status");
+            let mut members99 = status99.voters.clone();
+            members99.extend(status99.learners.iter().copied());
+            let promoted_mem = canonical_membership_record(
+                status99.membership_log_id.expect("membership log id"),
+                vec![status99.voters.clone()],
+                status99.learners.clone(),
+                addrs99
+                    .iter()
+                    .filter(|(node_id, _)| members99.contains(node_id))
+                    .map(|(node_id, address)| PeerMemberAddress {
+                        node_id: *node_id,
+                        address: address.clone(),
+                    })
+                    .collect(),
+            );
+            tokio::time::timeout(StdDuration::from_secs(60), async {
+                loop {
+                    rt99.observe_membership(
+                        Some(promoted_mem.clone()),
+                        Some(promoted_mem.clone()),
+                    );
+                    let _ = rt99.attempt_fleet_confirm(|| {
+                        (Some(promoted_mem.clone()), Some(promoted_mem.clone()))
+                    })
+                    .await;
+                    if rr99.peer_fleet_enforced() {
+                        break;
+                    }
+                    tokio::time::sleep(StdDuration::from_millis(100)).await;
+                }
+            })
+            .await
+            .expect("99 fleet reconfirms against the promoted membership");
+            let mut session99 = Session::open(shared99.clone())
+                .await
+                .expect("99 session after migration confirmation");
+            assert_eq!(
+                session99
+                    .execute_sql("INSERT INTO t_joint VALUES (1020)")
+                    .await
+                    .expect("forwarded write must activate after migration confirmation"),
+                command("INSERT 0 1")
+            );
+            let served99_deadline = std::time::Instant::now() + StdDuration::from_secs(30);
+            loop {
+                let served = fwd_counters99.snapshot(0).served;
+                if served == served99_before + 1 {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < served99_deadline,
+                    "leader ingress must serve the activated 1020 unit over TLS exactly once: served={served} served_before={served99_before}"
+                );
+                tokio::time::sleep(StdDuration::from_millis(50)).await;
+            }
+            wait_semantic_row_of(
+                &shareds[leader_id as usize],
+                &rrs[leader_id as usize],
+                1020,
+                "leader semantic row 1020 after migration activation",
+            )
+            .await;
+            wait_semantic_row_of(
+                &shared99,
+                &rr99,
+                1020,
+                "99 semantic row 1020 after migration activation",
+            )
+            .await;
+
             // Leader change: abort the old leader's listener and shut
             // its Raft core down (09f-2 pattern), then let the
             // remaining quorum elect a new leader.
