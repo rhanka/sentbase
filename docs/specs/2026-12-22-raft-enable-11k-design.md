@@ -205,6 +205,8 @@ OPENDB_FORWARD_WRITES=on accepted if and only if
 
 accepted platform = Linux x86_64            under Q6 option A (recommended)
                   = Linux x86_64 or arm64   under Q6 options B and C
+
+both switches on simultaneously           -> refused before bind (excluded cell)
 ```
 
 Design points:
@@ -215,6 +217,13 @@ Design points:
   arm64 evidence is missing. The startup gate, the ingress and the client all call it (`config.rs:325`,
   `main.rs:262`, `forward.rs:456`, `:698`), so one edit covers them. The decision takes OS and architecture as
   arguments, so the arm64 refusal can be tested on an x86_64 host.
+- **The two switches cannot both be on.** The acceptance rule above excludes
+  the cell `OPENDB_FORWARD_WRITES=on` together with
+  `OPENDB_TEST_FORWARD_WRITES=on`: the production TLS ingress and the fixture
+  ingress both bind `OPENDB_FORWARD_ADDR`, so `validate_forwarding_gates()`
+  refuses the pair before any bind instead of letting the two listeners race
+  for the port. One ingress mode runs per process, and the origin role
+  follows the surviving switch.
 - **Join mode follows the same rule** (decision Q8). `uses_openraft()` is true for a joining node (`config.rs:241-243`),
   so `--join` with `strict` counts as Raft mode. A joining node that is armed stays pending until the fleet confirms a
   membership that contains it (mTLS spec `:647-649`).
