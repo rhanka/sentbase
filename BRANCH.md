@@ -46,6 +46,7 @@ snapshots (11k-1) and forwarding accepted under the rules above.
   - `crates/opendb-node/tests/forward_shipping_matrix.rs` (BR11k2-EX11, harness lot)
   - `tools/peer-tls-lab/**` (BR11k2-EX11, harness lot)
   - `Makefile` harness targets only (BR11k2-EX11, harness lot)
+  - `.github/workflows/ci.yml` (BR11k2-EX12, bounded shipping-matrix job only)
   - `BRANCH.md`
 - **Forbidden Paths (must not change in this branch)**:
   - `Cargo.toml`
@@ -133,6 +134,14 @@ snapshots (11k-1) and forwarding accepted under the rules above.
   (new `test-shipping-forward-matrix` wiring; no change to existing
   targets or pins). Steps H1-H7 in the Plan below. Rollback per step:
   revert that step's commits (the lot lands step by step).
+- `BR11k2-EX12` — `.github/workflows/ci.yml`, one bounded job
+  (`shipping-forward-matrix`) running only
+  `make test-shipping-forward-matrix`: the H1 startup row must be proven
+  on the release artifact, and no existing CI job runs any release
+  target (verified on `75a4d2e3`: no `release` occurrence in `ci.yml`;
+  the `test` job runs debug workspace tests, where the scaffold's
+  `CARGO_BIN_EXE_opendb-node` fallback resolves the debug binary, not
+  the release artifact). Rollback: remove the job and this declaration.
 - `BR11k2-DEROGATION-1` (gate order, rev1 point 9): the §2.3 gate
   edit (`c0700dbd`) closed the initial series, but functional
   corrections followed on the published branch — the cifix series up
