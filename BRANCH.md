@@ -255,6 +255,12 @@ snapshots (11k-1) and forwarding accepted under the rules above.
           autocommit unit; UPDATE…FROM (outside the parser grammar)
           refuses 42601 on both cells with no proposal, no forward
           attempt and no side effect.
+    - [x] H4d — Gate startup suite on the shipping binary: accepted cell
+          (strict + Raft genesis + forward on) opens the forward socket
+          with default knobs; default cell (switch off) opens none even
+          with an address configured; TLS unset/off, standalone and
+          fixture-switch cells refuse before any bind with the §2.3
+          diagnostic, no data directory and no socket.
   - [ ] H5 — Matrix §4 feature/memory + store mutex/lane + retention/
         bounded-decoding + ID-overflow rows.
   - [ ] H6 — Lab isolé §4.4: clock-rate (≥1 h), suspend/hypervisor pause,

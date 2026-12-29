@@ -2523,3 +2523,263 @@ async fn shipping_forwards_insert_select_and_refuses_unsupported_update_from() {
         sleep(Duration::from_millis(20)).await;
     }
 }
+
+/// One H4 gate cell: an isolated single-node launch of the shipping binary
+/// with a custom argument set. Fields drop in declaration order, so the
+/// child is killed and reaped before the directory is removed.
+struct GateCell {
+    node: ShippingNode,
+    data_dir: PathBuf,
+    pgwire: SocketAddr,
+    forward: SocketAddr,
+    _dir: tempfile::TempDir,
+}
+
+/// Spawn one gate cell. `tls` selects the peer TLS mode argument (None
+/// leaves it unset; "strict" also passes fresh material), `peers` adds the
+/// genesis peer maps naming the cell itself, `forward_switch` passes
+/// --forward-writes=on, and `envs` adds environment entries. All ports are
+/// reserved and released before the spawn so the cell is the only binder.
+fn spawn_gate_cell(
+    tls: Option<&str>,
+    peers: bool,
+    forward_switch: bool,
+    envs: &[(&str, &str)],
+) -> GateCell {
+    let binary = shipping_binary_path();
+    assert!(
+        binary.is_file(),
+        "shipping binary not found at {} (set OPENDB_SHIPPING_BIN to the \
+         release artifact, e.g. via make test-shipping-forward-matrix)",
+        binary.display()
+    );
+    let dir = tempfile::tempdir().expect("gate cell directory");
+    write_valid_verifier_file(dir.path());
+    let material = write_fresh_peer_tls_material(dir.path(), 0);
+    let listeners = std::array::from_fn::<_, 4, _>(|_| reserve_loopback());
+    let [peer, pgwire, health, forward] =
+        listeners.each_ref().map(|port| port.local_addr().unwrap());
+    drop(listeners);
+    let root = dir.path().join("node-0");
+    let data_dir = root.join("data");
+    fs::create_dir_all(&root).expect("create gate cell root");
+    let stdout_path = root.join("stdout.log");
+    let stderr_path = root.join("stderr.log");
+    let mut args: Vec<String> = vec![
+        "--node-id=0".to_string(),
+        format!("--data-dir={}", data_dir.display()),
+        format!("--pgwire-addr={pgwire}"),
+        format!("--health-addr={health}"),
+        "--admin-addr=127.0.0.1:0".to_string(),
+        format!("--internal-addr={peer}"),
+        format!(
+            "--pgwire-verifier-file={}",
+            dir.path().join("verifiers.json").display()
+        ),
+        "--cluster-name=prod-cluster".to_string(),
+        format!("--forward-addr={forward}"),
+    ];
+    if peers {
+        args.push(format!("--initial-peers=0={peer}"));
+        args.push(format!("--forward-peers=0={forward}"));
+    }
+    if let Some(mode) = tls {
+        args.push(format!("--peer-tls-mode={mode}"));
+        if mode == "strict" {
+            args.push(format!("--peer-tls-cert={}", material.cert.display()));
+            args.push(format!("--peer-tls-key={}", material.key.display()));
+            args.push(format!("--peer-tls-ca={}", material.ca.display()));
+        }
+    }
+    if forward_switch {
+        args.push("--forward-writes=on".to_string());
+    }
+    let mut command = Command::new(&binary);
+    command
+        .env_clear()
+        .env("RUST_LOG", "info")
+        .env("TOKIO_WORKER_THREADS", "2")
+        .env("OPENDB_WRITE_DEADLINE_MS", "10000")
+        .env("OPENDB_NOT_LEADER_RETRY_MS", "0")
+        .args(&args)
+        .stdout(Stdio::from(
+            fs::File::create(&stdout_path).expect("create stdout log"),
+        ))
+        .stderr(Stdio::from(
+            fs::File::create(&stderr_path).expect("create stderr log"),
+        ));
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    let child = command
+        .spawn()
+        .unwrap_or_else(|err| panic!("spawn shipping binary {}: {err}", binary.display()));
+    GateCell {
+        node: ShippingNode {
+            child: Some(child),
+            stdout_path,
+            stderr_path,
+        },
+        data_dir,
+        pgwire,
+        forward,
+        _dir: dir,
+    }
+}
+
+/// Wait for a running gate cell to announce its pgwire listener, failing
+/// fast on a startup error.
+fn wait_gate_cell_ready(cell: &GateCell) {
+    let deadline = Instant::now() + STARTUP_TIMEOUT;
+    loop {
+        let stdout = cell.node.stdout();
+        let stderr = cell.node.stderr();
+        assert!(
+            !stderr.starts_with("Error:") && !stderr.starts_with("error:"),
+            "{stdout}\n{stderr}"
+        );
+        if stdout.contains("pgwire listener ready") {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "gate cell never became ready: {stdout}\n{stderr}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Assert a refused gate cell: non-zero exit with the expected diagnostic,
+/// no listener announcement, no data directory and no bound socket.
+fn expect_refused_gate_cell(cell: &mut GateCell, diagnostic: &str) {
+    let status = cell.node.wait_exit(STARTUP_TIMEOUT);
+    let stdout = cell.node.stdout();
+    let stderr = cell.node.stderr();
+    assert!(
+        !status.success(),
+        "gate cell must refuse startup: stdout={stdout} stderr={stderr}"
+    );
+    assert!(
+        stderr.contains(diagnostic),
+        "missing diagnostic {diagnostic:?}: stdout={stdout} stderr={stderr}"
+    );
+    assert!(
+        !stdout.contains("pgwire listener ready"),
+        "refused cell bound pgwire: {stdout}"
+    );
+    assert!(
+        !stdout.contains("forward ingress listening")
+            && !stderr.contains("forward ingress listening"),
+        "refused cell announced a forward ingress: {stdout} {stderr}"
+    );
+    assert!(
+        !cell.data_dir.exists(),
+        "refused cell created its data directory"
+    );
+    assert!(
+        std::net::TcpStream::connect_timeout(&cell.forward, Duration::from_millis(500)).is_err(),
+        "refused cell bound the forward port"
+    );
+    assert!(
+        std::net::TcpStream::connect_timeout(&cell.pgwire, Duration::from_millis(500)).is_err(),
+        "refused cell bound the pgwire port"
+    );
+}
+
+/// H4 gate/isolation row: the §2.3 startup gate suite on the shipping
+/// binary. The accepted cell (strict TLS + Raft genesis + forwarding on)
+/// opens the forward socket with otherwise default knobs; the default cell
+/// (switch left off) serves pgwire but opens no forward socket even with
+/// an address configured; every defective cell refuses before any bind,
+/// leaves no data directory and opens no socket.
+#[tokio::test]
+async fn shipping_gate_startup_suite_opens_the_socket_only_for_the_accepted_cell() {
+    if !shipping_release_requested() {
+        return;
+    }
+    let _serial = RELEASE_SCENARIO.lock().await;
+    let gate_diagnostic = |tls_mode: &str, node_mode: &str| {
+        format!(
+            "OPENDB_FORWARD_WRITES=on is accepted only on Linux x86_64 in Raft mode with \
+             OPENDB_PEER_TLS_MODE=strict; found OPENDB_PEER_TLS_MODE={tls_mode}, \
+             node mode={node_mode}, platform=linux-x86_64"
+        )
+    };
+
+    // Accepted cell: the default knobs are sufficient to open the socket.
+    let accepted = spawn_gate_cell(Some("strict"), true, true, &[]);
+    wait_gate_cell_ready(&accepted);
+    let stdout = accepted.node.stdout();
+    assert!(
+        stdout.contains("forward ingress listening (production TLS)"),
+        "accepted cell never announced the ingress: {stdout}"
+    );
+    assert!(
+        std::net::TcpStream::connect_timeout(&accepted.forward, Duration::from_millis(500)).is_ok(),
+        "accepted cell did not open the forward socket"
+    );
+    assert!(
+        std::net::TcpStream::connect_timeout(&accepted.pgwire, Duration::from_millis(500)).is_ok(),
+        "accepted cell did not open pgwire"
+    );
+    drop(accepted);
+
+    // Default cell: identical valid configuration with the switch left at
+    // its default off. pgwire serves, but no forward socket opens even
+    // though an address is configured (note §3.10, §4 "Default opens no
+    // forward socket").
+    let defaulted = spawn_gate_cell(Some("strict"), true, false, &[]);
+    wait_gate_cell_ready(&defaulted);
+    let stdout = defaulted.node.stdout();
+    let stderr = defaulted.node.stderr();
+    assert!(
+        !stdout.contains("forward ingress listening")
+            && !stderr.contains("forward ingress listening"),
+        "default cell announced a forward ingress: {stdout} {stderr}"
+    );
+    assert!(
+        std::net::TcpStream::connect_timeout(&defaulted.forward, Duration::from_millis(500))
+            .is_err(),
+        "default cell opened the forward socket"
+    );
+    assert!(
+        std::net::TcpStream::connect_timeout(&defaulted.pgwire, Duration::from_millis(500)).is_ok(),
+        "default cell did not open pgwire"
+    );
+    drop(defaulted);
+
+    // Defective cells: each refuses before any bind with its §2.3 diagnostic.
+    let mut unset_tls = spawn_gate_cell(None, true, true, &[]);
+    expect_refused_gate_cell(&mut unset_tls, &gate_diagnostic("unset", "raft (genesis)"));
+
+    let mut off_tls = spawn_gate_cell(Some("off"), true, true, &[]);
+    expect_refused_gate_cell(&mut off_tls, &gate_diagnostic("off", "raft (genesis)"));
+
+    let mut standalone = spawn_gate_cell(Some("strict"), false, true, &[]);
+    expect_refused_gate_cell(&mut standalone, &gate_diagnostic("strict", "standalone"));
+
+    // The fixture switch is refused in the release binary, alone or
+    // together with the production switch; the shared-address diagnostic
+    // is only reachable in a fixture build.
+    let mut test_switch = spawn_gate_cell(
+        Some("strict"),
+        true,
+        false,
+        &[("OPENDB_TEST_FORWARD_WRITES", "on")],
+    );
+    expect_refused_gate_cell(
+        &mut test_switch,
+        "OPENDB_TEST_FORWARD_WRITES requires a test-forward-auth fixture build",
+    );
+
+    let mut both = spawn_gate_cell(
+        Some("strict"),
+        true,
+        true,
+        &[("OPENDB_TEST_FORWARD_WRITES", "on")],
+    );
+    expect_refused_gate_cell(
+        &mut both,
+        "OPENDB_TEST_FORWARD_WRITES requires a test-forward-auth fixture build",
+    );
+}
