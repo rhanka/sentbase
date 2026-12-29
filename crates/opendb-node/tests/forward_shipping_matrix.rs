@@ -731,3 +731,281 @@ impl Drop for Link {
         self.relay.abort();
     }
 }
+
+struct Cluster {
+    nodes: Vec<ShippingNode>,
+    launch: Vec<NodeLaunch>,
+    raft: Vec<Link>,
+    forward: Vec<Link>,
+    peer_map: String,
+    forward_map: String,
+    _dir: tempfile::TempDir,
+}
+
+async fn wait_for<T, F>(label: &str, mut probe: impl FnMut() -> F) -> T
+where
+    F: Future<Output = Option<T>>,
+{
+    timeout(STARTUP_TIMEOUT, async {
+        loop {
+            if let Some(value) = probe().await {
+                return value;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {label}"))
+}
+
+impl Cluster {
+    async fn start(size: usize, deadline_ms: u64) -> Self {
+        Self::start_with_raft(size, deadline_ms, LinkMode::Open).await
+    }
+
+    async fn start_with_raft(size: usize, deadline_ms: u64, mode: LinkMode) -> Self {
+        let dir = tempfile::tempdir().expect("scenario directory");
+        write_valid_verifier_file(dir.path());
+        let mut launch = Vec::new();
+        let mut ports = Vec::new();
+        let mut raft = Vec::new();
+        let mut forward = Vec::new();
+        for id in 0..size {
+            let listeners = std::array::from_fn::<_, 4, _>(|_| reserve_loopback());
+            let [peer, pgwire, health, ingress] =
+                listeners.each_ref().map(|port| port.local_addr().unwrap());
+            launch.push(NodeLaunch {
+                id,
+                root: dir.path().join(format!("node-{id}")),
+                peer,
+                pgwire,
+                health,
+                forward: ingress,
+                tls: write_fresh_peer_tls_material(dir.path(), id as u32),
+                deadline_ms,
+            });
+            ports.push(listeners);
+            let link = Link::start(peer).await;
+            link.set(mode);
+            raft.push(link);
+            forward.push(Link::start(ingress).await);
+        }
+        let map = |links: &[Link]| {
+            links
+                .iter()
+                .enumerate()
+                .map(|(id, link)| format!("{id}={}", link.addr))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let peer_map = map(&raft);
+        let forward_map = map(&forward);
+        let nodes = launch
+            .iter()
+            .zip(ports)
+            .map(|(node, listeners)| {
+                drop(listeners);
+                node.spawn(&peer_map, &forward_map)
+            })
+            .collect();
+        let cluster = Self {
+            nodes,
+            launch,
+            raft,
+            forward,
+            peer_map,
+            forward_map,
+            _dir: dir,
+        };
+        for node in 0..size {
+            cluster.ready(node).await;
+        }
+        cluster
+    }
+
+    async fn health(&self, node: usize, path: &str) -> Option<(bool, Vec<u8>)> {
+        timeout(Duration::from_millis(250), async {
+            let mut stream = TcpStream::connect(self.launch[node].health).await.ok()?;
+            stream
+                .write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+                .await
+                .ok()?;
+            let mut response = Vec::new();
+            stream.read_to_end(&mut response).await.ok()?;
+            let end = response
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")?;
+            Some((
+                response.starts_with(b"HTTP/1.1 200 "),
+                response.split_off(end + 4),
+            ))
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    async fn ready(&self, node: usize) {
+        let child = &self.nodes[node];
+        wait_for("pgwire listener and health endpoint", || async {
+            let logs = child.stdout();
+            let stderr = child.stderr();
+            assert!(
+                !stderr.starts_with("Error:") && !stderr.starts_with("error:"),
+                "{logs}\n{stderr}",
+            );
+            if logs.contains("pgwire listener ready") {
+                self.health(node, "/live").await.filter(|(ok, _)| *ok)
+            } else {
+                None
+            }
+        })
+        .await;
+    }
+
+    async fn status(&self, node: usize) -> Value {
+        match self.health(node, "/status").await {
+            Some((true, body)) => serde_json::from_slice(&body).expect("decode /status"),
+            _ => Value::Null,
+        }
+    }
+
+    async fn wait_for_tls_fleet(&self, nodes: &[usize]) {
+        for &node in nodes {
+            wait_for("TLS fleet confirmation", || async {
+                let status = self.status(node).await;
+                let tls = &status["peerTls"];
+                (tls["enforced"] == true && tls["fleetState"] == "confirmed").then_some(())
+            })
+            .await;
+        }
+    }
+
+    async fn leader(&self, voters: &[usize]) -> usize {
+        wait_for("elected leader for active quorum", || async {
+            let leader = self.status(voters[0]).await["raft"]["leaderId"].as_u64()? as usize;
+            if !voters.contains(&leader) {
+                return None;
+            }
+            for &voter in &voters[1..] {
+                if self.status(voter).await["raft"]["leaderId"].as_u64() != Some(leader as u64) {
+                    return None;
+                }
+            }
+            Some(leader)
+        })
+        .await
+    }
+
+    fn signal(&self, node: usize, signal: &str) {
+        let pid = self.nodes[node].child.as_ref().expect("running node").id();
+        let status = Command::new("kill")
+            .args([signal, &pid.to_string()])
+            .status()
+            .expect("signal shipping process");
+        assert!(status.success(), "{signal} failed for node {node}");
+    }
+
+    fn set_raft(&self, mode: LinkMode) {
+        for link in &self.raft {
+            link.set(mode);
+        }
+    }
+
+    async fn restart(&mut self, node: usize, deadline_ms: u64) {
+        self.nodes[node].shutdown();
+        self.launch[node].deadline_ms = deadline_ms;
+        self.nodes[node] = self.launch[node].spawn(&self.peer_map, &self.forward_map);
+        self.ready(node).await;
+    }
+
+    async fn pg(&self, node: usize) -> Pg {
+        Pg::connect(self.launch[node].pgwire).await
+    }
+
+    fn raft_state(&self, node: usize) -> Value {
+        let path = self.launch[node]
+            .root
+            .join("data/root-range/raft-state.json");
+        serde_json::from_reader(fs::File::open(&path).expect("read raft-state.json"))
+            .expect("decode persisted Raft state")
+    }
+
+    fn wal(&self, node: usize) -> Vec<u8> {
+        let path = self.launch[node].root.join("data/root-range/commit.wal");
+        match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => panic!("read WAL: {error}"),
+        }
+    }
+
+    /// Wait for a normal entry on disk. A durable append precedes the apply
+    /// witness, so it also proves that the API handoff already happened.
+    async fn append_after(&self, node: usize, before: &Value) -> (String, Value) {
+        wait_for("durable normal append", || async {
+            let state = self.raft_state(node);
+            state["logs"]
+                .as_object()
+                .unwrap()
+                .iter()
+                .find_map(|(index, entry)| {
+                    (before["logs"].get(index).is_none()
+                        && entry["payload"].get("Normal").is_some())
+                    .then(|| (index.clone(), entry.clone()))
+                })
+        })
+        .await
+    }
+
+    async fn seed(&self) -> usize {
+        let voters = (0..self.nodes.len()).collect::<Vec<_>>();
+        let leader = self.leader(&voters).await;
+        let mut pg = self.pg(leader).await;
+        pg.query("CREATE TABLE h2_items (id INT PRIMARY KEY, hits INT)")
+            .await
+            .expect_tag("CREATE TABLE");
+        pg.query("INSERT INTO h2_items VALUES (1, 0)")
+            .await
+            .expect_tag("INSERT 0 1");
+        self.expect_rows(&voters, HITS, &["0"]).await;
+        for node in voters {
+            assert!(
+                !self.wal(node).is_empty(),
+                "missing initialized WAL on node {node}"
+            );
+        }
+        leader
+    }
+
+    async fn expect_rows(&self, nodes: &[usize], sql: &str, expected: &[&str]) {
+        for &node in nodes {
+            let mut pg = self.pg(node).await;
+            timeout(STARTUP_TIMEOUT, async {
+                loop {
+                    let reply = pg.query(sql).await;
+                    if reply.error.is_none()
+                        && reply
+                            .rows
+                            .iter()
+                            .map(String::as_str)
+                            .eq(expected.iter().copied())
+                    {
+                        break;
+                    }
+                    sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("node {node} did not expose {expected:?} for {sql}"));
+        }
+    }
+}
+
+fn shipping_release_requested() -> bool {
+    std::env::var_os("OPENDB_SHIPPING_BIN").is_some_and(|path| !path.is_empty())
+}
+
+const ONE_HIT: &str = "UPDATE h2_items SET hits = hits + 1 WHERE id = 1";
+const HITS: &str = "SELECT hits FROM h2_items WHERE id = 1";
+const ALL: &[usize] = &[0, 1, 2];

@@ -211,7 +211,7 @@ snapshots (11k-1) and forwarding accepted under the rules above.
     - [x] Share the certificate authority and configure independent node processes.
     - [x] Drive pgwire sessions with SCRAM and collect SQLSTATEs and result rows.
     - [x] Control Raft and forwarding traffic between shipping processes.
-    - [ ] Observe elections, persisted Raft entries, WAL and replica publication.
+    - [x] Observe elections, persisted Raft entries, WAL and replica publication.
     - [ ] Exercise stale results across failover and replacement of an uncommitted entry.
     - [ ] Exercise proposal-lane saturation, a connected timeout and disconnect after append.
     - [ ] Exercise 500 ms TLS transit, exhausted submission budget and zero retry.
