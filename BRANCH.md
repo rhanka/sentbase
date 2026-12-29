@@ -227,6 +227,8 @@ snapshots (11k-1) and forwarding accepted under the rules above.
           results and transaction replay, plus the internal Raft frame cap.
     - [x] H3b — Wait for the exact successor and forward attempt count in
           the shipping health snapshots after CI run 52484378917.
+    - [x] H3d — Require stable leader and term agreement after the fences
+          partition heals, before stopping the original successor.
     - [ ] Replay in CI. The H3 report records the remaining power-loss,
           reader timing, rejection redelivery and shipping frame STOPs.
   - [ ] H4 — Matrix §4 transactions + promotion + gate/isolation +

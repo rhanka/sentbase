@@ -26,6 +26,8 @@ use tokio::{
 
 const NODE_BIN: &str = env!("CARGO_BIN_EXE_opendb-node");
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+// The shipping node publishes cached health snapshots once a second.
+const HEALTH_SAMPLE_INTERVAL: Duration = Duration::from_millis(1_100);
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const ITERATIONS: u32 = 4096;
 const SALT: &[u8] = &[7; 16];
@@ -884,17 +886,9 @@ impl Cluster {
     }
 
     async fn leader(&self, voters: &[usize]) -> usize {
-        self.wait_for_leader(voters, None).await
-    }
-
-    async fn wait_for_leader(&self, voters: &[usize], expected: Option<usize>) -> usize {
-        let label = match expected {
-            Some(leader) => format!("voters {voters:?} to report leader {leader}"),
-            None => "elected leader for active quorum".to_owned(),
-        };
-        wait_for(&label, || async {
+        wait_for("elected leader for active quorum", || async {
             let leader = self.status(voters[0]).await["raft"]["leaderId"].as_u64()? as usize;
-            if !voters.contains(&leader) || expected.is_some_and(|expected| leader != expected) {
+            if !voters.contains(&leader) {
                 return None;
             }
             for &voter in &voters[1..] {
@@ -905,6 +899,41 @@ impl Cluster {
             Some(leader)
         })
         .await
+    }
+
+    async fn wait_for_stable_leader(&self, voters: &[usize]) {
+        let mut samples = [Vec::new(), Vec::new()];
+        timeout(STARTUP_TIMEOUT, async {
+            loop {
+                samples.swap(0, 1);
+                let [previous, latest] = &mut samples;
+                latest.clear();
+                for &node in voters {
+                    let leader = self.status(node).await["raft"]["leaderId"].as_u64();
+                    // /status has no term; pair its leader with the persisted vote.
+                    let state = self.raft_state(node);
+                    let vote = &state["vote"];
+                    latest.push((node, leader, vote.clone()));
+                }
+                let (_, leader, vote) = &latest[0];
+                let agreed = leader.is_some_and(|leader| voters.contains(&(leader as usize)))
+                    && vote["leader_id"]["term"].is_u64()
+                    && vote["leader_id"]["node_id"].as_u64() == *leader
+                    && vote["committed"] == true
+                    && latest.iter().all(|(_, id, v)| id == leader && v == vote);
+                if agreed && latest == previous {
+                    break;
+                }
+                sleep(HEALTH_SAMPLE_INTERVAL).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "rows and WAL converged but voters {voters:?} did not agree on a stable leader; \
+                 samples (node, reported leader, persisted vote): {samples:?}"
+            )
+        });
     }
 
     fn signal(&self, node: usize, signal: &str) {
@@ -1186,9 +1215,9 @@ async fn shipping_fences_stale_answers_across_failover_and_leadership_recovery()
     }
     let before_regain = cluster.raft_state(old);
 
-    // The current successor goes offline. Only the old node can reach the
-    // other active voter. That voter cannot campaign through the old ingress.
-    cluster.wait_for_leader(ALL, Some(next)).await;
+    // Wait for leadership to settle after healing before stopping the original
+    // successor. The other active voter cannot campaign through the old ingress.
+    cluster.wait_for_stable_leader(ALL).await;
     cluster.raft[old].set(LinkMode::Cut);
     cluster.signal(next, "-STOP");
     let remaining = ALL
