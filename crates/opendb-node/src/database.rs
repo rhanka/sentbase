@@ -9045,15 +9045,27 @@ mod session_txn {
             // automatic resubmission; DryRun -> definite 57P03
             // "forward transport failed" with no effect.
             let executed_units = Arc::new(AtomicUsize::new(0));
+            // Rev2 point 11: record each handler's real outcome before
+            // the delayed (lost) response, so the commit's issue is
+            // verified directly instead of inferred from the counter
+            // and the final row alone.
+            let handler_outcomes: Arc<std::sync::Mutex<Vec<ForwardOutcome>>> =
+                Arc::new(std::sync::Mutex::new(Vec::new()));
             let leader_handler_shared = new_leader_shared.clone();
             let executed_counter = Arc::clone(&executed_units);
+            let outcomes_counter = Arc::clone(&handler_outcomes);
             let delaying_handler: opendb_consensus::forward::TlsForwardHandler =
                 Arc::new(move |envelope| {
                     let shared = leader_handler_shared.clone();
                     let executed = executed_counter.clone();
+                    let outcomes = outcomes_counter.clone();
                     Box::pin(async move {
                         executed.fetch_add(1, Ordering::SeqCst);
                         let outcome = shared.execute_tls_forward_unit(envelope).await;
+                        outcomes
+                            .lock()
+                            .unwrap_or_else(|err| err.into_inner())
+                            .push(outcome.clone());
                         tokio::time::sleep(StdDuration::from_secs(6)).await;
                         outcome
                     })
@@ -9094,10 +9106,13 @@ mod session_txn {
             })
             .await
             .expect("new leader fleet reconfirms before lost-response forwards");
+            // Rev2 point 11: the dry-run inserts key 1011, distinct
+            // from the commit key 1010 below, so the single surviving
+            // row can never be misattributed between the two units.
             let dry_unit = LeaderUnit {
                 clock_micros: 123,
                 statements: vec![UnitStatement::Sql(
-                    "INSERT INTO t_joint VALUES (1010)".to_owned(),
+                    "INSERT INTO t_joint VALUES (1011)".to_owned(),
                 )],
                 expect: Some(Vec::new()),
                 mode: UnitMode::DryRun,
@@ -9120,6 +9135,43 @@ mod session_txn {
                 Some("57P03")
             );
             assert_eq!(crate::database::default_sqlstate(&dry_err), "42601");
+            // Rev2 point 11: prove the dry-run had no effect BEFORE the
+            // commit is dispatched. Its handler already executed the
+            // unit (real outcome recorded: Completed, no log entry),
+            // yet neither its key 1011 nor the commit key 1010 exists
+            // on the new leader.
+            let dry_outcomes_deadline =
+                std::time::Instant::now() + StdDuration::from_secs(30);
+            loop {
+                let recorded = handler_outcomes
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .len();
+                if recorded >= 1 {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < dry_outcomes_deadline,
+                    "dry-run handler outcome must be recorded before the commit: recorded={recorded}"
+                );
+                tokio::time::sleep(StdDuration::from_millis(50)).await;
+            }
+            let dry_outcomes = handler_outcomes
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .clone();
+            assert!(
+                matches!(dry_outcomes[0], ForwardOutcome::Completed { .. }),
+                "dry-run handler outcome must be Completed without a log entry, got {:?}",
+                dry_outcomes[0]
+            );
+            let leader_ids_dry = semantic_ids_of(&new_leader_shared).await;
+            assert!(
+                leader_ids_dry
+                    .as_ref()
+                    .is_some_and(|ids| !ids.contains(&1011) && !ids.contains(&1010)),
+                "dry-run must write nothing on the new leader: {leader_ids_dry:?}"
+            );
             let origin_committed_before_loss = shareds[regression_follower as usize]
                 .forwarding_status(false, None)
                 .expect("origin status before lost commit")
@@ -9144,6 +9196,44 @@ mod session_txn {
                 2,
                 "exactly the dry-run and commit units reached the leader handler"
             );
+            // Rev2 point 11: verify the commit's real handler issue, not
+            // only the counter and the surviving row — it must be a
+            // Committed INSERT 0 1, never a rejection (for example a
+            // duplicate key) hidden behind the lost response.
+            let commit_outcomes_deadline =
+                std::time::Instant::now() + StdDuration::from_secs(30);
+            loop {
+                let recorded = handler_outcomes
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .len();
+                if recorded >= 2 {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < commit_outcomes_deadline,
+                    "commit handler outcome must be recorded: recorded={recorded}"
+                );
+                tokio::time::sleep(StdDuration::from_millis(50)).await;
+            }
+            let commit_outcomes = handler_outcomes
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .clone();
+            assert_eq!(commit_outcomes.len(), 2, "exactly two handler outcomes");
+            match &commit_outcomes[1] {
+                ForwardOutcome::Committed { results, .. } => assert!(
+                    results.iter().any(|result| matches!(
+                        result,
+                        opendb_consensus::write_unit::ForwardResult::Command { tag }
+                            if tag == "INSERT 0 1"
+                    )),
+                    "lost-response commit must really insert once, got results={results:?}"
+                ),
+                other => panic!(
+                    "lost-response commit handler outcome must be Committed, got {other:?}"
+                ),
+            }
             // Effect verified without resubmission (11i pattern): the
             // commit landed exactly once on the new leader, the origin
             // recorded outcome-unknown without committing, and the
