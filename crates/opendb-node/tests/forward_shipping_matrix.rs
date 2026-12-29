@@ -643,3 +643,91 @@ impl Pg {
         self.response().await
     }
 }
+
+#[derive(Clone, Copy)]
+enum LinkMode {
+    Open,
+    Cut,
+    UplinkDelay(Duration),
+}
+
+/// A byte relay outside the node. TLS stays end to end. Changing a mode
+/// closes existing sockets, including cached Raft streams.
+struct Link {
+    addr: SocketAddr,
+    mode: watch::Sender<LinkMode>,
+    relay: JoinHandle<()>,
+}
+
+impl Link {
+    async fn start(target: SocketAddr) -> Self {
+        let listener = AsyncListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind relay");
+        let addr = listener.local_addr().unwrap();
+        let (mode, rx) = watch::channel(LinkMode::Open);
+        let relay = tokio::spawn(async move {
+            let mut streams = JoinSet::new();
+            loop {
+                tokio::select! {
+                    accepted = listener.accept() => {
+                        let (mut incoming, _) = accepted.expect("accept relay stream");
+                        let mut mode = rx.clone();
+                        let current = *mode.borrow_and_update();
+                        if matches!(current, LinkMode::Cut) {
+                            continue;
+                        }
+                        streams.spawn(async move {
+                            tokio::select! {
+                                biased;
+                                _ = mode.changed() => {}
+                                _ = async {
+                                    if let Ok(mut outgoing) = TcpStream::connect(target).await {
+                                        let _ = incoming.set_nodelay(true);
+                                        let _ = outgoing.set_nodelay(true);
+                                        match current {
+                                            LinkMode::UplinkDelay(delay) => {
+                                                let (mut from_client, mut to_client) = incoming.split();
+                                                let (mut from_node, mut to_node) = outgoing.split();
+                                                let uplink = async {
+                                                    let mut buffer = [0; 16 * 1024];
+                                                    loop {
+                                                        let len = from_client.read(&mut buffer).await?;
+                                                        if len == 0 {
+                                                            return std::io::Result::Ok(());
+                                                        }
+                                                        sleep(delay).await;
+                                                        to_node.write_all(&buffer[..len]).await?;
+                                                    }
+                                                };
+                                                tokio::select! {
+                                                    _ = uplink => {}
+                                                    _ = tokio::io::copy(&mut from_node, &mut to_client) => {}
+                                                }
+                                            }
+                                            _ => {
+                                                let _ = tokio::io::copy_bidirectional(&mut incoming, &mut outgoing).await;
+                                            }
+                                        }
+                                    }
+                                } => {}
+                            }
+                        });
+                    }
+                    Some(result) = streams.join_next() => result.expect("relay task"),
+                }
+            }
+        });
+        Self { addr, mode, relay }
+    }
+
+    fn set(&self, mode: LinkMode) {
+        self.mode.send_replace(mode);
+    }
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        self.relay.abort();
+    }
+}
