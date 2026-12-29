@@ -261,6 +261,12 @@ snapshots (11k-1) and forwarding accepted under the rules above.
           with an address configured; TLS unset/off, standalone and
           fixture-switch cells refuse before any bind with the §2.3
           diagnostic, no data directory and no socket.
+    - [x] H4e — Promotion executable steps: baseline forwarded write, old
+          leader disconnected (frozen log/WAL), local + forwarded writes on
+          the successor, old leader reintegrated, former follower promoted
+          and serving read+write, full convergence. Membership steps
+          (3→4, joint consensus, removal, learner reintegration/promotion)
+          have no shipping control path: STOPs in the H4 report.
   - [ ] H5 — Matrix §4 feature/memory + store mutex/lane + retention/
         bounded-decoding + ID-overflow rows.
   - [ ] H6 — Lab isolé §4.4: clock-rate (≥1 h), suspend/hypervisor pause,

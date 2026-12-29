@@ -2783,3 +2783,145 @@ async fn shipping_gate_startup_suite_opens_the_socket_only_for_the_accepted_cell
         "OPENDB_TEST_FORWARD_WRITES requires a test-forward-auth fixture build",
     );
 }
+
+/// H4 promotion row, executable steps: writes and forwarding survive each
+/// leadership step — a baseline forwarded write, the old leader
+/// disconnected, a local write and a forwarded write on the successor, the
+/// old leader reintegrated, and a former follower promoted to leader
+/// serving its next read and write. Membership changes (3→4, joint
+/// consensus, peer removal, learner reintegration, learner promotion) have
+/// no shipping control path and are recorded as STOPs in the H4 report.
+#[tokio::test]
+async fn shipping_writes_and_forwarding_survive_each_leadership_step() {
+    if !shipping_release_requested() {
+        return;
+    }
+    let _serial = RELEASE_SCENARIO.lock().await;
+    let cluster = Cluster::start(3, 4_000).await;
+    let first = cluster.seed().await;
+    let follower_a = (first + 1) % 3;
+    let follower_b = (first + 2) % 3;
+    cluster.wait_for_tls_fleet(ALL).await;
+
+    // Step 0 — baseline: a forwarded write from a follower commits.
+    let mut origin = cluster.pg(follower_a).await;
+    origin
+        .query("INSERT INTO h2_items VALUES (10, 1)")
+        .await
+        .expect_tag("INSERT 0 1");
+    cluster
+        .expect_applied_rows(ALL, "SELECT id FROM h2_items ORDER BY id", &[1, 10])
+        .await;
+
+    // Step 1 — the old leader is disconnected: SIGSTOP plus a cut relay.
+    // A local write on the successor commits on the surviving quorum while
+    // the isolated leader's log and WAL stay frozen.
+    let old_wal = cluster.wal(first);
+    let old_log = cluster.raft_state(first)["logs"].clone();
+    cluster.raft[first].set(LinkMode::Cut);
+    cluster.signal(first, "-STOP");
+    let pair = [follower_a, follower_b];
+    let second = cluster.leader(&pair).await;
+    cluster
+        .pg(second)
+        .await
+        .query("INSERT INTO h2_items VALUES (11, 1)")
+        .await
+        .expect_tag("INSERT 0 1");
+    cluster
+        .expect_applied_rows(&pair, "SELECT id FROM h2_items ORDER BY id", &[1, 10, 11])
+        .await;
+    assert_eq!(cluster.wal(first), old_wal, "isolated leader WAL moved");
+    assert_eq!(
+        cluster.raft_state(first)["logs"],
+        old_log,
+        "isolated leader log moved"
+    );
+
+    // Step 2 — forwarding across the change: the surviving follower
+    // forwards a write to the successor and records the commit counter.
+    let other = if second == follower_a {
+        follower_b
+    } else {
+        follower_a
+    };
+    let committed_before = wait_for("origin commit counter sample", || async {
+        cluster.status(other).await["forwarding"]["origin"]["committed"].as_u64()
+    })
+    .await;
+    let mut forwarded = cluster.pg(other).await;
+    forwarded
+        .query("INSERT INTO h2_items VALUES (12, 1)")
+        .await
+        .expect_tag("INSERT 0 1");
+    cluster
+        .expect_applied_rows(
+            &pair,
+            "SELECT id FROM h2_items ORDER BY id",
+            &[1, 10, 11, 12],
+        )
+        .await;
+    wait_for(
+        "forwarded commit counter on the surviving follower",
+        || async {
+            (cluster.status(other).await["forwarding"]["origin"]["committed"].as_u64()
+                == Some(committed_before + 1))
+            .then_some(())
+        },
+    )
+    .await;
+
+    // Step 3 — the old leader is reintegrated and catches up, then the
+    // current leader is disconnected so the remaining pair promotes a new
+    // leader, which serves its next read and write; both survivors observe
+    // the commit.
+    cluster.signal(first, "-CONT");
+    cluster.raft[first].set(LinkMode::Open);
+    cluster
+        .expect_applied_rows(ALL, "SELECT id FROM h2_items ORDER BY id", &[1, 10, 11, 12])
+        .await;
+    cluster.raft[second].set(LinkMode::Cut);
+    cluster.signal(second, "-STOP");
+    let survivors = [first, other];
+    let third = cluster.leader(&survivors).await;
+    cluster
+        .expect_rows(
+            third,
+            "SELECT id FROM h2_items ORDER BY id",
+            &["1", "10", "11", "12"],
+        )
+        .await;
+    cluster
+        .pg(third)
+        .await
+        .query("INSERT INTO h2_items VALUES (13, 1)")
+        .await
+        .expect_tag("INSERT 0 1");
+    cluster
+        .expect_applied_rows(
+            &survivors,
+            "SELECT id FROM h2_items ORDER BY id",
+            &[1, 10, 11, 12, 13],
+        )
+        .await;
+
+    // Step 4 — healing the stopped leader converges every replica on
+    // identical bytes and equal applied group counts.
+    cluster.signal(second, "-CONT");
+    cluster.raft[second].set(LinkMode::Open);
+    cluster
+        .expect_applied_rows(
+            ALL,
+            "SELECT id FROM h2_items ORDER BY id",
+            &[1, 10, 11, 12, 13],
+        )
+        .await;
+    let wal = cluster.wal(third);
+    for &node in ALL {
+        assert_eq!(cluster.wal(node), wal, "node {node}");
+    }
+    let count = cluster.raft_state(third)["applied_normal_count"]
+        .as_u64()
+        .unwrap();
+    cluster.assert_record_count(ALL, count);
+}
