@@ -2925,3 +2925,195 @@ async fn shipping_writes_and_forwarding_survive_each_leadership_step() {
         .unwrap();
     cluster.assert_record_count(ALL, count);
 }
+
+/// H4 replay isolation row: ordered publication and unique replay.
+/// Phase 1 publishes four sequenced literal writes (alternating local and
+/// forwarded) and requires every replica to expose each step's value, hold
+/// exactly one more applied group and grow its WAL by appending only.
+/// Phase 2 restarts every replica and requires byte-identical WALs, equal
+/// applied counts and boundaries (no group applied twice), then one more
+/// forwarded write applying exactly once. Phase 3 fences DO, DDL and an
+/// insert into an auto-rowid (sequence-default) table inside an explicit
+/// transaction with 0A000 before any proposal, with zero side effects.
+#[tokio::test]
+async fn shipping_replay_publishes_in_order_and_applies_each_group_once() {
+    if !shipping_release_requested() {
+        return;
+    }
+    let _serial = RELEASE_SCENARIO.lock().await;
+    let mut cluster = Cluster::start(3, 4_000).await;
+    let leader = cluster.seed().await;
+    let follower = (leader + 1) % 3;
+    cluster.wait_for_tls_fleet(ALL).await;
+    let base_count = cluster.raft_state(leader)["applied_normal_count"]
+        .as_u64()
+        .unwrap();
+
+    // Phase 1 — ordered publication.
+    let mut local = cluster.pg(leader).await;
+    let mut forwarded = cluster.pg(follower).await;
+    let mut previous_wals: Vec<Vec<u8>> = ALL.iter().map(|&node| cluster.wal(node)).collect();
+    for step in 1..=4_i64 {
+        let sql = format!("UPDATE h2_items SET hits = {step} WHERE id = 1");
+        if step % 2 == 1 {
+            local.query(&sql).await.expect_tag("UPDATE 1");
+        } else {
+            forwarded.query(&sql).await.expect_tag("UPDATE 1");
+        }
+        cluster.expect_applied_rows(ALL, HITS, &[step]).await;
+        cluster.assert_record_count(ALL, base_count + step as u64);
+        for (index, &node) in ALL.iter().enumerate() {
+            let wal = cluster.wal(node);
+            assert!(
+                wal.len() > previous_wals[index].len(),
+                "node {node} WAL did not grow at step {step}"
+            );
+            assert_eq!(
+                &wal[..previous_wals[index].len()],
+                &previous_wals[index][..],
+                "node {node} WAL rewrote its prefix at step {step}"
+            );
+            previous_wals[index] = wal;
+        }
+    }
+    let wal = cluster.wal(leader);
+    for &node in ALL {
+        assert_eq!(cluster.wal(node), wal, "node {node}");
+    }
+
+    // Phase 2 — unique replay across a full restart.
+    let counts_before: Vec<u64> = ALL
+        .iter()
+        .map(|&node| {
+            cluster.raft_state(node)["applied_normal_count"]
+                .as_u64()
+                .unwrap()
+        })
+        .collect();
+    let wals_before: Vec<Vec<u8>> = ALL.iter().map(|&node| cluster.wal(node)).collect();
+    let wal_lens_before: Vec<u64> = ALL
+        .iter()
+        .map(|&node| {
+            cluster.raft_state(node)["applied_wal_len"]
+                .as_u64()
+                .unwrap()
+        })
+        .collect();
+    cluster.restart_all().await;
+    let leader = cluster.wait_for_stable_leader(ALL).await;
+    cluster.wait_for_tls_fleet(ALL).await;
+    for (index, &node) in ALL.iter().enumerate() {
+        assert_eq!(
+            cluster.wal(node),
+            wals_before[index],
+            "node {node} WAL changed across restart"
+        );
+        assert_eq!(
+            cluster.raft_state(node)["applied_normal_count"].as_u64(),
+            Some(counts_before[index]),
+            "node {node} re-applied a group across restart"
+        );
+        assert_eq!(
+            cluster.raft_state(node)["applied_wal_len"].as_u64(),
+            Some(wal_lens_before[index]),
+            "node {node} WAL boundary moved across restart"
+        );
+    }
+    cluster.expect_applied_rows(ALL, HITS, &[4]).await;
+    // One more forwarded write applies exactly once more and extends the
+    // pre-restart bytes.
+    let origin = if leader == follower {
+        (follower + 1) % 3
+    } else {
+        follower
+    };
+    let mut post = cluster.pg(origin).await;
+    post.write("UPDATE h2_items SET hits = 5 WHERE id = 1", "UPDATE 1")
+        .await;
+    cluster.expect_applied_rows(ALL, HITS, &[5]).await;
+    cluster.assert_record_count(ALL, counts_before[0] + 1);
+    let wal = cluster.wal(leader);
+    for (index, &node) in ALL.iter().enumerate() {
+        assert_eq!(cluster.wal(node), wal, "node {node}");
+        assert!(
+            wal.starts_with(&wals_before[index]),
+            "node {node} WAL does not extend its pre-restart bytes"
+        );
+    }
+
+    // Phase 3 — replay isolation fences (note §4): statements outside the
+    // transaction-replay allowlist are refused with 0A000 before any
+    // proposal, the block fails, and nothing lands. The heap table carries
+    // the synthetic __opendb_rowid column with the AutoRowId
+    // monotonic-counter default (the engine's sequence-style default).
+    cluster
+        .pg(leader)
+        .await
+        .query("CREATE TABLE h4_heap (v INT)")
+        .await
+        .expect_tag("CREATE TABLE");
+    for (label, statement) in [
+        (
+            "DO block",
+            "DO $$ BEGIN CREATE TABLE h4_do (id INT PRIMARY KEY); END $$",
+        ),
+        ("DDL", "CREATE TABLE h4_ddl (id INT PRIMARY KEY)"),
+        ("auto-rowid insert", "INSERT INTO h4_heap VALUES (1)"),
+    ] {
+        let before_logs = cluster.raft_state(leader)["logs"].clone();
+        let before_wals: Vec<Vec<u8>> = ALL.iter().map(|&node| cluster.wal(node)).collect();
+        let mut session = cluster.pg(origin).await;
+        session.query("BEGIN").await.expect_tag("BEGIN");
+        let reply = session.query(statement).await;
+        reply.expect_state("0A000");
+        assert!(
+            reply
+                .message
+                .as_deref()
+                .is_some_and(|message| message.contains("transaction replay")),
+            "{label}: {reply:?}"
+        );
+        // The failed block refuses further statements and COMMIT rolls back.
+        session
+            .query("SELECT hits FROM h2_items WHERE id = 1")
+            .await
+            .expect_state("25P02");
+        session.query("COMMIT").await.expect_tag("ROLLBACK");
+        // No proposal and no side effect: logs and WALs are unchanged.
+        assert_eq!(
+            cluster.raft_state(leader)["logs"],
+            before_logs,
+            "{label} appended an entry"
+        );
+        for (index, &node) in ALL.iter().enumerate() {
+            assert_eq!(
+                cluster.wal(node),
+                before_wals[index],
+                "{label}: node {node}"
+            );
+        }
+    }
+
+    // The refused objects never existed: creating them now succeeds, and
+    // the heap table accepts an autocommit insert, so the fence is the
+    // transaction-replay gate, not a broken feature.
+    cluster
+        .pg(leader)
+        .await
+        .query("CREATE TABLE h4_do (id INT PRIMARY KEY)")
+        .await
+        .expect_tag("CREATE TABLE");
+    cluster
+        .pg(leader)
+        .await
+        .query("CREATE TABLE h4_ddl (id INT PRIMARY KEY)")
+        .await
+        .expect_tag("CREATE TABLE");
+    let mut heap = cluster.pg(origin).await;
+    heap.query("INSERT INTO h4_heap VALUES (2)")
+        .await
+        .expect_tag("INSERT 0 1");
+    cluster
+        .expect_applied_rows(ALL, "SELECT v FROM h4_heap ORDER BY v", &[2])
+        .await;
+}

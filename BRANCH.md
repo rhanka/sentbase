@@ -267,6 +267,12 @@ snapshots (11k-1) and forwarding accepted under the rules above.
           and serving read+write, full convergence. Membership steps
           (3→4, joint consensus, removal, learner reintegration/promotion)
           have no shipping control path: STOPs in the H4 report.
+    - [x] H4f — Replay isolation: ordered publication of sequenced local +
+          forwarded writes (per-step values, +1 group, append-only WAL),
+          unique replay across a full restart (byte-identical WALs, equal
+          counts/boundaries, one more write applies once), and 0A000
+          fences for DO/DDL/auto-rowid inserts inside an explicit
+          transaction (no proposal, failed block, zero side effects).
   - [ ] H5 — Matrix §4 feature/memory + store mutex/lane + retention/
         bounded-decoding + ID-overflow rows.
   - [ ] H6 — Lab isolé §4.4: clock-rate (≥1 h), suspend/hypervisor pause,
