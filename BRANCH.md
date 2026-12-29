@@ -34,6 +34,7 @@ snapshots (11k-1) and forwarding accepted under the rules above.
   - `crates/opendb-node/src/pgwire.rs` (BR11k2-EX7)
   - `docs/specs/2026-12-19-raft-peer-mtls-design.md` (BR11k2-EX8)
   - `Makefile` (BR11k2-EX9)
+  - `docs/specs/2026-12-22-raft-enable-11k-design.md` (BR11k2-EX10, §2.3 only)
   - `crates/opendb-node/src/health.rs` (BR11k2-EX1)
   - `crates/opendb-consensus/src/forward.rs` (BR11k2-EX2)
   - `crates/opendb-node/tests/fixtures/status-current.json` (BR11k2-EX3)
@@ -114,6 +115,13 @@ snapshots (11k-1) and forwarding accepted under the rules above.
   with `openssl CLI is required ... No such file or directory`).
   Rollback: remove the package from `TOOLCHAIN_APK` (the image tag
   changes back).
+- `BR11k2-EX10` — `docs/specs/2026-12-22-raft-enable-11k-design.md`, §2.3
+  only: record the rev1 priority rule for the double-switch cell
+  (production `OPENDB_FORWARD_WRITES=on` together with fixture
+  `OPENDB_TEST_FORWARD_WRITES=on` excluded and refused before bind; a
+  single ingress mode per process) in the forwarding gate acceptance
+  rule (rev2 point 1). No other design passage changes. Rollback:
+  revert the §2.3 hunks with this declaration.
 - `BR11k2-DEROGATION-1` (gate order, rev1 point 9): the §2.3 gate
   edit (`c0700dbd`) closed the initial series, but functional
   corrections followed on the published branch — the cifix series up
@@ -144,6 +152,16 @@ snapshots (11k-1) and forwarding accepted under the rules above.
         rev1 point 8: joint in-process TLS rows and the wire ErrorResponse
         test delivered; a shipping-binary §4 harness is out of lot scope.
   - [x] §4.4 joint in-process test with causal proofs (rev1 points 5–6).
+  - [ ] rev2 bounded corrections (points 1, 2, 5, 6, 10, 11) and PR body
+        refresh (point 12): point 1 design §2.3 cell exclusion (EX10);
+        point 2 explicit advertise equal to the default preserved plus a
+        real in-process admission with bind distinct from the announced
+        address; point 5 install provenance correlated to the published
+        install index; point 6 migration sequence with fleet enforcement
+        and forwarding already armed; point 10 startup-bind test bounded
+        to Linux x86_64 with child kill/reap on timeout; point 11
+        distinct dry-run/commit keys with no-effect proof and real
+        handler outcome.
   - [ ] `make measure-forward-tls`, lab evidence (candidate rule) —
         measurements, lab and soak are outside the rev1 verdict scope.
   - [ ] Replay all evidence after the last change — CI on the final head
