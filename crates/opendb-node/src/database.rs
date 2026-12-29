@@ -7733,7 +7733,9 @@ mod session_txn {
             // snapshot on each poll (the round-6 sibling pattern:
             // follower visibility via the local projection, never a
             // follower autocommit SELECT).
-            let mut database = crate::database::Database::attach(shared.clone()).await.ok()?;
+            let mut database = crate::database::Database::attach(shared.clone())
+                .await
+                .ok()?;
             let statement = opendb_sql::parser::parse_at(
                 "SELECT * FROM t_joint ORDER BY id",
                 opendb_sql::executor::now_micros(),
@@ -8332,8 +8334,11 @@ mod session_txn {
             assert!(!changed, "same material must not publish a new generation");
             assert!(leader_rt.peer_auth_enforced());
             // Rev1 point 6: a reload carrying changed material (anchor
-            // bundle extended with the leaf as an extra anchor, same
-            // identity/key) must publish exactly one new generation.
+            // bundle extended with a second CA anchor, same leaf chain
+            // and key) must publish exactly one new generation. The
+            // extra anchor must be a CA certificate: every anchor
+            // requires cA=true + keyCertSign, so the leaf itself
+            // (CA:FALSE) is rejected as InvalidTrustAnchor.
             let generation_before = leader_rt.material_generation();
             let changed_cert_chain =
                 crate::pem_file::read_certificates(&src.join(format!("node-{leader_id}.pem")))
@@ -8341,7 +8346,9 @@ mod session_txn {
             let changed_key = crate::pem_file::read_private_key(&key_copy).expect("read key again");
             let mut changed_anchors =
                 crate::pem_file::read_certificates(&src.join("ca.pem")).expect("read ca again");
-            changed_anchors.extend(changed_cert_chain.clone());
+            let other_ca = crate::pem_file::read_certificates(&src.join("other-ca.pem"))
+                .expect("read other ca");
+            changed_anchors.extend(other_ca);
             let changed_raw = RawLocalMaterial::validate_for_load(
                 changed_cert_chain,
                 changed_key,
