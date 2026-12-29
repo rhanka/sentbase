@@ -235,6 +235,10 @@ snapshots (11k-1) and forwarding accepted under the rules above.
           quorum and compare its applied WAL with every healed voter.
     - [x] H3e — Confirm scan-worker release with a fenced no-op, then
           submit one recovery key and verify one applied record.
+    - [x] H3fix — Retry the exact 57P03 root-range bootstrap-pending reply
+          in the shared shipping write helper with a bounded poll of the
+          write outcome (explicit last-Reply failure on bound); no other
+          sqlstate masked, no scenario line touched.
     - [ ] Replay in CI. The H3 report records the remaining power-loss,
           reader timing, rejection redelivery and shipping frame STOPs.
   - [ ] H4 — Matrix §4 transactions + promotion + gate/isolation +

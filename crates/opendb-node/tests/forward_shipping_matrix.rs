@@ -29,6 +29,10 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 // The shipping node publishes cached health snapshots once a second.
 const HEALTH_SAMPLE_INTERVAL: Duration = Duration::from_millis(1_100);
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+// Exact product message of the retryable root-range bootstrap refusal
+// (`ROOT_BOOTSTRAP_PENDING` in database.rs), matched in full so the write
+// retry below never masks another sqlstate or message.
+const ROOT_BOOTSTRAP_PENDING: &str = "root range bootstrap is pending. Retry the write.";
 const ITERATIONS: u32 = 4096;
 const SALT: &[u8] = &[7; 16];
 static RELEASE_SCENARIO: Mutex<()> = Mutex::const_new(());
@@ -476,6 +480,14 @@ impl Reply {
         assert_eq!(self.error.as_deref(), Some(state), "{self:?}");
         assert_eq!(self.tag, None, "{self:?}");
     }
+
+    // The exact retryable refusal while the root range bootstrap commit is
+    // still pending: SQLSTATE 57P03 with the full product message. Nothing
+    // else is retried; any other error reply keeps failing immediately.
+    fn is_bootstrap_pending(&self) -> bool {
+        self.error.as_deref() == Some("57P03")
+            && self.message.as_deref() == Some(ROOT_BOOTSTRAP_PENDING)
+    }
 }
 
 impl Pg {
@@ -647,6 +659,34 @@ impl Pg {
     async fn query(&mut self, sql: &str) -> Reply {
         self.submit(sql).await;
         self.response().await
+    }
+
+    /// Write expecting a success tag. A fresh cluster can elect its leader
+    /// before the root range bootstrap commit lands (the product retries that
+    /// commit in the background every second); until then it refuses writes
+    /// with the exact retryable 57P03 bootstrap-pending reply. Poll the write
+    /// outcome itself, never a fixed wait, until it succeeds or the bound
+    /// expires; the bound failure reports the last reply. Any other reply
+    /// keeps the immediate `expect_tag` failure unchanged.
+    async fn write(&mut self, sql: &str, tag: &str) {
+        let mut last = None;
+        let outcome = timeout(STARTUP_TIMEOUT, async {
+            loop {
+                let reply = self.query(sql).await;
+                if !reply.is_bootstrap_pending() {
+                    return reply;
+                }
+                last = Some(reply);
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        let reply = outcome.unwrap_or_else(|_| {
+            panic!(
+                "write {sql:?} still bootstrap-pending after {STARTUP_TIMEOUT:?}; last reply: {last:?}"
+            )
+        });
+        reply.expect_tag(tag);
     }
 }
 
@@ -1024,12 +1064,13 @@ impl Cluster {
         let voters = (0..self.nodes.len()).collect::<Vec<_>>();
         let leader = self.leader(&voters).await;
         let mut pg = self.pg(leader).await;
-        pg.query("CREATE TABLE h2_items (id INT PRIMARY KEY, hits INT)")
-            .await
-            .expect_tag("CREATE TABLE");
-        pg.query("INSERT INTO h2_items VALUES (1, 0)")
-            .await
-            .expect_tag("INSERT 0 1");
+        pg.write(
+            "CREATE TABLE h2_items (id INT PRIMARY KEY, hits INT)",
+            "CREATE TABLE",
+        )
+        .await;
+        pg.write("INSERT INTO h2_items VALUES (1, 0)", "INSERT 0 1")
+            .await;
         self.expect_rows(leader, HITS, &["0"]).await;
         self.expect_applied_rows(&voters, HITS, &[0]).await;
         for node in voters {
