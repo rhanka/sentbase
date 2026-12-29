@@ -2150,3 +2150,141 @@ async fn shipping_large_sql_scan_expires_without_appending_and_releases_the_work
         .await;
     cluster.assert_record_count(&[0], before["applied_normal_count"].as_u64().unwrap() + 1);
 }
+
+// ---------------------------------------------------------------------------
+// H4 rows (brief 11k2-h4). Every scenario below runs against the release
+// binary selected by make test-shipping-forward-matrix via
+// OPENDB_SHIPPING_BIN and takes the scenario lock, so the matrix stays
+// serial. Expected outcomes derive from the product source at this head;
+// no local build or test stands in for the CI run.
+// ---------------------------------------------------------------------------
+
+/// H4 transactions row, commit half: a multi-statement transaction opened
+/// on a follower is dispatched statement by statement as dry runs that
+/// replay the whole prefix on the leader, then committed across a leader
+/// change. The successor replays the prefix, matches every earlier result
+/// and commits the group exactly once; an intervening write on a disjoint
+/// key does not fence it.
+#[tokio::test]
+async fn shipping_commits_a_forwarded_transaction_across_a_leader_change() {
+    if !shipping_release_requested() {
+        return;
+    }
+    let _serial = RELEASE_SCENARIO.lock().await;
+    // Five voters keep the origin outside the election that replaces the
+    // leader mid-transaction (the H3 old-leader topology), so the COMMIT
+    // is forwarded to the successor instead of executing on the origin.
+    let voters: Vec<usize> = (0..5).collect();
+    let cluster = Cluster::start(voters.len(), 4_000).await;
+    let old = cluster.seed().await;
+    let origin = (old + 1) % voters.len();
+    let others: Vec<usize> = voters
+        .iter()
+        .copied()
+        .filter(|&node| node != old && node != origin)
+        .collect();
+    cluster.wait_for_tls_fleet(&voters).await;
+    let base_count = cluster.raft_state(old)["applied_normal_count"]
+        .as_u64()
+        .unwrap();
+    let mut client = cluster.pg(origin).await;
+
+    // BEGIN buffers locally; each following statement is dispatched as a
+    // dry run carrying the whole prefix plus the earlier results as
+    // evidence, so the read observes the transaction's own tentative write.
+    client.query("BEGIN").await.expect_tag("BEGIN");
+    client
+        .query("INSERT INTO h2_items VALUES (2, 5)")
+        .await
+        .expect_tag("INSERT 0 1");
+    let read = client.query("SELECT hits FROM h2_items WHERE id = 2").await;
+    assert_eq!(read.error, None, "{read:?}");
+    assert_eq!(read.rows, ["5"], "{read:?}");
+    client
+        .query("UPDATE h2_items SET hits = 6 WHERE id = 2")
+        .await
+        .expect_tag("UPDATE 1");
+    let zero =
+        json!({"attempted": 0, "committed": 0, "rejected": 0, "notSent": 0, "outcomeUnknown": 0});
+    let mut expected = zero.clone();
+    expected["attempted"] = json!(3);
+    wait_for("three dry-run forward attempts", || async {
+        let status = cluster.status(origin).await;
+        (status["forwarding"]["origin"].clone() == expected).then_some(())
+    })
+    .await;
+
+    // Replace the leader while the transaction is open. The origin is
+    // stopped with the old leader so the remaining three voters elect the
+    // successor without it.
+    let old_wal = cluster.wal(old);
+    let old_log = cluster.raft_state(old)["logs"].clone();
+    cluster.raft[old].set(LinkMode::Cut);
+    cluster.raft[origin].set(LinkMode::Cut);
+    cluster.signal(old, "-STOP");
+    cluster.signal(origin, "-STOP");
+    let next = cluster.leader(&others).await;
+    // An intervening write on a disjoint key commits on the successor; the
+    // open transaction's evidence covers only its own statements' results.
+    cluster
+        .pg(next)
+        .await
+        .query("INSERT INTO h2_items VALUES (3, 8)")
+        .await
+        .expect_tag("INSERT 0 1");
+    cluster
+        .expect_applied_rows(&others, "SELECT id FROM h2_items ORDER BY id", &[1, 3])
+        .await;
+    assert_eq!(cluster.wal(old), old_wal, "isolated leader WAL moved");
+    assert_eq!(
+        cluster.raft_state(old)["logs"],
+        old_log,
+        "isolated leader log moved"
+    );
+
+    // Heal the origin: it catches up, adopts the successor and confirms the
+    // TLS fleet again before the COMMIT is dispatched.
+    cluster.signal(origin, "-CONT");
+    cluster.raft[origin].set(LinkMode::Open);
+    cluster
+        .expect_applied_rows(&[origin], "SELECT id FROM h2_items ORDER BY id", &[1, 3])
+        .await;
+    let running: Vec<usize> = voters.iter().copied().filter(|&node| node != old).collect();
+    let commit_target = cluster.wait_for_stable_leader(&running).await;
+    cluster.wait_for_tls_fleet(&[origin]).await;
+
+    // The COMMIT unit carries the full prefix and every earlier result. The
+    // target replays it, matches the evidence and commits one group; the
+    // origin waits for its own publication of that log ID before answering.
+    client.query("COMMIT").await.expect_tag("COMMIT");
+    let forwarded = commit_target != origin;
+    let mut expected = zero.clone();
+    expected["attempted"] = json!(if forwarded { 4 } else { 3 });
+    expected["committed"] = json!(if forwarded { 1 } else { 0 });
+    wait_for("commit outcome counters on the origin", || async {
+        let status = cluster.status(origin).await;
+        (status["forwarding"]["origin"].clone() == expected).then_some(())
+    })
+    .await;
+    cluster
+        .expect_applied_rows(&running, "SELECT id FROM h2_items ORDER BY id", &[1, 2, 3])
+        .await;
+    cluster
+        .expect_applied_rows(&running, "SELECT hits FROM h2_items WHERE id = 2", &[6])
+        .await;
+    // One intervening group plus one transaction group: the whole
+    // multi-statement transaction is a single Raft entry.
+    cluster.assert_record_count(&running, base_count + 2);
+
+    // Healing the old leader converges every replica on identical bytes.
+    cluster.signal(old, "-CONT");
+    cluster.raft[old].set(LinkMode::Open);
+    cluster
+        .expect_applied_rows(&voters, "SELECT id FROM h2_items ORDER BY id", &[1, 2, 3])
+        .await;
+    cluster.assert_record_count(&voters, base_count + 2);
+    let wal = cluster.wal(next);
+    for &node in &voters {
+        assert_eq!(cluster.wal(node), wal, "node {node}");
+    }
+}

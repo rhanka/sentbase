@@ -243,6 +243,10 @@ snapshots (11k-1) and forwarding accepted under the rules above.
           reader timing, rejection redelivery and shipping frame STOPs.
   - [ ] H4 — Matrix §4 transactions + promotion + gate/isolation +
         replay-isolation rows.
+    - [x] H4a — Forwarded multi-statement transaction (mixed read/write)
+          commits exactly once across a leader change: per-statement dry-run
+          prefix evidence, disjoint intervening write, single Raft group,
+          origin counters, convergence on identical WALs.
   - [ ] H5 — Matrix §4 feature/memory + store mutex/lane + retention/
         bounded-decoding + ID-overflow rows.
   - [ ] H6 — Lab isolé §4.4: clock-rate (≥1 h), suspend/hypervisor pause,
