@@ -1,23 +1,49 @@
-// Lot H1 (BR11k2-EX11): shipping-binary forward matrix scaffold — a
-// scenario launcher over the real `opendb-node` binary. The binary
-// path resolves from `OPENDB_SHIPPING_BIN` when set (the
-// `test-shipping-forward-matrix` make target points it at the release
-// artifact), else the `CARGO_BIN_EXE_opendb-node` fallback cargo
-// provides. Later lots (H2-H5) add matrix rows on this launcher; H1
-// proves the startup-7400 row on the release artifact (rev2 point 7
-// artifact volet, enablement design §4.4 startup row).
+// Shipping forwarding matrix (BR11k2-EX11). The startup test also runs
+// on Cargo's binary. The §4 scenarios require the release binary
+// supplied by make test-shipping-forward-matrix via OPENDB_SHIPPING_BIN.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 use std::{
     fs,
-    net::TcpListener,
+    net::{SocketAddr, TcpListener},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     time::{Duration, Instant},
 };
 
+use base64::{Engine, engine::general_purpose::STANDARD};
+use ring::{digest, hmac, pbkdf2};
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener as AsyncListener, TcpStream},
+    sync::{Mutex, watch},
+    task::{JoinHandle, JoinSet},
+    time::{sleep, timeout},
+};
+
 const NODE_BIN: &str = env!("CARGO_BIN_EXE_opendb-node");
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
+const ITERATIONS: u32 = 4096;
+const SALT: &[u8] = &[7; 16];
+static RELEASE_SCENARIO: Mutex<()> = Mutex::const_new(());
+
+fn salted_password() -> [u8; 32] {
+    let mut salted = [0; 32];
+    pbkdf2::derive(
+        pbkdf2::PBKDF2_HMAC_SHA256,
+        ITERATIONS.try_into().expect("nonzero SCRAM iterations"),
+        SALT,
+        b"shipping-matrix-fixture",
+        &mut salted,
+    );
+    salted
+}
+
+fn sign(key: &[u8], bytes: &[u8]) -> hmac::Tag {
+    hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, key), bytes)
+}
 
 fn shipping_binary_path() -> PathBuf {
     match std::env::var_os("OPENDB_SHIPPING_BIN") {
@@ -28,12 +54,22 @@ fn shipping_binary_path() -> PathBuf {
 
 fn write_valid_verifier_file(dir: &Path) -> PathBuf {
     let path = dir.join("verifiers.json");
-    let json = concat!(
-        r#"{"iterations":4096,"#,
-        r#""dummy_key":"CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk=","#,
-        r#""users":[{"user":"alice","verifier":"SCRAM-SHA-256$4096:BwcHBwcHBwcHBwcHBwcHBw==$AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=:AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI="}]}"#,
+    let salted = salted_password();
+    let client_key = sign(&salted, b"Client Key");
+    let stored_key = digest::digest(&digest::SHA256, client_key.as_ref());
+    let server_key = sign(&salted, b"Server Key");
+    let verifier = format!(
+        "SCRAM-SHA-256${ITERATIONS}:{}${}:{}",
+        STANDARD.encode(SALT),
+        STANDARD.encode(stored_key.as_ref()),
+        STANDARD.encode(server_key.as_ref()),
     );
-    fs::write(&path, json).expect("write verifier file");
+    let document = json!({
+        "iterations": ITERATIONS,
+        "dummy_key": STANDARD.encode([9_u8; 32]),
+        "users": [{"user": "alice", "verifier": verifier}],
+    });
+    fs::write(&path, document.to_string()).expect("write verifier file");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -43,12 +79,8 @@ fn write_valid_verifier_file(dir: &Path) -> PathBuf {
     path
 }
 
-fn free_loopback_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("reserve ephemeral port")
-        .local_addr()
-        .expect("ephemeral addr")
-        .port()
+fn reserve_loopback() -> TcpListener {
+    TcpListener::bind("127.0.0.1:0").expect("reserve ephemeral port")
 }
 
 fn run_openssl(args: &[&str], step: &str) {
@@ -70,7 +102,7 @@ fn run_openssl(args: &[&str], step: &str) {
     );
 }
 
-/// Fresh peer TLS material for one node, valid at system time: a P-256
+/// A fresh peer TLS leaf and a scenario-wide CA, valid at system time: a P-256
 /// CA (3650 days) and the node's leaf (89 days; `validate_leaf_profile`
 /// rejects lifetimes over 90 days), all in `dir` because production
 /// strict-mode validation requires cert, key and CA in one directory.
@@ -128,50 +160,52 @@ fn write_fresh_peer_tls_material(dir: &Path, node_id: u32) -> PeerTlsMaterial {
     let node_cn = format!("/CN={node_name}");
     let leaf_serial = format!("0x{:x}", 0x110_u32 + node_id);
 
-    run_openssl(
-        &[
-            "ecparam",
-            "-name",
-            "prime256v1",
-            "-genkey",
-            "-noout",
-            "-out",
-            &ca_key_arg,
-        ],
-        "ecparam CA key",
-    );
-    run_openssl(
-        &[
-            "req",
-            "-new",
-            "-key",
-            &ca_key_arg,
-            "-subj",
-            "/CN=opendb-11c-cluster-ca",
-            "-out",
-            &ca_csr_arg,
-        ],
-        "CA CSR",
-    );
-    run_openssl(
-        &[
-            "x509",
-            "-req",
-            "-in",
-            &ca_csr_arg,
-            "-signkey",
-            &ca_key_arg,
-            "-days",
-            "3650",
-            "-set_serial",
-            "0x100",
-            "-extfile",
-            &ca_ext_arg,
-            "-out",
-            &ca_cert_arg,
-        ],
-        "self-signed CA certificate",
-    );
+    if !ca_cert.exists() {
+        run_openssl(
+            &[
+                "ecparam",
+                "-name",
+                "prime256v1",
+                "-genkey",
+                "-noout",
+                "-out",
+                &ca_key_arg,
+            ],
+            "ecparam CA key",
+        );
+        run_openssl(
+            &[
+                "req",
+                "-new",
+                "-key",
+                &ca_key_arg,
+                "-subj",
+                "/CN=opendb-11c-cluster-ca",
+                "-out",
+                &ca_csr_arg,
+            ],
+            "CA CSR",
+        );
+        run_openssl(
+            &[
+                "x509",
+                "-req",
+                "-in",
+                &ca_csr_arg,
+                "-signkey",
+                &ca_key_arg,
+                "-days",
+                "3650",
+                "-set_serial",
+                "0x100",
+                "-extfile",
+                &ca_ext_arg,
+                "-out",
+                &ca_cert_arg,
+            ],
+            "self-signed CA certificate",
+        );
+    }
     run_openssl(
         &[
             "ecparam",
@@ -250,63 +284,74 @@ fn write_fresh_peer_tls_material(dir: &Path, node_id: u32) -> PeerTlsMaterial {
 /// with production forwarding on, isolated environment, ephemeral
 /// ports. The child is killed and reaped on timeout and on drop, so a
 /// failed row never leaks the binary.
-#[allow(dead_code)] // peer_addr is read by the H2+ matrix rows.
 struct ShippingNode {
     child: Option<Child>,
-    peer_addr: String,
     stdout_path: PathBuf,
     stderr_path: PathBuf,
 }
 
-impl ShippingNode {
-    fn spawn(
-        dir: &Path,
-        node_id: u32,
-        binary: &Path,
-        verifier_file: &Path,
-        material: &PeerTlsMaterial,
-        forward_addr: &str,
-    ) -> Self {
-        let peer_addr = format!("127.0.0.1:{}", free_loopback_port());
-        let node_name = format!("node-{node_id}");
-        let stdout_path = dir.join(format!("{node_name}-stdout.log"));
-        let stderr_path = dir.join(format!("{node_name}-stderr.log"));
-        let stdout_file = fs::File::create(&stdout_path).expect("create stdout log");
-        let stderr_file = fs::File::create(&stderr_path).expect("create stderr log");
+struct NodeLaunch {
+    id: usize,
+    root: PathBuf,
+    peer: SocketAddr,
+    pgwire: SocketAddr,
+    health: SocketAddr,
+    forward: SocketAddr,
+    tls: PeerTlsMaterial,
+    deadline_ms: u64,
+}
 
-        let child = Command::new(binary)
+impl NodeLaunch {
+    fn spawn(&self, initial_peers: &str, forward_peers: &str) -> ShippingNode {
+        let binary = shipping_binary_path();
+        let stdout_path = self.root.join("stdout.log");
+        let stderr_path = self.root.join("stderr.log");
+        fs::create_dir_all(&self.root).expect("create node directory");
+        let child = Command::new(&binary)
             .env_clear()
             .env("RUST_LOG", "info")
+            .env("TOKIO_WORKER_THREADS", "2")
+            .env("OPENDB_WRITE_DEADLINE_MS", self.deadline_ms.to_string())
+            .env("OPENDB_NOT_LEADER_RETRY_MS", "0")
             .args([
-                format!("--node-id={node_id}"),
-                format!("--data-dir={}", dir.join(&node_name).join("data").display()),
-                "--pgwire-addr=127.0.0.1:0".to_string(),
-                "--health-addr=127.0.0.1:0".to_string(),
+                format!("--node-id={}", self.id),
+                format!("--data-dir={}", self.root.join("data").display()),
+                format!("--pgwire-addr={}", self.pgwire),
+                format!("--health-addr={}", self.health),
                 "--admin-addr=127.0.0.1:0".to_string(),
-                format!("--internal-addr={peer_addr}"),
-                format!("--initial-peers={node_id}={peer_addr}"),
-                format!("--pgwire-verifier-file={}", verifier_file.display()),
+                format!("--internal-addr={}", self.peer),
+                format!("--initial-peers={initial_peers}"),
+                format!(
+                    "--pgwire-verifier-file={}",
+                    self.root.join("../verifiers.json").display()
+                ),
                 "--peer-tls-mode=strict".to_string(),
                 "--cluster-name=prod-cluster".to_string(),
-                format!("--peer-tls-cert={}", material.cert.display()),
-                format!("--peer-tls-key={}", material.key.display()),
-                format!("--peer-tls-ca={}", material.ca.display()),
+                format!("--peer-tls-cert={}", self.tls.cert.display()),
+                format!("--peer-tls-key={}", self.tls.key.display()),
+                format!("--peer-tls-ca={}", self.tls.ca.display()),
                 "--forward-writes=on".to_string(),
-                format!("--forward-addr={forward_addr}"),
+                format!("--forward-addr={}", self.forward),
+                format!("--forward-peers={forward_peers}"),
             ])
-            .stdout(Stdio::from(stdout_file))
-            .stderr(Stdio::from(stderr_file))
+            .stdout(Stdio::from(
+                fs::File::create(&stdout_path).expect("create stdout log"),
+            ))
+            .stderr(Stdio::from(
+                fs::File::create(&stderr_path).expect("create stderr log"),
+            ))
             .spawn()
             .unwrap_or_else(|err| panic!("spawn shipping binary {}: {err}", binary.display()));
 
-        Self {
+        ShippingNode {
             child: Some(child),
-            peer_addr,
             stdout_path,
             stderr_path,
         }
     }
+}
 
+impl ShippingNode {
     /// Wait for exit up to `timeout`; on timeout the child is killed
     /// and reaped before panicking (rev2 point 10 discipline).
     fn wait_exit(&mut self, timeout: Duration) -> ExitStatus {
@@ -367,15 +412,22 @@ fn startup_fails_with_bind_error_when_forward_port_7400_is_occupied() {
     );
     let held_forward = TcpListener::bind("127.0.0.1:7400").expect("reserve port 7400");
     let temp_dir = tempfile::tempdir().expect("create temp dir");
-    let verifier_file = write_valid_verifier_file(temp_dir.path());
-    let material = write_fresh_peer_tls_material(temp_dir.path(), 0);
-    let mut node = ShippingNode::spawn(
-        temp_dir.path(),
-        0,
-        &binary,
-        &verifier_file,
-        &material,
-        "127.0.0.1:7400",
+    write_valid_verifier_file(temp_dir.path());
+    let peer = reserve_loopback();
+    let launch = NodeLaunch {
+        id: 0,
+        root: temp_dir.path().join("node-0"),
+        peer: peer.local_addr().unwrap(),
+        pgwire: "127.0.0.1:0".parse().unwrap(),
+        health: "127.0.0.1:0".parse().unwrap(),
+        forward: held_forward.local_addr().unwrap(),
+        tls: write_fresh_peer_tls_material(temp_dir.path(), 0),
+        deadline_ms: 10_000,
+    };
+    drop(peer);
+    let mut node = launch.spawn(
+        &format!("0={}", launch.peer),
+        &format!("0={}", launch.forward),
     );
 
     let status = node.wait_exit(STARTUP_TIMEOUT);

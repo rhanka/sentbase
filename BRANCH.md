@@ -205,7 +205,17 @@ snapshots (11k-1) and forwarding accepted under the rules above.
         release-artifact proof itself runs in CI at the conductor's
         single push.
   - [ ] H2 — Matrix §4 fences + queue/clock rows on the shipping binary
-        (manual elections, controllable network, paused clock as needed).
+        External process, network and deadline checks run on the release artifact
+        at the conductor’s single push. The H2 report records the internal
+        scheduling and clock checks that still require hooks.
+    - [x] Share the certificate authority and configure independent node processes.
+    - [ ] Drive pgwire sessions with SCRAM and collect SQLSTATEs and result rows.
+    - [ ] Control Raft and forwarding traffic between shipping processes.
+    - [ ] Observe elections, persisted Raft entries, WAL and replica publication.
+    - [ ] Exercise stale results across failover and replacement of an uncommitted entry.
+    - [ ] Exercise proposal-lane saturation, a connected timeout and disconnect after append.
+    - [ ] Exercise 500 ms TLS transit, exhausted submission budget and zero retry.
+    - [ ] Exercise SQL scan cancellation and record the deterministic gaps in the H2 report.
   - [ ] H3 — Matrix §4 durability (power-loss fault layer) + dispositions
         + limits/IDs rows.
   - [ ] H4 — Matrix §4 transactions + promotion + gate/isolation +
