@@ -43,6 +43,9 @@ snapshots (11k-1) and forwarding accepted under the rules above.
   - `crates/opendb-operator/tests/fixtures/status-nested-additive.json` (BR11k2-EX4)
   - `tests/cluster/forward-writes.test.ts`
   - `tests/cluster/snapshot-join.test.ts`
+  - `crates/opendb-node/tests/forward_shipping_matrix.rs` (BR11k2-EX11, harness lot)
+  - `tools/peer-tls-lab/**` (BR11k2-EX11, harness lot)
+  - `Makefile` harness targets only (BR11k2-EX11, harness lot)
   - `BRANCH.md`
 - **Forbidden Paths (must not change in this branch)**:
   - `Cargo.toml`
@@ -122,6 +125,14 @@ snapshots (11k-1) and forwarding accepted under the rules above.
   single ingress mode per process) in the forwarding gate acceptance
   rule (rev2 point 1). No other design passage changes. Rollback:
   revert the §2.3 hunks with this declaration.
+- `BR11k2-EX11` — harness lot (owner option B, 29/12): the §4
+  shipping-binary matrix (forwarding note §4) and §4.4 lab rows must run
+  BEFORE the merge of this PR. Declared paths: new integration test
+  `crates/opendb-node/tests/forward_shipping_matrix.rs`, lab tooling
+  under `tools/peer-tls-lab/**`, and Makefile harness targets only
+  (new `test-shipping-forward-matrix` wiring; no change to existing
+  targets or pins). Steps H1-H7 in the Plan below. Rollback per step:
+  revert that step's commits (the lot lands step by step).
 - `BR11k2-DEROGATION-1` (gate order, rev1 point 9): the §2.3 gate
   edit (`c0700dbd`) closed the initial series, but functional
   corrections followed on the published branch — the cifix series up
@@ -174,6 +185,25 @@ snapshots (11k-1) and forwarding accepted under the rules above.
         measurements, lab and soak are outside the rev1 verdict scope.
   - [ ] Replay all evidence after the last change — CI on the final head
         after the single rev1 push (DEROGATION-1).
+- [ ] **Lot H — Shipping harness + lab (owner option B, before merge)**
+  - [x] H0 — Cadrage: this section + `BR11k2-EX11`; rev4 APPROVE-BORNÉ on
+        bounded points (5/6 closed, `4f50597d`).
+  - [ ] H1 — Shipping runner scaffold: release-binary scenario launcher
+        (production TLS material generated fresh, isolated env) +
+        startup-7400 row on the release artifact (rev2 point 7 volet).
+  - [ ] H2 — Matrix §4 fences + queue/clock rows on the shipping binary
+        (manual elections, controllable network, paused clock as needed).
+  - [ ] H3 — Matrix §4 durability (power-loss fault layer) + dispositions
+        + limits/IDs rows.
+  - [ ] H4 — Matrix §4 transactions + promotion + gate/isolation +
+        replay-isolation rows.
+  - [ ] H5 — Matrix §4 feature/memory + store mutex/lane + retention/
+        bounded-decoding + ID-overflow rows.
+  - [ ] H6 — Lab isolé §4.4: clock-rate (≥1 h), suspend/hypervisor pause,
+        connection-cut faults 100×3 unique keys, `measure-forward-tls`
+        recorded; soak 24 h mixed writes.
+  - [ ] H7 — Final cross-family re-read on the complete candidate;
+        owner validation of `BR11k2-DEROGATION-1` at the final ask.
 - [ ] **Lot N — Final validation**
   - [ ] `make check`
   - [ ] PR body = this `BRANCH.md`; CI green on the PR.
