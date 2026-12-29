@@ -209,7 +209,7 @@ snapshots (11k-1) and forwarding accepted under the rules above.
         at the conductor’s single push. The H2 report records the internal
         scheduling and clock checks that still require hooks.
     - [x] Share the certificate authority and configure independent node processes.
-    - [ ] Drive pgwire sessions with SCRAM and collect SQLSTATEs and result rows.
+    - [x] Drive pgwire sessions with SCRAM and collect SQLSTATEs and result rows.
     - [ ] Control Raft and forwarding traffic between shipping processes.
     - [ ] Observe elections, persisted Raft entries, WAL and replica publication.
     - [ ] Exercise stale results across failover and replacement of an uncommitted entry.

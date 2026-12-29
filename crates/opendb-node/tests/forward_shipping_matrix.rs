@@ -449,3 +449,197 @@ fn startup_fails_with_bind_error_when_forward_port_7400_is_occupied() {
     );
     drop(held_forward);
 }
+
+struct Pg(TcpStream);
+
+#[derive(Debug, Default)]
+struct Reply {
+    error: Option<String>,
+    message: Option<String>,
+    tag: Option<String>,
+    rows: Vec<String>,
+    closed: bool,
+}
+
+impl Reply {
+    fn expect_tag(&self, tag: &str) {
+        assert_eq!(self.error, None, "{self:?}");
+        assert_eq!(self.tag.as_deref(), Some(tag), "{self:?}");
+    }
+
+    fn expect_state(&self, state: &str) {
+        assert_eq!(self.error.as_deref(), Some(state), "{self:?}");
+        assert_eq!(self.tag, None, "{self:?}");
+    }
+}
+
+impl Pg {
+    async fn connect(addr: SocketAddr) -> Self {
+        timeout(IO_TIMEOUT, async {
+            let mut pg = Self(TcpStream::connect(addr).await.expect("connect pgwire"));
+            pg.0.set_nodelay(true).expect("disable Nagle");
+            let startup = b"\0\x03\0\0user\0alice\0database\0opendb\0\0";
+            pg.0.write_u32((startup.len() + 4) as u32).await.unwrap();
+            pg.0.write_all(startup).await.unwrap();
+            pg.authenticate().await;
+            pg
+        })
+        .await
+        .expect("pgwire startup deadline")
+    }
+
+    async fn send(&mut self, tag: u8, body: &[u8]) {
+        let mut frame = vec![tag];
+        frame.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+        frame.extend_from_slice(body);
+        timeout(IO_TIMEOUT, self.0.write_all(&frame))
+            .await
+            .expect("pgwire send deadline")
+            .expect("write pgwire frame");
+    }
+
+    async fn frame(&mut self) -> Option<(u8, Vec<u8>)> {
+        let tag = match self.0.read_u8().await {
+            Ok(tag) => tag,
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return None,
+            Err(error) => panic!("read pgwire message tag: {error}"),
+        };
+        let len = self.0.read_u32().await.expect("pgwire frame length");
+        assert!(
+            (4..=1024 * 1024).contains(&len),
+            "pgwire frame length {len}"
+        );
+        let mut payload = vec![0; len as usize - 4];
+        self.0
+            .read_exact(&mut payload)
+            .await
+            .expect("pgwire payload");
+        Some((tag, payload))
+    }
+
+    async fn auth_frame(&mut self, kind: u32) -> Vec<u8> {
+        let (tag, payload) = self.frame().await.expect("authentication frame");
+        assert_eq!(tag, b'R', "{}", String::from_utf8_lossy(&payload));
+        assert!(payload.starts_with(&kind.to_be_bytes()), "{payload:?}");
+        payload[4..].to_vec()
+    }
+
+    async fn authenticate(&mut self) {
+        use ring::rand::{SecureRandom, SystemRandom};
+
+        let mechanisms = self.auth_frame(10).await;
+        assert!(
+            mechanisms
+                .split(|&byte| byte == 0)
+                .any(|name| name == b"SCRAM-SHA-256")
+        );
+        let mut nonce_bytes = [0; 18];
+        SystemRandom::new()
+            .fill(&mut nonce_bytes)
+            .expect("client nonce");
+        let nonce = STANDARD.encode(nonce_bytes);
+        let first_bare = format!("n=alice,r={nonce}");
+        let first = format!("n,,{first_bare}");
+        let mut initial = b"SCRAM-SHA-256\0".to_vec();
+        initial.extend_from_slice(&(first.len() as u32).to_be_bytes());
+        initial.extend_from_slice(first.as_bytes());
+        self.send(b'p', &initial).await;
+
+        let challenge = String::from_utf8(self.auth_frame(11).await).expect("SCRAM server first");
+        let mut fields = challenge.split(',');
+        let server_nonce = fields.next().unwrap().strip_prefix("r=").unwrap();
+        assert!(server_nonce.starts_with(&nonce) && server_nonce.len() > nonce.len());
+        assert_eq!(
+            fields.next().unwrap(),
+            format!("s={}", STANDARD.encode(SALT))
+        );
+        assert_eq!(fields.next().unwrap(), format!("i={ITERATIONS}"));
+
+        let final_bare = format!("c=biws,r={server_nonce}");
+        let transcript = format!("{first_bare},{challenge},{final_bare}");
+        let salted = salted_password();
+        let client_key = sign(&salted, b"Client Key");
+        let stored_key = digest::digest(&digest::SHA256, client_key.as_ref());
+        let signature = sign(stored_key.as_ref(), transcript.as_bytes());
+        let proof: Vec<u8> = client_key
+            .as_ref()
+            .iter()
+            .zip(signature.as_ref())
+            .map(|(&key, &signature)| key ^ signature)
+            .collect();
+        self.send(
+            b'p',
+            format!("{final_bare},p={}", STANDARD.encode(proof)).as_bytes(),
+        )
+        .await;
+
+        let server_key = sign(&salted, b"Server Key");
+        let server_proof = sign(server_key.as_ref(), transcript.as_bytes());
+        assert_eq!(
+            self.auth_frame(12).await,
+            format!("v={}", STANDARD.encode(server_proof.as_ref())).into_bytes()
+        );
+        assert!(self.auth_frame(0).await.is_empty());
+        loop {
+            let (tag, payload) = self.frame().await.expect("ReadyForQuery");
+            assert_ne!(tag, b'E', "{}", String::from_utf8_lossy(&payload));
+            if tag == b'Z' {
+                return;
+            }
+        }
+    }
+
+    async fn submit(&mut self, sql: &str) {
+        let mut body = sql.as_bytes().to_vec();
+        body.push(0);
+        self.send(b'Q', &body).await;
+    }
+
+    async fn response(&mut self) -> Reply {
+        timeout(IO_TIMEOUT, async {
+            let mut reply = Reply::default();
+            while let Some((tag, payload)) = self.frame().await {
+                match tag {
+                    b'Z' => return reply,
+                    b'C' => {
+                        reply.tag = Some(
+                            String::from_utf8_lossy(&payload[..payload.len() - 1]).into_owned(),
+                        )
+                    }
+                    b'D' => {
+                        // All H2 reads ask for a single non-null text-format column.
+                        assert_eq!(payload[..2], [0, 1]);
+                        let len = u32::from_be_bytes(payload[2..6].try_into().unwrap()) as usize;
+                        assert_eq!(payload.len(), len + 6);
+                        reply
+                            .rows
+                            .push(String::from_utf8(payload[6..].to_vec()).unwrap());
+                    }
+                    b'E' => {
+                        for field in payload
+                            .split(|&byte| byte == 0)
+                            .filter(|field| !field.is_empty())
+                        {
+                            let value = || String::from_utf8_lossy(&field[1..]).into_owned();
+                            match field[0] {
+                                b'C' => reply.error = Some(value()),
+                                b'M' => reply.message = Some(value()),
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            reply.closed = true;
+            reply
+        })
+        .await
+        .expect("pgwire query deadline")
+    }
+
+    async fn query(&mut self, sql: &str) -> Reply {
+        self.submit(sql).await;
+        self.response().await
+    }
+}
