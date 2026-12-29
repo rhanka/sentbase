@@ -203,7 +203,7 @@ async fn node_main() -> anyhow::Result<()> {
         health_addr = %config.health_addr,
         admin_addr = %config.admin_addr,
         internal_addr = %config.internal_addr,
-        advertise_addr = %config.advertise_addr,
+        advertise_addr = %config.effective_advertise_addr(),
         bootstrap_node_id = config.bootstrap_node_id,
         "starting opendb node"
     );

@@ -61,8 +61,12 @@ pub struct NodeConfig {
     #[arg(long, env = "OPENDB_INTERNAL_ADDR", default_value = "0.0.0.0:7000")]
     pub internal_addr: SocketAddr,
 
-    #[arg(long, env = "OPENDB_ADVERTISE_ADDR", default_value = DEFAULT_ADVERTISE_ADDR)]
-    pub advertise_addr: String,
+    /// Advertised peer address (D-22), distinct from the bind address
+    /// (`internal_addr`). `None` means the flag/env was absent; an
+    /// explicit value equal to the default is preserved as `Some`
+    /// (rev2 point 2: absence is a sentinel distinct from the value).
+    #[arg(long, env = "OPENDB_ADVERTISE_ADDR")]
+    pub advertise_addr: Option<String>,
 
     #[arg(long, env = "OPENDB_INITIAL_PEERS", value_parser = parse_initial_peers_value, default_value = "")]
     pub initial_peers: InitialPeers,
@@ -244,17 +248,26 @@ impl NodeConfig {
         !self.initial_peers.0.is_empty()
     }
 
-    /// Explicitly configured advertised address (`OPENDB_ADVERTISE_ADDR`
-    /// set to a non-default value), distinct from the bind address
+    /// Explicitly configured advertised address (any explicitly set
+    /// `OPENDB_ADVERTISE_ADDR` value, including one equal to the
+    /// default, rev2 point 2), distinct from the bind address
     /// (`internal_addr`): the address a joiner stamps into its outbound
     /// `PeerHello` for D-22 candidate evidence (rev1 point 2). `None`
-    /// keeps the listen-address fallback. Never added to the bootstrap
-    /// peer list.
+    /// (flag/env absent or blank) keeps the listen-address fallback.
+    /// Never added to the bootstrap peer list.
     pub fn configured_advertise_addr(&self) -> Option<String> {
-        if self.advertise_addr != DEFAULT_ADVERTISE_ADDR && !self.advertise_addr.trim().is_empty() {
-            Some(self.advertise_addr.clone())
-        } else {
-            None
+        self.advertise_addr
+            .clone()
+            .filter(|value| !value.trim().is_empty())
+    }
+
+    /// Advertised address for display: the explicit value when set, the
+    /// default otherwise. Display only; precedence lives in
+    /// `configured_advertise_addr`.
+    pub fn effective_advertise_addr(&self) -> &str {
+        match self.advertise_addr.as_deref() {
+            Some(value) if !value.trim().is_empty() => value,
+            _ => DEFAULT_ADVERTISE_ADDR,
         }
     }
 
@@ -264,11 +277,9 @@ impl NodeConfig {
             .iter()
             .map(|peer| RootRangePeer {
                 node_id: peer.node_id,
-                addr: if !self.join
-                    && peer.node_id == self.node_id
-                    && self.advertise_addr != DEFAULT_ADVERTISE_ADDR
-                {
-                    self.advertise_addr.clone()
+                addr: if !self.join && peer.node_id == self.node_id {
+                    self.configured_advertise_addr()
+                        .unwrap_or_else(|| peer.addr.clone())
                 } else {
                     peer.addr.clone()
                 },
@@ -1386,6 +1397,41 @@ pub(crate) mod tests {
                     addr: "opendb-1.custom-peer:7000".to_string(),
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn explicit_advertise_addr_equal_to_default_is_preserved() {
+        // Rev2 point 2: absence is a sentinel distinct from the value, so
+        // an explicit `--advertise-addr=127.0.0.1:7000` (the default) is
+        // configured, while an absent flag stays unconfigured.
+        let explicit = parse_config_isolated([
+            "opendb-node",
+            "--node-id=opendb-1",
+            "--advertise-addr=127.0.0.1:7000",
+            "--initial-peers",
+            "0=opendb-0.opendb-peer:7000,1=placeholder-self:7000",
+        ]);
+        assert_eq!(
+            explicit.configured_advertise_addr(),
+            Some("127.0.0.1:7000".to_owned())
+        );
+        assert_eq!(
+            explicit.root_range_peers()[1].addr, "127.0.0.1:7000",
+            "explicit advertise substitutes the genesis self entry"
+        );
+
+        let absent = parse_config_isolated([
+            "opendb-node",
+            "--node-id=opendb-1",
+            "--initial-peers",
+            "0=opendb-0.opendb-peer:7000,1=placeholder-self:7000",
+        ]);
+        assert_eq!(absent.configured_advertise_addr(), None);
+        assert_eq!(absent.effective_advertise_addr(), "127.0.0.1:7000");
+        assert_eq!(
+            absent.root_range_peers()[1].addr, "placeholder-self:7000",
+            "absent advertise keeps the static self entry verbatim"
         );
     }
 

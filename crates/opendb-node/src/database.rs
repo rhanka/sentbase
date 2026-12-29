@@ -8388,13 +8388,19 @@ mod session_txn {
             // Learner promotion: empty node 99 joins via Raft (snapshot
             // catch-up on the purged log) and promotes to voter.
             let dir99 = tempfile::tempdir().expect("dir99");
-            let l99 = tokio::net::TcpListener::bind("127.0.0.1:0")
+            // Rev2 point 2: 99 listens on A = 0.0.0.0:<port> but is
+            // admitted and announced under B = 127.0.0.1:<port> — the
+            // production shape (bind wildcard, advertise pod address)
+            // with the same socket reachable under both strings.
+            let l99 = tokio::net::TcpListener::bind("0.0.0.0:0")
                 .await
                 .expect("bind 99");
             let a99 = l99.local_addr().expect("addr99");
             drop(l99);
+            let b99 = format!("127.0.0.1:{}", a99.port());
+            assert_ne!(a99.to_string(), b99, "bind and announced addresses differ");
             let mut addrs99 = addrs.clone();
-            addrs99.push((99, a99.to_string()));
+            addrs99.push((99, b99.clone()));
             let rt99 = build_cluster_tls_runtime(dir99.path(), 99, &addrs99, false);
             let (rr99, srv99) = RootRange::new_raft_backed_join_with_peer_tls(
                 dir99.path(),
@@ -8406,6 +8412,33 @@ mod session_txn {
             )
             .await
             .expect("join node 99");
+            // Rev2 point 2: wire the announced address through the
+            // production configuration path (`main.rs`:
+            // `config.configured_advertise_addr()` into
+            // `set_advertised_addr`), with bind A distinct from
+            // announcement B — never a bootstrap peer entry.
+            let peers99 = peers
+                .iter()
+                .map(|peer| format!("{}={}", peer.node_id, peer.addr))
+                .collect::<Vec<_>>()
+                .join(",");
+            let config99 = crate::config::tests::parse_config_isolated([
+                "opendb-node",
+                "--node-id=99",
+                "--join",
+                &format!("--internal-addr={a99}"),
+                &format!("--advertise-addr={b99}"),
+                &format!("--initial-peers={peers99}"),
+            ]);
+            assert_eq!(config99.internal_addr, a99);
+            assert_eq!(
+                config99.configured_advertise_addr(),
+                Some(b99.clone()),
+                "configuration must carry the announced address B=127.0.0.1:<port>"
+            );
+            if let Some(advertised) = config99.configured_advertise_addr() {
+                srv99.set_advertised_addr(advertised);
+            }
             let srv99_serve = srv99.clone();
             let t99 = tokio::spawn(async move {
                 let _ = srv99_serve.serve(a99).await;
@@ -8414,16 +8447,17 @@ mod session_txn {
             // the peer port accepts a connection before `add_learner`
             // sends its PeerHello, so a slow spawn cannot exhaust the
             // candidate PeerHello retry budget (connection refused).
+            let b99_sock: std::net::SocketAddr = b99.parse().expect("announced addr 99");
             tokio::time::timeout(StdDuration::from_secs(30), async {
                 loop {
-                    if tokio::net::TcpStream::connect(a99).await.is_ok() {
+                    if tokio::net::TcpStream::connect(b99_sock).await.is_ok() {
                         break;
                     }
                     tokio::time::sleep(StdDuration::from_millis(50)).await;
                 }
             })
             .await
-            .expect("learner 99 peer port accepts connections before add_learner");
+            .expect("learner 99 announced address B accepts connections before add_learner");
             // D-22 admission: an `add_learner` attempt's forward probe
             // triggers the candidate's reverse PeerHello, whose evidence
             // lands asynchronously on the leader. Wait (bounded) for
@@ -8440,7 +8474,7 @@ mod session_txn {
                 );
                 match tokio::time::timeout(
                     remaining,
-                    rrs[leader_id as usize].add_learner(99, a99.to_string(), false),
+                    rrs[leader_id as usize].add_learner(99, b99.clone(), false),
                 )
                 .await
                 {
@@ -8448,7 +8482,7 @@ mod session_txn {
                     Ok(Err(err)) => {
                         while !leader_tls.has_fresh_candidate_evidence(
                             99,
-                            &a99.to_string(),
+                            &b99,
                             tokio::time::Instant::now(),
                         ) {
                             assert!(
@@ -8462,6 +8496,37 @@ mod session_txn {
                     Err(_) => panic!("add learner 99 timed out"),
                 }
             }
+            // Rev2 point 2: admission happened under B, not the bind
+            // address A. The leader holds fresh bidirectional D-22
+            // candidate evidence for (99, B) — both halves keyed by the
+            // announced address — and its effective membership carries
+            // 99 at B.
+            tokio::time::timeout(StdDuration::from_secs(30), async {
+                loop {
+                    if leader_tls.has_fresh_candidate_evidence(
+                        99,
+                        &b99,
+                        tokio::time::Instant::now(),
+                    ) {
+                        break;
+                    }
+                    tokio::time::sleep(StdDuration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("leader holds fresh bidirectional D-22 evidence for (99, announced B)");
+            tokio::time::timeout(StdDuration::from_secs(30), async {
+                loop {
+                    if rrs[leader_id as usize].effective_member_addr(99).as_deref()
+                        == Some(b99.as_str())
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(StdDuration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("leader effective membership announces learner 99 at B, not bind A");
             // Rev1 point 5: before promotion, 99 must prove a causal
             // catch-up — a snapshot selected at or past the leader's
             // purged point, received by transfer, applied through the
