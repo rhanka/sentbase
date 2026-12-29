@@ -273,6 +273,15 @@ snapshots (11k-1) and forwarding accepted under the rules above.
           counts/boundaries, one more write applies once), and 0A000
           fences for DO/DDL/auto-rowid inserts inside an explicit
           transaction (no proposal, failed block, zero side effects).
+    - [x] H4fix — CI run 52592459172 (17 passed / 2 failed) corrections,
+          test-only: the leader-change transaction row now derives its
+          record count from the operations issued (applied_normal_count
+          counts WAL records per applied command, raft.rs:7313; the
+          transaction group carries 2 records in one command), and the
+          heap INSERT literals use a named column list so the omitted
+          __opendb_rowid column takes its AutoRowId default
+          (executor.rs:4613 materialize_insert_values). H4fix section in
+          .h2a/h4-report.md.
     - [ ] Replay in CI. The H4 report records the membership, hot-reload,
           apply-hold promotion, positive UPDATE…FROM and changed-default
           STOPs plus the carried-forward H2/H2b/H3 inventory.

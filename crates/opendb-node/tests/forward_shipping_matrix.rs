@@ -2272,9 +2272,13 @@ async fn shipping_commits_a_forwarded_transaction_across_a_leader_change() {
     cluster
         .expect_applied_rows(&running, "SELECT hits FROM h2_items WHERE id = 2", &[6])
         .await;
-    // One intervening group plus one transaction group: the whole
-    // multi-statement transaction is a single Raft entry.
-    cluster.assert_record_count(&running, base_count + 2);
+    // `applied_normal_count` counts WAL records, not Raft entries: each
+    // applied command adds `command.records.len()` (`raft.rs:7313`) and
+    // blank entries add zero. The operations issued after the base sample
+    // are one intervening INSERT (1 record) plus the transaction group,
+    // whose single command carries the INSERT and the UPDATE (2 records;
+    // the SELECT produces none): base + 1 + 2.
+    cluster.assert_record_count(&running, base_count + 1 + 2);
 
     // Healing the old leader converges every replica on identical bytes.
     cluster.signal(old, "-CONT");
@@ -2282,7 +2286,7 @@ async fn shipping_commits_a_forwarded_transaction_across_a_leader_change() {
     cluster
         .expect_applied_rows(&voters, "SELECT id FROM h2_items ORDER BY id", &[1, 2, 3])
         .await;
-    cluster.assert_record_count(&voters, base_count + 2);
+    cluster.assert_record_count(&voters, base_count + 1 + 2);
     let wal = cluster.wal(next);
     for &node in &voters {
         assert_eq!(cluster.wal(node), wal, "node {node}");
@@ -3058,7 +3062,7 @@ async fn shipping_replay_publishes_in_order_and_applies_each_group_once() {
             "DO $$ BEGIN CREATE TABLE h4_do (id INT PRIMARY KEY); END $$",
         ),
         ("DDL", "CREATE TABLE h4_ddl (id INT PRIMARY KEY)"),
-        ("auto-rowid insert", "INSERT INTO h4_heap VALUES (1)"),
+        ("auto-rowid insert", "INSERT INTO h4_heap (v) VALUES (1)"),
     ] {
         let before_logs = cluster.raft_state(leader)["logs"].clone();
         let before_wals: Vec<Vec<u8>> = ALL.iter().map(|&node| cluster.wal(node)).collect();
@@ -3110,7 +3114,11 @@ async fn shipping_replay_publishes_in_order_and_applies_each_group_once() {
         .await
         .expect_tag("CREATE TABLE");
     let mut heap = cluster.pg(origin).await;
-    heap.query("INSERT INTO h4_heap VALUES (2)")
+    // The named column list lets the executor fill the omitted synthetic
+    // __opendb_rowid column from its AutoRowId default
+    // (`executor.rs:4613` `materialize_insert_values`); without it the
+    // insert demands one value per schema column and fails 42601.
+    heap.query("INSERT INTO h4_heap (v) VALUES (2)")
         .await
         .expect_tag("INSERT 0 1");
     cluster
