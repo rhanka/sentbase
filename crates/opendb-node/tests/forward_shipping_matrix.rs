@@ -921,20 +921,34 @@ impl Cluster {
         self.ready(node).await;
     }
 
+    async fn restart_all(&mut self) {
+        for child in &mut self.nodes {
+            child.shutdown();
+        }
+        for (child, launch) in self.nodes.iter_mut().zip(&self.launch) {
+            *child = launch.spawn(&self.peer_map, &self.forward_map);
+        }
+        for node in 0..self.nodes.len() {
+            self.ready(node).await;
+        }
+    }
+
     async fn pg(&self, node: usize) -> Pg {
         Pg::connect(self.launch[node].pgwire).await
     }
 
+    fn store_path(&self, node: usize, file: &str) -> PathBuf {
+        self.launch[node].root.join("data/root-range").join(file)
+    }
+
     fn raft_state(&self, node: usize) -> Value {
-        let path = self.launch[node]
-            .root
-            .join("data/root-range/raft-state.json");
+        let path = self.store_path(node, "raft-state.json");
         serde_json::from_reader(fs::File::open(&path).expect("read raft-state.json"))
             .expect("decode persisted Raft state")
     }
 
     fn wal(&self, node: usize) -> Vec<u8> {
-        let path = self.launch[node].root.join("data/root-range/commit.wal");
+        let path = self.store_path(node, "commit.wal");
         match fs::read(path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
@@ -1107,7 +1121,8 @@ async fn shipping_fences_stale_answers_across_failover_and_leadership_recovery()
     pg.query(dry_run).await.expect_tag("INSERT 0 1");
     pg.query("ROLLBACK").await.expect_tag("ROLLBACK");
     let old_wal = cluster.wal(old);
-    let old_log = cluster.raft_state(old)["logs"].clone();
+    let before = cluster.raft_state(old);
+    let old_log = &before["logs"];
 
     // Isolate the old leader in two phases. While the other two elect and
     // commit, it cannot consume messages even on already-established sockets.
@@ -1137,12 +1152,30 @@ async fn shipping_fences_stale_answers_across_failover_and_leadership_recovery()
     pg.query("BEGIN").await.expect_tag("BEGIN");
     pg.query(dry_run).await.expect_state("57P03");
     assert_eq!(cluster.wal(old), old_wal);
-    assert_eq!(cluster.raft_state(old)["logs"], old_log);
+    assert_eq!(&cluster.raft_state(old)["logs"], old_log);
+    pg.query("ROLLBACK").await.expect_tag("ROLLBACK");
+
+    // Unlike a stale duplicate or dry-run, a real mutation may reach the
+    // old node's log before it learns that it can no longer commit.
+    let reply = pg.query("INSERT INTO h2_items VALUES (4, 9)").await;
+    match reply.error.as_deref() {
+        Some("57P03") => assert_eq!(&cluster.raft_state(old)["logs"], old_log),
+        Some("08007") => {
+            assert!(reply.closed, "{reply:?}");
+            cluster.append_after(old, &before).await;
+        }
+        _ => panic!("isolated old leader acknowledged a write: {reply:?}"),
+    }
+    assert!(reply.tag.is_none(), "{reply:?}");
+    assert_eq!(cluster.wal(old), old_wal);
 
     cluster.set_raft(LinkMode::Open);
     cluster
         .expect_applied_rows(ALL, "SELECT id FROM h2_items ORDER BY id", &[3])
         .await;
+    for &node in ALL {
+        assert_eq!(cluster.wal(node), cluster.wal(next));
+    }
     let before_regain = cluster.raft_state(old);
 
     // The current successor goes offline. Only the old node can reach the
@@ -1164,6 +1197,71 @@ async fn shipping_fences_stale_answers_across_failover_and_leadership_recovery()
     cluster
         .expect_applied_rows(ALL, "SELECT id FROM h2_items ORDER BY id", &[1, 3])
         .await;
+}
+
+#[tokio::test]
+async fn shipping_forward_to_an_old_leader_cannot_acknowledge_a_discarded_write() {
+    if !shipping_release_requested() {
+        return;
+    }
+    let _serial = RELEASE_SCENARIO.lock().await;
+    // Three voters can elect a successor while both the old leader and
+    // one forwarding origin retain their old view of the term.
+    let voters = [0, 1, 2, 3, 4];
+    let cluster = Cluster::start(voters.len(), 1_200).await;
+    let old = cluster.seed().await;
+    let origin = (old + 1) % voters.len();
+    assert_eq!(cluster.leader(&voters).await, old);
+    cluster.wait_for_tls_fleet(&voters).await;
+    let mut client = cluster.pg(origin).await;
+    let remaining: Vec<_> = voters
+        .into_iter()
+        .filter(|&node| node != old && node != origin)
+        .collect();
+    let old_wal = cluster.wal(old);
+    let before = cluster.raft_state(old);
+    for node in [old, origin] {
+        cluster.raft[node].set(LinkMode::Cut);
+        cluster.signal(node, "-STOP");
+    }
+    let next = cluster.leader(&remaining).await;
+    cluster
+        .pg(next)
+        .await
+        .query("INSERT INTO h2_items VALUES (3, 8)")
+        .await
+        .expect_tag("INSERT 0 1");
+    let rows = "SELECT id FROM h2_items ORDER BY id";
+    cluster.expect_applied_rows(&remaining, rows, &[1, 3]).await;
+
+    cluster.set_raft(LinkMode::Cut);
+    for node in [old, origin] {
+        cluster.signal(node, "-CONT");
+        cluster.expect_applied_rows(&[node], rows, &[1]).await;
+        assert_eq!(cluster.status(node).await["raft"]["leaderId"], old as u64);
+    }
+    let reply = client.query("INSERT INTO h2_items VALUES (4, 9)").await;
+    let status = cluster.status(origin).await;
+    let counters = &status["forwarding"]["origin"];
+    assert_eq!(counters["attempted"], 1);
+    assert_eq!(counters["notSent"], 0, "{reply:?}");
+    match reply.error.as_deref() {
+        Some("57P03") => assert_eq!(cluster.raft_state(old)["logs"], before["logs"]),
+        Some("08007") => {
+            assert!(reply.closed, "{reply:?}");
+            cluster.append_after(old, &before).await;
+        }
+        _ => panic!("forwarding to the isolated leader acknowledged a write: {reply:?}"),
+    }
+    assert!(reply.tag.is_none(), "{reply:?}");
+    assert_eq!(cluster.wal(old), old_wal);
+    assert_eq!(cluster.status(old).await["raft"]["leaderId"], old as u64);
+
+    cluster.set_raft(LinkMode::Open);
+    cluster.expect_applied_rows(&voters, rows, &[1, 3]).await;
+    for node in voters {
+        assert_eq!(cluster.wal(node), cluster.wal(next));
+    }
 }
 
 #[tokio::test]
@@ -1398,6 +1496,398 @@ async fn shipping_forwarded_budget_survives_or_expires_under_500ms_transit() {
     );
     assert_eq!(cluster.raft_state(0)["logs"], log);
     assert_eq!(cluster.wal(0), wal);
+}
+
+fn write_state(path: &Path, state: &Value) {
+    fs::write(path, serde_json::to_vec(state).unwrap()).expect("write offline Raft fixture");
+}
+
+fn rewind_applied(state: &mut Value, published: &Value) {
+    for field in [
+        "last_applied",
+        "applied_normal_count",
+        "applied_wal_len",
+        "rejections",
+    ] {
+        state[field] = published[field].clone();
+    }
+}
+
+#[tokio::test]
+async fn shipping_restart_discards_each_unpublished_suffix_and_reapplies_once() {
+    if !shipping_release_requested() {
+        return;
+    }
+    let _serial = RELEASE_SCENARIO.lock().await;
+    let mut cluster = Cluster::start(1, 4_000).await;
+    cluster.seed().await;
+    let before = cluster.raft_state(0);
+    let base = cluster.wal(0);
+    cluster
+        .pg(0)
+        .await
+        .query(FIRST_HIT)
+        .await
+        .expect_tag("UPDATE 1");
+    cluster.expect_applied_rows(&[0], HITS, &[1]).await;
+    let after = cluster.raft_state(0);
+    let committed = cluster.wal(0);
+    cluster.nodes[0].shutdown();
+
+    // Preserve the acknowledged entry and commit pointer, but restore
+    // the pre-apply metadata and substitute each physical suffix shape.
+    let mut ahead = after.clone();
+    assert_eq!(ahead["committed"], ahead["last_applied"]);
+    rewind_applied(&mut ahead, &before);
+    let frame = committed.strip_prefix(base.as_slice()).unwrap();
+    assert!(frame.len() > 1);
+    let mut corrupt = frame.to_vec();
+    corrupt[12] ^= 1; // CRC in the fixed WAL frame header.
+    let meta_path = cluster.store_path(0, "raft-state.json");
+    let wal_path = cluster.store_path(0, "commit.wal");
+    for suffix in [&frame[..frame.len() - 1], corrupt.as_slice(), frame] {
+        write_state(&meta_path, &ahead);
+        fs::write(&wal_path, [&base[..], suffix].concat()).unwrap();
+        cluster.restart(0, 4_000).await;
+        cluster.leader(&[0]).await;
+        cluster.expect_rows(0, HITS, &["1"]).await;
+        assert_eq!(cluster.wal(0), committed);
+        cluster.assert_record_count(&[0], after["applied_normal_count"].as_u64().unwrap());
+        cluster.nodes[0].shutdown();
+    }
+}
+
+#[tokio::test]
+async fn shipping_restart_rejects_corrupt_published_prefix_without_rewriting_files() {
+    if !shipping_release_requested() {
+        return;
+    }
+    let _serial = RELEASE_SCENARIO.lock().await;
+    let mut cluster = Cluster::start(1, 4_000).await;
+    cluster.seed().await;
+    cluster.nodes[0].shutdown();
+    let meta_path = cluster.store_path(0, "raft-state.json");
+    let wal_path = cluster.store_path(0, "commit.wal");
+    let original_meta = fs::read(&meta_path).unwrap();
+    let original_wal = fs::read(&wal_path).unwrap();
+    let baseline: Value = serde_json::from_slice(&original_meta).unwrap();
+    assert_eq!(baseline["version"], 2);
+    assert_eq!(baseline["applied_wal_len"], original_wal.len());
+    let mut corrupt = original_wal.clone();
+    corrupt[12] ^= 1;
+
+    for (file, diagnostic) in [
+        ("checksum", "checksum"),
+        ("applied_wal_len", "missing applied_wal_len"),
+        ("rejections", "missing rejections"),
+        ("metadata", "is missing"),
+    ] {
+        fs::write(&meta_path, &original_meta).unwrap();
+        fs::write(&wal_path, &original_wal).unwrap();
+        match file {
+            "checksum" => fs::write(&wal_path, &corrupt).unwrap(),
+            "metadata" => fs::remove_file(&meta_path).unwrap(),
+            field => {
+                let mut state = baseline.clone();
+                assert!(state.as_object_mut().unwrap().remove(field).is_some());
+                write_state(&meta_path, &state);
+            }
+        }
+        let expected_meta = if file == "metadata" {
+            None
+        } else {
+            Some(fs::read(&meta_path).unwrap())
+        };
+        let expected_wal = fs::read(&wal_path).unwrap();
+        let mut child = cluster.launch[0].spawn(&cluster.peer_map, &cluster.forward_map);
+        assert!(!child.wait_exit(STARTUP_TIMEOUT).success());
+        let stderr = child.stderr();
+        assert!(stderr.contains(diagnostic), "{file}: {stderr}");
+        assert!(!child.stdout().contains("pgwire listener ready"), "{file}");
+        assert_eq!(fs::read(&wal_path).unwrap(), expected_wal, "{file}");
+        if let Some(bytes) = expected_meta {
+            assert_eq!(fs::read(&meta_path).unwrap(), bytes, "{file}");
+        } else {
+            assert!(!meta_path.exists());
+        }
+    }
+
+    fs::write(&meta_path, original_meta).unwrap();
+    fs::write(&wal_path, &original_wal).unwrap();
+    cluster.restart(0, 4_000).await;
+    cluster.leader(&[0]).await;
+    cluster.expect_rows(0, HITS, &["0"]).await;
+    assert_eq!(cluster.wal(0), original_wal);
+}
+
+#[tokio::test]
+async fn shipping_replays_a_bad_base_between_valid_groups_and_recovers_its_rejection() {
+    if !shipping_release_requested() {
+        return;
+    }
+    let _serial = RELEASE_SCENARIO.lock().await;
+    let mut cluster = Cluster::start(3, 4_000).await;
+    cluster.seed().await;
+    let base: Vec<_> = ALL.iter().map(|&node| cluster.raft_state(node)).collect();
+    // Electing a leader adds a blank log entry without allocating a WAL
+    // record or changing the base of the next successful SQL group.
+    cluster.restart_all().await;
+    let leader = cluster.leader(ALL).await;
+    cluster
+        .pg(leader)
+        .await
+        .query(FIRST_HIT)
+        .await
+        .expect_tag("UPDATE 1");
+    cluster.expect_applied_rows(ALL, HITS, &[1]).await;
+    let expected_wal = cluster.wal(leader);
+    let mut states: Vec<_> = ALL.iter().map(|&node| cluster.raft_state(node)).collect();
+    let before_index = base[leader]["last_applied"]["index"].as_u64().unwrap();
+    let after_index = states[leader]["last_applied"]["index"].as_u64().unwrap();
+    let bad_index = (before_index + 1..after_index)
+        .map(|index| index.to_string())
+        .find(|index| states[leader]["logs"][index]["payload"] == "Blank")
+        .expect("a retained blank between valid groups");
+    let mut bad = states[leader]["logs"][after_index.to_string()]["payload"].clone();
+    assert!(bad["Normal"]["base_records"].is_u64());
+    bad["Normal"]["base_records"] = json!(u64::MAX);
+    let count = states[leader]["applied_normal_count"].as_u64().unwrap();
+
+    for &node in ALL {
+        cluster.nodes[node].shutdown();
+    }
+    for &node in ALL {
+        let state = &mut states[node];
+        assert_eq!(
+            state["committed"],
+            state["logs"][after_index.to_string()]["log_id"]
+        );
+        assert_eq!(state["logs"][&bad_index]["payload"], "Blank");
+        state["logs"][&bad_index]["payload"] = bad.clone();
+        rewind_applied(state, &base[node]);
+        write_state(&cluster.store_path(node, "raft-state.json"), state);
+    }
+
+    let mut recovered = None;
+    for _ in 0..2 {
+        cluster.restart_all().await;
+        cluster.expect_applied_rows(ALL, HITS, &[1]).await;
+        cluster.assert_record_count(ALL, count);
+        for &node in ALL {
+            assert_eq!(cluster.wal(node), expected_wal);
+            let state = cluster.raft_state(node);
+            assert_eq!(state["logs"][&bad_index]["payload"], bad);
+            let rejections = state["rejections"].as_object().unwrap();
+            assert_eq!(rejections.len(), 1);
+            let reason = rejections.values().next().unwrap().as_str().unwrap();
+            let base_count = base[node]["applied_normal_count"].as_u64().unwrap();
+            assert_eq!(
+                reason,
+                format!(
+                    "base_records mismatch: command base {} but applied prefix is {base_count} records",
+                    u64::MAX
+                )
+            );
+            let expected = recovered.get_or_insert_with(|| rejections.clone());
+            assert_eq!(&*expected, rejections);
+        }
+    }
+}
+
+#[tokio::test]
+async fn shipping_migrates_legacy_frames_and_metadata_without_a_wal_boundary() {
+    if !shipping_release_requested() {
+        return;
+    }
+    let _serial = RELEASE_SCENARIO.lock().await;
+    let mut cluster = Cluster::start(1, 4_000).await;
+    cluster.seed().await;
+    cluster.nodes[0].shutdown();
+    let mut state = cluster.raft_state(0);
+    let path = cluster.store_path(0, "commit.wal");
+    let records = Wal::new(&path)
+        .read_strict_prefix(state["applied_wal_len"].as_u64().unwrap())
+        .await
+        .unwrap();
+    let legacy_path = cluster._dir.path().join("legacy.wal");
+    let len = Wal::new(&legacy_path)
+        .append_legacy_many_with_len(&records)
+        .await
+        .unwrap();
+    let legacy = fs::read(legacy_path).unwrap();
+    assert_ne!(cluster.wal(0), legacy);
+    fs::write(&path, &legacy).unwrap();
+    state["version"] = json!(1);
+    let metadata = state.as_object_mut().unwrap();
+    metadata.remove("applied_wal_len").unwrap();
+    metadata.remove("rejections").unwrap();
+    for entry in state["logs"].as_object_mut().unwrap().values_mut() {
+        if let Some(normal) = entry["payload"].get_mut("Normal") {
+            let command = normal.as_object_mut().unwrap();
+            command.remove("base_records");
+            let records = command.remove("records").unwrap();
+            let [record] = records.as_array().unwrap().as_slice() else {
+                panic!("expected a single legacy record");
+            };
+            command.insert("record".into(), record.clone());
+        }
+    }
+    write_state(&cluster.store_path(0, "raft-state.json"), &state);
+
+    cluster.restart(0, 4_000).await;
+    cluster.leader(&[0]).await;
+    cluster.expect_rows(0, HITS, &["0"]).await;
+    let migrated = cluster.raft_state(0);
+    assert_eq!(migrated["version"], 2);
+    assert_eq!(migrated["applied_wal_len"], len);
+    assert_eq!(migrated["rejections"], json!({}));
+    assert_eq!(cluster.wal(0), legacy);
+    cluster
+        .pg(0)
+        .await
+        .query(FIRST_HIT)
+        .await
+        .expect_tag("UPDATE 1");
+    cluster.expect_rows(0, HITS, &["1"]).await;
+    assert!(cluster.wal(0).starts_with(&legacy));
+}
+
+#[tokio::test]
+async fn shipping_concurrent_local_and_forwarded_increments_stamp_gapless_ids() {
+    if !shipping_release_requested() {
+        return;
+    }
+    let _serial = RELEASE_SCENARIO.lock().await;
+    let cluster = Cluster::start(3, 4_000).await;
+    let leader = cluster.seed().await;
+    let follower = (leader + 1) % 3;
+    cluster.wait_for_tls_fleet(ALL).await;
+    let mut local = cluster.pg(leader).await;
+    let mut forwarded = cluster.pg(follower).await;
+    local
+        .query("INSERT INTO h2_items VALUES (2, 0)")
+        .await
+        .expect_tag("INSERT 0 1");
+    let rows = "SELECT hits FROM h2_items ORDER BY id";
+    cluster.expect_applied_rows(ALL, rows, &[0, 0]).await;
+    let initial = cluster.raft_state(leader)["applied_normal_count"]
+        .as_u64()
+        .unwrap();
+
+    // Separate counters let the two clients increment with literal
+    // assignments, regardless of which proposal reaches Raft first.
+    for value in 1..=3 {
+        let left = format!("UPDATE h2_items SET hits = {value} WHERE id = 1");
+        let right = format!("UPDATE h2_items SET hits = {value} WHERE id = 2");
+        let (local_reply, forwarded_reply) =
+            tokio::join!(local.query(&left), forwarded.query(&right));
+        local_reply.expect_tag("UPDATE 1");
+        forwarded_reply.expect_tag("UPDATE 1");
+        cluster
+            .expect_applied_rows(ALL, rows, &[value, value])
+            .await;
+        cluster.assert_record_count(ALL, initial + 2 * value as u64);
+    }
+    assert_eq!(
+        cluster.status(follower).await["forwarding"]["origin"]["committed"],
+        3
+    );
+    let wal = cluster.wal(leader);
+    for &node in ALL {
+        assert_eq!(cluster.wal(node), wal);
+        let state = cluster.raft_state(node);
+        let records = Wal::new(cluster.store_path(node, "commit.wal"))
+            .read_strict_prefix(state["applied_wal_len"].as_u64().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(records.len() as u64, initial + 6);
+        for pair in records.windows(2) {
+            assert_eq!(pair[0].tx_id.0.checked_add(1), Some(pair[1].tx_id.0));
+            assert_eq!(pair[0].ts.0.checked_add(1), Some(pair[1].ts.0));
+        }
+    }
+}
+
+#[tokio::test]
+async fn shipping_rejects_oversized_forwarded_results_and_transaction_then_replicates() {
+    if !shipping_release_requested() {
+        return;
+    }
+    let _serial = RELEASE_SCENARIO.lock().await;
+    let cluster = Cluster::start(3, 4_000).await;
+    let leader = cluster.seed().await;
+    let follower = (leader + 1) % 3;
+    cluster.wait_for_tls_fleet(ALL).await;
+    let mut local = cluster.pg(leader).await;
+    local
+        .query("CREATE TABLE h3_limits (id INT PRIMARY KEY, payload TEXT)")
+        .await
+        .expect_tag("CREATE TABLE");
+    local
+        .query("INSERT INTO h3_limits VALUES (1, 'seed'), (2, 'seed'), (3, 'seed'), (4, 'seed'), (5, 'seed')")
+        .await
+        .expect_tag("INSERT 0 5");
+    let seed_rows = "SELECT id FROM h3_limits WHERE payload = 'seed' ORDER BY id";
+    cluster
+        .expect_applied_rows(ALL, seed_rows, &[1, 2, 3, 4, 5])
+        .await;
+    let before = cluster.raft_state(leader);
+    let wal = cluster.wal(leader);
+    let payload = "x".repeat(700_000);
+    let mut client = cluster.pg(follower).await;
+    let reply = client
+        .query(&format!(
+            "UPDATE h3_limits SET payload = '{payload}' WHERE id >= 1 RETURNING payload"
+        ))
+        .await;
+    reply.expect_state("54000");
+    assert!(reply.rows.is_empty(), "{reply:?}");
+    assert!(
+        reply
+            .message
+            .as_deref()
+            .is_some_and(|m| m.contains("encoded value exceeds")),
+        "{reply:?}"
+    );
+    assert_eq!(
+        cluster.status(follower).await["forwarding"]["origin"]["attempted"],
+        1
+    );
+
+    client.query("BEGIN").await.expect_tag("BEGIN");
+    for id in 1..=5 {
+        let reply = client
+            .query(&format!(
+                "UPDATE h3_limits SET payload = '{payload}' WHERE id = {id}"
+            ))
+            .await;
+        if id == 5 {
+            reply.expect_state("54000");
+            assert!(
+                reply
+                    .message
+                    .as_deref()
+                    .is_some_and(|m| m.contains("encoded value exceeds")),
+                "{reply:?}"
+            );
+        } else {
+            reply.expect_tag("UPDATE 1");
+        }
+    }
+    client.query("COMMIT").await.expect_tag("ROLLBACK");
+    assert_eq!(cluster.raft_state(leader)["logs"], before["logs"]);
+    for &node in ALL {
+        assert_eq!(cluster.wal(node), wal);
+    }
+    cluster
+        .expect_applied_rows(ALL, seed_rows, &[1, 2, 3, 4, 5])
+        .await;
+    client.query(FIRST_HIT).await.expect_tag("UPDATE 1");
+    cluster.expect_applied_rows(ALL, HITS, &[1]).await;
+    cluster.assert_record_count(ALL, before["applied_normal_count"].as_u64().unwrap() + 1);
+    for &node in ALL {
+        assert_eq!(cluster.wal(node), cluster.wal(leader));
+    }
 }
 
 #[tokio::test]

@@ -15017,24 +15017,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn single_oversized_entry_is_unreachable() {
-        // One entry whose alone encoding exceeds the frame: no prefix fits.
+    async fn single_entry_at_frame_cap_fits_and_one_byte_over_is_unreachable() {
         let leader_id = LeaderIdOf::<RootRangeTypeConfig>::new_committed(1, 1);
         let vote = RootRangeVote::new_committed(1, 1);
-        let big_len = 17 * 1024 * 1024usize;
-        let entry = test_entry_with_actor(RootRangeLogId::new(leader_id, 1), big_len, 1);
-        let rpc = AppendEntriesRequest {
+        let log_id = RootRangeLogId::new(leader_id, 1);
+        let make_request = |actor_len| AppendEntriesRequest {
             vote,
             prev_log_id: None,
-            entries: vec![entry.clone()],
+            entries: vec![test_entry_with_actor(log_id, actor_len, 1)],
             leader_commit: None,
         };
-        let req = RootRangeRaftRpcRequest::AppendEntries(Box::new(rpc.clone()));
-        let len = encoded_json_len(&req).expect("encode");
-        assert!(
-            len > MAX_RAFT_RPC_FRAME_LEN,
-            "single big should exceed: {len}"
-        );
+        let fixed = encoded_json_len(&RootRangeRaftRpcRequest::AppendEntries(Box::new(
+            make_request(0),
+        )))
+        .expect("measure fixed envelope");
+        let cap_actor_len = MAX_RAFT_RPC_FRAME_LEN - fixed;
+        let exact = make_request(cap_actor_len);
+        let AppendEntriesEncodeResult::Encoded {
+            payload,
+            last_log_id,
+        } = encode_append_entries_prefix_bounded(&exact, MAX_RAFT_RPC_FRAME_LEN).unwrap()
+        else {
+            panic!("one entry at the exact cap must fit");
+        };
+        assert_eq!(payload.len(), MAX_RAFT_RPC_FRAME_LEN);
+        assert_eq!(last_log_id, Some(log_id));
+        drop(payload);
+        drop(exact);
+
+        let rpc = make_request(cap_actor_len + 1);
+        assert!(matches!(
+            encode_append_entries_prefix_bounded(&rpc, MAX_RAFT_RPC_FRAME_LEN).unwrap(),
+            AppendEntriesEncodeResult::SingleEntryTooLarge(len)
+                if len == MAX_RAFT_RPC_FRAME_LEN + 1
+        ));
 
         let network = TcpRaftNetwork {
             target: 7,

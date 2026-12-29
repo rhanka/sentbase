@@ -218,8 +218,15 @@ snapshots (11k-1) and forwarding accepted under the rules above.
     - [x] Exercise SQL scan cancellation and record the deterministic gaps in the H2 report.
   - [x] H2b — Fix replica row observation and sequence literal updates while
         retaining exact applied-record counts. Shipping CI replay is pending.
-  - [ ] H3 — Matrix §4 durability (power-loss fault layer) + dispositions
-        + limits/IDs rows.
+  - [ ] H3 — Matrix §4 durability, dispositions and limits/IDs.
+    - [x] Test local and TLS-forwarded writes to the isolated former leader
+          and check their effects after convergence.
+    - [x] Exercise process-kill restart, offline WAL/metadata variants,
+          bad-base replay across all voters and v1 migration.
+    - [x] Exercise concurrent local/forwarded writes, gapless IDs, oversized
+          results and transaction replay, plus the internal Raft frame cap.
+    - [ ] Replay in CI. The H3 report records the remaining power-loss,
+          reader timing, rejection redelivery and shipping frame STOPs.
   - [ ] H4 — Matrix §4 transactions + promotion + gate/isolation +
         replay-isolation rows.
   - [ ] H5 — Matrix §4 feature/memory + store mutex/lane + retention/
