@@ -2033,16 +2033,21 @@ async fn shipping_large_sql_scan_expires_without_appending_and_releases_the_work
     let _serial = RELEASE_SCENARIO.lock().await;
     let mut cluster = Cluster::start(1, 4_000).await;
     cluster.seed().await;
-    let scan = "INSERT INTO h2_items SELECT n, 9 FROM generate_series(1, 1000000) AS g(n) \
-                WHERE n > 0 AND n < 1000000 AND n >= 900000 LIMIT 1";
+    // Keep the scan expensive while leaving time for a small Raft write to
+    // append and apply under the same deadline on the same process.
+    let scan = format!(
+        "INSERT INTO h2_items SELECT n, 9 FROM generate_series(1, 1000000) AS g(n) \
+         WHERE {}n >= 900000 LIMIT 1",
+        "n > 0 AND n < 1000000 AND ".repeat(16)
+    );
     let mut pg = cluster.pg(0).await;
-    pg.query(scan).await.expect_tag("INSERT 0 1");
+    pg.query(&scan).await.expect_tag("INSERT 0 1");
     pg.query("DELETE FROM h2_items WHERE id = 900000")
         .await
         .expect_tag("DELETE 1");
     drop(pg);
 
-    cluster.restart(0, 25).await;
+    cluster.restart(0, 100).await;
     cluster.leader(&[0]).await;
     wait_for("new leader blank applied", || async {
         let state = cluster.raft_state(0);
@@ -2057,7 +2062,7 @@ async fn shipping_large_sql_scan_expires_without_appending_and_releases_the_work
     let before = cluster.raft_state(0);
     let wal = cluster.wal(0);
     let mut pg = cluster.pg(0).await;
-    let refused = pg.query(scan).await;
+    let refused = pg.query(&scan).await;
     refused.expect_state("57P03");
     let message = refused.message.as_deref().unwrap_or_default();
     assert!(
@@ -2071,15 +2076,36 @@ async fn shipping_large_sql_scan_expires_without_appending_and_releases_the_work
         .expect_rows(0, "SELECT id FROM h2_items ORDER BY id", &["1"])
         .await;
 
-    let resumed = wait_for("a write after scan cancellation", || async {
-        let reply = cluster.pg(0).await.query(FIRST_HIT).await;
+    // A zero-row DELETE uses the same proposal and SQL worker as a
+    // mutation, then confirms ReadIndex without appending an entry.
+    wait_for("a fenced DELETE 0 after scan cancellation", || async {
+        let reply = cluster
+            .pg(0)
+            .await
+            .query("DELETE FROM h2_items WHERE id = 0")
+            .await;
+        assert!(!reply.closed, "{reply:?}");
         match reply.error.as_deref() {
             Some("57P03") => None,
-            _ => Some(reply),
+            _ => {
+                reply.expect_tag("DELETE 0");
+                Some(())
+            }
         }
     })
     .await;
-    resumed.expect_tag("UPDATE 1");
-    cluster.expect_rows(0, HITS, &["1"]).await;
+    assert_eq!(cluster.raft_state(0)["logs"], before["logs"]);
+    assert_eq!(cluster.wal(0), wal);
+
+    // Submit this key once. An unknown outcome fails the scenario.
+    pg.query("INSERT INTO h2_items VALUES (2, 1)")
+        .await
+        .expect_tag("INSERT 0 1");
+    cluster
+        .expect_rows(0, "SELECT id FROM h2_items ORDER BY id", &["1", "2"])
+        .await;
+    cluster
+        .expect_applied_rows(&[0], "SELECT hits FROM h2_items WHERE id = 2", &[1])
+        .await;
     cluster.assert_record_count(&[0], before["applied_normal_count"].as_u64().unwrap() + 1);
 }
