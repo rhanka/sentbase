@@ -496,6 +496,20 @@ impl Reply {
         self.error.as_deref() == Some("57P03")
             && self.message.as_deref() == Some(ROOT_BOOTSTRAP_PENDING)
     }
+
+    // The exact transient not-leader refusal: SQLSTATE 57P03 with the
+    // pgwire rendering of OpenDbError::NotLeader, message "the database
+    // system is starting up" (pgwire.rs decode_error, lines 3571-3589; the
+    // leader hint rides in the optional hint field, design §3.10).
+    // NotLeader is a definite pre-execution refusal — the ingress
+    // re-checks leadership before dispatch and check_proposal_leader
+    // (root_range.rs:952-957) refuses before any append — so a bounded
+    // retry on this exact reply is side-effect-free. Anything else keeps
+    // failing immediately.
+    fn is_transient_not_leader(&self) -> bool {
+        self.error.as_deref() == Some("57P03")
+            && self.message.as_deref() == Some("the database system is starting up")
+    }
 }
 
 impl Pg {
@@ -3358,6 +3372,113 @@ async fn shipping_feature_gates_refuse_snapshot_switches_before_any_bind() {
     expect_refused_gate_cell(&mut invalid, "OPENDB_RAFT_SNAPSHOTS must be on or off");
 }
 
+/// Origin forwarding counters summed over all nodes: the origin node can
+/// differ between attempts after a leader re-sample, so per-node asserts
+/// would miss forwards.
+#[derive(Clone, Copy, Debug, Default)]
+struct OriginCounters {
+    attempted: u64,
+    committed: u64,
+    rejected: u64,
+    outcome_unknown: u64,
+}
+
+async fn origin_counter_sums(cluster: &Cluster) -> Option<OriginCounters> {
+    let mut sums = OriginCounters::default();
+    for &node in ALL.iter() {
+        let origin = cluster.status(node).await["forwarding"]["origin"].clone();
+        if origin.is_null() {
+            return None;
+        }
+        sums.attempted += origin["attempted"].as_u64().unwrap_or(0);
+        sums.committed += origin["committed"].as_u64().unwrap_or(0);
+        sums.rejected += origin["rejected"].as_u64().unwrap_or(0);
+        sums.outcome_unknown += origin["outcomeUnknown"].as_u64().unwrap_or(0);
+    }
+    Some(sums)
+}
+
+/// Runs a success-expecting query with a bounded retry on the exact
+/// transient not-leader reply (Reply::is_transient_not_leader): under CI
+/// load a leadership flap can leave the sampled leader stale, and the
+/// product answers the definite pre-execution NotLeader refusal instead of
+/// executing. The first attempt uses the caller's leader sample; a retry
+/// re-samples a stable leader and reconnects (local = at the leader,
+/// otherwise forwarded from a current non-leader). Any other reply fails
+/// immediately via expect_tag; exhausting the bound panics with the last
+/// reply. Returns the leader sample in effect for the next call.
+async fn query_with_leader_retry(
+    cluster: &Cluster,
+    sql: &str,
+    tag: &str,
+    local: bool,
+    leader: usize,
+) -> usize {
+    const ATTEMPTS: usize = 5;
+    let mut current = leader;
+    let mut last = None;
+    for _ in 0..ATTEMPTS {
+        let node = if local { current } else { (current + 1) % 3 };
+        let mut pg = cluster.pg(node).await;
+        let reply = pg.query(sql).await;
+        if !reply.is_transient_not_leader() {
+            reply.expect_tag(tag);
+            return current;
+        }
+        last = Some(reply);
+        current = cluster.wait_for_stable_leader(ALL).await;
+    }
+    panic!(
+        "query {sql:?} kept getting the transient not-leader reply after {ATTEMPTS} attempts: {last:?}"
+    );
+}
+
+/// Runs one fence cell expected to be refused 54000 with the 64 MiB cap
+/// message, with the same bounded retry on the exact transient not-leader
+/// reply. Every attempt re-samples a stable leader and originates from a
+/// current non-leader, so each attempt is a real forward that moves the
+/// origin counters; a cell that ran at the leader itself would execute
+/// locally and move none. `in_transaction` wraps the query in
+/// BEGIN/COMMIT (COMMIT answers ROLLBACK after the fenced statement); on a
+/// transient reply the connection is dropped instead, aborting the open
+/// transaction server-side. Dry runs and pre-execution refusals leave no
+/// side effects, and the caller's unchanged log/WAL/applied-count asserts
+/// prove no attempt executed anything.
+async fn fence_cell_with_leader_retry(cluster: &Cluster, sql: &str, in_transaction: bool) {
+    const ATTEMPTS: usize = 5;
+    let mut last = None;
+    for _ in 0..ATTEMPTS {
+        let leader = cluster.wait_for_stable_leader(ALL).await;
+        let origin = (leader + 1) % 3;
+        let mut pg = cluster.pg(origin).await;
+        let reply = if in_transaction {
+            pg.query("BEGIN").await.expect_tag("BEGIN");
+            let reply = pg.query(sql).await;
+            if !reply.is_transient_not_leader() {
+                pg.query("COMMIT").await.expect_tag("ROLLBACK");
+            }
+            reply
+        } else {
+            pg.query(sql).await
+        };
+        if !reply.is_transient_not_leader() {
+            reply.expect_state("54000");
+            assert!(
+                reply
+                    .message
+                    .as_deref()
+                    .is_some_and(|m| m.contains("SQL execution exceeds 64 MiB")),
+                "{reply:?}"
+            );
+            return;
+        }
+        last = Some(reply);
+    }
+    panic!(
+        "fence cell {sql:?} kept getting the transient not-leader reply after {ATTEMPTS} attempts: {last:?}"
+    );
+}
+
 /// H5 feature/memory row, execution half: forwarded units whose intermediate
 /// execution memory crosses the 64 MiB accounting cap (execution_budget.rs
 /// SQL_UNIT_MEMORY) while their results stay far under the 3 MiB replay
@@ -3384,6 +3505,21 @@ async fn shipping_feature_gates_refuse_snapshot_switches_before_any_bind() {
 /// projection or target materialization. Both dry-run and commit units
 /// prepare at the leader with a fresh ExecutionBudget (database.rs
 /// execute-forwarded-unit handler), so the read cells fence identically.
+///
+/// H5fix2 (CI run 52633305743, 25 passed / 1 failed): the first fence
+/// cell's expect_state got Reply 57P03 "the database system is starting up"
+/// instead of 54000. That reply is the pgwire rendering of
+/// OpenDbError::NotLeader (pgwire.rs decode_error: code 57P03, that exact
+/// message, optional leader hint) — a definite pre-execution refusal
+/// (root_range.rs check_proposal_leader refuses before any append; the
+/// ingress re-checks leadership before dispatch), emitted when a leadership
+/// flap under CI load left the sampled leader stale. The test now routes
+/// its writes through bounded helpers (query_with_leader_retry,
+/// fence_cell_with_leader_retry) that retry only that exact reply
+/// (Reply::is_transient_not_leader) after re-sampling a stable leader — 5
+/// attempts max, any other reply fails immediately, exhaustion panics with
+/// the last reply. The unchanged log/WAL/applied-count asserts and the
+/// summed origin counters prove no retried attempt executed anything.
 #[tokio::test]
 async fn shipping_execution_memory_cap_fences_forwarded_units_with_small_results() {
     if !shipping_release_requested() {
@@ -3391,157 +3527,211 @@ async fn shipping_execution_memory_cap_fences_forwarded_units_with_small_results
     }
     let _serial = RELEASE_SCENARIO.lock().await;
     let cluster = Cluster::start(3, 10_000).await;
-    let leader = cluster.seed().await;
-    let follower = (leader + 1) % 3;
+    cluster.seed().await;
     cluster.wait_for_tls_fleet(ALL).await;
-    cluster.wait_for_stable_leader(ALL).await;
+    let mut leader = cluster.wait_for_stable_leader(ALL).await;
 
-    let mut local = cluster.pg(leader).await;
-    local
-        .query("CREATE TABLE h5_mem (id INT PRIMARY KEY, matching INT, payload TEXT)")
-        .await
-        .expect_tag("CREATE TABLE");
-    local
-        .query("CREATE TABLE h5_j2 (mid INT PRIMARY KEY, matching INT)")
-        .await
-        .expect_tag("CREATE TABLE");
-    local
-        .query("CREATE TABLE h5_j3 (id INT PRIMARY KEY)")
-        .await
-        .expect_tag("CREATE TABLE");
+    // Schema and seed run through the bounded leader-retry helper (H5fix2):
+    // a leadership flap under CI load answers the definite pre-execution
+    // not-leader refusal instead of executing, and the retry re-samples a
+    // stable leader before reconnecting.
+    for sql in [
+        "CREATE TABLE h5_mem (id INT PRIMARY KEY, matching INT, payload TEXT)",
+        "CREATE TABLE h5_j2 (mid INT PRIMARY KEY, matching INT)",
+        "CREATE TABLE h5_j3 (id INT PRIMARY KEY)",
+    ] {
+        leader = query_with_leader_retry(&cluster, sql, "CREATE TABLE", true, leader).await;
+    }
     // 14 rows x 700 KB per side, all sharing matching = 1: the join matches
     // all 196 pairs and charges the full left row (payload included) per
     // pair, so ~137 MB is charged against ~10 MB stored — small enough that
     // the full-document persists stay far under the client IO timeout.
     let payload = "x".repeat(700_000);
     for id in 1..=14u64 {
-        local
-            .query(&format!("INSERT INTO h5_mem VALUES ({id}, 1, '{payload}')"))
-            .await
-            .expect_tag("INSERT 0 1");
-        local
-            .query(&format!("INSERT INTO h5_j2 VALUES ({id}, 1)"))
-            .await
-            .expect_tag("INSERT 0 1");
+        leader = query_with_leader_retry(
+            &cluster,
+            &format!("INSERT INTO h5_mem VALUES ({id}, 1, '{payload}')"),
+            "INSERT 0 1",
+            true,
+            leader,
+        )
+        .await;
+        leader = query_with_leader_retry(
+            &cluster,
+            &format!("INSERT INTO h5_j2 VALUES ({id}, 1)"),
+            "INSERT 0 1",
+            true,
+            leader,
+        )
+        .await;
     }
 
-    let baseline_logs = cluster.raft_state(leader)["logs"].clone();
-    let baseline_wals: Vec<Vec<u8>> = ALL.iter().map(|&node| cluster.wal(node)).collect();
-    let baseline_count = cluster.raft_state(leader)["applied_normal_count"]
-        .as_u64()
-        .unwrap();
-    let baseline_origin = cluster.status(follower).await["forwarding"]["origin"].clone();
+    // Let every replica finish appending and applying the seeded prefix
+    // before capturing baselines: a lagging replica would otherwise look
+    // like a fence-cell effect. The head is the max over all nodes so a
+    // leader flap during the wait cannot stall it.
+    wait_for("all replicas applied the seeded prefix", || async {
+        let applied: Vec<u64> = ALL
+            .iter()
+            .map(|&node| {
+                cluster.raft_state(node)["last_applied"]["index"]
+                    .as_u64()
+                    .unwrap_or(0)
+            })
+            .collect();
+        let head = applied.iter().copied().max().unwrap_or(0);
+        applied.iter().all(|&index| index == head).then_some(())
+    })
+    .await;
 
-    let mut forwarded = cluster.pg(follower).await;
+    // Baselines, per node: retained logs, WAL bytes and applied Normal
+    // count, plus the origin forwarding counters summed over all nodes (the
+    // origin can differ between attempts after a leader re-sample).
+    let baseline_logs: Vec<Value> = ALL
+        .iter()
+        .map(|&node| cluster.raft_state(node)["logs"].clone())
+        .collect();
+    let baseline_wals: Vec<Vec<u8>> = ALL.iter().map(|&node| cluster.wal(node)).collect();
+    let baseline_counts: Vec<u64> = ALL
+        .iter()
+        .map(|&node| {
+            cluster.raft_state(node)["applied_normal_count"]
+                .as_u64()
+                .unwrap()
+        })
+        .collect();
+    // After the catch-up wait every replica applied the same prefix.
+    assert!(
+        baseline_counts
+            .iter()
+            .all(|&count| count == baseline_counts[leader]),
+        "replicas disagree on the applied prefix: {baseline_counts:?}"
+    );
+    let baseline_origin = wait_for("origin counter baselines", || async {
+        origin_counter_sums(&cluster).await
+    })
+    .await;
 
     // Join write cell: the source join charges ~137 MB over 196 matched
     // pairs and is fenced inside the join loop, before any target row is
     // materialized; the command tag would be INSERT 0 196 (far under 3 MiB).
-    let reply = forwarded
-        .query("INSERT INTO h5_j3 SELECT h5_mem.id FROM h5_mem JOIN h5_j2 ON h5_mem.matching = h5_j2.matching")
-        .await;
-    reply.expect_state("54000");
-    assert!(
-        reply
-            .message
-            .as_deref()
-            .is_some_and(|m| m.contains("SQL execution exceeds 64 MiB")),
-        "{reply:?}"
-    );
+    fence_cell_with_leader_retry(
+        &cluster,
+        "INSERT INTO h5_j3 SELECT h5_mem.id FROM h5_mem JOIN h5_j2 ON h5_mem.matching = h5_j2.matching",
+        false,
+    )
+    .await;
 
     // Join read cell: a joined count(*) replayed as a dry run inside a
     // transaction; the result would be a single row.
-    forwarded.query("BEGIN").await.expect_tag("BEGIN");
-    let reply = forwarded
-        .query("SELECT count(*) FROM h5_mem JOIN h5_j2 ON h5_mem.matching = h5_j2.matching")
-        .await;
-    reply.expect_state("54000");
-    assert!(
-        reply
-            .message
-            .as_deref()
-            .is_some_and(|m| m.contains("SQL execution exceeds 64 MiB")),
-        "{reply:?}"
-    );
-    forwarded.query("COMMIT").await.expect_tag("ROLLBACK");
+    fence_cell_with_leader_retry(
+        &cluster,
+        "SELECT count(*) FROM h5_mem JOIN h5_j2 ON h5_mem.matching = h5_j2.matching",
+        true,
+    )
+    .await;
 
     // Sorted join read cell: the same cap inside the join loop, before the
     // ORDER BY / LIMIT window runs; the result would be one row.
-    forwarded.query("BEGIN").await.expect_tag("BEGIN");
-    let reply = forwarded
-        .query("SELECT h5_mem.id FROM h5_mem JOIN h5_j2 ON h5_mem.matching = h5_j2.matching ORDER BY h5_mem.id LIMIT 1")
-        .await;
-    reply.expect_state("54000");
-    assert!(
-        reply
-            .message
-            .as_deref()
-            .is_some_and(|m| m.contains("SQL execution exceeds 64 MiB")),
-        "{reply:?}"
-    );
-    forwarded.query("COMMIT").await.expect_tag("ROLLBACK");
+    fence_cell_with_leader_retry(
+        &cluster,
+        "SELECT h5_mem.id FROM h5_mem JOIN h5_j2 ON h5_mem.matching = h5_j2.matching ORDER BY h5_mem.id LIMIT 1",
+        true,
+    )
+    .await;
 
-    // No proposal from any refused cell: log, WAL and applied count hold.
-    assert_eq!(
-        cluster.raft_state(leader)["logs"],
-        baseline_logs,
-        "a fenced unit appended an entry"
-    );
+    // No fence attempt executed anything: every baseline entry is unchanged
+    // and any new entry is a non-Normal election/membership entry (a flap
+    // appends blanks; a fence unit would append a Normal command). WAL bytes
+    // and the applied Normal count hold per node (blanks neither write the
+    // WAL nor increment the count).
     for (index, &node) in ALL.iter().enumerate() {
+        let logs = cluster.raft_state(node)["logs"].clone();
+        let baseline = baseline_logs[index].as_object().unwrap();
+        for (key, entry) in baseline {
+            assert_eq!(
+                logs.get(key.as_str()),
+                Some(entry),
+                "node {node} entry {key} changed"
+            );
+        }
+        for (key, entry) in logs.as_object().unwrap() {
+            if baseline.get(key.as_str()).is_none() {
+                assert!(
+                    entry["payload"].get("Normal").is_none(),
+                    "node {node} appended a Normal entry {key} during the fenced cells: {entry:?}"
+                );
+            }
+        }
         assert_eq!(cluster.wal(node), baseline_wals[index], "node {node}");
+        assert_eq!(
+            cluster.raft_state(node)["applied_normal_count"].as_u64(),
+            Some(baseline_counts[index]),
+            "node {node}"
+        );
     }
-    assert_eq!(
-        cluster.raft_state(leader)["applied_normal_count"].as_u64(),
-        Some(baseline_count)
-    );
 
-    // Origin counters: three attempts, three rejections, nothing else.
+    // Origin counters summed over all nodes: no fence cell ever committed or
+    // ended outcome-unknown, every attempted forward was classified as a
+    // definite rejection, and each of the three cells was refused at least
+    // once (the helper only returns on the 54000 cap reply, which the leader
+    // classifies as Rejected).
     let origin = wait_for("origin counters after fenced units", || async {
-        let origin = cluster.status(follower).await["forwarding"]["origin"].clone();
-        (origin["attempted"].as_u64()
-            == baseline_origin["attempted"]
-                .as_u64()
-                .map(|attempted| attempted + 3))
-        .then_some(origin)
+        let sums = origin_counter_sums(&cluster).await?;
+        (sums.rejected >= baseline_origin.rejected + 3).then_some(sums)
     })
     .await;
     assert_eq!(
-        origin["rejected"].as_u64(),
-        baseline_origin["rejected"]
-            .as_u64()
-            .map(|rejected| rejected + 3)
+        origin.committed, baseline_origin.committed,
+        "a fenced unit committed"
     );
-    assert_eq!(origin["committed"], baseline_origin["committed"]);
-    assert_eq!(origin["notSent"], baseline_origin["notSent"]);
-    assert_eq!(origin["outcomeUnknown"], baseline_origin["outcomeUnknown"]);
+    assert_eq!(origin.outcome_unknown, baseline_origin.outcome_unknown);
+    assert_eq!(
+        origin.attempted - baseline_origin.attempted,
+        origin.rejected - baseline_origin.rejected,
+        "every attempted forward must be classified exactly once"
+    );
 
     // Continued replication: a small forwarded write commits as one record.
-    // Value convergence is checked on the leader over pgwire (the offline
-    // WAL replay helper would re-read the 84 MB seeded WAL on every poll).
-    forwarded
-        .query("UPDATE h2_items SET hits = 1 WHERE id = 1")
-        .await
-        .expect_tag("UPDATE 1");
+    // Re-sample first so the origin is a current non-leader and the commit
+    // moves the origin counters. Value convergence is checked on the leader
+    // over pgwire (the offline WAL replay helper would re-read the seeded
+    // WAL on every poll).
+    leader = cluster.wait_for_stable_leader(ALL).await;
+    query_with_leader_retry(
+        &cluster,
+        "UPDATE h2_items SET hits = 1 WHERE id = 1",
+        "UPDATE 1",
+        false,
+        leader,
+    )
+    .await;
+    leader = cluster.wait_for_stable_leader(ALL).await;
     cluster.expect_rows(leader, HITS, &["1"]).await;
-    cluster.assert_record_count(ALL, baseline_count + 1);
+    wait_for("control write applied on all nodes", || async {
+        ALL.iter()
+            .enumerate()
+            .all(|(index, &node)| {
+                cluster.raft_state(node)["applied_normal_count"].as_u64()
+                    == Some(baseline_counts[index] + 1)
+            })
+            .then_some(())
+    })
+    .await;
     let wal = cluster.wal(leader);
     for &node in ALL {
         assert_eq!(cluster.wal(node), wal, "node {node}");
     }
     let origin = wait_for("origin counters after recovery write", || async {
-        let origin = cluster.status(follower).await["forwarding"]["origin"].clone();
-        (origin["attempted"].as_u64()
-            == baseline_origin["attempted"]
-                .as_u64()
-                .map(|attempted| attempted + 4))
-        .then_some(origin)
+        let sums = origin_counter_sums(&cluster).await?;
+        (sums.committed == baseline_origin.committed + 1).then_some(sums)
     })
     .await;
+    assert_eq!(origin.outcome_unknown, baseline_origin.outcome_unknown);
     assert_eq!(
-        origin["committed"].as_u64(),
-        baseline_origin["committed"]
-            .as_u64()
-            .map(|committed| committed + 1)
+        origin.attempted - baseline_origin.attempted,
+        (origin.rejected - baseline_origin.rejected) + 1,
+        "every attempted forward must be classified exactly once"
     );
 
     // The big table is intact and point reads still serve.
