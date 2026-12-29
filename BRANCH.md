@@ -51,10 +51,11 @@ Bounded in time; no indefinite block.
   - [x] Scope boundaries above; owner decision via swarm: small stacked PR
         on main, cross-family review, owner fusion ask after green+review.
 - [ ] **Lot 1 — Readiness gate + regression test**
-  - [ ] Failing-first integration test: single-voter first DDL before
+  - [x] Failing-first integration test: single-voter first DDL before
         bootstrap commit receives `57P03`, never `22023`; after bootstrap
         commits the same write succeeds. Restart-before-bootstrap and
-        leader-change-before-bootstrap variants.
+        leader-change-before-bootstrap variants. Baseline defect observed in
+        run 52490744799. Execution of this fixture is pending CI.
   - [ ] Minimal production fix: write acceptance requires validated
         bootstrap; early writes get definitive `57P03` not-ready; bounded
         (no indefinite wait); pgwire listener behaviour otherwise unchanged.
