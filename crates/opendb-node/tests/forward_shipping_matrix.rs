@@ -1237,3 +1237,82 @@ async fn shipping_discards_an_uncommitted_entry_on_a_successor_append() {
     }
     cluster.expect_rows(ALL, HITS, &["0"]).await;
 }
+
+#[tokio::test]
+async fn shipping_forwarded_budget_survives_or_expires_under_500ms_transit() {
+    if !shipping_release_requested() {
+        return;
+    }
+    let _serial = RELEASE_SCENARIO.lock().await;
+    let mut cluster = Cluster::start(3, 4_000).await;
+    let leader = cluster.seed().await;
+    let follower = (leader + 1) % 3;
+    let transit = Duration::from_millis(500);
+    let delay = LinkMode::UplinkDelay(transit);
+
+    // The relay delays TLS bytes from the origin, including the separate
+    // Hello and Unit flights. Counters confirm this takes the TLS forward path.
+    cluster.wait_for_tls_fleet(&[leader, follower]).await;
+    cluster.forward[leader].set(delay);
+    let mut pg = cluster.pg(follower).await;
+    let started = Instant::now();
+    pg.query(ONE_HIT).await.expect_tag("UPDATE 1");
+    assert!(started.elapsed() >= 2 * transit);
+    cluster.expect_rows(ALL, HITS, &["1"]).await;
+    wait_for("forwarded commit counter", || async {
+        (cluster.status(follower).await["forwarding"]["origin"]["committed"].as_u64() == Some(1))
+            .then_some(())
+    })
+    .await;
+    drop(pg);
+
+    // D=400 ms gives S=300 ms, shorter than the first transit delay. A
+    // localhost control after the refusal proves the origin can still forward.
+    cluster.restart(follower, 400).await;
+    assert_eq!(cluster.leader(ALL).await, leader);
+    cluster.wait_for_tls_fleet(&[leader, follower]).await;
+    let before = cluster.raft_state(leader)["logs"].clone();
+    let wal = cluster.wal(leader);
+    let mut pg = cluster.pg(follower).await;
+    pg.query(ONE_HIT).await.expect_state("57P03");
+    wait_for("one forward attempt without a unit send (R=0)", || async {
+        let status = cluster.status(follower).await;
+        let origin = &status["forwarding"]["origin"];
+        (origin["notSent"].as_u64() == Some(1) && origin["attempted"].as_u64() == Some(1))
+            .then_some(())
+    })
+    .await;
+    assert_eq!(cluster.raft_state(leader)["logs"], before);
+    assert_eq!(cluster.wal(leader), wal);
+    cluster.expect_rows(ALL, HITS, &["1"]).await;
+
+    cluster.forward[leader].set(LinkMode::Open);
+    pg.query(ONE_HIT).await.expect_tag("UPDATE 1");
+    cluster.expect_rows(ALL, HITS, &["2"]).await;
+
+    drop(pg);
+    drop(cluster);
+
+    // With genesis Raft links cut there is no committed leader vote from
+    // which to take a hint. R=0 should return before the 900 ms S cutoff.
+    let cluster = Cluster::start_with_raft(3, 1_200, LinkMode::Cut).await;
+    wait_for("genesis node without a leader hint", || async {
+        let status = cluster.status(0).await;
+        (status["raft"].is_object() && status["raft"]["leaderId"].is_null()).then_some(())
+    })
+    .await;
+    let wal = cluster.wal(0);
+    let log = cluster.raft_state(0)["logs"].clone();
+    let mut pg = cluster.pg(0).await;
+    let started = Instant::now();
+    pg.query("CREATE TABLE unsubmitted (id INT PRIMARY KEY)")
+        .await
+        .expect_state("57P03");
+    assert!(started.elapsed() < Duration::from_millis(900));
+    assert_eq!(
+        cluster.status(0).await["forwarding"]["origin"]["attempted"],
+        0
+    );
+    assert_eq!(cluster.raft_state(0)["logs"], log);
+    assert_eq!(cluster.wal(0), wal);
+}
