@@ -8864,6 +8864,21 @@ mod session_txn {
                 delayed_addr.port(),
                 StdBTreeMap::from([(new_leader_id, delayed_addr.to_string())]),
             );
+            // The real ingress re-checks fleet enforcement on the
+            // leader before HelloAck: on gate failure it closes the
+            // stream silently, the origin sees NotSent and returns
+            // the freshest NotLeader, and dispatch forwards at most
+            // once per unit. The follower loop above reconfirms only
+            // the follower, so wait (bounded) for the new leader's
+            // own fleet before dispatching, as cifix7 did before the
+            // retry.
+            tokio::time::timeout(StdDuration::from_secs(60), async {
+                while !new_leader_rr.peer_fleet_enforced() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("new leader fleet reconfirms before lost-response forwards");
             let dry_unit = LeaderUnit {
                 clock_micros: 123,
                 statements: vec![UnitStatement::Sql(
