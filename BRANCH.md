@@ -172,10 +172,11 @@ snapshots (11k-1) and forwarding accepted under the rules above.
   `CARGO_BIN_EXE_opendb-node` fallback resolves the debug binary, not
   the release artifact). Rollback: remove the job and this declaration.
 - `BR11k2-DEROGATION-1` (gate order, rev1 point 9): the §2.3 gate
-  edit (`c0700dbd`) closed the initial series, but functional
+  edit (`076328aa`, formerly `c0700dbd`) closed the initial series, but functional
   corrections followed on the published branch — the cifix series up
-  to `06bed3e5` (including the production PeerHello and SQLSTATE
-  mapping changes) and the rev1 corrections `7d72ede3`..`3f5f0a74`
+  to `039f8640` (formerly `06bed3e5`, including the production PeerHello and
+  SQLSTATE mapping changes) and the rev1 corrections `232220e2`..`111b9bd4`
+  (formerly `7d72ede3`..`3f5f0a74`)
   (rev1 points 1–8). Published history is not rewritten (no force):
   this derogation records the deviation from the candidate order
   (enablement design §2.2) for rev2 arbitration. All evidence is
@@ -197,7 +198,7 @@ snapshots (11k-1) and forwarding accepted under the rules above.
         status block and fixes from the design, gate edit explicitly LAST.
   - [x] Cross-family review (different family from builder) on pre-gate head.
     Codex rev1 verdict: CHANGES REQUESTED (9 points); rev1 fixes applied
-    in `7d72ede3`..`3f5f0a74`, rev2 arbitration pending (DEROGATION-1).
+    in `232220e2`..`111b9bd4`, rev2 arbitration pending (DEROGATION-1).
 - [ ] **Lot 2 — Forwarding gate edit + §4.4 evidence on the candidate**
   - [x] `validate_forwarding_gates()` rule of §2.3; platform narrowed to x86_64 (Q6=A).
   - [x] §4.4 unit matrix (platform/join/standalone, dry-run, bracketed host)
@@ -419,6 +420,7 @@ snapshots (11k-1) and forwarding accepted under the rules above.
           before using the proposed 2× `walSuffixBytes` bound as gate evidence.
   - [ ] H7 — Final cross-family re-read on the complete candidate;
         owner validation of `BR11k2-DEROGATION-1` at the final ask.
+    - [x] F3 — Refresh the derogation's commit references after rebase.
 - [ ] **Lot N — Final validation**
   - [ ] `make check`
   - [ ] PR body = this `BRANCH.md`; CI green on the PR.
