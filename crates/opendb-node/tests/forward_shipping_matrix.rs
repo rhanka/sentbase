@@ -996,6 +996,7 @@ impl Cluster {
         let deadline = started + LEADER_STABILITY_TIMEOUT;
         let mut samples: Vec<(Duration, Vec<LeaderSample>)> = Vec::new();
         let mut previous: Option<Vec<LeaderSample>> = None;
+        let mut full_state_reads = 0;
 
         // Do not wrap the whole loop in a timeout: a disagreement, an
         // unavailable health snapshot, or a vote that changes between the
@@ -1003,7 +1004,8 @@ impl Cluster {
         // sample before checking the deadline, so a slow collection cannot
         // be mistaken for agreement or abandon the poll midway through.
         for _ in 0..LEADER_STABILITY_MAX_SAMPLES {
-            let sampled_at = started.elapsed();
+            let sample_started = Instant::now();
+            let sampled_at = sample_started.duration_since(started);
             let mut latest = Vec::with_capacity(voters.len());
             for &node in voters {
                 // /status has no term. Reject a sample if the persisted
@@ -1011,9 +1013,15 @@ impl Cluster {
                 let before = self.raft_state(node)["vote"].clone();
                 let leader = self.status(node).await["raft"]["leaderId"].as_u64();
                 let after = self.raft_state(node)["vote"].clone();
+                full_state_reads += 2;
                 latest.push((node, leader, before, after));
             }
             samples.push((sampled_at, latest.clone()));
+            eprintln!(
+                "leader_stability voters={voters:?} sample={} cost={:?} full_state_reads_so_far={full_state_reads}",
+                samples.len(),
+                sample_started.elapsed(),
+            );
 
             // Exact agreement means every voter reports the same leader and
             // the same committed persisted vote, including its term, and
@@ -1033,6 +1041,10 @@ impl Cluster {
                 });
             let expired = Instant::now() >= deadline;
             if !expired && agreed && previous.as_ref() == Some(&latest) {
+                eprintln!(
+                    "leader_stability voters={voters:?} result=stable samples={} full_state_reads={full_state_reads}",
+                    samples.len(),
+                );
                 return latest[0]
                     .1
                     .expect("an agreed leader sample contains a leader")
@@ -1049,6 +1061,10 @@ impl Cluster {
             sleep(HEALTH_SAMPLE_INTERVAL).await;
         }
 
+        eprintln!(
+            "leader_stability voters={voters:?} result=exhausted samples={} full_state_reads={full_state_reads}",
+            samples.len(),
+        );
         panic!(
             "voters {voters:?} did not agree on a stable leader after {:?} and {} samples \
              (bound {:?}/{}); samples (elapsed, [(node, reported leader, vote before, vote after)]): \

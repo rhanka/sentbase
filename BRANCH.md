@@ -423,3 +423,6 @@ snapshots (11k-1) and forwarding accepted under the rules above.
   - [ ] `make check`
   - [ ] PR body = this `BRANCH.md`; CI green on the PR.
   - [ ] Owner sign-off; remove `BRANCH.md` in the last commit before merge.
+- [ ] Shipping sampler hardening
+  - [x] Instrument the existing leader wait with per-sample cost and full-state read totals.
+  - [ ] Use bounded metadata samples and replay the shipping matrix in CI.
