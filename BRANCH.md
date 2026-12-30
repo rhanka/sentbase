@@ -52,6 +52,7 @@ snapshots (11k-1) and forwarding accepted under the rules above.
   - `tools/admission/pins.ts` (BR11k2-EX13)
   - `admission/policy.json` (BR11k2-EX13)
   - `admission/decisions/EX-20261230-01.json` (BR11k2-EX13)
+  - `admission/decisions/EX-20261230-02.json` (BR11k2-EX14)
   - `admission/evidence/images/8b4d9eb2faa5ecb781ca13e6cfe17eb285345d2a3572b6c91775d6b1b21a1565.json` (BR11k2-EX13)
   - `admission/verdicts.json` (BR11k2-EX13)
   - `admission/REPORT.md` (BR11k2-EX13)
@@ -79,9 +80,11 @@ snapshots (11k-1) and forwarding accepted under the rules above.
 
 ### Scope exceptions (declared before touching the path)
 - `BR11k2-EX14` — Record the owner-approved base/cc licence decision in this
-  worktree through the Track CLI so admission can resolve its event. Impact:
-  one decision provenance record and its journal cursor. Rollback: revert
-  the admission binding and retain the append-only record.
+  worktree through the Track CLI so admission can resolve its event.
+  Record the owner-approved derived-image extension separately and bind it
+  to the exact Dockerfile digest and reasons hash. Impact: release admission
+  for these two subjects through the approved expiry. Rollback: revert the
+  admission bindings and retain the append-only records.
 - `BR11k2-EX13` — Migrate the release runtime to the owner-selected base/cc
   digest. Scope covers staging, pinned-input checks, and exact-image admission
   evidence and decision. Rollback: revert the migration and its admission
@@ -174,6 +177,7 @@ snapshots (11k-1) and forwarding accepted under the rules above.
 ## Plan / Todo (lot-based)
 - [ ] Base/cc migration
   - [x] Confirm registry pin, CA bundle and runtime account.
+  - [x] Record the base and derived-image admission decisions.
   - [ ] Obtain GitHub image job proof on the conductor's pushed candidate.
 - [x] **Lot 0 — Baseline & constraints**
   - [x] Confirm worktree `tmp/11k2` on `origin/main` post-11k-1 (`624bf75a`, branch commit `fb867ebf`); `harness check branch` unavailable on this host (`harness: not found`), recorded in the builder report.

@@ -3,7 +3,7 @@
   "subjects": [
     {
       "base": null,
-      "decision": null,
+      "decision": "EX-20261230-02",
       "digest": "sha256:147d609c0b75b51b0bfee9ad9e9d84381acb8edc5a130144ef62ca5e81cbc988",
       "evidenceSha256": "ca3d163bab055381827226140568f3bef7eaac187cebd76878e0b63e9e442356",
       "kind": "dockerfile",
@@ -21,7 +21,7 @@
       "reasonsSha256": "007f8175031068e90e2e9dac7cf644e0de6b4bd220498baae21a330c168e83c7",
       "ref": "Dockerfile.alpine",
       "scope": "release",
-      "verdict": "blocked"
+      "verdict": "exception-received"
     },
     {
       "base": {

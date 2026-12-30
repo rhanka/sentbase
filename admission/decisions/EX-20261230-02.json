@@ -1,0 +1,18 @@
+{
+  "id": "EX-20261230-02",
+  "decidedBy": "owner",
+  "decidedAt": "2026-12-30T20:25:45.759Z",
+  "via": "dossier",
+  "verbatim": "Oui, étendre (Recommandé)",
+  "subjects": [
+    {
+      "ref": "Dockerfile.alpine",
+      "digest": "sha256:147d609c0b75b51b0bfee9ad9e9d84381acb8edc5a130144ef62ca5e81cbc988",
+      "reasonsSha256": "007f8175031068e90e2e9dac7cf644e0de6b4bd220498baae21a330c168e83c7"
+    }
+  ],
+  "covers": ["copyleft", "licence-not-allowed"],
+  "restrictScope": "release",
+  "expires": "2027-03-08",
+  "trackEvent": "01MB4A2N10RV5MTW0GDBB2V0H0"
+}
