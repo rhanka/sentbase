@@ -354,6 +354,34 @@ snapshots (11k-1) and forwarding accepted under the rules above.
   - [ ] H6 — Lab isolé §4.4: clock-rate (≥1 h), suspend/hypervisor pause,
         connection-cut faults 100×3 unique keys, `measure-forward-tls`
         recorded; soak 24 h mixed writes.
+    - [x] H6 tooling and local protocols written under `tools/peer-tls-lab/**`
+          and `.h2a/h6-lab-runbook.md`: isolated preflight with a five-file
+          authoritative product bundle revalidated and hash-compared at every
+          initial/final inspection, exact manifest/config runtime digests and
+          pod node identity, direct per-sample clock/boot/namespace probe,
+          live-edge detached collectors, probe distribution receipts,
+          partial-safe controller/UID cleanup, token-revalidated trial lease
+          with proof-based PID-less recovery and no natural-exit release,
+          standalone monotonic supervisor/orphan SIGTERM stop without
+          automatic escalation, apply-watermark-fresh complete-counter soak
+          with exact final reconciliation, and generation-bound owner watches
+          with raw coverage recomputation and continuous-coverage requirements
+          for negative verdicts. The latest scripts are unexecuted and
+          unparsed locally; conductor static and runtime validation is pending.
+    - [ ] `measure-forward-tls`: STOP for workstation execution (release build
+          required); conductor command and artifact contract are ready.
+    - [ ] Connection-cut faults 100×3: argued STOP; deterministic black-box
+          before/during/after-send TLS boundaries are not observable by the
+          current shipping relay. Internal coverage and the missing
+          observation are recorded in `.h2a/h6-report.md`.
+    - [ ] Clock-rate ≥1 h and 24 h mixed-write soak: trusted product/probe
+          receipts, owner topology evidence, conductor execution and
+          checkpoints pending on three independent Linux x86_64 kernels.
+    - [ ] Host suspend and hypervisor pause: STOP, « exécution par décision
+          owner »; watch protocols ready, no owner-station action taken.
+    - [ ] Reconcile the design §4.3 prose saying 512 MiB by default with the
+          candidate's actual 256 MiB default (`raft.rs:77`, `config.rs:141`)
+          before using the proposed 2× `walSuffixBytes` bound as gate evidence.
   - [ ] H7 — Final cross-family re-read on the complete candidate;
         owner validation of `BR11k2-DEROGATION-1` at the final ask.
 - [ ] **Lot N — Final validation**

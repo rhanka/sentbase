@@ -1,0 +1,18 @@
+ARG TOOLCHAIN_IMAGE
+FROM ${TOOLCHAIN_IMAGE}
+
+ARG SOURCE_SHA
+ARG PROBE_SOURCE_SHA256
+ARG TOOLCHAIN_IMAGE_ID
+LABEL org.opencontainers.image.revision="${SOURCE_SHA}" \
+      org.opendb.h6.probe-source-sha256="${PROBE_SOURCE_SHA256}" \
+      org.opendb.h6.toolchain-image-id="${TOOLCHAIN_IMAGE_ID}"
+
+USER root
+COPY h6-clock-probe.c /tmp/h6-clock-probe.c
+RUN gcc -O2 -Wall -Wextra -Werror \
+      -o /usr/local/bin/h6-clock-probe /tmp/h6-clock-probe.c \
+    && rm /tmp/h6-clock-probe.c
+USER 65532:65532
+
+ENTRYPOINT ["/usr/local/bin/h6-clock-probe"]

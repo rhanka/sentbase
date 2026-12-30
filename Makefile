@@ -403,6 +403,114 @@ lab-peer-tls-down: npm-ci ## Tear down the ODB-RAFT-11j peer TLS lab cluster
 lab-peer-tls-status: npm-ci ## Check the ODB-RAFT-11j lab KUBECONFIG safety guards
 	cd $(WORKTREE) && node --conditions=@sentropic/source --import tsx tools/peer-tls-lab/lab.ts status
 
+# BR11k2-EX11: ODB-RAFT-11k-2 H6 lab collectors. These targets are conductor
+# resources, not workstation builds. H6_DETACH defaults to 1 and is accepted only
+# by the five long-running clock/soak commands; the launcher records PID and log per run.
+H6_DETACH ?= 1
+H6_NODE_VERSION ?= v26.15.0 # Must match the node stage in tools/Dockerfile.pins; lab-h6-check compares both runtimes.
+H6_PROBE_IMAGE_TAG ?= opendb-h6-clock-probe:dev
+H6_LAUNCH = cd $(WORKTREE) && H6_TOOLCHAIN_IMAGE="$(TOOLCHAIN_IMAGE)" H6_EXPECTED_NODE_VERSION="$(H6_NODE_VERSION)" bash tools/peer-tls-lab/h6-launch.sh
+H6_STOP_LAUNCH = cd $(WORKTREE) && H6_EXPECTED_NODE_VERSION="$(H6_NODE_VERSION)" bash tools/peer-tls-lab/h6-launch.sh
+
+.PHONY: lab-h6-image-receipt
+lab-h6-image-receipt: verify-image-receipt ## Conductor-only: publish the complete authoritative H6 image verification bundle
+	@set -euo pipefail; umask 077; \
+	  worktree_status="$$($(GIT) status --porcelain)" || { echo 'H6 image receipt could not read git status' >&2; exit 1; }; \
+	  test -z "$$worktree_status" || { echo 'H6 image receipt requires a clean candidate worktree' >&2; exit 1; }; \
+	  mkdir -p "$(WORKTREE)/tmp/peer-tls-lab/h6"; \
+	  actual_id="$$(docker image inspect $(IMAGE_TAG) --format '{{.Id}}')"; \
+	  source_sha="$$($(GIT) rev-parse HEAD)"; \
+	  $(DOCKER_RUN) -e GITHUB_REPOSITORY -e GITHUB_SHA -e GITHUB_WORKFLOW \
+	    -e GITHUB_RUN_ID -e GITHUB_RUN_ATTEMPT -e CI_NEEDS \
+	    -e SOURCE_SHA="$$source_sha" -e H6_IMAGE_ID="$$actual_id" \
+	    $(TOOLCHAIN_IMAGE) node tools/peer-tls-lab/h6-image-receipt.mjs
+
+.PHONY: lab-h6-preflight lab-h6-provision lab-h6-owner-action lab-h6-status lab-h6-stop lab-h6-cleanup
+lab-h6-preflight: npm-ci ## Check the isolated H6 shipping cluster and record exact identities
+	$(H6_LAUNCH) preflight 0
+lab-h6-provision: npm-ci ## Provision matched H6 pgwire verifier/client Secrets (restart required)
+	$(H6_LAUNCH) provision 0
+lab-h6-owner-action: npm-ci ## Record owner suspend/pause timestamps and evidence; never executes the event
+	$(H6_LAUNCH) owner-action 0
+lab-h6-status: npm-ci ## Print the current H6 run checkpoints and results
+	$(H6_LAUNCH) status 0
+lab-h6-stop: ## Stop verified H6 process groups without npm, kubeconfig or a clean-worktree prerequisite
+	$(H6_STOP_LAUNCH) stop 0
+lab-h6-cleanup: npm-ci ## Delete only the H6 clock-probe DaemonSet for this run
+	$(H6_LAUNCH) cleanup 0
+
+.PHONY: lab-h6-probe-image
+lab-h6-probe-image: toolchain ## Conductor-only: build the direct Linux clock probe image (H6_PROBE_IMAGE_TAG)
+	@mkdir -p "$(WORKTREE)/tmp/peer-tls-lab/h6"
+	@set -euo pipefail; umask 077; \
+	  worktree_status="$$($(GIT) status --porcelain)" || { echo 'H6 probe build could not read git status' >&2; exit 1; }; \
+	  test -z "$$worktree_status" || { echo 'H6 probe build requires a clean candidate worktree' >&2; exit 1; }; \
+	  source_sha="$$($(GIT) rev-parse HEAD)"; \
+	  probe_hash="$$(sha256sum "$(WORKTREE)/tools/peer-tls-lab/h6-clock-probe.c" | cut -d' ' -f1)"; \
+	  toolchain_id="$$(docker image inspect "$(TOOLCHAIN_IMAGE)" --format '{{.Id}}')"; \
+	  docker build \
+	    --build-arg TOOLCHAIN_IMAGE="$(TOOLCHAIN_IMAGE)" \
+	    --build-arg SOURCE_SHA="$$source_sha" \
+	    --build-arg PROBE_SOURCE_SHA256="$$probe_hash" \
+	    --build-arg TOOLCHAIN_IMAGE_ID="$$toolchain_id" \
+	    --tag "$(H6_PROBE_IMAGE_TAG)" \
+	    -f "$(WORKTREE)/tools/peer-tls-lab/Dockerfile.h6-clock-probe" \
+	    "$(WORKTREE)/tools/peer-tls-lab"; \
+	  probe_id="$$(docker image inspect "$(H6_PROBE_IMAGE_TAG)" --format '{{.Id}}')"; \
+	  printf '{\n  "schema": 1,\n  "status": "local-build-distributed-digest-required",\n  "sourceSha": "%s",\n  "probeSourceSha256": "%s",\n  "toolchainImageId": "%s",\n  "localImageId": "%s",\n  "probeImage": ""\n}\n' \
+	    "$$source_sha" "$$probe_hash" "$$toolchain_id" "$$probe_id" \
+	    > "$(WORKTREE)/tmp/peer-tls-lab/h6/probe-build-receipt.json"; \
+	  docker image inspect "$(H6_PROBE_IMAGE_TAG)" --format '{{.Id}}' \
+	    > "$(WORKTREE)/tmp/peer-tls-lab/h6/probe-image-id"; \
+	  docker image inspect "$(H6_PROBE_IMAGE_TAG)" \
+	    > "$(WORKTREE)/tmp/peer-tls-lab/h6/probe-image-inspect.json"
+
+.PHONY: lab-h6-probe-receipt
+lab-h6-probe-receipt: toolchain ## Conductor-only: pull the exact probe digest and finalize its source-bound receipt
+	@set -euo pipefail; umask 077; \
+	  test -n "$(H6_PROBE_IMAGE)" || { echo 'H6_PROBE_IMAGE is required' >&2; exit 1; }; \
+	  case "$(H6_PROBE_IMAGE)" in *@sha256:*) ;; *) echo 'H6_PROBE_IMAGE must be digest-pinned' >&2; exit 1 ;; esac; \
+	  worktree_status="$$($(GIT) status --porcelain)" || { echo 'H6 probe receipt could not read git status' >&2; exit 1; }; \
+	  test -z "$$worktree_status" || { echo 'H6 probe receipt requires a clean candidate worktree' >&2; exit 1; }; \
+	  source_sha="$$($(GIT) rev-parse HEAD)"; \
+	  toolchain_id="$$(docker image inspect "$(TOOLCHAIN_IMAGE)" --format '{{.Id}}')"; \
+	  docker pull "$(H6_PROBE_IMAGE)"; \
+	  distributed_tmp="$$(mktemp "$(WORKTREE)/tmp/peer-tls-lab/h6/.probe-distributed.XXXXXX")"; \
+	  docker image inspect "$(H6_PROBE_IMAGE)" > "$$distributed_tmp"; \
+	  mv "$$distributed_tmp" "$(WORKTREE)/tmp/peer-tls-lab/h6/probe-distributed-inspect.json"; \
+	  $(TOOLCHAIN_RUN) env H6_SOURCE_SHA="$$source_sha" H6_TOOLCHAIN_IMAGE_ID="$$toolchain_id" \
+	    H6_PROBE_IMAGE="$(H6_PROBE_IMAGE)" node tools/peer-tls-lab/h6-probe-receipt.mjs
+
+.PHONY: lab-h6-check
+lab-h6-check: npm-ci ## Conductor-only: static JS/shell/C syntax checks for the unexecuted H6 collector
+	@test "$$(node --version)" = "$(H6_NODE_VERSION)" || { echo 'host Node does not match H6_NODE_VERSION' >&2; exit 1; }
+	@test "$$($(TOOLCHAIN_RUN) node --version)" = "$(H6_NODE_VERSION)" || { echo 'toolchain Node does not match H6_NODE_VERSION' >&2; exit 1; }
+	$(TOOLCHAIN_RUN) node --check tools/peer-tls-lab/h6-common.mjs \
+	  && $(TOOLCHAIN_RUN) node --check tools/peer-tls-lab/h6-clock.mjs \
+	  && $(TOOLCHAIN_RUN) node --check tools/peer-tls-lab/h6-soak.mjs \
+	  && $(TOOLCHAIN_RUN) node --check tools/peer-tls-lab/h6-lab.mjs \
+	  && $(TOOLCHAIN_RUN) node --check tools/peer-tls-lab/h6-process.mjs \
+	  && $(TOOLCHAIN_RUN) node --check tools/peer-tls-lab/h6-stop.mjs \
+	  && $(TOOLCHAIN_RUN) node --check tools/peer-tls-lab/h6-probe-receipt.mjs \
+	  && $(TOOLCHAIN_RUN) node --check tools/peer-tls-lab/h6-image-receipt.mjs
+	bash -n $(WORKTREE)/tools/peer-tls-lab/h6-launch.sh
+	$(TOOLCHAIN_RUN) node --conditions=@sentropic/source --import tsx --input-type=module \
+	  -e 'await Promise.all([import("./tools/peer-tls-lab/h6-common.mjs"), import("./tools/peer-tls-lab/h6-clock.mjs"), import("./tools/peer-tls-lab/h6-soak.mjs"), import("./tools/peer-tls-lab/h6-process.mjs")])'
+	$(TOOLCHAIN_RUN) gcc -fsyntax-only -Wall -Wextra -Werror \
+	  tools/peer-tls-lab/h6-clock-probe.c
+
+.PHONY: lab-h6-clock-rate lab-h6-clock-watch lab-h6-soak lab-h6-soak-watch lab-h6-suspend-watch
+lab-h6-clock-rate: npm-ci ## Conductor: sample independent Linux clocks for at least one hour
+	$(H6_LAUNCH) clock-rate $(H6_DETACH)
+lab-h6-clock-watch: npm-ci ## Owner diagnostic: record clocks during suspend/pause; not a pass
+	$(H6_LAUNCH) clock-watch $(H6_DETACH)
+lab-h6-soak: npm-ci ## Conductor: 24 h mixed local/forwarded writes with exact row comparison
+	$(H6_LAUNCH) soak $(H6_DETACH)
+lab-h6-soak-watch: npm-ci ## Owner diagnostic: record writes during suspend/pause; not a pass
+	$(H6_LAUNCH) soak-watch $(H6_DETACH)
+lab-h6-suspend-watch: npm-ci ## Owner-only combined clock/write recording for suspend or hypervisor pause
+	$(H6_LAUNCH) suspend-watch $(H6_DETACH)
+
 .PHONY: check
 check: lint test test-release-fixture-rejection check-ts check-no-python check-manifests vitest test-recovery test-image-receipt test-attribution test-workflow check-license check-image-inputs test-image-inputs check-admission check-ci scope-check ## Full check pipeline
 
