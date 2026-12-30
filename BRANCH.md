@@ -55,6 +55,8 @@ snapshots (11k-1) and forwarding accepted under the rules above.
   - `admission/evidence/images/8b4d9eb2faa5ecb781ca13e6cfe17eb285345d2a3572b6c91775d6b1b21a1565.json` (BR11k2-EX13)
   - `admission/verdicts.json` (BR11k2-EX13)
   - `admission/REPORT.md` (BR11k2-EX13)
+  - `.track/events.jsonl` (BR11k2-EX14)
+  - `.track/head.json` (BR11k2-EX14)
   - `BRANCH.md`
 - **Forbidden Paths (must not change in this branch)**:
   - `Cargo.toml`
@@ -62,7 +64,7 @@ snapshots (11k-1) and forwarding accepted under the rules above.
   - `.githooks/**`
   - `LICENSE`
   - `docs/**`
-  - `.track/**`
+  - Other `.track/**` paths
   - anything not listed under Allowed Paths
 - **Conditional Paths (allowed only with explicit exception when not already listed in Allowed Paths)**:
   - `Makefile`
@@ -76,6 +78,10 @@ snapshots (11k-1) and forwarding accepted under the rules above.
 - conductor/owner: `clarification` / `acknowledge` / `refuse`
 
 ### Scope exceptions (declared before touching the path)
+- `BR11k2-EX14` — Record the owner-approved base/cc licence decision in this
+  worktree through the Track CLI so admission can resolve its event. Impact:
+  one decision provenance record and its journal cursor. Rollback: revert
+  the admission binding and retain the append-only record.
 - `BR11k2-EX13` — Migrate the release runtime to the owner-selected base/cc
   digest. Scope covers staging, pinned-input checks, and exact-image admission
   evidence and decision. Rollback: revert the migration and its admission

@@ -6206,7 +6206,7 @@
         "kind": "os-release",
         "ref": "wolfi:20230201"
       },
-      "decision": null,
+      "decision": "EX-20261230-01",
       "digest": "sha256:8b4d9eb2faa5ecb781ca13e6cfe17eb285345d2a3572b6c91775d6b1b21a1565",
       "evidenceSha256": "d3fe260b65f1e5b3e41cb7a339c5c0d11d50bdb879fd43ab124946d0b3c3d95b",
       "kind": "image",
@@ -6223,7 +6223,7 @@
       "reasonsSha256": "a7b4f46f8fe0c719ec006640896a386cf1be43f109da96dcf40eec8e7c4caba4",
       "ref": "ghcr.io/rhanka/base/cc",
       "scope": "release",
-      "verdict": "blocked"
+      "verdict": "exception-received"
     },
     {
       "base": {
