@@ -1,6 +1,8 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import { readJson } from "../../tools/admission/common.js";
+import { dockerfileBuildOutputs } from "../../tools/admission/register.js";
 import {
   decisionCovers,
   dockerfileReasons,
@@ -273,8 +275,9 @@ describe("dockerfile rules", () => {
 
   it("accepts the committed Dockerfile.alpine from disk", () => {
     const committed = readFileSync(resolve(process.cwd(), "Dockerfile.alpine"), "utf8");
+    const policy = readJson<Policy>(resolve(process.cwd(), "admission/policy.json"));
     expect(
-      dockerfileReasons(committed, { buildOutputs: ["target/x86_64-unknown-linux-musl/release/opendb-node"] }),
+      dockerfileReasons(committed, { buildOutputs: dockerfileBuildOutputs(policy) }),
     ).toEqual([]);
   });
 

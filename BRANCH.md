@@ -56,6 +56,8 @@ snapshots (11k-1) and forwarding accepted under the rules above.
   - `admission/evidence/images/8b4d9eb2faa5ecb781ca13e6cfe17eb285345d2a3572b6c91775d6b1b21a1565.json` (BR11k2-EX13)
   - `admission/verdicts.json` (BR11k2-EX13)
   - `admission/REPORT.md` (BR11k2-EX13)
+  - `tests/admission/register.test.ts` (BR11k2-EX13)
+  - `tests/admission/verdicts.test.ts` (BR11k2-EX13)
   - `.track/events.jsonl` (BR11k2-EX14)
   - `.track/head.json` (BR11k2-EX14)
   - `BRANCH.md`
@@ -87,7 +89,7 @@ snapshots (11k-1) and forwarding accepted under the rules above.
   admission bindings and retain the append-only records.
 - `BR11k2-EX13` — Migrate the release runtime to the owner-selected base/cc
   digest. Scope covers staging, pinned-input checks, and exact-image admission
-  evidence and decision. Rollback: revert the migration and its admission
+  evidence, decision and repository-data assertions. Rollback: revert the migration and its admission
   records together.
 - `BR11k2-EX1` — `crates/opendb-node/src/health.rs`: the §3.5 `forwarding`
   `/status` block (design item 6 of §2.7) is serialized by `health.rs`;
@@ -178,6 +180,7 @@ snapshots (11k-1) and forwarding accepted under the rules above.
 - [ ] Base/cc migration
   - [x] Confirm registry pin, CA bundle and runtime account.
   - [x] Record the base and derived-image admission decisions.
+  - [x] Align committed-repository admission tests with the generated register and policy.
   - [ ] Obtain GitHub image job proof on the conductor's pushed candidate.
 - [x] **Lot 0 — Baseline & constraints**
   - [x] Confirm worktree `tmp/11k2` on `origin/main` post-11k-1 (`624bf75a`, branch commit `fb867ebf`); `harness check branch` unavailable on this host (`harness: not found`), recorded in the builder report.

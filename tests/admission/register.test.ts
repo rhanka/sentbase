@@ -5,8 +5,8 @@ import { describe, expect, it } from "vitest";
 import { buildRegisterSubjects, nearestCoveringDecision } from "../../tools/admission/register.js";
 import { allArtifactPins, allImagePins } from "../../tools/admission/pins.js";
 import { evaluateSubjects, reasonsSha256 } from "../../tools/admission/verdicts.js";
-import { stableJson } from "../../tools/admission/common.js";
-import type { Decision, Policy } from "../../tools/admission/verdicts.js";
+import { readJson, stableJson } from "../../tools/admission/common.js";
+import type { Decision, Policy, Row } from "../../tools/admission/verdicts.js";
 
 // A cross review found the register gate incomplete: `verdicts.ts:main()` and `check.ts:runCheck()`
 // each built their own subject list, so the npm and cargo SBOMs, the URL artifacts, `Dockerfile.alpine`
@@ -335,12 +335,16 @@ describe("register subjects", () => {
     archived(bumped);
   });
 
-  it("enumerates all 38 distinct image digests and 6 URL artifact pins from the committed repo", () => {
+  it("enumerates the registered image digests and URL artifact pins from the committed repo", () => {
     const images = allImagePins(process.cwd());
-    const distinct = new Set(images.map((p) => p.digest));
-    expect(distinct.size).toBe(38);
-    expect(images.filter((p) => p.source === "tools/Dockerfile.pins").length).toBe(5);
-    expect(images.filter((p) => p.source === "Dockerfile.alpine").length).toBe(1);
+    const { subjects } = readJson<{ subjects: Row[] }>(join(process.cwd(), "admission/verdicts.json"));
+    const registeredImages = subjects.filter((subject) => subject.kind === "image" && subject.digest !== null);
+    expect(registeredImages.length).toBeGreaterThan(0);
+    expect(new Set(images.map((pin) => pin.digest))).toEqual(new Set(registeredImages.map((subject) => subject.digest)));
+    expect(images.filter((pin) => pin.source === "Dockerfile.alpine")).toMatchObject([
+      { stage: "runtime", scope: "release" },
+      { stage: "staging", scope: "toolchain" },
+    ]);
     const artifacts = allArtifactPins(process.cwd());
     expect(artifacts.map((a) => `${a.key}:${a.scope}`)).toEqual([
       "operator:release",
