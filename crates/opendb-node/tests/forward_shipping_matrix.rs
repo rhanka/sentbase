@@ -31,6 +31,12 @@ const NODE_BIN: &str = env!("CARGO_BIN_EXE_opendb-node");
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 // The shipping node publishes cached health snapshots once a second.
 const HEALTH_SAMPLE_INTERVAL: Duration = Duration::from_millis(1_100);
+// Leadership can flap while a shipping scenario is under load. Keep polling
+// for an exact voter agreement instead of spending the general startup bound
+// on the first few disagreeing samples; the sample ceiling also bounds the
+// wait if a clock or health endpoint behaves badly.
+const LEADER_STABILITY_TIMEOUT: Duration = Duration::from_secs(120);
+const LEADER_STABILITY_MAX_SAMPLES: usize = 180;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 // Exact product message of the retryable root-range bootstrap refusal
 // (`ROOT_BOOTSTRAP_PENDING` in database.rs), matched in full so the write
@@ -983,45 +989,75 @@ impl Cluster {
     }
 
     async fn wait_for_stable_leader(&self, voters: &[usize]) -> usize {
+        type LeaderSample = (usize, Option<u64>, Value, Value);
+
+        assert!(!voters.is_empty(), "leader stability needs voters");
         let started = Instant::now();
-        let mut samples = [(Duration::ZERO, Vec::new()), (Duration::ZERO, Vec::new())];
-        timeout(STARTUP_TIMEOUT, async {
-            loop {
-                samples.swap(0, 1);
-                let [(_, previous), (sample_time, latest)] = &mut samples;
-                *sample_time = started.elapsed();
-                latest.clear();
-                for &node in voters {
-                    // /status has no term. Reject a sample if the persisted
-                    // vote changes while the health snapshot is fetched.
-                    let before = self.raft_state(node)["vote"].clone();
-                    let leader = self.status(node).await["raft"]["leaderId"].as_u64();
-                    let after = self.raft_state(node)["vote"].clone();
-                    latest.push((node, leader, before, after));
-                }
-                let (_, leader, vote, _) = &latest[0];
-                if let Some(leader) = *leader
-                    && voters.contains(&(leader as usize))
-                    && vote["leader_id"]["term"].is_u64()
-                    && vote["leader_id"]["node_id"].as_u64() == Some(leader)
-                    && vote["committed"] == true
-                    && latest.iter().all(|(_, id, before, after)| {
-                        *id == Some(leader) && before == vote && after == vote
-                    })
-                    && latest == previous
-                {
-                    return leader as usize;
-                }
-                sleep(HEALTH_SAMPLE_INTERVAL).await;
+        let deadline = started + LEADER_STABILITY_TIMEOUT;
+        let mut samples: Vec<(Duration, Vec<LeaderSample>)> = Vec::new();
+        let mut previous: Option<Vec<LeaderSample>> = None;
+
+        // Do not wrap the whole loop in a timeout: a disagreement, an
+        // unavailable health snapshot, or a vote that changes between the
+        // before/after reads invalidates only this sample. Complete every
+        // sample before checking the deadline, so a slow collection cannot
+        // be mistaken for agreement or abandon the poll midway through.
+        for _ in 0..LEADER_STABILITY_MAX_SAMPLES {
+            let sampled_at = started.elapsed();
+            let mut latest = Vec::with_capacity(voters.len());
+            for &node in voters {
+                // /status has no term. Reject a sample if the persisted
+                // vote changes while the health snapshot is fetched.
+                let before = self.raft_state(node)["vote"].clone();
+                let leader = self.status(node).await["raft"]["leaderId"].as_u64();
+                let after = self.raft_state(node)["vote"].clone();
+                latest.push((node, leader, before, after));
             }
-        })
-        .await
-        .unwrap_or_else(|_| {
-            panic!(
-                "voters {voters:?} did not agree on a stable leader; samples \
-                 (elapsed, [(node, reported leader, vote before, vote after)]): {samples:?}"
-            )
-        })
+            samples.push((sampled_at, latest.clone()));
+
+            // Exact agreement means every voter reports the same leader and
+            // the same committed persisted vote, including its term, and
+            // each vote stayed unchanged during its own read. Two identical
+            // consecutive complete samples are required for stability.
+            let agreed = latest.len() == voters.len()
+                && latest.first().is_some_and(|(_, leader, vote, _)| {
+                    (*leader).is_some_and(|leader| {
+                        voters.contains(&(leader as usize))
+                            && vote["leader_id"]["term"].is_u64()
+                            && vote["leader_id"]["node_id"].as_u64() == Some(leader)
+                            && vote["committed"] == true
+                            && latest.iter().all(|(_, id, before, after)| {
+                                *id == Some(leader) && before == vote && after == vote
+                            })
+                    })
+                });
+            let expired = Instant::now() >= deadline;
+            if !expired && agreed && previous.as_ref() == Some(&latest) {
+                return latest[0]
+                    .1
+                    .expect("an agreed leader sample contains a leader")
+                    as usize;
+            }
+            previous = Some(latest);
+
+            // The deadline is checked between samples and before any success
+            // return; the sample ceiling is the hard backstop. Every
+            // collection is retained for the panic.
+            if expired {
+                break;
+            }
+            sleep(HEALTH_SAMPLE_INTERVAL).await;
+        }
+
+        panic!(
+            "voters {voters:?} did not agree on a stable leader after {:?} and {} samples \
+             (bound {:?}/{}); samples (elapsed, [(node, reported leader, vote before, vote after)]): \
+             {samples:?}",
+            started.elapsed(),
+            samples.len(),
+            LEADER_STABILITY_TIMEOUT,
+            LEADER_STABILITY_MAX_SAMPLES,
+        )
     }
 
     fn signal(&self, node: usize, signal: &str) {
@@ -1102,6 +1138,18 @@ impl Cluster {
     async fn seed(&self) -> usize {
         let voters = (0..self.nodes.len()).collect::<Vec<_>>();
         let leader = self.leader(&voters).await;
+        self.seed_at(leader, &voters).await
+    }
+
+    /// Seed after selecting the leader through the same bounded stability
+    /// poller used by the scenario's later leader re-samples.
+    async fn seed_with_stable_leader(&self) -> usize {
+        let voters = (0..self.nodes.len()).collect::<Vec<_>>();
+        let leader = self.wait_for_stable_leader(&voters).await;
+        self.seed_at(leader, &voters).await
+    }
+
+    async fn seed_at(&self, leader: usize, voters: &[usize]) -> usize {
         let mut pg = self.pg(leader).await;
         pg.write(
             "CREATE TABLE h2_items (id INT PRIMARY KEY, hits INT)",
@@ -1111,8 +1159,8 @@ impl Cluster {
         pg.write("INSERT INTO h2_items VALUES (1, 0)", "INSERT 0 1")
             .await;
         self.expect_rows(leader, HITS, &["0"]).await;
-        self.expect_applied_rows(&voters, HITS, &[0]).await;
-        for node in voters {
+        self.expect_applied_rows(voters, HITS, &[0]).await;
+        for &node in voters {
             assert!(
                 !self.wal(node).is_empty(),
                 "missing initialized WAL on node {node}"
@@ -3520,6 +3568,15 @@ async fn fence_cell_with_leader_retry(cluster: &Cluster, sql: &str, in_transacti
 /// attempts max, any other reply fails immediately, exhaustion panics with
 /// the last reply. The unchanged log/WAL/applied-count asserts and the
 /// summed origin counters prove no retried attempt executed anything.
+///
+/// H5fix3 (CI run 52639433744, 25 passed / 1 failed): the shared stable
+/// leader sampler was interrupted during a partial collection while the
+/// persisted vote term changed (418 -> 464). Every stability wait in this
+/// row, including initial seed selection, both retry helpers and the
+/// control-write re-samples, uses the shared bounded poller: each collection
+/// completes before the deadline check, disagreeing or unstable samples are
+/// retried, exact voter agreement is required over two consecutive complete
+/// samples, and exhaustion reports all samples. Final assertions are unchanged.
 #[tokio::test]
 async fn shipping_execution_memory_cap_fences_forwarded_units_with_small_results() {
     if !shipping_release_requested() {
@@ -3527,7 +3584,7 @@ async fn shipping_execution_memory_cap_fences_forwarded_units_with_small_results
     }
     let _serial = RELEASE_SCENARIO.lock().await;
     let cluster = Cluster::start(3, 10_000).await;
-    cluster.seed().await;
+    cluster.seed_with_stable_leader().await;
     cluster.wait_for_tls_fleet(ALL).await;
     let mut leader = cluster.wait_for_stable_leader(ALL).await;
 
