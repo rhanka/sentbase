@@ -1,0 +1,158 @@
+{
+  "barman": [],
+  "barmanCloud": [],
+  "binaries": {},
+  "config": {
+    "diffIds": [
+      "sha256:807b98adb715efc3caa0b04347508c36a78cbe33960646550c819bf9919c5e43",
+      "sha256:92ff27bed0d9b9b871e3395c522dbe6d013060c722b91f3b97be56f81f03cb61",
+      "sha256:a14b7ef7d44a169a75305f767c2f6bebd090cc2d36ca5bdfb0e5a3f3c48f45cd",
+      "sha256:807d63ccc741d9da0cef87e1e94286aaf6b38c604dc59114e4c26321035f05e4",
+      "sha256:41c1f2fcbb36d47589cc244e5e9e319e94f28237099c9205841b579a8da38108",
+      "sha256:6fa613d1e74b943be2c77079f0aa1bce7ff239565cda9c6654551bb6961de8ad"
+    ],
+    "env": {
+      "PATH": "/usr/sbin:/sbin:/usr/bin:/bin",
+      "SSL_CERT_FILE": "/etc/ssl/certs/ca-certificates.crt"
+    },
+    "labels": {
+      "dev.rhanka.base.lock-sha256": "88c43cade28c6d1ba02c8eb1e654c7bcbe4d5a6556f5863bb88dec410902958f",
+      "dev.rhanka.base.track": "glibc",
+      "org.opencontainers.image.created": "2026-12-19T11:01:47Z",
+      "org.opencontainers.image.source": "https://github.com/rhanka/base-images",
+      "org.opencontainers.image.title": "ghcr.io/rhanka/base/cc",
+      "org.opencontainers.image.vendor": "rhanka"
+    }
+  },
+  "fileBytes": 13024368,
+  "inventoryBinaries": {
+    "pg_dump": [],
+    "pg_restore": []
+  },
+  "osRelease": {
+    "id": "wolfi",
+    "versionId": "20230201"
+  },
+  "oversizedEntries": [],
+  "packages": [
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "MPL-2.0 AND MIT"
+      ],
+      "name": "ca-certificates-bundle",
+      "origin": "apk",
+      "version": "20261118-r0"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "LGPL-2.1-or-later"
+      ],
+      "name": "glibc-2.44",
+      "origin": "apk",
+      "version": "2.44-r38"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "LGPL-2.1-or-later"
+      ],
+      "name": "glibc-2.44-locale-posix",
+      "origin": "apk",
+      "version": "2.44-r38"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "LGPL-2.1-or-later"
+      ],
+      "name": "ld-linux-2.44",
+      "origin": "apk",
+      "version": "2.44-r38"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "GPL-3.0-or-later WITH GCC-exception-3.1"
+      ],
+      "name": "libatomic",
+      "origin": "apk",
+      "version": "16.2.0-r5"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "GPL-3.0-or-later WITH GCC-exception-3.1"
+      ],
+      "name": "libgcc",
+      "origin": "apk",
+      "version": "16.2.0-r5"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "GPL-3.0-or-later WITH GCC-exception-3.1"
+      ],
+      "name": "libstdc++",
+      "origin": "apk",
+      "version": "16.2.0-r5"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "CC-PDDC"
+      ],
+      "name": "tzdata",
+      "origin": "apk",
+      "version": "2026f-r1"
+    },
+    {
+      "families": [],
+      "licenceSource": "apk-L",
+      "licences": [
+        "MIT"
+      ],
+      "name": "wolfi-baselayout",
+      "origin": "apk",
+      "version": "20230201-r31"
+    }
+  ],
+  "pinnedDigest": "sha256:8b4d9eb2faa5ecb781ca13e6cfe17eb285345d2a3572b6c91775d6b1b21a1565",
+  "platform": "linux/amd64",
+  "platformManifestDigest": "sha256:c0dfbf0fe0383efbd8ab30ed37080f2c8d1b3f9868f39cc28dcdf9d8e823b998",
+  "postgres": {
+    "clientPackage": null,
+    "major": null,
+    "serverPackage": null
+  },
+  "python": {
+    "interpreters": [],
+    "libraries": [],
+    "markers": [],
+    "packages": [],
+    "shebangs": []
+  },
+  "scanner": {
+    "version": 2
+  },
+  "shell": [],
+  "truncated": false,
+  "unpackagedExecutables": [],
+  "upstreamSbom": {
+    "applicationPackageCount": 0,
+    "packageCount": 0,
+    "predicateType": null,
+    "present": false,
+    "sha256": null
+  },
+  "walG": []
+}

@@ -111,7 +111,7 @@ export function allImagePins(root = ROOT): ImagePin[] {
         repository: entry.repository,
         tag: entry.tag,
         digest: entry.digest,
-        scope: "release",
+        scope: entry.stage === "staging" ? "toolchain" : "release",
         ledger: null,
         source: "Dockerfile.alpine",
         stage: entry.stage,

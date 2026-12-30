@@ -1,39 +1,27 @@
 {
-  "policySha256": "a433f76c13075113b9f2aef45e744dd2a494dcada81d47b098800fb87749f910",
+  "policySha256": "3fd92639e1633b3274a60892dcb068606d60b96da0444af23cc015da909f2203",
   "subjects": [
     {
       "base": null,
-      "decision": "EX-20261208-01",
-      "digest": "sha256:13e1138ca2a7d3d087e40ea4fb07c3f9aa525576e75be104b1b84ef05712e5e6",
+      "decision": null,
+      "digest": "sha256:147d609c0b75b51b0bfee9ad9e9d84381acb8edc5a130144ef62ca5e81cbc988",
       "evidenceSha256": "ca3d163bab055381827226140568f3bef7eaac187cebd76878e0b63e9e442356",
       "kind": "dockerfile",
       "reasons": [
-        "copyleft:apk:alpine-baselayout(GPL-2.0-only)",
-        "copyleft:apk:alpine-baselayout-data(GPL-2.0-only)",
-        "copyleft:apk:apk-tools(GPL-2.0-only)",
-        "copyleft:apk:busybox(GPL-2.0-only)",
-        "copyleft:apk:busybox-binsh(GPL-2.0-only)",
         "copyleft:apk:ca-certificates-bundle(MPL-2.0 AND MIT)",
-        "copyleft:apk:libapk(GPL-2.0-only)",
-        "copyleft:apk:musl-utils(MIT AND BSD-2-Clause AND GPL-2.0-or-later)",
-        "copyleft:apk:scanelf(GPL-2.0-only)",
-        "copyleft:apk:ssl_client(GPL-2.0-only)",
-        "copyleft:spdx:alpine-baselayout(GPL-2.0-only)",
-        "copyleft:spdx:alpine-baselayout-data(GPL-2.0-only)",
-        "copyleft:spdx:apk-tools(GPL-2.0-only)",
-        "copyleft:spdx:busybox(GPL-2.0-only)",
-        "copyleft:spdx:busybox-binsh(GPL-2.0-only)",
-        "copyleft:spdx:libapk(GPL-2.0-only)",
-        "copyleft:spdx:pax-utils(GPL-2.0-only)",
-        "copyleft:spdx:scanelf(GPL-2.0-only)",
-        "copyleft:spdx:ssl_client(GPL-2.0-only)",
-        "licence-not-allowed:cargo:pkg:cargo/unicode-ident@1.0.24((MIT OR Apache-2.0) AND Unicode-3.0)",
-        "licence-unknown:spdx:sbom"
+        "copyleft:apk:glibc-2.44(LGPL-2.1-or-later)",
+        "copyleft:apk:glibc-2.44-locale-posix(LGPL-2.1-or-later)",
+        "copyleft:apk:ld-linux-2.44(LGPL-2.1-or-later)",
+        "copyleft:apk:libatomic(GPL-3.0-or-later WITH GCC-exception-3.1)",
+        "copyleft:apk:libgcc(GPL-3.0-or-later WITH GCC-exception-3.1)",
+        "copyleft:apk:libstdc++(GPL-3.0-or-later WITH GCC-exception-3.1)",
+        "licence-not-allowed:apk:tzdata(CC-PDDC)",
+        "licence-not-allowed:cargo:pkg:cargo/unicode-ident@1.0.24((MIT OR Apache-2.0) AND Unicode-3.0)"
       ],
-      "reasonsSha256": "86514c163525988df372dfd4bc47912ec49703579ad4f61cb5a7f1af456d568f",
+      "reasonsSha256": "007f8175031068e90e2e9dac7cf644e0de6b4bd220498baae21a330c168e83c7",
       "ref": "Dockerfile.alpine",
       "scope": "release",
-      "verdict": "exception-received"
+      "verdict": "blocked"
     },
     {
       "base": {
@@ -68,7 +56,7 @@
       ],
       "reasonsSha256": "ce6438ab80830fb5678d2bcdf119a297034c2361732b4404dd0092d353da1e79",
       "ref": "alpine:3.24",
-      "scope": "release",
+      "scope": "toolchain",
       "verdict": "exception-received"
     },
     {
@@ -6211,6 +6199,30 @@
       "reasonsSha256": "a6d3b5321414e5e4c40aa54464c479ae4ee17209d20d8e20b12afbdc79690696",
       "ref": "ghcr.io/k3d-io/k3d-tools:5.9.0",
       "scope": "lab-only",
+      "verdict": "blocked"
+    },
+    {
+      "base": {
+        "kind": "os-release",
+        "ref": "wolfi:20230201"
+      },
+      "decision": null,
+      "digest": "sha256:8b4d9eb2faa5ecb781ca13e6cfe17eb285345d2a3572b6c91775d6b1b21a1565",
+      "evidenceSha256": "d3fe260b65f1e5b3e41cb7a339c5c0d11d50bdb879fd43ab124946d0b3c3d95b",
+      "kind": "image",
+      "reasons": [
+        "copyleft:apk:ca-certificates-bundle(MPL-2.0 AND MIT)",
+        "copyleft:apk:glibc-2.44(LGPL-2.1-or-later)",
+        "copyleft:apk:glibc-2.44-locale-posix(LGPL-2.1-or-later)",
+        "copyleft:apk:ld-linux-2.44(LGPL-2.1-or-later)",
+        "copyleft:apk:libatomic(GPL-3.0-or-later WITH GCC-exception-3.1)",
+        "copyleft:apk:libgcc(GPL-3.0-or-later WITH GCC-exception-3.1)",
+        "copyleft:apk:libstdc++(GPL-3.0-or-later WITH GCC-exception-3.1)",
+        "licence-not-allowed:apk:tzdata(CC-PDDC)"
+      ],
+      "reasonsSha256": "a7b4f46f8fe0c719ec006640896a386cf1be43f109da96dcf40eec8e7c4caba4",
+      "ref": "ghcr.io/rhanka/base/cc",
+      "scope": "release",
       "verdict": "blocked"
     },
     {

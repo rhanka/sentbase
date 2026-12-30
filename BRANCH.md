@@ -47,6 +47,14 @@ snapshots (11k-1) and forwarding accepted under the rules above.
   - `tools/peer-tls-lab/**` (BR11k2-EX11, harness lot)
   - `Makefile` harness targets only (BR11k2-EX11, harness lot)
   - `.github/workflows/ci.yml` (BR11k2-EX12, bounded shipping-matrix job only)
+  - `Dockerfile.alpine` (BR11k2-EX13)
+  - `tools/check-image-inputs.mjs` (BR11k2-EX13)
+  - `tools/admission/pins.ts` (BR11k2-EX13)
+  - `admission/policy.json` (BR11k2-EX13)
+  - `admission/decisions/EX-20261230-01.json` (BR11k2-EX13)
+  - `admission/evidence/images/8b4d9eb2faa5ecb781ca13e6cfe17eb285345d2a3572b6c91775d6b1b21a1565.json` (BR11k2-EX13)
+  - `admission/verdicts.json` (BR11k2-EX13)
+  - `admission/REPORT.md` (BR11k2-EX13)
   - `BRANCH.md`
 - **Forbidden Paths (must not change in this branch)**:
   - `Cargo.toml`
@@ -68,6 +76,10 @@ snapshots (11k-1) and forwarding accepted under the rules above.
 - conductor/owner: `clarification` / `acknowledge` / `refuse`
 
 ### Scope exceptions (declared before touching the path)
+- `BR11k2-EX13` — Migrate the release runtime to the owner-selected base/cc
+  digest. Scope covers staging, pinned-input checks, and exact-image admission
+  evidence and decision. Rollback: revert the migration and its admission
+  records together.
 - `BR11k2-EX1` — `crates/opendb-node/src/health.rs`: the §3.5 `forwarding`
   `/status` block (design item 6 of §2.7) is serialized by `health.rs`;
   no other file can emit it. Rollback: revert the health.rs hunks.
@@ -154,6 +166,9 @@ snapshots (11k-1) and forwarding accepted under the rules above.
   no local build/test stands in for it.
 
 ## Plan / Todo (lot-based)
+- [ ] Base/cc migration
+  - [x] Confirm registry pin, CA bundle and runtime account.
+  - [ ] Obtain GitHub image job proof on the conductor's pushed candidate.
 - [x] **Lot 0 — Baseline & constraints**
   - [x] Confirm worktree `tmp/11k2` on `origin/main` post-11k-1 (`624bf75a`, branch commit `fb867ebf`); `harness check branch` unavailable on this host (`harness: not found`), recorded in the builder report.
   - [x] Confirm scope boundaries; declare `BR11k2-EXn` exceptions if needed (`BR11k2-EX1`, `BR11k2-EX2` below).

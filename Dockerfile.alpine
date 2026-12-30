@@ -2,18 +2,26 @@
 # normalized context containing only this file and the executable.
 # `make image-integration` validates SQL and recovery under USER opendb.
 
-FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+FROM ghcr.io/rhanka/base/cc@sha256:8b4d9eb2faa5ecb781ca13e6cfe17eb285345d2a3572b6c91775d6b1b21a1565 AS runtime
 
-# Use the certificate bundle already frozen into the base digest. No live APK
-# repository or package resolution participates in this build.
-RUN test "$(apk info -v 2>/dev/null | grep '^ca-certificates-bundle-')" = 'ca-certificates-bundle-20261020-r0' && \
-    addgroup -S opendb && adduser -S -G opendb opendb && \
-    mkdir -p /var/lib/opendb && chown opendb:opendb /var/lib/opendb
+FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS staging
+USER 0:0
+RUN --mount=type=bind,from=runtime,target=/base set -eu; \
+    echo '156a69a7e43e6196526c2df75a46163eae8dc97e94f0d19ee28a9ddffc221e3e  /base/etc/ssl/certs/ca-certificates.crt' | sha256sum -c -; \
+    mkdir -p /staged/etc /staged/var/lib/opendb; \
+    sed 's/^nonroot:x:65532:65532:.*/opendb:x:65532:65532::\/var\/lib\/opendb:\/sbin\/nologin/' /base/etc/passwd > /staged/etc/passwd; \
+    sed 's/^nonroot:x:65532:.*/opendb:x:65532:/' /base/etc/group > /staged/etc/group; \
+    grep -q '^opendb:x:65532:65532:' /staged/etc/passwd; \
+    grep -q '^opendb:x:65532:' /staged/etc/group
+
+FROM runtime
+COPY --from=staging /staged/etc/passwd /staged/etc/group /etc/
+COPY --from=staging --chown=65532:65532 /staged/var/lib/opendb/ /var/lib/opendb/
 
 # Pre-built static-musl binary from the containerized toolchain.
 COPY target/x86_64-unknown-linux-musl/release/opendb-node /usr/local/bin/opendb-node
 
-USER opendb
+USER opendb:opendb
 EXPOSE 5432 8080 7300 9100
 ENTRYPOINT ["/usr/local/bin/opendb-node"]
 CMD ["--help"]

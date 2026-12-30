@@ -1,0 +1,18 @@
+{
+  "id": "EX-20261230-01",
+  "decidedBy": "owner",
+  "decidedAt": "2026-12-30T18:47:56Z",
+  "via": "dossier",
+  "verbatim": "Oui, même échéance (Recommandé)",
+  "subjects": [
+    {
+      "ref": "ghcr.io/rhanka/base/cc",
+      "digest": "sha256:8b4d9eb2faa5ecb781ca13e6cfe17eb285345d2a3572b6c91775d6b1b21a1565",
+      "reasonsSha256": "a7b4f46f8fe0c719ec006640896a386cf1be43f109da96dcf40eec8e7c4caba4"
+    }
+  ],
+  "covers": ["copyleft", "licence-not-allowed"],
+  "restrictScope": "release",
+  "expires": "2027-03-08",
+  "trackEvent": "01MB44BNSVSQZGEDK1BG0DKPYW"
+}

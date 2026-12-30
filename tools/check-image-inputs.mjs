@@ -9,11 +9,16 @@ const PINNED = /@sha256:[a-f0-9]{64}$/;
 /** The runtime base of `Dockerfile.alpine` is digest-pinned and carries no live APK resolution. */
 function checkRuntime(dockerfile) {
   const bases = dockerfile.match(/^FROM .+$/gm) ?? [];
-  if (!bases.length || bases.some((line) => !PINNED.test(line))) {
+  if (bases.length !== 3 ||
+      !PINNED.test(bases[0].replace(/ AS runtime$/, '')) ||
+      !PINNED.test(bases[1].replace(/ AS staging$/, '')) ||
+      bases[2] !== 'FROM runtime' ||
+      !bases[0].endsWith(' AS runtime') || !bases[1].endsWith(' AS staging')) {
     throw Error('Every runtime base must be pinned by digest');
   }
-  if (/\bapk\s+add\b/.test(dockerfile) || !/ca-certificates-bundle-\d{8}-r\d+/.test(dockerfile)) {
-    throw Error('Use an explicitly versioned certificate bundle from the pinned base; no live APK resolution');
+  const bundleCheck = /echo '[a-f0-9]{64}  \/base\/etc\/ssl\/certs\/ca-certificates\.crt' \| sha256sum -c -;/;
+  if (/\bapk\s+add\b/.test(dockerfile) || !bundleCheck.test(dockerfile)) {
+    throw Error('Verify the certificate bundle by SHA-256 from the pinned base; no live APK resolution');
   }
 }
 

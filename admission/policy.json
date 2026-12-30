@@ -94,7 +94,10 @@
     26
   ],
   "dockerfileBuildOutputs": [
-    "target/x86_64-unknown-linux-musl/release/opendb-node"
+    "target/x86_64-unknown-linux-musl/release/opendb-node",
+    "/staged/etc/passwd",
+    "/staged/etc/group",
+    "/staged/var/lib/opendb/"
   ],
   "releaseSurface": [
     "Dockerfile.alpine",
