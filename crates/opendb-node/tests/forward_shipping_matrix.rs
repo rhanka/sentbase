@@ -37,6 +37,7 @@ const HEALTH_SAMPLE_INTERVAL: Duration = Duration::from_millis(1_100);
 // wait if a clock or health endpoint behaves badly.
 const LEADER_STABILITY_TIMEOUT: Duration = Duration::from_secs(120);
 const LEADER_STABILITY_MAX_SAMPLES: usize = 180;
+const LEADER_STABILITY_AGREEMENTS: usize = 2;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 // Exact product message of the retryable root-range bootstrap refusal
 // (`ROOT_BOOTSTRAP_PENDING` in database.rs), matched in full so the write
@@ -989,85 +990,86 @@ impl Cluster {
     }
 
     async fn wait_for_stable_leader(&self, voters: &[usize]) -> usize {
-        type LeaderSample = (usize, Option<u64>, Value, Value);
+        type LeaderSample = (
+            usize,
+            Option<u64>,
+            Option<(u64, u64, bool)>,
+            Option<(u64, u64, bool)>,
+        );
 
         assert!(!voters.is_empty(), "leader stability needs voters");
         let started = Instant::now();
         let deadline = started + LEADER_STABILITY_TIMEOUT;
-        let mut samples: Vec<(Duration, Vec<LeaderSample>)> = Vec::new();
-        let mut previous: Option<Vec<LeaderSample>> = None;
-        let mut full_state_reads = 0;
-
-        // Do not wrap the whole loop in a timeout: a disagreement, an
-        // unavailable health snapshot, or a vote that changes between the
-        // before/after reads invalidates only this sample. Complete every
-        // sample before checking the deadline, so a slow collection cannot
-        // be mistaken for agreement or abandon the poll midway through.
-        for _ in 0..LEADER_STABILITY_MAX_SAMPLES {
-            let sample_started = Instant::now();
-            let sampled_at = sample_started.duration_since(started);
-            let mut latest = Vec::with_capacity(voters.len());
-            for &node in voters {
-                // /status has no term. Reject a sample if the persisted
-                // vote changes while the health snapshot is fetched.
-                let before = self.raft_state(node)["vote"].clone();
-                let leader = self.status(node).await["raft"]["leaderId"].as_u64();
-                let after = self.raft_state(node)["vote"].clone();
-                full_state_reads += 2;
-                latest.push((node, leader, before, after));
-            }
-            samples.push((sampled_at, latest.clone()));
-            eprintln!(
-                "leader_stability voters={voters:?} sample={} cost={:?} full_state_reads_so_far={full_state_reads}",
-                samples.len(),
-                sample_started.elapsed(),
-            );
-
-            // Exact agreement means every voter reports the same leader and
-            // the same committed persisted vote, including its term, and
-            // each vote stayed unchanged during its own read. Two identical
-            // consecutive complete samples are required for stability.
-            let agreed = latest.len() == voters.len()
-                && latest.first().is_some_and(|(_, leader, vote, _)| {
-                    (*leader).is_some_and(|leader| {
-                        voters.contains(&(leader as usize))
-                            && vote["leader_id"]["term"].is_u64()
-                            && vote["leader_id"]["node_id"].as_u64() == Some(leader)
-                            && vote["committed"] == true
-                            && latest.iter().all(|(_, id, before, after)| {
-                                *id == Some(leader) && before == vote && after == vote
-                            })
-                    })
-                });
-            let expired = Instant::now() >= deadline;
-            if !expired && agreed && previous.as_ref() == Some(&latest) {
+        let mut samples: Vec<(Duration, Duration, Vec<LeaderSample>)> = Vec::new();
+        let mut previous = None;
+        let mut consecutive = 0;
+        let result = timeout(LEADER_STABILITY_TIMEOUT, async {
+            for _ in 0..LEADER_STABILITY_MAX_SAMPLES {
+                let sample_started = Instant::now();
+                let mut latest = Vec::with_capacity(voters.len());
+                for &node in voters {
+                    // /status has no term. Bracket it with persisted votes.
+                    let before = self.persisted_vote(node).await;
+                    let leader = self.status(node).await["raft"]["leaderId"].as_u64();
+                    let after = self.persisted_vote(node).await;
+                    latest.push((node, leader, before, after));
+                }
+                let cost = sample_started.elapsed();
+                let agreed = match latest[0] {
+                    (_, Some(leader), Some(vote), _)
+                        if voters.contains(&(leader as usize))
+                            && vote.0 == leader
+                            && vote.2
+                            && latest.iter().all(|&(_, id, before, after)| {
+                                id == Some(leader) && before == Some(vote) && after == Some(vote)
+                            }) => Some(vote),
+                    _ => None,
+                };
+                consecutive = match agreed {
+                    Some(vote) if previous == Some(vote) => consecutive + 1,
+                    Some(_) => 1,
+                    None => 0,
+                };
+                previous = agreed;
+                samples.push((sample_started.duration_since(started), cost, latest));
                 eprintln!(
-                    "leader_stability voters={voters:?} result=stable samples={} full_state_reads={full_state_reads}",
+                    "leader_stability voters={voters:?} sample={} cost={cost:?} consecutive={consecutive} full_state_reads_so_far=0",
                     samples.len(),
                 );
-                return latest[0]
-                    .1
-                    .expect("an agreed leader sample contains a leader")
-                    as usize;
-            }
-            previous = Some(latest);
 
-            // The deadline is checked between samples and before any success
-            // return; the sample ceiling is the hard backstop. Every
-            // collection is retained for the panic.
-            if expired {
-                break;
+                if Instant::now() >= deadline {
+                    break;
+                }
+                if consecutive == LEADER_STABILITY_AGREEMENTS {
+                    return agreed.map(|(leader, _, _)| leader as usize);
+                }
+                if samples.len() < LEADER_STABILITY_MAX_SAMPLES {
+                    sleep(HEALTH_SAMPLE_INTERVAL).await;
+                }
             }
-            sleep(HEALTH_SAMPLE_INTERVAL).await;
-        }
+            None
+        })
+        .await
+        .ok()
+        .flatten();
 
+        let outcome = if result.is_some() {
+            "stable"
+        } else {
+            "exhausted"
+        };
         eprintln!(
-            "leader_stability voters={voters:?} result=exhausted samples={} full_state_reads={full_state_reads}",
+            "leader_stability voters={voters:?} result={outcome} samples={} full_state_reads=0",
             samples.len(),
         );
+        if let Some(leader) = result {
+            return leader;
+        }
         panic!(
             "voters {voters:?} did not agree on a stable leader after {:?} and {} samples \
-             (bound {:?}/{}); samples (elapsed, [(node, reported leader, vote before, vote after)]): \
+             (bound {:?}/{}, need {LEADER_STABILITY_AGREEMENTS} consecutive agreements); \
+             samples (elapsed, cost, [(node, reported leader, vote before, vote after)]), \
+             votes (leader, term, committed): \
              {samples:?}",
             started.elapsed(),
             samples.len(),
@@ -1122,6 +1124,53 @@ impl Cluster {
         let path = self.store_path(node, "raft-state.json");
         serde_json::from_reader(fs::File::open(&path).expect("read raft-state.json"))
             .expect("decode persisted Raft state")
+    }
+
+    async fn raft_metadata(&self, node: usize) -> Value {
+        // RetainedLog::write_state writes a compact metadata object followed
+        // by the top-level logs object. Stop at its opening, with bounded
+        // read-ahead and no full-state fallback if the layout changes.
+        const LOGS: &[u8] = b",\"logs\":{";
+        const METADATA_LIMIT: usize = 64 * 1024;
+        let path = self.store_path(node, "raft-state.json");
+        let mut file = tokio::fs::File::open(&path)
+            .await
+            .expect("open raft-state.json metadata");
+        let mut prefix = Vec::new();
+        let mut chunk = [0; 1024];
+        while prefix.len() < METADATA_LIMIT {
+            let search_from = prefix.len().saturating_sub(LOGS.len() - 1);
+            let limit = chunk.len().min(METADATA_LIMIT - prefix.len());
+            let count = file
+                .read(&mut chunk[..limit])
+                .await
+                .expect("read raft-state.json metadata");
+            if count == 0 {
+                break;
+            }
+            prefix.extend_from_slice(&chunk[..count]);
+            if let Some(offset) = prefix[search_from..]
+                .windows(LOGS.len())
+                .position(|w| w == LOGS)
+            {
+                prefix.truncate(search_from + offset);
+                prefix.push(b'}');
+                return serde_json::from_slice(&prefix).expect("decode persisted Raft metadata");
+            }
+        }
+        panic!(
+            "raft state for node {node} has no logs boundary in the first {METADATA_LIMIT} bytes"
+        );
+    }
+
+    async fn persisted_vote(&self, node: usize) -> Option<(u64, u64, bool)> {
+        let metadata = self.raft_metadata(node).await;
+        let vote = &metadata["vote"];
+        Some((
+            vote["leader_id"]["node_id"].as_u64()?,
+            vote["leader_id"]["term"].as_u64()?,
+            vote["committed"].as_bool()?,
+        ))
     }
 
     fn wal(&self, node: usize) -> Vec<u8> {
@@ -1469,59 +1518,83 @@ async fn shipping_forward_to_an_old_leader_cannot_acknowledge_a_discarded_write(
                    "forwardingEnabled": status["forwarding"]["enabled"],
                    "originCounters": status["forwarding"]["origin"]})
         };
-        let mut samples = [Value::Null, Value::Null];
-        let mut zero_since = None;
+        const DISPATCH_MAX_SAMPLES: usize = 28;
+        const PRE_HANDOFF_AGREEMENTS: usize = 3;
+        let mut samples = Vec::new();
+        let mut previous_gate = None;
+        let mut consecutive = 0;
         let dispatch = timeout(STARTUP_TIMEOUT, async {
-            loop {
+            for _ in 0..DISPATCH_MAX_SAMPLES {
+                let sample_started = Instant::now();
                 let origin_status = cluster.status(origin).await;
                 let old_status = cluster.status(old).await;
-                samples.swap(0, 1);
-                samples[1] = json!({"originNode": origin, "origin": dispatch_sample(&origin_status),
-                                    "oldNode": old, "old": dispatch_sample(&old_status)});
+                samples.push(
+                    json!({"originNode": origin, "origin": dispatch_sample(&origin_status),
+                                    "oldNode": old, "old": dispatch_sample(&old_status)}),
+                );
+                eprintln!(
+                    "old_leader_dispatch sample={} cost={:?} full_state_reads_so_far=0",
+                    samples.len(),
+                    sample_started.elapsed(),
+                );
                 let counters = &origin_status["forwarding"]["origin"];
                 if *counters == expected {
-                    break "TLS handoff with the recorded outcome";
+                    return Some("TLS handoff with the recorded outcome");
                 }
 
-                // A cached zero alone can predate the reply. Require evidence of a
-                // closed dispatch gate and keep observing across two health intervals.
+                // Three agreeing samples span two health refresh intervals.
                 let no_hint = reply.hint.is_none()
                     && origin_status["raft"].get("leaderId") == Some(&Value::Null);
                 let fleet_closed =
                     fleet_blocks_forward(&origin_before) && fleet_blocks_forward(&origin_status);
                 let forwarding_enabled = origin_before["forwarding"]["enabled"] == true
                     && origin_status["forwarding"]["enabled"] == true;
-                if not_leader
+                let gate = if not_leader
                     && *counters == zero
                     && forwarding_enabled
                     && (no_hint || fleet_closed)
                 {
-                    let since = zero_since.get_or_insert_with(Instant::now);
-                    if since.elapsed() >= HEALTH_SAMPLE_INTERVAL * 2 {
-                        break if no_hint {
-                            "refused before TLS handoff, no leader hint"
-                        } else {
-                            "refused before TLS handoff, fleet gate closed"
-                        };
-                    }
+                    Some(if no_hint {
+                        "refused before TLS handoff, no leader hint"
+                    } else {
+                        "refused before TLS handoff, fleet gate closed"
+                    })
                 } else {
-                    zero_since = None;
+                    None
+                };
+                consecutive = match gate {
+                    Some(reason) if previous_gate == Some(reason) => consecutive + 1,
+                    Some(_) => 1,
+                    None => 0,
+                };
+                previous_gate = gate;
+                if consecutive == PRE_HANDOFF_AGREEMENTS {
+                    return gate;
                 }
-                sleep(Duration::from_millis(20)).await;
+                if samples.len() < DISPATCH_MAX_SAMPLES {
+                    sleep(HEALTH_SAMPLE_INTERVAL).await;
+                }
             }
+            None
         })
-        .await
-        .unwrap_or_else(|_| {
+        .await;
+        eprintln!(
+            "old_leader_dispatch samples={} full_state_reads=0",
+            samples.len(),
+        );
+        let dispatch = dispatch.ok().flatten().unwrap_or_else(|| {
             panic!(
                 "STOP: expected exact origin counters {expected} or a corroborated pre-handoff \
-                 refusal; SQL reply={reply:?}; origin before SQL={}; last samples={samples:?}",
+                 refusal ({PRE_HANDOFF_AGREEMENTS} consecutive agreements, bound \
+                 {STARTUP_TIMEOUT:?}/{DISPATCH_MAX_SAMPLES}); SQL reply={reply:?}; \
+                 origin before SQL={}; samples={samples:?}",
                 dispatch_sample(&origin_before)
             )
         });
         eprintln!(
             "old_leader {dispatch}; origin before SQL={}; last sample={}",
             dispatch_sample(&origin_before),
-            samples[1]
+            samples.last().expect("dispatch has a sample")
         );
 
         if outcome == "rejected" {
@@ -3644,14 +3717,14 @@ async fn shipping_execution_memory_cap_fences_forwarded_units_with_small_results
     // like a fence-cell effect. The head is the max over all nodes so a
     // leader flap during the wait cannot stall it.
     wait_for("all replicas applied the seeded prefix", || async {
-        let applied: Vec<u64> = ALL
-            .iter()
-            .map(|&node| {
-                cluster.raft_state(node)["last_applied"]["index"]
+        let mut applied = Vec::with_capacity(ALL.len());
+        for &node in ALL {
+            applied.push(
+                cluster.raft_metadata(node).await["last_applied"]["index"]
                     .as_u64()
-                    .unwrap_or(0)
-            })
-            .collect();
+                    .unwrap_or(0),
+            );
+        }
         let head = applied.iter().copied().max().unwrap_or(0);
         applied.iter().all(|&index| index == head).then_some(())
     })
@@ -3782,13 +3855,14 @@ async fn shipping_execution_memory_cap_fences_forwarded_units_with_small_results
     leader = cluster.wait_for_stable_leader(ALL).await;
     cluster.expect_rows(leader, HITS, &["1"]).await;
     wait_for("control write applied on all nodes", || async {
-        ALL.iter()
-            .enumerate()
-            .all(|(index, &node)| {
-                cluster.raft_state(node)["applied_normal_count"].as_u64()
-                    == Some(baseline_counts[index] + 1)
-            })
-            .then_some(())
+        for (index, &node) in ALL.iter().enumerate() {
+            if cluster.raft_metadata(node).await["applied_normal_count"].as_u64()
+                != Some(baseline_counts[index] + 1)
+            {
+                return None;
+            }
+        }
+        Some(())
     })
     .await;
     let wal = cluster.wal(leader);

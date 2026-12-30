@@ -425,4 +425,5 @@ snapshots (11k-1) and forwarding accepted under the rules above.
   - [ ] Owner sign-off; remove `BRANCH.md` in the last commit before merge.
 - [ ] Shipping sampler hardening
   - [x] Instrument the existing leader wait with per-sample cost and full-state read totals.
-  - [ ] Use bounded metadata samples and replay the shipping matrix in CI.
+  - [x] Use bounded metadata samples for leadership and memory-cap catch-up, and bound old-leader corroboration by consecutive observations.
+  - [ ] Obtain conductor CI measurements on the instrumented baseline and corrected head. Product starvation attribution remains open.
