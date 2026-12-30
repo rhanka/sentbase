@@ -3577,7 +3577,7 @@ async fn fence_cell_with_leader_retry(cluster: &Cluster, sql: &str, in_transacti
 /// completes before the deadline check, disagreeing or unstable samples are
 /// retried, exact voter agreement is required over two consecutive complete
 /// samples, and exhaustion reports all samples. Final assertions are unchanged.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shipping_execution_memory_cap_fences_forwarded_units_with_small_results() {
     if !shipping_release_requested() {
         return;

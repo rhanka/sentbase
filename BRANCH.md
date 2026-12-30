@@ -338,6 +338,16 @@ snapshots (11k-1) and forwarding accepted under the rules above.
           22003 on the timestamp endpoint alone — both with log, WAL and
           applied count unchanged, reads still serving, and restored inputs
           recovering cleanly.
+    - [x] H5mem-diag — CI run 52645504198 churn has a source-supported
+          test-runtime starvation hypothesis: synchronous full-state
+          observations share the current-thread runtime with the Raft relays
+          under the memory-cap retained documents. The hypothesis and the
+          reverted sampler-only variant are recorded in
+          .h2a/h5mem-diag-report.md before the final edit. Only this scenario
+          now uses four Tokio workers so every observation leaves relay tasks
+          schedulable; product timers, workload and final assertions are
+          unchanged. Product attribution remains unverified until the
+          conductor replay; persistent churn takes the brief's STOP branch.
     - [ ] Replay in CI. The H5 report records the new STOPs plus the full
           carried-forward H2/H2b/H3/H4 inventory. Report:
           .h2a/h5-report.md.
