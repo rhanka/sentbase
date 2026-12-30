@@ -62,8 +62,8 @@ snapshots (11k-1) and forwarding accepted under the rules above.
   - `tools/image-pgwire-libpq.sh` (BR11k2-EX15)
   - `tools/image-health.sh` (BR11k2-EX15)
   - `tools/peer-tls-lab/h6-lab-runbook.md` (BR11k2-EX16)
-  - `.track/events.jsonl` (BR11k2-EX14)
-  - `.track/head.json` (BR11k2-EX14)
+  - `.track/events.jsonl` (BR11k2-EX14, BR11k2-EX17)
+  - `.track/head.json` (BR11k2-EX14, BR11k2-EX17)
   - `BRANCH.md`
 - **Forbidden Paths (must not change in this branch)**:
   - `Cargo.toml`
@@ -88,6 +88,9 @@ snapshots (11k-1) and forwarding accepted under the rules above.
 - `BR11k2-EX16` — Track the H6 runbook beside the lab tooling so the
   lease, receipt, and owner protocols are available from a checkout.
   Impact: lab documentation. Rollback: remove the runbook and this declaration.
+- `BR11k2-EX17` — Link the two reported PR #172 CI flake occurrences to
+  SB-FLAKE-01 through the branch Track journal. Impact: evidence links
+  for CI triage. Rollback: record any correction in the append-only journal.
 - `BR11k2-EX15` — Adapt image integration to the shell-free runtime.
   Stage test fixtures and probe health with the existing toolchain image.
   Rollback: revert the three test helper scripts together.
@@ -426,6 +429,7 @@ snapshots (11k-1) and forwarding accepted under the rules above.
         owner validation of `BR11k2-DEROGATION-1` at the final ask.
     - [x] F3 — Refresh the derogation's commit references after rebase.
     - [x] F5 — Version the H6 runbook beside the lab tooling.
+    - [x] F6 — Link both reported CI flake occurrences to SB-FLAKE-01.
 - [ ] **Lot N — Final validation**
   - [ ] `make check`
   - [ ] PR body = this `BRANCH.md`; CI green on the PR.
