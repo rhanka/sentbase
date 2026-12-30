@@ -12,9 +12,11 @@ set -euo pipefail
 image_id=${IMAGE_ID:?IMAGE_ID is required}
 pg_image=${L03_PG_IMAGE:?L03_PG_IMAGE is required}
 network=${NETWORK:?NETWORK is required}
+toolchain=${TOOLCHAIN_IMAGE:?TOOLCHAIN_IMAGE is required}
 verifier_volume=${VERIFIER_VOLUME:?VERIFIER_VOLUME is required}
 verifier_dir=${VERIFIER_DIR:?VERIFIER_DIR is required}
 root=${ROOT:?ROOT is required}
+source "$root/tools/image-health.sh"
 prefix=${PGWIRE_LIBPQ_PREFIX:?PGWIRE_LIBPQ_PREFIX is required}
 user=${OPENDB_PGWIRE_USER:?OPENDB_PGWIRE_USER is required}
 password=${OPENDB_PGWIRE_PASSWORD:?OPENDB_PGWIRE_PASSWORD is required}
@@ -37,21 +39,9 @@ trap cleanup EXIT
 # key is owner-only, like the verifier the node loads beside it.
 docker volume create "$tls_volume" >/dev/null
 docker run --rm --user 0 -v "$fixtures:/fixtures:ro" -v "$tls_volume:/tls" --entrypoint sh \
-  "$image_id" -ec 'cp /fixtures/server-cert.pem /fixtures/ca.pem /tls/ && \
-    cp /fixtures/server-key.pem /tls/server-key.pem && \
-    chown -R opendb:opendb /tls && \
-    chmod 0644 /tls/server-cert.pem /tls/ca.pem && chmod 0600 /tls/server-key.pem && \
-    test "$(stat -c %a:%u /tls/server-key.pem)" = "600:$(id -u opendb)"'
-
-wait_health() {
-  for attempt in {1..30}; do
-    if docker exec "$prefix-libpq-$1" wget -q -O /dev/null http://127.0.0.1:8080/healthz; then return; fi
-    sleep 1
-  done
-  echo "libpq node $1 did not become ready" >&2
-  docker logs "$prefix-libpq-$1" >&2 || true
-  return 1
-}
+  "$toolchain" -ec 'install -m 0644 -o 65532 -g 65532 /fixtures/server-cert.pem /fixtures/ca.pem /tls/ && \
+    install -m 0600 -o 65532 -g 65532 /fixtures/server-key.pem /tls/server-key.pem && \
+    test "$(stat -c %a:%u:%g /tls/server-key.pem)" = "600:65532:65532"'
 
 start() {
   cfg=$1
@@ -67,8 +57,11 @@ start() {
     -v "$prefix-libpq-$cfg-data:/var/lib/opendb" -v "$verifier_volume:$verifier_dir:ro" \
     "${tls_mount[@]}" "$image_id" --node-id 1 --pgwire-verifier-file "$verifier_file" \
     "${tls_args[@]}" >/dev/null
-  test "$(docker inspect "$prefix-libpq-$cfg" --format '{{.Config.User}}')" = opendb
-  wait_health "$cfg"
+  test "$(docker inspect "$prefix-libpq-$cfg" --format '{{.Config.User}}')" = opendb:opendb
+  if ! wait_image_health "$prefix-libpq-$cfg"; then
+    docker logs "$prefix-libpq-$cfg" >&2 || true
+    return 1
+  fi
 }
 
 stop() {

@@ -58,6 +58,9 @@ snapshots (11k-1) and forwarding accepted under the rules above.
   - `admission/REPORT.md` (BR11k2-EX13)
   - `tests/admission/register.test.ts` (BR11k2-EX13)
   - `tests/admission/verdicts.test.ts` (BR11k2-EX13)
+  - `tools/image-integration.sh` (BR11k2-EX15)
+  - `tools/image-pgwire-libpq.sh` (BR11k2-EX15)
+  - `tools/image-health.sh` (BR11k2-EX15)
   - `.track/events.jsonl` (BR11k2-EX14)
   - `.track/head.json` (BR11k2-EX14)
   - `BRANCH.md`
@@ -81,6 +84,9 @@ snapshots (11k-1) and forwarding accepted under the rules above.
 - conductor/owner: `clarification` / `acknowledge` / `refuse`
 
 ### Scope exceptions (declared before touching the path)
+- `BR11k2-EX15` — Adapt image integration to the shell-free runtime.
+  Stage test fixtures and probe health with the existing toolchain image.
+  Rollback: revert the three test helper scripts together.
 - `BR11k2-EX14` — Record the owner-approved base/cc licence decision in this
   worktree through the Track CLI so admission can resolve its event.
   Record the owner-approved derived-image extension separately and bind it
@@ -181,6 +187,7 @@ snapshots (11k-1) and forwarding accepted under the rules above.
   - [x] Confirm registry pin, CA bundle and runtime account.
   - [x] Record the base and derived-image admission decisions.
   - [x] Align committed-repository admission tests with the generated register and policy.
+  - [x] Run fixture staging and health probes outside the runtime image.
   - [ ] Obtain GitHub image job proof on the conductor's pushed candidate.
 - [x] **Lot 0 — Baseline & constraints**
   - [x] Confirm worktree `tmp/11k2` on `origin/main` post-11k-1 (`624bf75a`, branch commit `fb867ebf`); `harness check branch` unavailable on this host (`harness: not found`), recorded in the builder report.
