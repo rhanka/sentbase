@@ -7505,8 +7505,8 @@ impl BarrierTermDecision {
 /// - `applied.index > base_index` AND
 /// - (`applied.leader_id.term > fence_leader.term` OR
 ///   (`applied.leader_id.term == fence_leader.term`
-///    AND `applied.leader_id == fence_leader`
-///    AND `applied.index > base_index + 1`)).
+///   AND `applied.leader_id == fence_leader`
+///   AND `applied.index > base_index + 1`)).
 ///
 /// Never uses metrics or full-ID lexicographic ordering.
 pub(crate) fn evaluate_barrier_term(
@@ -42602,6 +42602,7 @@ mod proposal_lane_recovery_tests {
     use opendb_storage::commit_stream::{
         ColumnDefinition, ColumnType, ColumnValue, CommitRecord, Mutation, Value,
     };
+    use openraft::vote::RaftLeaderId;
     use std::time::Duration;
 
     fn create_table_record(table: &str) -> CommitRecord {
