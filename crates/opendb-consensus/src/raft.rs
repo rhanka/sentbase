@@ -43019,7 +43019,7 @@ mod proposal_lane_recovery_tests {
         drop(apply_a);
         wait_for_applied(
             &harness_a,
-            |id| id.index >= i_base + 1,
+            |id| id.index > i_base,
             "slot I_base + 1 applied",
         )
         .await;
@@ -43152,7 +43152,7 @@ mod proposal_lane_recovery_tests {
         drop(apply);
         wait_for_applied(
             &harness,
-            |id| id.index >= i_base + 1,
+            |id| id.index > i_base,
             "slot I_base + 1 applied",
         )
         .await;
