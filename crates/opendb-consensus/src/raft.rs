@@ -2963,7 +2963,7 @@ impl RootRangeRaftHarness {
             let mut guard = Some(guard);
             let mut degraded_ctx = None;
             let item = tokio::select! {
-                item = stream.next() => Some(item),
+                item = stream.next() => item,
                 _ = tokio::time::sleep_until(expiry) => {
                     let ctx = crate::root_range::DegradedContext {
                         epoch: lane_epoch,
@@ -2978,18 +2978,14 @@ impl RootRangeRaftHarness {
                     degraded_ctx = Some(ctx);
                     drop(guard.take());
                     match tokio::time::timeout(observer_grace, stream.next()).await {
-                        Ok(item) => Some(item),
+                        Ok(item) => item,
                         Err(_elapsed) => {
                             lane.record_grace_expiry(ctx, observer_grace);
                             drop(stream);
-                            None
+                            return;
                         }
                     }
                 }
-            };
-            let Some(item) = item else {
-                // Grace elapsed: stream dropped, task exits, degraded persists.
-                return;
             };
             let stream_ended = item.is_none();
             let result = match item {
@@ -42600,8 +42596,7 @@ mod proposal_lane_recovery_tests {
     use super::*;
     use crate::root_range::{
         DegradedContext, MAX_DEGRADED_RECOVERY_TIMEOUT, MAX_POST_EXPIRY_OBSERVER_GRACE,
-        MIN_DEGRADED_RECOVERY_TIMEOUT, ProposalLane, RootRange, RootRangePeer,
-        RootRangePeerServer,
+        MIN_DEGRADED_RECOVERY_TIMEOUT, ProposalLane, RootRange, RootRangePeer, RootRangePeerServer,
     };
     use opendb_common::{LogicalTimestamp, TransactionId};
     use opendb_storage::commit_stream::{
@@ -43225,7 +43220,12 @@ mod proposal_lane_recovery_tests {
             .into_applied()
             .expect("table applied");
 
-        let synced = cluster.harness(0).published_prefix().last_applied.unwrap().index;
+        let synced = cluster
+            .harness(0)
+            .published_prefix()
+            .last_applied
+            .unwrap()
+            .index;
         for id in 1..3 {
             wait_for_applied(&cluster.harness(id), |l| l.index >= synced, "sync table").await;
         }
@@ -43256,7 +43256,11 @@ mod proposal_lane_recovery_tests {
         );
         wait_for_grace_and_exit(&lane0).await;
         assert!(cluster.ranges[0].proposal_lane_degraded());
-        assert_busy_degraded(cluster.ranges[0].begin_proposal(Duration::from_millis(200)).await);
+        assert_busy_degraded(
+            cluster.ranges[0]
+                .begin_proposal(Duration::from_millis(200))
+                .await,
+        );
 
         // Restore peers, let nodes 1 and 2 contest a higher-term election, and
         // let node 0 apply the higher-term barrier.
@@ -43316,7 +43320,12 @@ mod proposal_lane_recovery_tests {
             .expect("table applied");
 
         let base_count = cluster.ranges[0].replay().await.expect("base replay").len();
-        let i_base = cluster.harness(0).published_prefix().last_applied.unwrap().index;
+        let i_base = cluster
+            .harness(0)
+            .published_prefix()
+            .last_applied
+            .unwrap()
+            .index;
         let t_enq = cluster.harness(0).as_leader_id().expect("leader 0").term;
         for id in 1..3 {
             wait_for_applied(&cluster.harness(id), |l| l.index >= i_base, "sync table").await;
@@ -43381,11 +43390,21 @@ mod proposal_lane_recovery_tests {
         .await
         .expect("node 0 received higher-term barrier in log");
         assert!(
-            cluster.harness(0).published_prefix().last_applied.unwrap().index <= i_base,
+            cluster
+                .harness(0)
+                .published_prefix()
+                .last_applied
+                .unwrap()
+                .index
+                <= i_base,
             "node 0 last_applied must remain paused"
         );
         // Must NOT reopen from metrics or unapplied log.
-        assert_busy_degraded(cluster.ranges[0].begin_proposal(Duration::from_millis(200)).await);
+        assert_busy_degraded(
+            cluster.ranges[0]
+                .begin_proposal(Duration::from_millis(200))
+                .await,
+        );
 
         // Release apply on node 0; surviving write applies exactly once.
         drop(apply0);
@@ -43396,7 +43415,11 @@ mod proposal_lane_recovery_tests {
         )
         .await;
         assert_eq!(
-            cluster.ranges[0].replay().await.expect("replay after apply").len(),
+            cluster.ranges[0]
+                .replay()
+                .await
+                .expect("replay after apply")
+                .len(),
             base_count + 1,
             "surviving entry must apply exactly once"
         );
@@ -43414,7 +43437,11 @@ mod proposal_lane_recovery_tests {
             .into_applied()
             .expect("second insert applied");
         assert_eq!(
-            cluster.ranges[0].replay().await.expect("final replay").len(),
+            cluster.ranges[0]
+                .replay()
+                .await
+                .expect("final replay")
+                .len(),
             base_count + 2
         );
 
@@ -43442,7 +43469,12 @@ mod proposal_lane_recovery_tests {
             .into_applied()
             .expect("table applied");
 
-        let i_base = cluster.harness(0).published_prefix().last_applied.unwrap().index;
+        let i_base = cluster
+            .harness(0)
+            .published_prefix()
+            .last_applied
+            .unwrap()
+            .index;
         let t_enq = cluster.harness(0).as_leader_id().expect("leader 0").term;
         for id in 1..3 {
             wait_for_applied(&cluster.harness(id), |l| l.index >= i_base, "sync table").await;
