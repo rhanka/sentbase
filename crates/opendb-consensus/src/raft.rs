@@ -2883,37 +2883,115 @@ impl RootRangeRaftHarness {
         .map_err(|_| OpenDbError::Busy("local apply did not reach the session floor".to_owned()))?
     }
 
+    /// Verifies that the locally applied prefix satisfies both the barrier
+    /// term/index/leader predicate and full-ID identity against the retained
+    /// log or purge boundary, then attributes the fenced slot disposition via
+    /// the stamped `tx_id` range and persisted rejection map.
+    pub(crate) async fn verify_barrier_and_attribute(
+        &self,
+        ctx: &crate::root_range::DegradedContext,
+    ) -> Option<(RootRangeLogId, &'static str, BarrierTermDecision)> {
+        let state = self.store.state.0.lock().await;
+        if state.apply_failed {
+            tracing::warn!(
+                epoch = ctx.epoch,
+                t_enq = ctx.fence_leader.term,
+                i_base = ctx.base_index,
+                "cannot reopen degraded proposal lane while Raft apply_failed is set"
+            );
+            return None;
+        }
+        let applied = state.last_applied?;
+        let decision = evaluate_barrier_term(ctx.fence_leader, ctx.base_index, Some(applied));
+        if decision == BarrierTermDecision::Wait {
+            return None;
+        }
+        if let Err(error) = check_session_floor(&state, applied) {
+            tracing::error!(
+                epoch = ctx.epoch,
+                t_enq = ctx.fence_leader.term,
+                i_base = ctx.base_index,
+                applied_term = applied.leader_id.term,
+                applied_node = applied.leader_id.node_id,
+                applied_index = applied.index,
+                %error,
+                "degraded proposal lane barrier failed full-ID verification"
+            );
+            return None;
+        }
+        let disposition = attribute_proposal_disposition(&state, ctx);
+        Some((applied, disposition, decision))
+    }
+
     /// A pending send is cancellable before enqueue. Once the send succeeds, spawn
     /// the observer before yielding again so the request can be cancelled safely.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn submit_expect(
         &self,
         command: RootRangeCommand,
         fence: RaftWriteFence,
         reservation_timeout: std::time::Duration,
         guard: OwnedMutexGuard<()>,
-        degraded: Arc<std::sync::atomic::AtomicBool>,
+        lane: Arc<crate::root_range::ProposalLane>,
+        lane_epoch: u64,
+        tx_id_range: Option<(u64, u64)>,
     ) -> OpenDbResult<(RootRangeResponse, RootRangeLogId)> {
         use openraft::raft::WriteOption;
-        use std::sync::atomic::Ordering;
 
+        // Capture fence values before enqueue (amendment §3.8 verdict §1.1):
+        // T_enq = fence.leader.term, I_base = fence.base.index.
+        let fence_leader = fence.leader;
+        let base_index = fence.base.index;
         let enqueue = self.raft.client_write_many(
             [command],
             WriteOption::expect_leader(fence.leader).with_last_log_id(fence.base),
         );
         let mut stream =
-            poll_submit_with_guard(enqueue, &fence, || self.peer_fleet_enforced()).await?;
-        let expiry = Instant::now() + reservation_timeout;
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
-            let mut guard = Some(guard);
-            let item = tokio::select! {
-                item = stream.next() => item,
-                _ = tokio::time::sleep_until(expiry) => {
-                    degraded.store(true, Ordering::SeqCst);
-                    drop(guard.take());
-                    stream.next().await
+            match poll_submit_with_guard(enqueue, &fence, || self.peer_fleet_enforced()).await {
+                Ok(stream) => stream,
+                Err(err) => {
+                    lane.retire_epoch_if_not_degraded(lane_epoch);
+                    return Err(err);
                 }
             };
+        let expiry = Instant::now() + reservation_timeout;
+        let observer_grace = lane.post_expiry_observer_grace();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let observer_guard = lane.register_observer();
+        tokio::spawn(async move {
+            let _observer_guard = observer_guard;
+            let mut guard = Some(guard);
+            let mut degraded_ctx = None;
+            let item = tokio::select! {
+                item = stream.next() => Some(item),
+                _ = tokio::time::sleep_until(expiry) => {
+                    let ctx = crate::root_range::DegradedContext {
+                        epoch: lane_epoch,
+                        fence_leader,
+                        base_index,
+                        tx_id_range,
+                        degraded_at: Instant::now(),
+                    };
+                    // Mark degraded for this epoch before releasing the lane
+                    // reservation (design §3.8).
+                    lane.mark_degraded(ctx, "reservation_expiry");
+                    degraded_ctx = Some(ctx);
+                    drop(guard.take());
+                    match tokio::time::timeout(observer_grace, stream.next()).await {
+                        Ok(item) => Some(item),
+                        Err(_elapsed) => {
+                            lane.record_grace_expiry(ctx, observer_grace);
+                            drop(stream);
+                            None
+                        }
+                    }
+                }
+            };
+            let Some(item) = item else {
+                // Grace elapsed: stream dropped, task exits, degraded persists.
+                return;
+            };
+            let stream_ended = item.is_none();
             let result = match item {
                 Some(Ok(Ok(response))) => Ok((response.response, response.log_id)),
                 Some(Ok(Err(ClientWriteError::ForwardToLeader(forward)))) => {
@@ -2931,11 +3009,66 @@ impl RootRangeRaftHarness {
                     "Raft write stream ended without a definitive result".to_owned(),
                 )),
             };
-            degraded.store(
-                matches!(result, Err(OpenDbError::OutcomeUnknown(_))),
-                Ordering::SeqCst,
-            );
+            match &result {
+                Ok((response, log_id)) => {
+                    if degraded_ctx.is_some() {
+                        let disposition = match response {
+                            RootRangeResponse::Applied => "applied",
+                            RootRangeResponse::Rejected(_) => "rejected",
+                            RootRangeResponse::Noop => "noop",
+                        };
+                        lane.clear_if_epoch(
+                            lane_epoch,
+                            Some(*log_id),
+                            disposition,
+                            "observer_definitive",
+                        );
+                    } else {
+                        lane.retire_epoch_if_not_degraded(lane_epoch);
+                    }
+                }
+                Err(OpenDbError::NotLeader { .. }) => {
+                    if degraded_ctx.is_some() {
+                        lane.clear_if_epoch(
+                            lane_epoch,
+                            None,
+                            "pre_append_not_leader",
+                            "observer_definitive",
+                        );
+                    } else {
+                        lane.retire_epoch_if_not_degraded(lane_epoch);
+                    }
+                }
+                Err(OpenDbError::Busy(_)) => {
+                    if degraded_ctx.is_some() {
+                        lane.clear_if_epoch(
+                            lane_epoch,
+                            None,
+                            "pre_append_stale_base",
+                            "observer_definitive",
+                        );
+                    } else {
+                        lane.retire_epoch_if_not_degraded(lane_epoch);
+                    }
+                }
+                Err(_) => {
+                    let ctx = degraded_ctx.unwrap_or(crate::root_range::DegradedContext {
+                        epoch: lane_epoch,
+                        fence_leader,
+                        base_index,
+                        tx_id_range,
+                        degraded_at: Instant::now(),
+                    });
+                    let reason = if stream_ended {
+                        "stream_ended_inconclusive"
+                    } else {
+                        "stream_outcome_unknown"
+                    };
+                    lane.mark_degraded(ctx, reason);
+                }
+            }
             drop(guard);
+            drop(stream);
             let _ = sender.send(result);
         });
         match tokio::time::timeout_at(fence.outcome, receiver).await {
@@ -7350,6 +7483,116 @@ fn storage_io_error(message: impl ToString) -> std::io::Error {
 
 fn apply_io_error(err: OpenDbError) -> std::io::Error {
     storage_io_error(err)
+}
+
+/// Term/index/leader outcome for reopening a degraded proposal lane from
+/// the locally applied prefix (amendment §3.8 verdict §1).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BarrierTermDecision {
+    Wait,
+    HigherTermBarrier,
+    SameTermAdvance,
+}
+
+impl BarrierTermDecision {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Wait => "wait",
+            Self::HigherTermBarrier => "higher_term_barrier",
+            Self::SameTermAdvance => "same_term_advance",
+        }
+    }
+}
+
+/// Evaluates whether the locally applied `last_applied` log ID settles an
+/// unresolved proposal fenced at `(fence_leader, base_index)`:
+/// - `applied.index > base_index` AND
+/// - (`applied.leader_id.term > fence_leader.term` OR
+///   (`applied.leader_id.term == fence_leader.term`
+///    AND `applied.leader_id == fence_leader`
+///    AND `applied.index > base_index + 1`)).
+///
+/// Never uses metrics or full-ID lexicographic ordering.
+pub(crate) fn evaluate_barrier_term(
+    fence_leader: RootRangeCommittedLeaderId,
+    base_index: u64,
+    applied: Option<RootRangeLogId>,
+) -> BarrierTermDecision {
+    let Some(applied) = applied else {
+        return BarrierTermDecision::Wait;
+    };
+    if applied.index <= base_index {
+        return BarrierTermDecision::Wait;
+    }
+    if applied.leader_id.term > fence_leader.term {
+        return BarrierTermDecision::HigherTermBarrier;
+    }
+    if applied.leader_id.term == fence_leader.term
+        && applied.leader_id == fence_leader
+        && applied.index > base_index.saturating_add(1)
+    {
+        return BarrierTermDecision::SameTermAdvance;
+    }
+    BarrierTermDecision::Wait
+}
+
+/// Attributes the fenced slot `I_base + 1` using retained log metadata,
+/// the stamped `tx_id` range, and the persisted rejection map (zero format
+/// change, amendment §3.8 verdict §2 & §8).
+fn attribute_proposal_disposition(
+    state: &RootRangeRaftStoreState,
+    ctx: &crate::root_range::DegradedContext,
+) -> &'static str {
+    let Some((first_tx, last_tx)) = ctx.tx_id_range else {
+        return "barrier_reached";
+    };
+    let Some(slot) = ctx.base_index.checked_add(1) else {
+        return "unknown_index_overflow";
+    };
+    match state.logs.id(slot) {
+        Some(slot_id) => {
+            if slot_id.leader_id != ctx.fence_leader {
+                return "absent_or_superseded";
+            }
+            match state.logs.read(slot) {
+                Ok(Some(entry)) => match &entry.payload {
+                    EntryPayload::Normal(command) => {
+                        let matches_range = command.records.first().map(|r| r.tx_id.0)
+                            == Some(first_tx)
+                            && command.records.last().map(|r| r.tx_id.0) == Some(last_tx);
+                        if !matches_range {
+                            "absent_or_superseded"
+                        } else if state.rejections.contains_key(&log_id_key(&slot_id)) {
+                            "rejected"
+                        } else {
+                            "applied"
+                        }
+                    }
+                    EntryPayload::Blank | EntryPayload::Membership(_) => "absent_or_superseded",
+                },
+                Ok(None) => "unknown_missing_entry",
+                Err(error) => {
+                    tracing::warn!(
+                        epoch = ctx.epoch,
+                        slot,
+                        %error,
+                        "failed to read retained entry for degraded lane attribution"
+                    );
+                    "unknown_read_error"
+                }
+            }
+        }
+        None => {
+            if state
+                .last_purged_log_id
+                .is_some_and(|purged| purged.index >= slot)
+            {
+                "unknown_purged"
+            } else {
+                "unknown_missing_entry"
+            }
+        }
+    }
 }
 
 /// Whether the published applied prefix has reached a session
@@ -41771,7 +42014,8 @@ mod peer_tls_11i_tests {
 
         let lock = Arc::new(tokio::sync::Mutex::new(()));
         let guard = lock.lock_owned().await;
-        let degraded = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let lane = Arc::new(crate::root_range::ProposalLane::new());
+        let lane_epoch = lane.allocate_epoch();
         let cmd = RootRangeCommand::single(CommitRecord::new_for_range(
             RangeId::ROOT,
             TransactionId(1),
@@ -41799,7 +42043,9 @@ mod peer_tls_11i_tests {
                 },
                 std::time::Duration::from_secs(5),
                 guard,
-                degraded,
+                lane,
+                lane_epoch,
+                Some((1, 1)),
             )
             .await
             .expect_err("suspend must abort before enqueue");
@@ -42346,5 +42592,917 @@ mod peer_tls_11i_tests {
 
         fwd_task.abort();
         srv0.shutdown().await.expect("shutdown");
+    }
+}
+
+#[cfg(test)]
+mod proposal_lane_recovery_tests {
+    use super::*;
+    use crate::root_range::{
+        DegradedContext, MAX_DEGRADED_RECOVERY_TIMEOUT, MAX_POST_EXPIRY_OBSERVER_GRACE,
+        MIN_DEGRADED_RECOVERY_TIMEOUT, ProposalLane, RootRange, RootRangePeer,
+        RootRangePeerServer,
+    };
+    use opendb_common::{LogicalTimestamp, TransactionId};
+    use opendb_storage::commit_stream::{
+        ColumnDefinition, ColumnType, ColumnValue, CommitRecord, Mutation, Value,
+    };
+    use std::time::Duration;
+
+    fn create_table_record(table: &str) -> CommitRecord {
+        CommitRecord::new(
+            TransactionId(0),
+            LogicalTimestamp(0),
+            vec![Mutation::CreateTable {
+                table: table.to_owned(),
+                columns: vec![ColumnDefinition::primary_key("id", ColumnType::Int64)],
+            }],
+        )
+    }
+
+    fn insert_row_record(tx: u64, ts: u64, table: &str, id: i64) -> CommitRecord {
+        CommitRecord::new(
+            TransactionId(tx),
+            LogicalTimestamp(ts),
+            vec![Mutation::InsertRow {
+                table: table.to_owned(),
+                key: id.to_string(),
+                values: vec![ColumnValue {
+                    column: "id".to_owned(),
+                    value: Value::Int64(id),
+                }],
+            }],
+        )
+    }
+
+    fn log_id(term: u64, node_id: u64, index: u64) -> RootRangeLogId {
+        RootRangeLogId::new(RootRangeCommittedLeaderId::new(term, node_id), index)
+    }
+
+    fn assert_busy_degraded(result: OpenDbResult<crate::root_range::Proposal>) {
+        match result {
+            Err(OpenDbError::Busy(msg)) => {
+                assert!(
+                    msg.contains("degraded"),
+                    "expected degraded busy error (57P03), got: {msg}"
+                );
+            }
+            other => panic!("expected Busy(proposal lane degraded), got: {other:?}"),
+        }
+    }
+
+    async fn wait_for_grace_and_exit(lane: &ProposalLane) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while lane.grace_expiry_count() < 1 || lane.active_observer_count() != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("observer must expire grace and exit without leaking");
+    }
+
+    async fn wait_for_applied(
+        harness: &RootRangeRaftHarness,
+        predicate: impl Fn(RootRangeLogId) -> bool,
+        label: &str,
+    ) -> RootRangeLogId {
+        let mut rx = harness.published.clone();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if let Some(applied) = rx.borrow_and_update().last_applied
+                    && predicate(applied)
+                {
+                    return applied;
+                }
+                if rx.changed().await.is_err() {
+                    panic!("published watch closed while waiting for {label}");
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {label}"))
+    }
+
+    struct LaneCluster {
+        _dir: tempfile::TempDir,
+        addrs: [SocketAddr; 3],
+        ranges: [Arc<RootRange>; 3],
+        peers: [RootRangePeerServer; 3],
+        servers: [Option<tokio::task::JoinHandle<()>>; 3],
+    }
+
+    impl LaneCluster {
+        async fn start() -> Self {
+            let dir = tempfile::tempdir().expect("create cluster tempdir");
+            let mut listeners = Vec::new();
+            for _ in 0..3 {
+                listeners.push(
+                    TcpListener::bind("127.0.0.1:0")
+                        .await
+                        .expect("bind peer listener"),
+                );
+            }
+            let addrs: [SocketAddr; 3] = [
+                listeners[0].local_addr().expect("addr 0"),
+                listeners[1].local_addr().expect("addr 1"),
+                listeners[2].local_addr().expect("addr 2"),
+            ];
+            let peer_list: Vec<RootRangePeer> = addrs
+                .iter()
+                .enumerate()
+                .map(|(id, addr)| RootRangePeer {
+                    node_id: id as u64,
+                    addr: addr.to_string(),
+                })
+                .collect();
+            let mut ranges = Vec::new();
+            let mut peers = Vec::new();
+            let mut servers: [Option<tokio::task::JoinHandle<()>>; 3] = [None, None, None];
+            for (id, listener) in listeners.into_iter().enumerate() {
+                let node_dir = dir.path().join(format!("node-{id}"));
+                let (range, peer) =
+                    RootRange::new_raft_backed(&node_dir, id as u64, peer_list.clone())
+                        .await
+                        .expect("create raft-backed root range");
+                let harness = peer.raft_harness();
+                if id != 0 {
+                    harness.raft.runtime_config().elect(false);
+                }
+                servers[id] = Some(tokio::spawn(async move {
+                    let _ = harness.serve_peer_rpc_with_listener(listener).await;
+                }));
+                ranges.push(range);
+                peers.push(peer);
+            }
+            let ranges: [Arc<RootRange>; 3] = ranges.try_into().expect("three ranges");
+            let peers: [RootRangePeerServer; 3] = peers.try_into().expect("three peers");
+            peers[0]
+                .initialize_cluster()
+                .await
+                .expect("initialize cluster");
+            peers[0]
+                .wait_for_leader(0, Duration::from_secs(15))
+                .await
+                .expect("node 0 elected leader");
+            Self {
+                _dir: dir,
+                addrs,
+                ranges,
+                peers,
+                servers,
+            }
+        }
+
+        fn harness(&self, id: usize) -> Arc<RootRangeRaftHarness> {
+            self.peers[id].raft_harness()
+        }
+
+        async fn stop_server(&mut self, id: usize) {
+            if let Some(handle) = self.servers[id].take() {
+                handle.abort();
+                let _ = handle.await;
+            }
+        }
+
+        async fn start_server(&mut self, id: usize) {
+            let listener = TcpListener::bind(self.addrs[id])
+                .await
+                .expect("rebind peer listener");
+            let harness = self.harness(id);
+            self.servers[id] = Some(tokio::spawn(async move {
+                let _ = harness.serve_peer_rpc_with_listener(listener).await;
+            }));
+        }
+
+        async fn elect_only(&self, target: usize) {
+            for id in 0..3 {
+                self.harness(id).raft.runtime_config().elect(id == target);
+            }
+            let target_harness = self.harness(target);
+            tokio::time::timeout(Duration::from_secs(15), async {
+                let mut last_elect = Instant::now() - Duration::from_secs(1);
+                loop {
+                    if target_harness.is_leader(target as u64).await
+                        && target_harness.ensure_linearizable_leader().await.is_ok()
+                    {
+                        break;
+                    }
+                    if last_elect.elapsed() >= Duration::from_millis(300) {
+                        let _ = target_harness.raft.trigger().elect(false).await;
+                        last_elect = Instant::now();
+                    }
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+            })
+            .await
+            .expect("target node elected leader");
+        }
+
+        async fn shutdown_all(&mut self) {
+            for id in 0..3 {
+                self.stop_server(id).await;
+            }
+            for peer in &self.peers {
+                let _ = peer.shutdown().await;
+            }
+        }
+    }
+
+    async fn start_single_range() -> (tempfile::TempDir, Arc<RootRange>, RootRangePeerServer) {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let (range, peer) = RootRange::new_raft_backed(
+            dir.path(),
+            0,
+            vec![RootRangePeer {
+                node_id: 0,
+                addr: "127.0.0.1:0".to_owned(),
+            }],
+        )
+        .await
+        .expect("create single-node raft root range");
+        peer.initialize_cluster().await.expect("init cluster");
+        peer.wait_for_leader(0, Duration::from_secs(10))
+            .await
+            .expect("node 0 leader");
+        (dir, range, peer)
+    }
+
+    // T6: Pure matrix of evaluate_barrier_term covering term, index, leader,
+    // same-term advance, overflow, and the lexicographic ordering trap.
+    #[test]
+    fn t6_barrier_term_predicate_matrix() {
+        let fence_leader = RootRangeCommittedLeaderId::new(2, 0);
+        let base_index = 10;
+        let base_log_id = log_id(2, 0, base_index);
+
+        assert_eq!(
+            evaluate_barrier_term(fence_leader, base_index, None),
+            BarrierTermDecision::Wait
+        );
+
+        // Lexicographic trap: (3, 1, 9) >= (2, 0, 10) in derived Ord, yet its
+        // index is strictly below base_index so it must NOT reopen.
+        let trap = log_id(3, 1, 9);
+        assert!(trap >= base_log_id, "derived Ord trap precondition");
+        assert_eq!(
+            evaluate_barrier_term(fence_leader, base_index, Some(trap)),
+            BarrierTermDecision::Wait
+        );
+
+        // Higher term at equal index does not pass I_base.
+        assert_eq!(
+            evaluate_barrier_term(fence_leader, base_index, Some(log_id(3, 1, 10))),
+            BarrierTermDecision::Wait
+        );
+        // Higher term strictly past I_base reopens via term barrier.
+        assert_eq!(
+            evaluate_barrier_term(fence_leader, base_index, Some(log_id(3, 1, 11))),
+            BarrierTermDecision::HigherTermBarrier
+        );
+
+        // Same term, same leader: I_base + 1 waits; I_base + 2 reopens.
+        assert_eq!(
+            evaluate_barrier_term(fence_leader, base_index, Some(log_id(2, 0, 11))),
+            BarrierTermDecision::Wait
+        );
+        assert_eq!(
+            evaluate_barrier_term(fence_leader, base_index, Some(log_id(2, 0, 12))),
+            BarrierTermDecision::SameTermAdvance
+        );
+        // Same term, different leader node must wait.
+        assert_eq!(
+            evaluate_barrier_term(fence_leader, base_index, Some(log_id(2, 1, 12))),
+            BarrierTermDecision::Wait
+        );
+        // Lower term with higher index must wait.
+        assert_eq!(
+            evaluate_barrier_term(fence_leader, base_index, Some(log_id(1, 0, 50))),
+            BarrierTermDecision::Wait
+        );
+        // u64::MAX index boundary must not wrap.
+        assert_eq!(
+            evaluate_barrier_term(fence_leader, u64::MAX, Some(log_id(2, 0, u64::MAX))),
+            BarrierTermDecision::Wait
+        );
+    }
+
+    // T3: Epoch ownership prevents late observers from clearing or
+    // re-degrading a newer epoch (or re-degrading a retired epoch).
+    #[test]
+    fn t3_epoch_non_overwrite_across_degradations() {
+        let lane = ProposalLane::new();
+        assert!(lane.post_expiry_observer_grace() <= MAX_POST_EXPIRY_OBSERVER_GRACE);
+        assert!(lane.degraded_recovery_timeout() >= MIN_DEGRADED_RECOVERY_TIMEOUT);
+        assert!(lane.degraded_recovery_timeout() <= MAX_DEGRADED_RECOVERY_TIMEOUT);
+
+        let e1 = lane.allocate_epoch();
+        let ctx1 = DegradedContext {
+            epoch: e1,
+            fence_leader: RootRangeCommittedLeaderId::new(1, 0),
+            base_index: 5,
+            tx_id_range: Some((10, 10)),
+            degraded_at: Instant::now(),
+        };
+        assert!(lane.mark_degraded(ctx1, "reservation_expiry"));
+        assert_eq!(lane.degraded_context().map(|c| c.epoch), Some(e1));
+
+        // Barrier clears epoch 1.
+        assert!(lane.clear_if_epoch(e1, Some(log_id(2, 1, 7)), "applied", "higher_term_barrier"));
+        assert!(!lane.is_degraded());
+        // Late epoch 1 cannot re-degrade after its epoch was retired.
+        assert!(!lane.mark_degraded(ctx1, "stream_outcome_unknown"));
+        assert!(!lane.is_degraded());
+
+        // Epoch 2 degrades.
+        let e2 = lane.allocate_epoch();
+        let ctx2 = DegradedContext {
+            epoch: e2,
+            fence_leader: RootRangeCommittedLeaderId::new(2, 1),
+            base_index: 7,
+            tx_id_range: Some((11, 11)),
+            degraded_at: Instant::now(),
+        };
+        assert!(lane.mark_degraded(ctx2, "reservation_expiry"));
+
+        // Late epoch 1 observer tries to clear or overwrite epoch 2.
+        assert!(!lane.clear_if_epoch(e1, Some(log_id(1, 0, 6)), "applied", "observer_definitive"));
+        assert!(!lane.mark_degraded(ctx1, "stream_outcome_unknown"));
+        assert!(lane.is_degraded());
+        assert_eq!(lane.degraded_context().map(|c| c.epoch), Some(e2));
+
+        // Matching epoch 2 clears cleanly.
+        assert!(lane.clear_if_epoch(e2, Some(log_id(3, 0, 9)), "applied", "higher_term_barrier"));
+        assert!(!lane.is_degraded());
+        assert_eq!(lane.reopened_transition_count(), 2);
+    }
+
+    // T9: When post-expiry observer grace elapses, the stream is dropped,
+    // the observer task exits with zero leak, and degraded persists (57P03).
+    #[tokio::test]
+    async fn t9_expired_grace_drops_stream_exits_observer_and_keeps_degraded() {
+        let (_dir, range, peer) = start_single_range().await;
+        range.ensure_bootstrapped().await.expect("bootstrap");
+        let lane = range.proposal_lane_for_test();
+        assert!(lane.post_expiry_observer_grace() <= MAX_POST_EXPIRY_OBSERVER_GRACE);
+        range.set_write_deadline(Duration::from_millis(100));
+        lane.set_observer_grace_for_test(Duration::from_millis(80));
+
+        let harness = peer.raft_harness();
+        let apply = harness.pause_apply().await;
+        let proposal = range
+            .begin_proposal(Duration::from_secs(1))
+            .await
+            .expect("begin proposal");
+        let outcome = proposal
+            .commit_until(
+                vec![create_table_record("t9")],
+                Instant::now() + Duration::from_millis(80),
+            )
+            .await;
+        assert!(
+            matches!(outcome, Err(OpenDbError::OutcomeUnknown(_))),
+            "expected 08007 OutcomeUnknown, got: {outcome:?}"
+        );
+
+        wait_for_grace_and_exit(&lane).await;
+        assert!(range.proposal_lane_degraded());
+        assert_eq!(lane.degraded_transition_count(), 1);
+        assert_eq!(lane.reopened_transition_count(), 0);
+        assert_busy_degraded(range.begin_proposal(Duration::from_millis(200)).await);
+
+        drop(apply);
+        peer.shutdown().await.expect("shutdown");
+    }
+
+    // T5: Same-term advance reopens without changing term, while a same-term
+    // leader with no commit progress stays degraded without stepping down.
+    #[tokio::test]
+    async fn t5_same_term_advance_reopens_and_blocked_leader_stays_degraded() {
+        // Part A: Same-term advance strictly past I_base + 1 reopens.
+        let (_dir_a, range_a, peer_a) = start_single_range().await;
+        range_a.ensure_bootstrapped().await.expect("bootstrap");
+        let p_tbl = range_a
+            .begin_proposal(Duration::from_secs(2))
+            .await
+            .expect("begin create table");
+        p_tbl
+            .commit(vec![create_table_record("t5")])
+            .await
+            .expect("commit create table")
+            .into_applied()
+            .expect("table applied");
+
+        let harness_a = peer_a.raft_harness();
+        let lane_a = range_a.proposal_lane_for_test();
+        let leader_before = harness_a.as_leader_id().expect("leader before");
+        let i_base = harness_a
+            .published_prefix()
+            .last_applied
+            .expect("base applied")
+            .index;
+        range_a.set_write_deadline(Duration::from_millis(120));
+        lane_a.set_observer_grace_for_test(Duration::from_millis(60));
+
+        let apply_a = harness_a.pause_apply().await;
+        let p_stuck = range_a
+            .begin_proposal(Duration::from_secs(1))
+            .await
+            .expect("begin stuck write");
+        let outcome = p_stuck
+            .commit_until(
+                vec![insert_row_record(0, 0, "t5", 1)],
+                Instant::now() + Duration::from_millis(80),
+            )
+            .await;
+        assert!(matches!(outcome, Err(OpenDbError::OutcomeUnknown(_))));
+        wait_for_grace_and_exit(&lane_a).await;
+        assert!(range_a.proposal_lane_degraded());
+
+        // Release apply so slot I_base + 1 applies in the same term.
+        // At I_base + 1, same-term rule must still reject (needs > I_base + 1).
+        drop(apply_a);
+        wait_for_applied(
+            &harness_a,
+            |id| id.index >= i_base + 1,
+            "slot I_base + 1 applied",
+        )
+        .await;
+        if harness_a
+            .published_prefix()
+            .last_applied
+            .is_some_and(|id| id.index == i_base + 1)
+        {
+            assert_busy_degraded(range_a.begin_proposal(Duration::from_millis(200)).await);
+        }
+
+        // Advance commit in the same term to I_base + 2 without going through
+        // the degraded lane.
+        let resp = harness_a
+            .submit(RootRangeCommand::group(
+                vec![insert_row_record(100, 100, "t5", 100)],
+                None,
+            ))
+            .await
+            .expect("submit same-term advance");
+        assert_eq!(resp, RootRangeResponse::Applied);
+        wait_for_applied(
+            &harness_a,
+            |id| id.index >= i_base + 2,
+            "slot I_base + 2 applied",
+        )
+        .await;
+        assert_eq!(
+            harness_a.as_leader_id().expect("leader after"),
+            leader_before,
+            "term and leader must remain unchanged"
+        );
+
+        let p_after = range_a
+            .begin_proposal(Duration::from_secs(2))
+            .await
+            .expect("same-term advance must reopen lane");
+        assert!(!range_a.proposal_lane_degraded());
+        assert_eq!(lane_a.reopened_transition_count(), 1);
+        p_after
+            .commit(vec![insert_row_record(0, 0, "t5", 200)])
+            .await
+            .expect("commit after reopen")
+            .into_applied()
+            .expect("insert applied");
+        peer_a.shutdown().await.expect("shutdown part A");
+
+        // Part B: Same-term leader blocked with no commit progress stays
+        // degraded (57P03) with no stepdown or flap.
+        let (_dir_b, range_b, peer_b) = start_single_range().await;
+        range_b.ensure_bootstrapped().await.expect("bootstrap");
+        let harness_b = peer_b.raft_harness();
+        let lane_b = range_b.proposal_lane_for_test();
+        let leader_b = harness_b.as_leader_id().expect("leader b");
+        range_b.set_write_deadline(Duration::from_millis(120));
+        lane_b.set_observer_grace_for_test(Duration::from_millis(60));
+
+        let apply_b = harness_b.pause_apply().await;
+        let p_b = range_b
+            .begin_proposal(Duration::from_secs(1))
+            .await
+            .expect("begin b");
+        let err_b = p_b
+            .commit_until(
+                vec![create_table_record("t5b")],
+                Instant::now() + Duration::from_millis(80),
+            )
+            .await;
+        assert!(matches!(err_b, Err(OpenDbError::OutcomeUnknown(_))));
+        wait_for_grace_and_exit(&lane_b).await;
+
+        assert_busy_degraded(range_b.begin_proposal(Duration::from_millis(200)).await);
+        assert!(range_b.proposal_lane_degraded());
+        assert_eq!(
+            harness_b.as_leader_id().expect("leader b unchanged"),
+            leader_b,
+            "no stepdown on blocked same-term leader"
+        );
+        let timeout = lane_b.degraded_recovery_timeout();
+        assert!(timeout >= MIN_DEGRADED_RECOVERY_TIMEOUT);
+        assert!(timeout <= MAX_DEGRADED_RECOVERY_TIMEOUT);
+
+        drop(apply_b);
+        peer_b.shutdown().await.expect("shutdown part B");
+    }
+
+    // T8: Snapshot and purge between enqueue and barrier reopening succeeds
+    // via check_session_floor purge branches and reports unknown_purged.
+    #[tokio::test]
+    async fn t8_purge_and_snapshot_between_enqueue_and_barrier_reopens() {
+        let (_dir, range, peer) = start_single_range().await;
+        let harness = peer.raft_harness();
+        harness.set_snapshot_gates(SnapshotGates::enabled());
+        range.ensure_bootstrapped().await.expect("bootstrap");
+        let p_tbl = range
+            .begin_proposal(Duration::from_secs(2))
+            .await
+            .expect("begin table");
+        p_tbl
+            .commit(vec![create_table_record("t8")])
+            .await
+            .expect("commit table")
+            .into_applied()
+            .expect("table applied");
+
+        let lane = range.proposal_lane_for_test();
+        let i_base = harness
+            .published_prefix()
+            .last_applied
+            .expect("base applied")
+            .index;
+        range.set_write_deadline(Duration::from_millis(120));
+        lane.set_observer_grace_for_test(Duration::from_millis(60));
+
+        let apply = harness.pause_apply().await;
+        let p_stuck = range
+            .begin_proposal(Duration::from_secs(1))
+            .await
+            .expect("begin stuck");
+        let outcome = p_stuck
+            .commit_until(
+                vec![insert_row_record(0, 0, "t8", 1)],
+                Instant::now() + Duration::from_millis(80),
+            )
+            .await;
+        assert!(matches!(outcome, Err(OpenDbError::OutcomeUnknown(_))));
+        wait_for_grace_and_exit(&lane).await;
+        let ctx = lane.degraded_context().expect("degraded context captured");
+
+        drop(apply);
+        wait_for_applied(
+            &harness,
+            |id| id.index >= i_base + 1,
+            "slot I_base + 1 applied",
+        )
+        .await;
+        harness
+            .submit(RootRangeCommand::group(
+                vec![insert_row_record(100, 100, "t8", 100)],
+                None,
+            ))
+            .await
+            .expect("submit advance past slot");
+        let boundary = wait_for_applied(
+            &harness,
+            |id| id.index >= i_base + 2,
+            "barrier boundary applied",
+        )
+        .await;
+
+        harness.trigger_snapshot_until(boundary).await;
+        RootRangeRaftLogStore::new(harness.store.clone())
+            .purge(boundary)
+            .await
+            .expect("purge to boundary");
+
+        {
+            let state = harness.store.state.0.lock().await;
+            assert!(state.logs.id(i_base + 1).is_none(), "slot must be purged");
+            assert_eq!(state.last_purged_log_id, Some(boundary));
+            check_session_floor(&state, boundary).expect("purge boundary floor valid");
+            assert_eq!(
+                attribute_proposal_disposition(&state, &ctx),
+                "unknown_purged"
+            );
+        }
+
+        let p_after = range
+            .begin_proposal(Duration::from_secs(2))
+            .await
+            .expect("lane must reopen across purged barrier");
+        assert!(!range.proposal_lane_degraded());
+        p_after
+            .commit(vec![insert_row_record(0, 0, "t8", 200)])
+            .await
+            .expect("commit after purged reopen")
+            .into_applied()
+            .expect("insert applied");
+        peer.shutdown().await.expect("shutdown");
+    }
+
+    // T1: Disputed election with silent stream answers 08007, degrades the
+    // lane, then reopens without restart once a higher-term barrier is applied.
+    #[tokio::test]
+    async fn t1_disputed_election_silent_stream_reopens_after_term_barrier() {
+        let mut cluster = LaneCluster::start().await;
+        cluster.ranges[0]
+            .ensure_bootstrapped()
+            .await
+            .expect("bootstrap");
+        let p_tbl = cluster.ranges[0]
+            .begin_proposal(Duration::from_secs(5))
+            .await
+            .expect("begin table");
+        p_tbl
+            .commit(vec![create_table_record("t1")])
+            .await
+            .expect("commit table")
+            .into_applied()
+            .expect("table applied");
+
+        let synced = cluster.harness(0).published_prefix().last_applied.unwrap().index;
+        for id in 1..3 {
+            wait_for_applied(&cluster.harness(id), |l| l.index >= synced, "sync table").await;
+        }
+        let t_enq = cluster.harness(0).as_leader_id().expect("leader 0").term;
+        let lane0 = cluster.ranges[0].proposal_lane_for_test();
+        cluster.ranges[0].set_write_deadline(Duration::from_millis(150));
+        lane0.set_observer_grace_for_test(Duration::from_millis(80));
+
+        // Cut peer listeners and pause apply on node 0 so the enqueued write
+        // stream stays silent past deadline and observer grace.
+        let apply0 = cluster.harness(0).pause_apply().await;
+        cluster.stop_server(1).await;
+        cluster.stop_server(2).await;
+
+        let p_stuck = cluster.ranges[0]
+            .begin_proposal(Duration::from_secs(1))
+            .await
+            .expect("begin stuck write");
+        let outcome = p_stuck
+            .commit_until(
+                vec![insert_row_record(0, 0, "t1", 1)],
+                Instant::now() + Duration::from_millis(100),
+            )
+            .await;
+        assert!(
+            matches!(outcome, Err(OpenDbError::OutcomeUnknown(_))),
+            "expected 08007 OutcomeUnknown, got: {outcome:?}"
+        );
+        wait_for_grace_and_exit(&lane0).await;
+        assert!(cluster.ranges[0].proposal_lane_degraded());
+        assert_busy_degraded(cluster.ranges[0].begin_proposal(Duration::from_millis(200)).await);
+
+        // Restore peers, let nodes 1 and 2 contest a higher-term election, and
+        // let node 0 apply the higher-term barrier.
+        cluster.start_server(1).await;
+        cluster.start_server(2).await;
+        drop(apply0);
+        cluster.harness(0).raft.runtime_config().elect(false);
+        cluster.harness(1).raft.runtime_config().elect(true);
+        cluster.harness(2).raft.runtime_config().elect(true);
+        let _ = cluster.harness(1).raft.trigger().elect(false).await;
+        let _ = cluster.harness(2).raft.trigger().elect(false).await;
+
+        wait_for_applied(
+            &cluster.harness(0),
+            |id| id.leader_id.term > t_enq && id.index > synced,
+            "higher-term barrier applied on node 0",
+        )
+        .await;
+
+        // Return leadership to node 0 and verify a new INSERT succeeds with no restart.
+        cluster.elect_only(0).await;
+        let p_next = cluster.ranges[0]
+            .begin_proposal(Duration::from_secs(5))
+            .await
+            .expect("lane must reopen after higher-term barrier without restart");
+        assert!(!cluster.ranges[0].proposal_lane_degraded());
+        assert!(lane0.reopened_transition_count() >= 1);
+        p_next
+            .commit(vec![insert_row_record(0, 0, "t1", 2)])
+            .await
+            .expect("commit insert after reopen")
+            .into_applied()
+            .expect("insert applied");
+
+        cluster.shutdown_all().await;
+    }
+
+    // T2: Surviving entry from T_enq committed by T_new keeps the lane at
+    // 57P03 until the barrier is applied locally (apply paused), then reopens
+    // with the surviving write applied exactly once.
+    #[tokio::test]
+    async fn t2_surviving_entry_stays_57p03_until_barrier_applied_then_once() {
+        let mut cluster = LaneCluster::start().await;
+        cluster.ranges[0]
+            .ensure_bootstrapped()
+            .await
+            .expect("bootstrap");
+        let p_tbl = cluster.ranges[0]
+            .begin_proposal(Duration::from_secs(5))
+            .await
+            .expect("begin table");
+        p_tbl
+            .commit(vec![create_table_record("t2")])
+            .await
+            .expect("commit table")
+            .into_applied()
+            .expect("table applied");
+
+        let base_count = cluster.ranges[0].replay().await.expect("base replay").len();
+        let i_base = cluster.harness(0).published_prefix().last_applied.unwrap().index;
+        let t_enq = cluster.harness(0).as_leader_id().expect("leader 0").term;
+        for id in 1..3 {
+            wait_for_applied(&cluster.harness(id), |l| l.index >= i_base, "sync table").await;
+        }
+
+        let lane0 = cluster.ranges[0].proposal_lane_for_test();
+        cluster.ranges[0].set_write_deadline(Duration::from_millis(150));
+        lane0.set_observer_grace_for_test(Duration::from_millis(80));
+
+        // Pause apply on node 0 ONLY so the write replicates to peers 1 and 2
+        // (surviving entry) while remaining unapplied on node 0.
+        let apply0 = cluster.harness(0).pause_apply().await;
+        let p_surv = cluster.ranges[0]
+            .begin_proposal(Duration::from_secs(1))
+            .await
+            .expect("begin surviving write");
+        let outcome = p_surv
+            .commit_until(
+                vec![insert_row_record(0, 0, "t2", 1)],
+                Instant::now() + Duration::from_millis(100),
+            )
+            .await;
+        assert!(matches!(outcome, Err(OpenDbError::OutcomeUnknown(_))));
+        wait_for_grace_and_exit(&lane0).await;
+        assert!(cluster.ranges[0].proposal_lane_degraded());
+
+        // Confirm the surviving entry reached at least one follower before takeover.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let f1 = cluster.harness(1).sample_store_fence().await.0;
+                if f1.is_some_and(|id| id.index > i_base) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("surviving entry replicated to follower 1");
+
+        // Elect node 1 in a higher term while node 0's apply is still paused.
+        cluster.elect_only(1).await;
+        let t_new = cluster.harness(1).as_leader_id().expect("leader 1").term;
+        assert!(t_new > t_enq);
+        let barrier = wait_for_applied(
+            &cluster.harness(1),
+            |id| id.leader_id.term == t_new && id.index > i_base + 1,
+            "new leader barrier applied on node 1",
+        )
+        .await;
+
+        // Wait until node 0 observes the higher term and log index in metrics
+        // while local last_applied is still frozen at i_base.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let m = cluster.harness(0).raft.metrics().borrow_watched().clone();
+                if m.current_term >= t_new && m.last_log_index >= Some(barrier.index) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("node 0 received higher-term barrier in log");
+        assert!(
+            cluster.harness(0).published_prefix().last_applied.unwrap().index <= i_base,
+            "node 0 last_applied must remain paused"
+        );
+        // Must NOT reopen from metrics or unapplied log.
+        assert_busy_degraded(cluster.ranges[0].begin_proposal(Duration::from_millis(200)).await);
+
+        // Release apply on node 0; surviving write applies exactly once.
+        drop(apply0);
+        wait_for_applied(
+            &cluster.harness(0),
+            |id| id.leader_id.term >= t_new && id.index >= barrier.index,
+            "barrier applied locally on node 0",
+        )
+        .await;
+        assert_eq!(
+            cluster.ranges[0].replay().await.expect("replay after apply").len(),
+            base_count + 1,
+            "surviving entry must apply exactly once"
+        );
+
+        cluster.elect_only(0).await;
+        let p_next = cluster.ranges[0]
+            .begin_proposal(Duration::from_secs(5))
+            .await
+            .expect("lane must reopen after barrier apply");
+        assert!(!cluster.ranges[0].proposal_lane_degraded());
+        p_next
+            .commit(vec![insert_row_record(0, 0, "t2", 2)])
+            .await
+            .expect("commit second insert")
+            .into_applied()
+            .expect("second insert applied");
+        assert_eq!(
+            cluster.ranges[0].replay().await.expect("final replay").len(),
+            base_count + 2
+        );
+
+        cluster.shutdown_all().await;
+    }
+
+    // T7: A degraded node becomes follower, applies the higher-term barrier,
+    // is re-elected leader, and reopens solely via stateless re-evaluation at
+    // begin_proposal_until (with the observer long exited).
+    #[tokio::test]
+    async fn t7_degraded_follower_elected_leader_reopens_statelessly() {
+        let mut cluster = LaneCluster::start().await;
+        cluster.ranges[0]
+            .ensure_bootstrapped()
+            .await
+            .expect("bootstrap");
+        let p_tbl = cluster.ranges[0]
+            .begin_proposal(Duration::from_secs(5))
+            .await
+            .expect("begin table");
+        p_tbl
+            .commit(vec![create_table_record("t7")])
+            .await
+            .expect("commit table")
+            .into_applied()
+            .expect("table applied");
+
+        let i_base = cluster.harness(0).published_prefix().last_applied.unwrap().index;
+        let t_enq = cluster.harness(0).as_leader_id().expect("leader 0").term;
+        for id in 1..3 {
+            wait_for_applied(&cluster.harness(id), |l| l.index >= i_base, "sync table").await;
+        }
+
+        let lane0 = cluster.ranges[0].proposal_lane_for_test();
+        cluster.ranges[0].set_write_deadline(Duration::from_millis(150));
+        lane0.set_observer_grace_for_test(Duration::from_millis(80));
+
+        let apply0 = cluster.harness(0).pause_apply().await;
+        let p_stuck = cluster.ranges[0]
+            .begin_proposal(Duration::from_secs(1))
+            .await
+            .expect("begin stuck");
+        let outcome = p_stuck
+            .commit_until(
+                vec![insert_row_record(0, 0, "t7", 1)],
+                Instant::now() + Duration::from_millis(100),
+            )
+            .await;
+        assert!(matches!(outcome, Err(OpenDbError::OutcomeUnknown(_))));
+        wait_for_grace_and_exit(&lane0).await;
+        drop(apply0);
+
+        // Node 0 steps down to follower as node 1 takes leadership in T2.
+        cluster.elect_only(1).await;
+        let t2 = cluster.harness(1).as_leader_id().expect("leader 1").term;
+        assert!(t2 > t_enq);
+        wait_for_applied(
+            &cluster.harness(0),
+            |id| id.leader_id.term >= t2,
+            "node 0 applied T2 as follower",
+        )
+        .await;
+        assert!(
+            cluster.ranges[0].proposal_lane_degraded(),
+            "lane stays degraded until stateless re-evaluation"
+        );
+
+        // Node 0 is elected leader again in T3 > T2; no observer is running.
+        cluster.elect_only(0).await;
+        assert_eq!(lane0.active_observer_count(), 0);
+        assert!(
+            cluster.ranges[0].proposal_lane_degraded(),
+            "still degraded before begin_proposal_until"
+        );
+
+        let p_next = cluster.ranges[0]
+            .begin_proposal_until(Instant::now() + Duration::from_secs(5))
+            .await
+            .expect("stateless re-evaluation must reopen lane");
+        assert!(!cluster.ranges[0].proposal_lane_degraded());
+        assert_eq!(lane0.reopened_transition_count(), 1);
+        p_next
+            .commit(vec![insert_row_record(0, 0, "t7", 2)])
+            .await
+            .expect("commit after stateless reopen")
+            .into_applied()
+            .expect("insert applied");
+
+        cluster.shutdown_all().await;
     }
 }
