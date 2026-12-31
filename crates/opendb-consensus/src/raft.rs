@@ -43150,12 +43150,7 @@ mod proposal_lane_recovery_tests {
         let ctx = lane.degraded_context().expect("degraded context captured");
 
         drop(apply);
-        wait_for_applied(
-            &harness,
-            |id| id.index > i_base,
-            "slot I_base + 1 applied",
-        )
-        .await;
+        wait_for_applied(&harness, |id| id.index > i_base, "slot I_base + 1 applied").await;
         harness
             .submit(RootRangeCommand::group(
                 vec![insert_row_record(100, 100, "t8", 100)],
