@@ -1,15 +1,15 @@
 use crate::peer_tls::PeerTlsRuntime;
 pub use crate::raft::ForwardSubmissionGuard;
+use crate::raft::{
+    BarrierTermDecision, RaftWriteFence, RootRangeCommittedLeaderId, RootRangeRaftHarness,
+    RootRangeResponse, evaluate_barrier_term,
+};
 pub use crate::raft::{
     DEFAULT_SNAPSHOT_BYTE_THRESHOLD, DEFAULT_SNAPSHOT_CHUNK_BYTES, DEFAULT_SNAPSHOT_KEEP_LOGS,
     DEFAULT_SNAPSHOT_LOG_THRESHOLD, DEFAULT_SNAPSHOT_MAX_BYTES, DEFAULT_SNAPSHOT_MIN_FREE_BYTES,
     DEFAULT_SNAPSHOT_TRANSFER_TIMEOUT_SECS, MAX_SNAPSHOT_CHUNK_BYTES, RootRangeLogId,
     SnapshotClusterPeerStatus, SnapshotClusterStatus, SnapshotConfig, SnapshotStatus,
     SnapshotTransferProgress,
-};
-use crate::raft::{
-    BarrierTermDecision, RaftWriteFence, RootRangeCommittedLeaderId, RootRangeRaftHarness,
-    RootRangeResponse, evaluate_barrier_term,
 };
 use opendb_common::perf_timing::PerfCounter;
 use opendb_common::{LogicalTimestamp, OpenDbError, OpenDbResult, RangeId, TransactionId};
@@ -1915,7 +1915,10 @@ impl ProposalLane {
 
     pub(crate) fn allocate_epoch(&self) -> u64 {
         let mut state = self.lock_state();
-        state.next_epoch = state.next_epoch.checked_add(1).expect("lane epoch overflow");
+        state.next_epoch = state
+            .next_epoch
+            .checked_add(1)
+            .expect("lane epoch overflow");
         state.next_epoch
     }
 
@@ -1944,10 +1947,7 @@ impl ProposalLane {
     pub(crate) fn mark_degraded(&self, ctx: DegradedContext, reason: &'static str) -> bool {
         let newly_degraded = {
             let mut state = self.lock_state();
-            if ctx.epoch == 0
-                || ctx.epoch <= state.retired_epoch
-                || ctx.epoch < state.next_epoch
-            {
+            if ctx.epoch == 0 || ctx.epoch <= state.retired_epoch || ctx.epoch < state.next_epoch {
                 return false;
             }
             if let Some(current) = state.degraded {
