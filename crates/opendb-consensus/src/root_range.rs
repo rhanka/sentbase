@@ -8,7 +8,8 @@ pub use crate::raft::{
     SnapshotTransferProgress,
 };
 use crate::raft::{
-    RaftWriteFence, RootRangeCommittedLeaderId, RootRangeRaftHarness, RootRangeResponse,
+    BarrierTermDecision, RaftWriteFence, RootRangeCommittedLeaderId, RootRangeRaftHarness,
+    RootRangeResponse, evaluate_barrier_term,
 };
 use opendb_common::perf_timing::PerfCounter;
 use opendb_common::{LogicalTimestamp, OpenDbError, OpenDbResult, RangeId, TransactionId};
@@ -33,7 +34,7 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio::time::Instant;
 
@@ -1825,21 +1826,291 @@ pub const DEFAULT_WRITE_DEADLINE_MS: u64 = 10_000;
 /// Maximum FIFO waiters on the proposal lane beyond the active
 /// reservation (design §3.8); excess definite-rejects Busy (57P03).
 pub const MAX_PROPOSAL_WAITERS: usize = 16;
+/// Hard post-expiry observer grace ceiling (amendment §3.8 verdict):
+/// after reservation expiry, wait at most this long for a definitive
+/// stream result before dropping the stream and exiting the task while
+/// keeping the lane degraded.
+pub const MAX_POST_EXPIRY_OBSERVER_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+/// Alert/escalation bounds for a degraded proposal lane that has not
+/// reopened (amendment §3.8 verdict). Exceeding the timeout logs an
+/// escalation for supervised §3.4 restart only; no automatic stepdown
+/// is performed.
+pub const MIN_DEGRADED_RECOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+pub const DEFAULT_DEGRADED_RECOVERY_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(20);
+pub const MAX_DEGRADED_RECOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Captured fence context for a degraded proposal lane epoch (amendment §3.8).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct DegradedContext {
+    pub epoch: u64,
+    pub fence_leader: RootRangeCommittedLeaderId,
+    pub base_index: u64,
+    pub tx_id_range: Option<(u64, u64)>,
+    pub degraded_at: Instant,
+}
+
+#[derive(Debug, Default)]
+struct DegradedLaneState {
+    next_epoch: u64,
+    degraded: Option<DegradedContext>,
+    retired_epoch: u64,
+    escalated_epoch: Option<u64>,
+}
+
+fn format_full_log_id(id: Option<RootRangeLogId>) -> String {
+    match id {
+        Some(id) => format!(
+            "{}:{}:{}",
+            id.leader_id.term, id.leader_id.node_id, id.index
+        ),
+        None => "none".to_owned(),
+    }
+}
+
+fn format_tx_id_range(range: Option<(u64, u64)>) -> String {
+    match range {
+        Some((first, last)) => format!("{first}..={last}"),
+        None => "none".to_owned(),
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct ProposalLane {
     active: Arc<Mutex<()>>,
     waiters: AtomicUsize,
-    degraded: Arc<AtomicBool>,
+    state: std::sync::Mutex<DegradedLaneState>,
+    observer_grace_ms: AtomicU64,
+    degraded_recovery_timeout_ms: AtomicU64,
+    active_observers: AtomicUsize,
+    degraded_transitions: AtomicU64,
+    reopened_transitions: AtomicU64,
+    grace_expiries: AtomicU64,
+    escalation_alerts: AtomicU64,
 }
 
 impl ProposalLane {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             active: Arc::new(Mutex::new(())),
             waiters: AtomicUsize::new(0),
-            degraded: Arc::new(AtomicBool::new(false)),
+            state: std::sync::Mutex::new(DegradedLaneState::default()),
+            observer_grace_ms: AtomicU64::new(MAX_POST_EXPIRY_OBSERVER_GRACE.as_millis() as u64),
+            degraded_recovery_timeout_ms: AtomicU64::new(
+                DEFAULT_DEGRADED_RECOVERY_TIMEOUT.as_millis() as u64,
+            ),
+            active_observers: AtomicUsize::new(0),
+            degraded_transitions: AtomicU64::new(0),
+            reopened_transitions: AtomicU64::new(0),
+            grace_expiries: AtomicU64::new(0),
+            escalation_alerts: AtomicU64::new(0),
         }
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, DegradedLaneState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) fn allocate_epoch(&self) -> u64 {
+        let mut state = self.lock_state();
+        state.next_epoch = state.next_epoch.checked_add(1).expect("lane epoch overflow");
+        state.next_epoch
+    }
+
+    pub(crate) fn is_degraded(&self) -> bool {
+        self.lock_state().degraded.is_some()
+    }
+
+    pub(crate) fn degraded_context(&self) -> Option<DegradedContext> {
+        self.lock_state().degraded
+    }
+
+    pub(crate) fn post_expiry_observer_grace(&self) -> std::time::Duration {
+        let ms = self.observer_grace_ms.load(Ordering::SeqCst);
+        std::time::Duration::from_millis(ms).min(MAX_POST_EXPIRY_OBSERVER_GRACE)
+    }
+
+    pub(crate) fn degraded_recovery_timeout(&self) -> std::time::Duration {
+        let ms = self.degraded_recovery_timeout_ms.load(Ordering::SeqCst);
+        std::time::Duration::from_millis(ms)
+            .clamp(MIN_DEGRADED_RECOVERY_TIMEOUT, MAX_DEGRADED_RECOVERY_TIMEOUT)
+    }
+
+    /// Marks the lane degraded for `ctx` only if its epoch is still active
+    /// (not already retired and not superseded by a newer allocated epoch).
+    /// Returns `true` if `ctx.epoch` owns the degraded state on return.
+    pub(crate) fn mark_degraded(&self, ctx: DegradedContext, reason: &'static str) -> bool {
+        let newly_degraded = {
+            let mut state = self.lock_state();
+            if ctx.epoch == 0
+                || ctx.epoch <= state.retired_epoch
+                || ctx.epoch < state.next_epoch
+            {
+                return false;
+            }
+            if let Some(current) = state.degraded {
+                return current.epoch == ctx.epoch;
+            }
+            state.degraded = Some(ctx);
+            state.escalated_epoch = None;
+            true
+        };
+        if newly_degraded {
+            self.degraded_transitions.fetch_add(1, Ordering::SeqCst);
+            tracing::warn!(
+                epoch = ctx.epoch,
+                t_enq = ctx.fence_leader.term,
+                fence_leader_node = ctx.fence_leader.node_id,
+                i_base = ctx.base_index,
+                tx_id_range = %format_tx_id_range(ctx.tx_id_range),
+                reason,
+                "proposal lane degraded"
+            );
+        }
+        true
+    }
+
+    /// Clears the degraded state iff `epoch` matches the currently active
+    /// degraded epoch. Emits a transition log with `(epoch, T_enq, I_base,
+    /// applied_full_id, disposition)` when transitioning degraded -> reopened.
+    pub(crate) fn clear_if_epoch(
+        &self,
+        epoch: u64,
+        applied_full_id: Option<RootRangeLogId>,
+        disposition: &str,
+        branch: &str,
+    ) -> bool {
+        let cleared = {
+            let mut state = self.lock_state();
+            let Some(current) = state.degraded else {
+                return false;
+            };
+            if current.epoch != epoch {
+                return false;
+            }
+            state.degraded = None;
+            state.retired_epoch = state.retired_epoch.max(epoch);
+            if state.escalated_epoch == Some(epoch) {
+                state.escalated_epoch = None;
+            }
+            current
+        };
+        self.reopened_transitions.fetch_add(1, Ordering::SeqCst);
+        tracing::info!(
+            epoch = cleared.epoch,
+            t_enq = cleared.fence_leader.term,
+            i_base = cleared.base_index,
+            applied_full_id = %format_full_log_id(applied_full_id),
+            disposition,
+            branch,
+            tx_id_range = %format_tx_id_range(cleared.tx_id_range),
+            degraded_ms = cleared.degraded_at.elapsed().as_millis() as u64,
+            "proposal lane reopened"
+        );
+        true
+    }
+
+    /// Retires an epoch that finished definitively without degrading, without
+    /// modifying any active degraded context.
+    pub(crate) fn retire_epoch_if_not_degraded(&self, epoch: u64) {
+        let mut state = self.lock_state();
+        if state.degraded.is_some_and(|d| d.epoch == epoch) {
+            return;
+        }
+        if epoch > state.retired_epoch && epoch <= state.next_epoch {
+            state.retired_epoch = epoch;
+        }
+    }
+
+    pub(crate) fn record_grace_expiry(&self, ctx: DegradedContext, grace: std::time::Duration) {
+        self.grace_expiries.fetch_add(1, Ordering::SeqCst);
+        tracing::warn!(
+            epoch = ctx.epoch,
+            t_enq = ctx.fence_leader.term,
+            i_base = ctx.base_index,
+            tx_id_range = %format_tx_id_range(ctx.tx_id_range),
+            grace_ms = grace.as_millis() as u64,
+            "proposal lane observer grace expired; dropping stream while keeping lane degraded"
+        );
+    }
+
+    /// Logs an escalation alert once per degraded epoch after
+    /// `degraded_recovery_timeout` elapses. No stepdown is performed.
+    pub(crate) fn record_escalation_if_needed(&self, epoch: u64) -> bool {
+        let timeout = self.degraded_recovery_timeout();
+        let ctx = {
+            let mut state = self.lock_state();
+            let Some(current) = state.degraded else {
+                return false;
+            };
+            if current.epoch != epoch || state.escalated_epoch == Some(epoch) {
+                return false;
+            }
+            if current.degraded_at.elapsed() < timeout {
+                return false;
+            }
+            state.escalated_epoch = Some(epoch);
+            current
+        };
+        self.escalation_alerts.fetch_add(1, Ordering::SeqCst);
+        tracing::error!(
+            epoch = ctx.epoch,
+            t_enq = ctx.fence_leader.term,
+            i_base = ctx.base_index,
+            tx_id_range = %format_tx_id_range(ctx.tx_id_range),
+            elapsed_ms = ctx.degraded_at.elapsed().as_millis() as u64,
+            timeout_ms = timeout.as_millis() as u64,
+            action = "escalate_supervised_restart_3_4",
+            "proposal lane remained degraded past recovery timeout; supervised restart required"
+        );
+        true
+    }
+
+    pub(crate) fn register_observer(self: &Arc<Self>) -> ProposalObserverGuard {
+        self.active_observers.fetch_add(1, Ordering::SeqCst);
+        ProposalObserverGuard {
+            lane: Arc::clone(self),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_observer_count(&self) -> usize {
+        self.active_observers.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_observer_grace_for_test(&self, grace: std::time::Duration) {
+        self.observer_grace_ms.store(
+            grace.min(MAX_POST_EXPIRY_OBSERVER_GRACE).as_millis() as u64,
+            Ordering::SeqCst,
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reopened_transition_count(&self) -> u64 {
+        self.reopened_transitions.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn grace_expiry_count(&self) -> u64 {
+        self.grace_expiries.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn degraded_transition_count(&self) -> u64 {
+        self.degraded_transitions.load(Ordering::SeqCst)
+    }
+}
+
+pub(crate) struct ProposalObserverGuard {
+    lane: Arc<ProposalLane>,
+}
+
+impl Drop for ProposalObserverGuard {
+    fn drop(&mut self) {
+        self.lane.active_observers.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -1983,7 +2254,40 @@ impl RootRange {
     /// Whether the proposal lane is degraded by an unresolved enqueued
     /// proposal (design §3.8); new reservations definite-reject Busy.
     pub fn proposal_lane_degraded(&self) -> bool {
-        self.proposal_lane.degraded.load(Ordering::SeqCst)
+        self.proposal_lane.is_degraded()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn proposal_lane_for_test(&self) -> Arc<ProposalLane> {
+        Arc::clone(&self.proposal_lane)
+    }
+
+    /// Stateless barrier re-evaluation (amendment §3.8 verdict §1 & §4).
+    /// Never acquires `lane.active`; clears `degraded` only by matching epoch
+    /// once local `last_applied` satisfies both the term/index/leader predicate
+    /// and full-ID verification against the retained/purged store.
+    async fn is_degraded_after_reconcile(&self) -> bool {
+        let Some(ctx) = self.proposal_lane.degraded_context() else {
+            return false;
+        };
+        if let RootRangeProposalPath::OpenRaft(raft) = &self.proposal_path {
+            let published = raft.published_prefix();
+            if evaluate_barrier_term(ctx.fence_leader, ctx.base_index, published.last_applied)
+                != BarrierTermDecision::Wait
+                && let Some((applied, disposition, decision)) =
+                    raft.verify_barrier_and_attribute(&ctx).await
+            {
+                self.proposal_lane.clear_if_epoch(
+                    ctx.epoch,
+                    Some(applied),
+                    disposition,
+                    decision.as_str(),
+                );
+                return self.proposal_lane.is_degraded();
+            }
+        }
+        self.proposal_lane.record_escalation_if_needed(ctx.epoch);
+        self.proposal_lane.is_degraded()
     }
 
     /// Reserve the submission lane and pin the leader snapshot at base
@@ -1996,7 +2300,7 @@ impl RootRange {
     pub async fn begin_proposal_until(&self, deadline: Instant) -> OpenDbResult<Proposal> {
         self.local_bootstrap_authority()?;
         let lane = &self.proposal_lane;
-        if self.proposal_lane_degraded() {
+        if self.is_degraded_after_reconcile().await {
             return Err(OpenDbError::Busy("proposal lane degraded".to_owned()));
         }
         let prior_waiters = lane.waiters.fetch_add(1, Ordering::SeqCst);
@@ -2007,7 +2311,7 @@ impl RootRange {
         let prepare = async {
             let guard = Arc::clone(&lane.active).lock_owned().await;
             drop(waiting);
-            if self.proposal_lane_degraded() {
+            if self.is_degraded_after_reconcile().await {
                 return Err(OpenDbError::Busy("proposal lane degraded".to_owned()));
             }
             let (snapshot, expected_leader, expected_last_log_id) = match &self.proposal_path {
@@ -2184,6 +2488,12 @@ impl Proposal {
                         .await?;
                     return Err(error);
                 }
+                let tx_id_range = match (outcome.first_tx_id, outcome.last_tx_id) {
+                    (Some(first), Some(last)) => Some((first, last)),
+                    _ => None,
+                };
+                let lane = Arc::clone(&self.root_range.proposal_lane);
+                let lane_epoch = lane.allocate_epoch();
                 let (response, id) = raft
                     .submit_expect(
                         command,
@@ -2196,7 +2506,9 @@ impl Proposal {
                         },
                         self.root_range.write_deadline(),
                         self._guard,
-                        Arc::clone(&self.root_range.proposal_lane.degraded),
+                        lane,
+                        lane_epoch,
+                        tx_id_range,
                     )
                     .await?;
                 if response == RootRangeResponse::Applied {
@@ -2303,6 +2615,11 @@ impl fmt::Debug for RootRangePeerServer {
 }
 
 impl RootRangePeerServer {
+    #[cfg(test)]
+    pub(crate) fn raft_harness(&self) -> Arc<RootRangeRaftHarness> {
+        Arc::clone(&self.raft)
+    }
+
     #[cfg(test)]
     pub(crate) async fn pause_apply_for_test(&self) -> tokio::sync::OwnedMutexGuard<()> {
         self.raft.pause_apply().await
