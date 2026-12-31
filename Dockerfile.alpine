@@ -4,7 +4,7 @@
 
 FROM ghcr.io/rhanka/base/cc@sha256:8b4d9eb2faa5ecb781ca13e6cfe17eb285345d2a3572b6c91775d6b1b21a1565 AS runtime
 
-FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS staging
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS staging
 USER 0:0
 RUN --mount=type=bind,from=runtime,target=/base set -eu; \
     echo '156a69a7e43e6196526c2df75a46163eae8dc97e94f0d19ee28a9ddffc221e3e  /base/etc/ssl/certs/ca-certificates.crt' | sha256sum -c -; \
