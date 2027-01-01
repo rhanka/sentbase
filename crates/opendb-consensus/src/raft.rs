@@ -1803,7 +1803,22 @@ struct BinarySnapshotAck {
 const RAFT_STORE_VERSION: u16 = 2;
 const RAFT_STORE_VERSION_V1: u16 = 1;
 const RAFT_STORE_VERSION_V3: u16 = 3;
+/// V3 selection and WAL format with authoritative vote and commit in a
+/// separate file. Older binaries must reject the stale inline hard state.
+const RAFT_STORE_VERSION_V4: u16 = 4;
 const RAFT_STORE_FILE: &str = "raft-state.json";
+const RAFT_HARD_STATE_FILE: &str = "raft-hard-state.json";
+
+/// Vote and commit position are written only by the log-storage adapter.
+/// The retained document still owns the S4 and B5 publication tuples.
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RootRangeHardState {
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
+    vote: Option<RootRangeVote>,
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
+    committed: Option<RootRangeLogId>,
+}
 
 type LeaderCheckError = RaftError<RootRangeTypeConfig, LinearizableReadError<RootRangeTypeConfig>>;
 type RootRangeEntry = EntryOf<RootRangeTypeConfig>;
@@ -6222,10 +6237,8 @@ struct RootRangeRaftStore {
 }
 
 // openraft 0.10 removed `RaftStorage` and its `Adaptor`: an application implements the log
-// storage and the state machine separately and hands both to `Raft::new()`. The root range keeps
-// its single persisted state (`raft-state.json`) behind one mutex, and the two adapters below read
-// and write the same `RootRangeRaftStoreState`. Nothing about what is stored, or in which order,
-// changes; only which trait each method is reached through.
+// storage and the state machine separately and hands both to `Raft::new()`. Both adapters
+// serialize their persisted state through the same `RootRangeRaftStoreState` mutex.
 #[derive(Clone, Debug)]
 struct RootRangeRaftLogStore {
     store: RootRangeRaftStore,
@@ -6986,9 +6999,20 @@ impl RootRangeRaftStoreState {
                     ));
                 }
             };
-            RetainedLog::load(file)
-                .map(Some)
-                .map_err(|error| storage_file_error(&state_file, "decode retained state", error))
+            let mut persisted = RetainedLog::load(file)
+                .map_err(|error| storage_file_error(&state_file, "decode retained state", error))?;
+            if persisted.logs.separate_hard_state {
+                let hard_path = state_file.with_file_name(RAFT_HARD_STATE_FILE);
+                let file = std::fs::File::open(&hard_path)
+                    .map_err(|error| storage_file_error(&hard_path, "open hard state", error))?;
+                let hard: RootRangeHardState =
+                    serde_json::from_reader(std::io::BufReader::new(file)).map_err(|error| {
+                        storage_file_error(&hard_path, "decode hard state", error)
+                    })?;
+                persisted.vote = hard.vote;
+                persisted.committed = hard.committed;
+            }
+            Ok(Some(persisted))
         })
         .await
         .map_err(|error| storage_file_error(&state_path, "read retained state task", error))??;
@@ -7313,6 +7337,60 @@ impl RootRangeRaftStoreState {
         })
         .await
         .map_err(storage_io_error)?;
+        Ok(())
+    }
+
+    async fn persist_hard_state(&mut self, hard: RootRangeHardState) -> std::io::Result<()> {
+        if self.store_version != RAFT_STORE_VERSION_V3 {
+            // Preserve binary rollback until the existing snapshot format transition.
+            self.vote = hard.vote;
+            self.committed = hard.committed;
+            return self.persist().await;
+        }
+        if self.apply_failed {
+            return Err(storage_io_error(
+                "Raft apply failed and the store requires recovery",
+            ));
+        }
+        // A canceled save can leave a blocking write in flight or an
+        // unpublished rename. Require recovery unless this save settles.
+        self.apply_failed = true;
+        let path = self.state_path.with_file_name(RAFT_HARD_STATE_FILE);
+        let written = write_state_file_atomic_classified(&path, move |file| {
+            let bytes = serde_json::to_vec(&hard)?;
+            std::io::Write::write_all(&mut file.as_ref(), &bytes)
+        })
+        .await;
+        if let Err(failure) = written {
+            self.apply_failed = failure.renamed && self.logs.separate_hard_state;
+            return Err(storage_io_error(failure.error));
+        }
+
+        if !self.logs.separate_hard_state {
+            // The sidecar is durable first. Until the retained document selects it,
+            // recovery uses the inline state. A selected sidecar is required on load.
+            let mut candidate = self.persisted_document();
+            candidate.logs.separate_hard_state = true;
+            candidate.vote = hard.vote;
+            candidate.committed = hard.committed;
+            match write_state_file_atomic_classified(&self.state_path, move |file| {
+                RetainedLog::write_state(file, candidate)
+            })
+            .await
+            {
+                Ok(logs) => self.logs = logs,
+                Err(failure) => {
+                    self.apply_failed = failure.renamed;
+                    return Err(storage_io_error(failure.error));
+                }
+            }
+        }
+
+        // Ack only after durable replacement. S4 and B5 still publish their
+        // full tuples through the retained document under this same mutex.
+        self.vote = hard.vote;
+        self.committed = hard.committed;
+        self.apply_failed = false;
         Ok(())
     }
 
@@ -8905,8 +8983,11 @@ impl RaftLogStorage<RootRangeTypeConfig> for RootRangeRaftLogStore {
 
     async fn save_vote(&mut self, vote: &RootRangeVote) -> Result<(), std::io::Error> {
         let mut state = self.store.state.0.lock().await;
-        state.vote = Some(*vote);
-        state.persist().await
+        let hard = RootRangeHardState {
+            vote: Some(*vote),
+            committed: state.committed,
+        };
+        state.persist_hard_state(hard).await
     }
 
     async fn save_committed(
@@ -8914,8 +8995,11 @@ impl RaftLogStorage<RootRangeTypeConfig> for RootRangeRaftLogStore {
         committed: Option<RootRangeLogId>,
     ) -> Result<(), std::io::Error> {
         let mut state = self.store.state.0.lock().await;
-        state.committed = committed;
-        state.persist().await
+        let hard = RootRangeHardState {
+            vote: state.vote,
+            committed,
+        };
+        state.persist_hard_state(hard).await
     }
 
     async fn read_committed(&mut self) -> Result<Option<RootRangeLogId>, std::io::Error> {
@@ -18276,6 +18360,14 @@ mod tests {
         assert_eq!(logs.read_vote().await.unwrap(), Some(vote));
         assert_eq!(logs.read_committed().await.unwrap(), Some(last));
         assert_eq!(logs.get_log_state().await.unwrap().last_log_id, Some(last));
+        drop(logs);
+
+        let hard_path = path.with_file_name(RAFT_HARD_STATE_FILE);
+        fs::remove_file(hard_path).await.expect("remove hard state");
+        let error = RootRangeRaftStore::open(RootRange::new(dir.path()), dir.path())
+            .await
+            .expect_err("selected hard state must be present");
+        assert!(error.to_string().contains("open hard state"), "{error}");
     }
 
     /// Trigger the manual purge until the store's purge point reaches
@@ -31561,8 +31653,10 @@ mod tests {
 
         let rejections = pre_lot_v2_startup_rejections(&node_dirs[2]);
         assert!(
-            rejections.iter().any(|r| r.contains("version 3")),
-            "old binary must reject v3 raft-state.json: {rejections:?}"
+            rejections
+                .iter()
+                .any(|r| { r.contains("version 3") || r.contains("version 4") }),
+            "old binary must reject raft-state.json after snapshot selection: {rejections:?}"
         );
         assert!(
             rejections.iter().any(|r| r.contains("current_snapshot")),

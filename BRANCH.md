@@ -26,16 +26,16 @@ Remove full retained-log rewrites from the election and commit metadata path whi
 
 ## Feedback Loop
 - Base `c79841e4` confirmed. The diagnostic is updated in the local, ignored `.h2a` directory.
-- An older binary must fail closed if its inline vote or commit position has been superseded by a separate durable file.
+- V2 keeps its existing rollback contract. The first metadata save after v3 selects a durable sidecar through the v4 document marker. A binary that can recover only the inline state rejects v4.
 
 ## Plan / Todo (lot-based)
 - [x] **Lot 0 — Baseline and constraints**
   - [x] Confirm worktree and run `harness check branch`.
   - [x] Confirm scope boundaries.
 - [ ] **Lot 1 — Metadata writes**
-  - [ ] Measure retained-document replacements per metadata-only save.
-  - [ ] Preserve synchronous durability and recovery across the metadata update.
-  - [ ] Verify attribution and scope.
+  - [x] Add a test that counts retained-document replacements per metadata-only save.
+  - [x] Preserve synchronous durability and recovery across the metadata update.
+  - [x] Verify attribution and scope.
 - [ ] **Lot 2 — Final validation**
   - [ ] Verify the regression and the existing suite in GitHub CI.
   - [ ] Owner sign-off and removal of this plan before merge.
