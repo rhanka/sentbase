@@ -1075,12 +1075,22 @@ impl PeerExchangeBudget {
         }
     }
 
+    /// Builds the budget for a small, fixed-size vote RPC.
+    pub(crate) fn for_vote(entry: Instant, soft_ttl: Duration, election_timeout: Duration) -> Self {
+        // Use at least 145 ms with the default 150 ms election minimum,
+        // and reserve at least 1 ms for Raft to process the result. Vote
+        // frames fit in this budget without a bulk transfer allowance.
+        let floor = election_timeout.saturating_sub(Duration::from_millis(5));
+        let ceiling = election_timeout.saturating_sub(Duration::from_millis(1));
+        Self::from_entry(entry, soft_ttl.clamp(floor, ceiling), 0)
+    }
+
     /// Instant at which the exchange began.
     pub const fn entry(&self) -> Instant {
         self.entry
     }
 
-    /// Base openraft `soft_ttl` (also the per-step stall bound).
+    /// Effective base budget (also the per-step stall bound).
     pub const fn soft_ttl(&self) -> Duration {
         self.soft_ttl
     }
@@ -10995,6 +11005,29 @@ mod tests {
             soft + Duration::from_secs(2)
         );
         assert_eq!(max_batch.stall_limit(), soft);
+    }
+
+    #[test]
+    fn vote_exchange_budget_respects_election_timeout() {
+        let entry = Instant::now();
+        for (soft_us, election_ms, expected_ms) in [
+            (37_500, 150, 145),
+            (112_500, 150, 145),
+            (147_000, 150, 147),
+            (200_000, 150, 149),
+            (37_500, 100, 95),
+        ] {
+            let election_timeout = Duration::from_millis(election_ms);
+            let budget = PeerExchangeBudget::for_vote(
+                entry,
+                Duration::from_micros(soft_us),
+                election_timeout,
+            );
+            let expected = Duration::from_millis(expected_ms);
+            assert_eq!(budget.deadline(), entry + expected);
+            assert_eq!(budget.stall_limit(), expected);
+            assert!(budget.deadline() < entry + election_timeout);
+        }
     }
 
     #[test]
