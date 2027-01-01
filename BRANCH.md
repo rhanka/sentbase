@@ -39,5 +39,5 @@ Remove full retained-log rewrites from the election and commit metadata path whi
   - [x] Preserve synchronous durability and recovery across the metadata update.
   - [x] Verify attribution and scope.
 - [ ] **Lot 2 — Final validation**
-  - [ ] Verify the regression and the existing suite in GitHub CI.
+  - [x] Verify the regression and the existing suite in GitHub CI.
   - [ ] Owner sign-off and removal of this plan before merge.
