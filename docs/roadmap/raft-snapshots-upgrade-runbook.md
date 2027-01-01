@@ -10,9 +10,13 @@ voters, and latch backup/reset.
 - **Back up every voter's data directory** before enabling snapshots.
   Downgrade is a one-way door once a node selects its first snapshot
   (and, strictly, once it rewrites `raft-state.json` as v3): a v2 binary
-  rejects the v3 state file at startup. Rolling back the binary after
-  enablement requires restoring the backup or a full re-sync from a
-  still-unpurged peer (§9.1).
+  rejects the v3 state file at startup. On binaries that store hard
+  state in the `raft-hard-state.json` sidecar, the first `save_vote` or
+  `save_committed` after v3 marks `raft-state.json` as v4, so a
+  v3-capable binary without sidecar support also rejects v4 at startup,
+  closing downgrade to the previous binary too. Rolling back the binary
+  after enablement requires restoring the backup or a full re-sync from
+  a still-unpurged peer (§9.1).
 - Confirm every voter runs the new binary before flipping any switch.
   A pre-09f binary does not know the `SnapshotCapability` RPC method;
   its frame decode fails and the connection closes with no response.
