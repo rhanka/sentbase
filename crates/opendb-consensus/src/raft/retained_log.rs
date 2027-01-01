@@ -1,6 +1,6 @@
 use super::{
-    MAX_RAFT_RPC_FRAME_LEN, PersistedRootRangeRaftStoreState, RootRangeCommand, RootRangeEntry,
-    RootRangeLogId,
+    MAX_RAFT_RPC_FRAME_LEN, PersistedRootRangeRaftStoreState, RAFT_STORE_VERSION_V3,
+    RAFT_STORE_VERSION_V4, RootRangeCommand, RootRangeEntry, RootRangeLogId,
 };
 use opendb_storage::wal::decode_legacy_commit_record;
 use openraft::EntryPayload;
@@ -17,6 +17,7 @@ const MAX_LEGACY_ENTRY_LEN: u64 = MAX_LEGACY_RECORD_LEN + MAX_RAFT_RPC_FRAME_LEN
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct RetainedLog {
+    pub(super) separate_hard_state: bool,
     file: Option<Arc<File>>,
     entries: Arc<BTreeMap<u64, RetainedEntry>>,
     total_bytes: u64,
@@ -84,6 +85,7 @@ impl RetainedLog {
                     Ok(())
                 })?;
                 logs = Some(Self {
+                    separate_hard_state: false,
                     file: Some(Arc::clone(&file)),
                     entries: Arc::new(entries),
                     total_bytes,
@@ -112,9 +114,14 @@ impl RetainedLog {
             return Err(invalid("trailing data after retained state"));
         }
         metadata.insert("logs".to_owned(), serde_json::Value::Null);
-        let state: PersistedRootRangeRaftStoreState<()> =
+        let mut state: PersistedRootRangeRaftStoreState<()> =
             serde_json::from_value(serde_json::Value::Object(metadata)).map_err(invalid)?;
-        Ok(state.with_logs(logs.ok_or_else(|| invalid("missing retained log"))?))
+        let mut logs = logs.ok_or_else(|| invalid("missing retained log"))?;
+        if state.version == RAFT_STORE_VERSION_V4 {
+            logs.separate_hard_state = true;
+            state.version = RAFT_STORE_VERSION_V3;
+        }
+        Ok(state.with_logs(logs))
     }
 
     pub(super) fn read(&self, index: u64) -> io::Result<Option<RootRangeEntry>> {
@@ -239,9 +246,13 @@ impl RetainedLog {
 
     pub(super) fn write_state(
         file: Arc<File>,
-        state: PersistedRootRangeRaftStoreState<Self>,
+        mut state: PersistedRootRangeRaftStoreState<Self>,
     ) -> io::Result<Self> {
         let logs = state.logs.clone();
+        if logs.separate_hard_state {
+            debug_assert_eq!(state.version, RAFT_STORE_VERSION_V3);
+            state.version = RAFT_STORE_VERSION_V4;
+        }
         let mut metadata = serde_json::to_value(state.with_logs(())).map_err(invalid)?;
         metadata
             .as_object_mut()
@@ -295,6 +306,7 @@ impl RetainedLog {
         writer.flush()?;
         drop(writer);
         Ok(Self {
+            separate_hard_state: logs.separate_hard_state,
             file: Some(file),
             entries: Arc::new(entries),
             total_bytes,
