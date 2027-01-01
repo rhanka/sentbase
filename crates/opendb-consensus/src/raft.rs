@@ -18370,6 +18370,60 @@ mod tests {
         assert!(error.to_string().contains("open hard state"), "{error}");
     }
 
+    #[tokio::test]
+    async fn sidecar_pre_rename_failure_preserves_hard_state() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let (path, _, _, applied) = selected_snapshot_store(dir.path()).await;
+        let root = RootRange::new(dir.path());
+        let store = RootRangeRaftStore::open(root.clone(), dir.path())
+            .await
+            .expect("open selected store");
+        let mut logs = RootRangeRaftLogStore::new(store.clone());
+        let term = applied.leader_id.term + 1;
+        let old_vote = RootRangeVote::new(term, 0);
+        let old_committed = Some(applied);
+        logs.save_vote(&old_vote).await.expect("persist initial vote");
+        logs.save_committed(old_committed).await.expect("persist initial commit");
+
+        let hard_path = path.with_file_name(RAFT_HARD_STATE_FILE);
+        let hard_before = fs::read(&hard_path).await.expect("read initial hard state");
+        let hard_temp = temp_state_path(&hard_path);
+        // A directory at the sidecar temp path forces a pre-rename EISDIR
+        // inside write_state_file_atomic_classified, even when running as root.
+        std::fs::create_dir(&hard_temp).expect("block sidecar temp path");
+
+        let next_vote = RootRangeVote::new(term + 1, 0);
+        let vote_err = logs
+            .save_vote(&next_vote)
+            .await
+            .expect_err("pre-rename sidecar failure must fail save_vote");
+        assert!(vote_err.to_string().contains("open temp state file"), "{vote_err}");
+        assert_eq!(logs.read_vote().await.unwrap(), Some(old_vote));
+        assert_eq!(logs.read_committed().await.unwrap(), old_committed);
+        assert!(!store.state.0.lock().await.apply_failed);
+
+        let next_committed = Some(crafted_log_id(term + 1, 0, applied.index + 1));
+        let commit_err = logs
+            .save_committed(next_committed)
+            .await
+            .expect_err("pre-rename sidecar failure must fail save_committed");
+        assert!(commit_err.to_string().contains("open temp state file"), "{commit_err}");
+        assert_eq!(logs.read_vote().await.unwrap(), Some(old_vote));
+        assert_eq!(logs.read_committed().await.unwrap(), old_committed);
+        assert!(!store.state.0.lock().await.apply_failed);
+        assert_eq!(fs::read(&hard_path).await.expect("read hard state"), hard_before);
+
+        std::fs::remove_dir(&hard_temp).expect("remove blocking sidecar temp dir");
+        drop(logs);
+        drop(store);
+        let reopened = RootRangeRaftStore::open(root, dir.path())
+            .await
+            .expect("reopen after failed metadata saves");
+        let mut logs = RootRangeRaftLogStore::new(reopened);
+        assert_eq!(logs.read_vote().await.unwrap(), Some(old_vote));
+        assert_eq!(logs.read_committed().await.unwrap(), old_committed);
+    }
+
     /// Trigger the manual purge until the store's purge point reaches
     /// `index` (the engine may need its snapshot meta first, so the
     /// trigger is re-queued while polling).
