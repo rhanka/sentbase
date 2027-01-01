@@ -18382,8 +18382,12 @@ mod tests {
         let term = applied.leader_id.term + 1;
         let old_vote = RootRangeVote::new(term, 0);
         let old_committed = Some(applied);
-        logs.save_vote(&old_vote).await.expect("persist initial vote");
-        logs.save_committed(old_committed).await.expect("persist initial commit");
+        logs.save_vote(&old_vote)
+            .await
+            .expect("persist initial vote");
+        logs.save_committed(old_committed)
+            .await
+            .expect("persist initial commit");
 
         let hard_path = path.with_file_name(RAFT_HARD_STATE_FILE);
         let hard_before = fs::read(&hard_path).await.expect("read initial hard state");
@@ -18397,7 +18401,10 @@ mod tests {
             .save_vote(&next_vote)
             .await
             .expect_err("pre-rename sidecar failure must fail save_vote");
-        assert!(vote_err.to_string().contains("open temp state file"), "{vote_err}");
+        assert!(
+            vote_err.to_string().contains("open temp state file"),
+            "{vote_err}"
+        );
         assert_eq!(logs.read_vote().await.unwrap(), Some(old_vote));
         assert_eq!(logs.read_committed().await.unwrap(), old_committed);
         assert!(!store.state.0.lock().await.apply_failed);
@@ -18407,11 +18414,17 @@ mod tests {
             .save_committed(next_committed)
             .await
             .expect_err("pre-rename sidecar failure must fail save_committed");
-        assert!(commit_err.to_string().contains("open temp state file"), "{commit_err}");
+        assert!(
+            commit_err.to_string().contains("open temp state file"),
+            "{commit_err}"
+        );
         assert_eq!(logs.read_vote().await.unwrap(), Some(old_vote));
         assert_eq!(logs.read_committed().await.unwrap(), old_committed);
         assert!(!store.state.0.lock().await.apply_failed);
-        assert_eq!(fs::read(&hard_path).await.expect("read hard state"), hard_before);
+        assert_eq!(
+            fs::read(&hard_path).await.expect("read hard state"),
+            hard_before
+        );
 
         std::fs::remove_dir(&hard_temp).expect("remove blocking sidecar temp dir");
         drop(logs);
