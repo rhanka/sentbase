@@ -18215,6 +18215,69 @@ mod tests {
         RootRangeRaftLogStore::new(harness.store.clone())
     }
 
+    #[tokio::test]
+    async fn metadata_saves_do_not_replace_the_retained_document() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let (path, _, _, applied) = selected_snapshot_store(dir.path()).await;
+        let root = RootRange::new(dir.path());
+        let store = RootRangeRaftStore::open(root.clone(), dir.path())
+            .await
+            .expect("open selected store");
+        let mut logs = RootRangeRaftLogStore::new(store.clone());
+        let retained = 1024;
+        let term = applied.leader_id.term + 1;
+        let last = crafted_log_id(term, 0, applied.index + retained);
+        {
+            let mut state = store.state.0.lock().await;
+            for index in (applied.index + 1)..=last.index {
+                state.logs.insert(
+                    index,
+                    RootRangeEntry {
+                        log_id: crafted_log_id(term, 0, index),
+                        payload: EntryPayload::Blank,
+                    },
+                );
+            }
+            state.persist().await.expect("persist retained suffix");
+        }
+        logs.save_vote(&RootRangeVote::new(term, 0))
+            .await
+            .expect("persist initial vote");
+
+        // Pin each inode until after the next save, so reuse cannot hide a rewrite.
+        let before_vote = std::fs::File::open(&path).expect("open retained document");
+        let vote = RootRangeVote::new(term + 1, 0);
+        logs.save_vote(&vote).await.expect("persist next vote");
+        let before_commit = std::fs::File::open(&path).expect("reopen retained document");
+        logs.save_committed(Some(last))
+            .await
+            .expect("persist commit");
+        let after_commit = std::fs::File::open(&path).expect("open document after commit");
+        let before_vote = before_vote.metadata().expect("stat document before vote");
+        let before_commit = before_commit
+            .metadata()
+            .expect("stat document before commit");
+        let after_commit = after_commit.metadata().expect("stat document after commit");
+        let rewrites = usize::from(before_vote.ino() != before_commit.ino())
+            + usize::from(before_commit.ino() != after_commit.ino());
+        assert_eq!(
+            rewrites, 0,
+            "full rewrites for two metadata saves with {retained} retained suffix entries"
+        );
+
+        drop(logs);
+        drop(store);
+        let reopened = RootRangeRaftStore::open(root, dir.path())
+            .await
+            .expect("reopen after metadata saves");
+        let mut logs = RootRangeRaftLogStore::new(reopened);
+        assert_eq!(logs.read_vote().await.unwrap(), Some(vote));
+        assert_eq!(logs.read_committed().await.unwrap(), Some(last));
+        assert_eq!(logs.get_log_state().await.unwrap().last_log_id, Some(last));
+    }
+
     /// Trigger the manual purge until the store's purge point reaches
     /// `index` (the engine may need its snapshot meta first, so the
     /// trigger is re-queued while polling).
