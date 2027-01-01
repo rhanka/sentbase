@@ -13,6 +13,7 @@ Remove full retained-log rewrites from the election and commit metadata path whi
 - **Allowed Paths (implementation scope)**
   - `crates/opendb-consensus/**`
   - `BRANCH.md`
+  - `docs/roadmap/raft-snapshots-upgrade-runbook.md` (exception `BRWP-EX1` only)
 - **Forbidden Paths (must not change in this branch)**
   - `Makefile`
   - `Cargo.toml`
@@ -27,12 +28,13 @@ Remove full retained-log rewrites from the election and commit metadata path whi
 ## Feedback Loop
 - Base `c79841e4` confirmed. The diagnostic is updated in the local, ignored `.h2a` directory.
 - V2 keeps its existing rollback contract. The first metadata save after v3 selects a durable sidecar through the v4 document marker. A binary that can recover only the inline state rejects v4.
+- **Exception `BRWP-EX1`** (declared by the conductor, 2027-01-01, before editing): allow `docs/roadmap/raft-snapshots-upgrade-runbook.md` in this branch. Reason: cross-review condition 2 — the rollback runbook must state that a v3-capable binary without the sidecar also rejects v4 from the first post-v3 metadata save, closing that downgrade. Impact: documentation only, no behavior change. Rollback: revert the docs commit.
 
 ## Plan / Todo (lot-based)
 - [x] **Lot 0 — Baseline and constraints**
   - [x] Confirm worktree and run `harness check branch`.
   - [x] Confirm scope boundaries.
-- [ ] **Lot 1 — Metadata writes**
+- [x] **Lot 1 — Metadata writes**
   - [x] Add a test that counts retained-document replacements per metadata-only save.
   - [x] Preserve synchronous durability and recovery across the metadata update.
   - [x] Verify attribution and scope.
