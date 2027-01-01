@@ -36,8 +36,8 @@
 
 - [x] **Lot 1 — Budget**
   - [x] Implement and unit-test the election-bounded budget in `crates/opendb-consensus/src/peer_tls.rs`.
-- [ ] **Lot 2 — Transport**
-  - [ ] Use the vote budget and exercise delayed replies with a three-node cluster in `crates/opendb-consensus/src/raft.rs`.
+- [x] **Lot 2 — Transport**
+  - [x] Use the vote budget and exercise delayed replies with a three-node cluster in `crates/opendb-consensus/src/raft.rs`.
 - [ ] **Final validation**
   - [ ] Run scope and attribution checks and verify the Rust tests in GitHub CI.
   - [ ] Owner sign-off and plan removal before merge.

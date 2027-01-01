@@ -1954,6 +1954,8 @@ pub(crate) struct RootRangeRaftHarness {
     append_entries_gate_timeout_drops: Arc<AtomicU64>,
     #[cfg(test)]
     inbound_core_submissions: Arc<AtomicU64>,
+    #[cfg(test)]
+    vote_response_delay: std::time::Duration,
     published: watch::Receiver<PublishedPrefix>,
     /// Section 6.3 B6 completion forwarder: owned by the harness, signalled
     /// and joined by `shutdown()` so no task outlives the harness.
@@ -2466,6 +2468,8 @@ impl RootRangeRaftHarness {
             append_entries_gate_timeout_drops: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
             inbound_core_submissions: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            vote_response_delay: std::time::Duration::ZERO,
             published,
             snapshot_forwarder_handle: std::sync::Mutex::new(Some(snapshot_forwarder_handle)),
             snapshot_forwarder_shutdown,
@@ -4347,6 +4351,10 @@ impl RootRangeRaftHarness {
                     self.raft.vote(*rpc).await
                 };
                 drop(frame_bytes_permit);
+                #[cfg(test)]
+                if !self.vote_response_delay.is_zero() {
+                    tokio::time::sleep(self.vote_response_delay).await;
+                }
                 if let Some(ep) = plaintext_epoch {
                     if ep.is_cancelled() {
                         return Err(PeerListenerError::Rejected(
@@ -11087,6 +11095,7 @@ impl TcpRaftNetwork {
         request: RootRangeRaftRpcRequest,
         soft_ttl: std::time::Duration,
     ) -> Result<RootRangeRaftRpcResponse, RPCError<RootRangeTypeConfig>> {
+        let entry = Instant::now();
         let opts = match &request {
             RootRangeRaftRpcRequest::Vote(_) => DialOptions::raft_vote_or_heartbeat(),
             RootRangeRaftRpcRequest::AppendEntries(rpc) if rpc.entries.is_empty() => {
@@ -11096,26 +11105,22 @@ impl TcpRaftNetwork {
             RootRangeRaftRpcRequest::PeerHello(_) => DialOptions::peer_hello(),
             _ => DialOptions::raft_append(),
         };
-        self.call_with_budget_and_opts(request, soft_ttl, opts)
-            .await
+        let payload = self.encode_request(&request)?;
+        let budget = PeerExchangeBudget::from_entry(entry, soft_ttl, 4 + payload.len());
+        self.call_encoded_with_budget(&payload, budget, opts).await
     }
 
-    async fn call_with_budget_and_opts(
+    fn encode_request(
         &self,
-        request: RootRangeRaftRpcRequest,
-        soft_ttl: std::time::Duration,
-        opts: DialOptions,
-    ) -> Result<RootRangeRaftRpcResponse, RPCError<RootRangeTypeConfig>> {
-        let entry = Instant::now();
-        let payload = encode_json_frame_bounded(&request, MAX_RAFT_RPC_FRAME_LEN)
+        request: &RootRangeRaftRpcRequest,
+    ) -> Result<Vec<u8>, RPCError<RootRangeTypeConfig>> {
+        encode_json_frame_bounded(request, MAX_RAFT_RPC_FRAME_LEN)
             .map_err(|err| self.network_error(err))?
             .ok_or_else(|| {
                 self.network_error(std::io::Error::other(format!(
                     "root range raft RPC frame exceeds {MAX_RAFT_RPC_FRAME_LEN} bytes"
                 )))
-            })?;
-        let budget = PeerExchangeBudget::from_entry(entry, soft_ttl, 4 + payload.len());
-        self.call_encoded_with_budget(&payload, budget, opts).await
+            })
     }
 
     async fn call_encoded_with_budget(
@@ -11776,11 +11781,12 @@ impl RaftNetworkV2<RootRangeTypeConfig> for TcpRaftNetwork {
         rpc: VoteRequest<RootRangeTypeConfig>,
         option: RPCOption,
     ) -> Result<VoteResponse<RootRangeTypeConfig>, RPCError<RootRangeTypeConfig>> {
+        // OpenRaft passes election_timeout_min as the vote RPC's hard TTL.
+        let budget =
+            PeerExchangeBudget::for_vote(Instant::now(), option.soft_ttl(), option.hard_ttl());
+        let payload = self.encode_request(&RootRangeRaftRpcRequest::Vote(Box::new(rpc)))?;
         match self
-            .call_with_budget(
-                RootRangeRaftRpcRequest::Vote(Box::new(rpc)),
-                option.soft_ttl(),
-            )
+            .call_encoded_with_budget(&payload, budget, DialOptions::raft_vote_or_heartbeat())
             .await?
         {
             RootRangeRaftRpcResponse::Vote(Ok(response)) => Ok(response),
@@ -33251,6 +33257,75 @@ mod peer_tls_11c_tests {
         }
         for n in nodes {
             let _ = n.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn peer_tls_elects_and_serves_writes_with_delayed_vote_replies() {
+        use std::time::Duration;
+
+        // Exceeds both the old 37.5 ms soak budget and OpenRaft 0.10's
+        // 112.5 ms vote soft TTL, with room for transport work under 145 ms.
+        let vote_response_delay = Duration::from_millis(125);
+        let timeout = Duration::from_secs(10);
+        let listeners = bind_ephemeral_listeners(3).await;
+        let members: BTreeMap<_, _> = listeners
+            .iter()
+            .enumerate()
+            .map(|(i, (_, addr))| (i as u64, BasicNode::new(addr.to_string())))
+            .collect();
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let mut nodes = Vec::new();
+        let mut servers = Vec::new();
+        for (i, (listener, _)) in listeners.into_iter().enumerate() {
+            let id = i as u64;
+            let mut harness = RootRangeRaftHarness::new_with_snapshot_config_and_peer_tls(
+                id,
+                dirs[i].path(),
+                members.clone(),
+                SnapshotConfig::default_for_build(),
+                build_node_runtime(id),
+            )
+            .await
+            .unwrap();
+            harness.vote_response_delay = vote_response_delay;
+            let node = Arc::new(harness);
+            servers.push(tokio::spawn(
+                Arc::clone(&node).serve_peer_rpc_with_listener(listener),
+            ));
+            nodes.push(node);
+        }
+
+        nodes[0].initialize_cluster().await.unwrap();
+        let (leader_idx, leader_id, vote) = wait_for_leader(&nodes, timeout).await;
+        tokio::time::timeout(timeout, async {
+            bootstrap_cluster(&nodes, vec![0, 1, 2]).await;
+            let (writer_idx, index) =
+                write_with_retry(&nodes, mk_cmd("delayed vote".to_owned(), 1), timeout).await;
+            assert_eq!(writer_idx, leader_idx);
+            for node in &nodes {
+                wait_applied_index(node, index, timeout).await;
+            }
+        })
+        .await
+        .expect("leader should replicate writes within the test timeout");
+
+        // Check the same leader and term after one full election window.
+        tokio::time::sleep(Duration::from_millis(
+            Config::default().election_timeout_max,
+        ))
+        .await;
+        for node in &nodes {
+            let metrics = node.raft.metrics().borrow_watched().clone();
+            assert_eq!(metrics.current_leader, Some(leader_id));
+            assert_eq!(metrics.vote, vote);
+        }
+
+        for server in servers {
+            server.abort();
+        }
+        for node in nodes {
+            node.shutdown().await.unwrap();
         }
     }
 
