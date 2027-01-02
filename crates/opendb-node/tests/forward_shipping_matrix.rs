@@ -4009,6 +4009,122 @@ async fn shipping_concurrent_forwarded_writes_keep_lane_discipline_and_exactly_o
     cluster.assert_record_count(ALL, baseline_count + succeeded.len() as u64 + 1);
 }
 
+#[tokio::test]
+async fn verify_concurrent_forwarded_writes_six_iterations() {
+    if !shipping_release_requested() {
+        return;
+    }
+    let _serial = RELEASE_SCENARIO.lock().await;
+    const ITERATIONS: usize = 6;
+    const CLIENTS: u64 = 20;
+    const WRITES: u64 = 3;
+
+    for iter in 0..ITERATIONS {
+        let cluster = Cluster::start(3, 15_000).await;
+        let leader = cluster.seed().await;
+        let follower = (leader + 1) % 3;
+        cluster.wait_for_tls_fleet(ALL).await;
+        cluster.wait_for_stable_leader(ALL).await;
+        cluster
+            .pg(leader)
+            .await
+            .query("CREATE TABLE h5_lane (id INT PRIMARY KEY, seq INT)")
+            .await
+            .expect_tag("CREATE TABLE");
+        let baseline_count = cluster.raft_state(leader)["applied_normal_count"]
+            .as_u64()
+            .unwrap();
+
+        let mut clients = Vec::new();
+        for _ in 0..CLIENTS {
+            clients.push(cluster.pg(follower).await);
+        }
+        let mut set = JoinSet::new();
+        for (client, mut pg) in clients.into_iter().enumerate() {
+            set.spawn(async move {
+                let mut replies = Vec::new();
+                for k in 1..=WRITES {
+                    let id = client as u64 * 10 + k;
+                    replies.push((
+                        id,
+                        pg.query(&format!("INSERT INTO h5_lane VALUES ({id}, {k})"))
+                            .await,
+                    ));
+                }
+                replies
+            });
+        }
+        let mut succeeded: Vec<u64> = Vec::new();
+        let mut refused = 0usize;
+        while let Some(result) = set.join_next().await {
+            for (id, reply) in result.expect("storm task") {
+                match (&reply.error, &reply.tag) {
+                    (None, Some(tag)) if tag == "INSERT 0 1" => succeeded.push(id),
+                    (Some(state), _) if state == "57P03" => {
+                        refused += 1;
+                        assert!(reply.message.is_some(), "{reply:?}");
+                    }
+                    _ => panic!("unexpected storm reply for id {id}: {reply:?}"),
+                }
+                assert!(
+                    !reply.closed,
+                    "storm connection closed for id {id}: {reply:?}"
+                );
+            }
+        }
+        assert_eq!(succeeded.len() + refused, (CLIENTS * WRITES) as usize);
+        succeeded.sort_unstable();
+
+        let expected: Vec<String> = succeeded.iter().map(u64::to_string).collect();
+        let expected_refs: Vec<&str> = expected.iter().map(String::as_str).collect();
+        cluster
+            .expect_rows(leader, "SELECT id FROM h5_lane ORDER BY id", &expected_refs)
+            .await;
+        cluster.assert_record_count(ALL, baseline_count + succeeded.len() as u64);
+        let wal = cluster.wal(leader);
+        for &node in ALL {
+            assert_eq!(cluster.wal(node), wal, "node {node}");
+        }
+
+        let origin = wait_for("origin attempted and committed after the storm", || async {
+            let origin = cluster.status(follower).await["forwarding"]["origin"].clone();
+            let ready = origin["attempted"].as_u64() == Some(CLIENTS * WRITES)
+                && origin["committed"].as_u64() == Some(succeeded.len() as u64);
+            ready.then_some(origin)
+        })
+        .await;
+        assert_eq!(origin["committed"].as_u64(), Some(succeeded.len() as u64));
+        assert_eq!(
+            origin["rejected"].as_u64().unwrap() + origin["notSent"].as_u64().unwrap(),
+            refused as u64
+        );
+        assert_eq!(origin["outcomeUnknown"].as_u64(), Some(0));
+
+        wait_for("forward slots released", || async {
+            let slots = cluster.status(leader).await["forwarding"]["leader"]["slotsInUse"].as_u64();
+            (slots == Some(0)).then_some(())
+        })
+        .await;
+
+        cluster
+            .pg(follower)
+            .await
+            .query("INSERT INTO h5_lane VALUES (999, 1)")
+            .await
+            .expect_tag("INSERT 0 1");
+        cluster
+            .expect_rows(leader, "SELECT seq FROM h5_lane WHERE id = 999", &["1"])
+            .await;
+        cluster.assert_record_count(ALL, baseline_count + succeeded.len() as u64 + 1);
+        println!(
+            "LOOP-VERIFY iter={iter} ok succeeded={} refused={refused} origin={origin}",
+            succeeded.len()
+        );
+        drop(cluster);
+    }
+    println!("LOOP-VERIFY done iterations={ITERATIONS}");
+}
+
 /// H5 retention row, positive half (note §4 "Retention and bounded
 /// decoding"): with the production snapshot arm on and a small log
 /// threshold, the shipping binary builds snapshots and purges. The purge
