@@ -30,6 +30,7 @@ Fix `shipping_concurrent_forwarded_writes_keep_lane_discipline_and_exactly_once`
 ## Feedback Loop
 - Base `b59c280d` (`origin/main`) confirmed.
 - Evidence from `.h2a/concurrent-journal-report.md` and run `53305611709` (`forward_shipping_matrix.rs:3983`, `committed=38` vs `48`).
+- Run `53313132439` (attempt 1, no rerun): fixed test passed and `verify_concurrent_forwarded_writes_six_iterations` passed 6/6 (`iter=0..5`), while `shipping-forward-matrix` failed on an unrelated `Address already in use (os error 98)` bind collision in `shipping_rejects_oversized_forwarded_results_and_transaction_then_replicates` (`14:58:13`, before the loop started at `14:59:03`). All other jobs (`lint`, `test`, `ts`, `attribution`, `no-python`, `test-oauth-contract`, `pack-oauth-contract`, `image`) succeeded.
 - No scope exceptions needed.
 
 ## Plan / Todo (lot-based)
@@ -39,8 +40,8 @@ Fix `shipping_concurrent_forwarded_writes_keep_lane_discipline_and_exactly_once`
 - [ ] **Lot 1 — Wait for committed counter and prove stability in CI**
   - [x] Update `wait_for` condition and label in `shipping_concurrent_forwarded_writes_keep_lane_discipline_and_exactly_once` without weakening any assertion or changing the timeout.
   - [x] Add temporary 6-iteration loop test replaying the corrected scenario with full assertions (separate commit).
-  - [ ] Push and confirm `shipping-forward-matrix` passes on CI attempt 1 without rerun.
-  - [ ] Revert the temporary loop test additively.
+  - [ ] Confirm `shipping-forward-matrix` passes on CI attempt 1 without rerun (loop 6/6 and fixed test passed in run `53313132439`; whole job failed on unrelated `os error 98` bind race).
+  - [x] Revert the temporary loop test additively.
 - [ ] **Lot 2 — Final validation**
   - [ ] Remove `BRANCH.md` in a separate final commit before pushing.
   - [ ] Confirm final CI green on GitHub without rerun.
