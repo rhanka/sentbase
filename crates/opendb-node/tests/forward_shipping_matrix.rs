@@ -3975,9 +3975,11 @@ async fn shipping_concurrent_forwarded_writes_keep_lane_discipline_and_exactly_o
     // Origin counters account for every outcome exactly: each write was
     // attempted once, committed iff it succeeded, and every refusal is
     // definite (rejected or not-sent), never outcome-unknown.
-    let origin = wait_for("origin counters after the storm", || async {
+    let origin = wait_for("origin attempted and committed after the storm", || async {
         let origin = cluster.status(follower).await["forwarding"]["origin"].clone();
-        (origin["attempted"].as_u64() == Some(CLIENTS * WRITES)).then_some(origin)
+        let ready = origin["attempted"].as_u64() == Some(CLIENTS * WRITES)
+            && origin["committed"].as_u64() == Some(succeeded.len() as u64);
+        ready.then_some(origin)
     })
     .await;
     assert_eq!(origin["committed"].as_u64(), Some(succeeded.len() as u64));

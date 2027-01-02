@@ -37,7 +37,7 @@ Fix `shipping_concurrent_forwarded_writes_keep_lane_discipline_and_exactly_once`
   - [x] Confirm worktree `tmp/wedge-fix`, branch `fix/shipping-concurrent-wait-committed`, and `harness check branch`.
   - [x] Confirm scope boundaries (`crates/opendb-node/tests/forward_shipping_matrix.rs`, `BRANCH.md`).
 - [ ] **Lot 1 — Wait for committed counter and prove stability in CI**
-  - [ ] Update `wait_for` condition and label in `shipping_concurrent_forwarded_writes_keep_lane_discipline_and_exactly_once` without weakening any assertion or changing the timeout.
+  - [x] Update `wait_for` condition and label in `shipping_concurrent_forwarded_writes_keep_lane_discipline_and_exactly_once` without weakening any assertion or changing the timeout.
   - [ ] Add temporary 6-iteration loop test replaying the corrected scenario with full assertions (separate commit).
   - [ ] Push and confirm `shipping-forward-matrix` passes on CI attempt 1 without rerun.
   - [ ] Revert the temporary loop test additively.
