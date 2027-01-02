@@ -18215,6 +18215,179 @@ mod tests {
         RootRangeRaftLogStore::new(harness.store.clone())
     }
 
+    #[tokio::test]
+    async fn measure_retained_metadata_saves_cost() {
+        use std::os::unix::fs::MetadataExt;
+
+        struct FileTracker {
+            path: PathBuf,
+            file: Option<std::fs::File>,
+            ino: Option<u64>,
+            rewrites: u64,
+            bytes: u64,
+            last_len: u64,
+        }
+
+        impl FileTracker {
+            fn new(path: PathBuf) -> Self {
+                let mut tracker = Self {
+                    path,
+                    file: None,
+                    ino: None,
+                    rewrites: 0,
+                    bytes: 0,
+                    last_len: 0,
+                };
+                if let Ok(file) = std::fs::File::open(&tracker.path) {
+                    let meta = file.metadata().expect("stat tracked file");
+                    tracker.ino = Some(meta.ino());
+                    tracker.last_len = meta.len();
+                    tracker.file = Some(file);
+                }
+                tracker
+            }
+
+            fn observe(&mut self) {
+                if let Ok(file) = std::fs::File::open(&self.path) {
+                    let meta = file.metadata().expect("stat tracked file");
+                    let ino = meta.ino();
+                    let len = meta.len();
+                    if self.ino != Some(ino) {
+                        self.rewrites += 1;
+                        self.bytes += len;
+                        self.ino = Some(ino);
+                        self.file = Some(file);
+                    }
+                    self.last_len = len;
+                }
+            }
+
+            fn reset_counts(&mut self) {
+                self.rewrites = 0;
+                self.bytes = 0;
+            }
+        }
+
+        // `make test` runs `cargo test` without `--nocapture`, which swallows
+        // `eprintln!` on passing tests. Write directly to fd 2 when available.
+        fn emit_measure(line: &str) {
+            use std::io::Write;
+            if let Ok(mut stderr) = std::fs::OpenOptions::new().write(true).open("/dev/stderr") {
+                let _ = writeln!(stderr, "{line}");
+            } else {
+                eprintln!("{line}");
+            }
+        }
+
+        const RETAINED: u64 = 1024;
+        const PAIRS: u64 = 1000;
+        const SAVES: u64 = PAIRS * 2;
+
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let (path, _, _, applied) = selected_snapshot_store(dir.path()).await;
+        let sidecar_path = path.with_file_name("raft-hard-state.json");
+        let root = RootRange::new(dir.path());
+        let store = RootRangeRaftStore::open(root.clone(), dir.path())
+            .await
+            .expect("open selected store");
+        let mut logs = RootRangeRaftLogStore::new(store.clone());
+        let mut doc = FileTracker::new(path);
+        let mut sidecar = FileTracker::new(sidecar_path);
+
+        let report_phase = |phase: &str, doc: &FileTracker, sidecar: &FileTracker| {
+            let (dr, db, dl) = (doc.rewrites, doc.bytes, doc.last_len);
+            let (sr, sb, sl) = (sidecar.rewrites, sidecar.bytes, sidecar.last_len);
+            emit_measure(&format!(
+                "MESURE-176 phase={phase} doc_rewrites={dr} doc_bytes={db} doc_len={dl} sidecar_rewrites={sr} sidecar_bytes={sb} sidecar_len={sl}"
+            ));
+        };
+
+        let term = applied.leader_id.term + 1;
+        let mut last_vote = RootRangeVote::new(term, 0);
+        let mut last_committed = Some(applied);
+
+        // First save post-v3 selects v4 on the fix branch (one document rewrite).
+        logs.save_vote(&last_vote)
+            .await
+            .expect("persist initial vote");
+        doc.observe();
+        sidecar.observe();
+        report_phase("init_vote", &doc, &sidecar);
+        doc.reset_counts();
+        sidecar.reset_counts();
+
+        logs.save_committed(last_committed)
+            .await
+            .expect("persist initial commit");
+        doc.observe();
+        sidecar.observe();
+        report_phase("init_commit", &doc, &sidecar);
+        doc.reset_counts();
+        sidecar.reset_counts();
+
+        let last = crafted_log_id(term, 0, applied.index + RETAINED);
+        {
+            let mut state = store.state.0.lock().await;
+            for index in (applied.index + 1)..=last.index {
+                state.logs.insert(
+                    index,
+                    RootRangeEntry {
+                        log_id: crafted_log_id(term, 0, index),
+                        payload: EntryPayload::Blank,
+                    },
+                );
+            }
+            state.persist().await.expect("persist retained suffix");
+        }
+        doc.observe();
+        sidecar.observe();
+        let doc_len_start = doc.last_len;
+        report_phase("append_1024", &doc, &sidecar);
+        doc.reset_counts();
+        sidecar.reset_counts();
+
+        let mut save_elapsed = std::time::Duration::ZERO;
+        let total_start = Instant::now();
+        for pair in 1..=PAIRS {
+            last_vote = RootRangeVote::new(term + pair, 0);
+            let save_start = Instant::now();
+            logs.save_vote(&last_vote).await.expect("save vote");
+            save_elapsed += save_start.elapsed();
+            doc.observe();
+            sidecar.observe();
+
+            last_committed = Some(crafted_log_id(term, 0, applied.index + pair));
+            let save_start = Instant::now();
+            logs.save_committed(last_committed)
+                .await
+                .expect("save committed");
+            save_elapsed += save_start.elapsed();
+            doc.observe();
+            sidecar.observe();
+        }
+        let total_elapsed = total_start.elapsed();
+        let (dr, db, dl) = (doc.rewrites, doc.bytes, doc.last_len);
+        let (sr, sb, sl) = (sidecar.rewrites, sidecar.bytes, sidecar.last_len);
+        let save_ms = save_elapsed.as_secs_f64() * 1000.0;
+        let total_ms = total_elapsed.as_secs_f64() * 1000.0;
+        emit_measure(&format!(
+            "MESURE-176 phase=loop saves={SAVES} votes={PAIRS} commits={PAIRS} doc_rewrites={dr} doc_bytes={db} doc_len_start={doc_len_start} doc_len_end={dl} sidecar_rewrites={sr} sidecar_bytes={sb} sidecar_len_end={sl} save_elapsed_ms={save_ms:.3} total_elapsed_ms={total_ms:.3}"
+        ));
+
+        assert_eq!(logs.read_vote().await.unwrap(), Some(last_vote));
+        assert_eq!(logs.read_committed().await.unwrap(), last_committed);
+        assert_eq!(logs.get_log_state().await.unwrap().last_log_id, Some(last));
+        drop(logs);
+        drop(store);
+        let reopened = RootRangeRaftStore::open(root, dir.path())
+            .await
+            .expect("reopen after measurement loop");
+        let mut logs = RootRangeRaftLogStore::new(reopened);
+        assert_eq!(logs.read_vote().await.unwrap(), Some(last_vote));
+        assert_eq!(logs.read_committed().await.unwrap(), last_committed);
+        assert_eq!(logs.get_log_state().await.unwrap().last_log_id, Some(last));
+    }
+
     /// Trigger the manual purge until the store's purge point reaches
     /// `index` (the engine may need its snapshot meta first, so the
     /// trigger is re-queued while polling).
