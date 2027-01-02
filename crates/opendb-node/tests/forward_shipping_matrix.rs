@@ -4007,6 +4007,269 @@ async fn shipping_concurrent_forwarded_writes_keep_lane_discipline_and_exactly_o
     cluster.assert_record_count(ALL, baseline_count + succeeded.len() as u64 + 1);
 }
 
+async fn poll_status_addr(addr: SocketAddr) -> Value {
+    let raw = timeout(Duration::from_millis(250), async {
+        let mut stream = TcpStream::connect(addr).await.ok()?;
+        stream
+            .write_all(b"GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .ok()?;
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.ok()?;
+        let end = response.windows(4).position(|window| window == b"\r\n\r\n")?;
+        Some((
+            response.starts_with(b"HTTP/1.1 200 "),
+            response.split_off(end + 4),
+        ))
+    })
+    .await
+    .ok()
+    .flatten();
+    match raw {
+        Some((true, body)) => serde_json::from_slice(&body).unwrap_or(Value::Null),
+        _ => Value::Null,
+    }
+}
+
+fn format_origin_field(origin: &Value, key: &str) -> String {
+    match origin[key].as_u64() {
+        Some(value) => value.to_string(),
+        None => "null".to_owned(),
+    }
+}
+
+fn format_origin(origin: &Value) -> String {
+    format!(
+        "att={} com={} rej={} ns={} unk={}",
+        format_origin_field(origin, "attempted"),
+        format_origin_field(origin, "committed"),
+        format_origin_field(origin, "rejected"),
+        format_origin_field(origin, "notSent"),
+        format_origin_field(origin, "outcomeUnknown"),
+    )
+}
+
+#[tokio::test]
+async fn probe_concurrent_forwarded_writes_journal() {
+    if !shipping_release_requested() {
+        return;
+    }
+    let _serial = RELEASE_SCENARIO.lock().await;
+    const ITERATIONS: usize = 8;
+    const CLIENTS: u64 = 20;
+    const WRITES: u64 = 3;
+    const POST_SAMPLES: usize = 30;
+
+    for iter in 0..ITERATIONS {
+        let cluster = Cluster::start(3, 15_000).await;
+        let leader = cluster.seed().await;
+        let follower = (leader + 1) % 3;
+        cluster.wait_for_tls_fleet(ALL).await;
+        cluster.wait_for_stable_leader(ALL).await;
+        cluster
+            .pg(leader)
+            .await
+            .query("CREATE TABLE h5_lane (id INT PRIMARY KEY, seq INT)")
+            .await
+            .expect_tag("CREATE TABLE");
+        let baseline_count = cluster.raft_state(leader)["applied_normal_count"]
+            .as_u64()
+            .unwrap();
+        let health_addrs = [
+            cluster.launch[0].health,
+            cluster.launch[1].health,
+            cluster.launch[2].health,
+        ];
+        let mut init_leaders = [None; 3];
+        for (node, &addr) in health_addrs.iter().enumerate() {
+            init_leaders[node] = poll_status_addr(addr).await["raft"]["leaderId"].as_u64();
+        }
+        println!(
+            "PROBE-CONC iter={iter} event=start leader_before={leader} follower={follower} \
+             init_leaders={init_leaders:?} baseline={baseline_count}"
+        );
+
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        let storm_start = Instant::now();
+        let observer = tokio::spawn(async move {
+            let mut prev = init_leaders;
+            let mut transitions = 0usize;
+            loop {
+                tokio::select! {
+                    _ = stop_rx.changed() => {
+                        if *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = sleep(Duration::from_millis(100)) => {
+                        let t_ms = storm_start.elapsed().as_millis();
+                        let mut statuses = Vec::with_capacity(3);
+                        for &addr in &health_addrs {
+                            statuses.push(poll_status_addr(addr).await);
+                        }
+                        let cur = [
+                            statuses[0]["raft"]["leaderId"].as_u64(),
+                            statuses[1]["raft"]["leaderId"].as_u64(),
+                            statuses[2]["raft"]["leaderId"].as_u64(),
+                        ];
+                        let origin_s = format_origin(&statuses[follower]["forwarding"]["origin"]);
+                        for node in 0..3 {
+                            if cur[node] != prev[node] {
+                                transitions += 1;
+                                let from = prev[node];
+                                let to = cur[node];
+                                println!(
+                                    "PROBE-CONC iter={iter} t_ms={t_ms} event=leader_change \
+                                     node={node} from={from:?} to={to:?} leaders={cur:?} \
+                                     follower_origin=({origin_s})"
+                                );
+                            }
+                        }
+                        prev = cur;
+                    }
+                }
+            }
+            transitions
+        });
+
+        let mut clients = Vec::new();
+        for _ in 0..CLIENTS {
+            clients.push(cluster.pg(follower).await);
+        }
+        let mut set = JoinSet::new();
+        for (client, mut pg) in clients.into_iter().enumerate() {
+            set.spawn(async move {
+                let mut replies = Vec::new();
+                for k in 1..=WRITES {
+                    let id = client as u64 * 10 + k;
+                    replies.push((
+                        id,
+                        pg.query(&format!("INSERT INTO h5_lane VALUES ({id}, {k})"))
+                            .await,
+                    ));
+                }
+                replies
+            });
+        }
+        let mut succeeded: Vec<u64> = Vec::new();
+        let mut refused = 0usize;
+        let mut unexpected = 0usize;
+        let mut closed_count = 0usize;
+        while let Some(result) = set.join_next().await {
+            for (id, reply) in result.expect("storm task") {
+                if reply.closed {
+                    closed_count += 1;
+                    println!("PROBE-CONC iter={iter} event=closed id={id} reply={reply:?}");
+                }
+                match (&reply.error, &reply.tag) {
+                    (None, Some(tag)) if tag == "INSERT 0 1" => succeeded.push(id),
+                    (Some(state), _) if state == "57P03" => refused += 1,
+                    _ => {
+                        unexpected += 1;
+                        println!("PROBE-CONC iter={iter} event=unexpected id={id} reply={reply:?}");
+                    }
+                }
+            }
+        }
+        let storm_ms = storm_start.elapsed().as_millis();
+        let _ = stop_tx.send(true);
+        let transitions = observer.await.unwrap_or(0);
+        succeeded.sort_unstable();
+
+        let mut first_follower = String::new();
+        let mut last_leaders = [None; 3];
+        let mut last_all_origins = [String::new(), String::new(), String::new()];
+        for sample in 0..POST_SAMPLES {
+            let t_ms = storm_start.elapsed().as_millis();
+            let mut statuses = Vec::with_capacity(3);
+            for &addr in &health_addrs {
+                statuses.push(poll_status_addr(addr).await);
+            }
+            let cur_leaders = [
+                statuses[0]["raft"]["leaderId"].as_u64(),
+                statuses[1]["raft"]["leaderId"].as_u64(),
+                statuses[2]["raft"]["leaderId"].as_u64(),
+            ];
+            let origins = [
+                format_origin(&statuses[0]["forwarding"]["origin"]),
+                format_origin(&statuses[1]["forwarding"]["origin"]),
+                format_origin(&statuses[2]["forwarding"]["origin"]),
+            ];
+            let follower_origin = &origins[follower];
+            if sample == 0 {
+                first_follower = follower_origin.clone();
+            }
+            last_leaders = cur_leaders;
+            println!(
+                "PROBE-CONC iter={iter} t_ms={t_ms} event=origin_sample sample={sample} \
+                 leaders={cur_leaders:?} follower={follower} follower_origin=({follower_origin}) \
+                 n0=({}) n1=({}) n2=({})",
+                origins[0], origins[1], origins[2]
+            );
+            last_all_origins = origins;
+            if sample + 1 < POST_SAMPLES {
+                sleep(Duration::from_millis(100)).await;
+            }
+        }
+
+        let mut read_node = leader;
+        let mut row_ids: Vec<u64> = Vec::new();
+        let mut read_ok = false;
+        for attempt in 0..12 {
+            let candidate = (leader + attempt) % 3;
+            let mut pg = cluster.pg(candidate).await;
+            let reply = pg.query("SELECT id FROM h5_lane ORDER BY id").await;
+            if reply.error.is_none() && !reply.closed {
+                row_ids = reply
+                    .rows
+                    .iter()
+                    .filter_map(|row| row.trim().parse::<u64>().ok())
+                    .collect();
+                read_node = candidate;
+                read_ok = true;
+                break;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+        let missing: Vec<u64> = succeeded
+            .iter()
+            .copied()
+            .filter(|id| !row_ids.contains(id))
+            .collect();
+        let extra: Vec<u64> = row_ids
+            .iter()
+            .copied()
+            .filter(|id| !succeeded.contains(id))
+            .collect();
+        let applied = [
+            cluster.raft_state(0)["applied_normal_count"].as_u64(),
+            cluster.raft_state(1)["applied_normal_count"].as_u64(),
+            cluster.raft_state(2)["applied_normal_count"].as_u64(),
+        ];
+        let wal0 = cluster.wal(0);
+        let wal1 = cluster.wal(1);
+        let wal2 = cluster.wal(2);
+        let wal_equal = wal0 == wal1 && wal1 == wal2;
+        println!(
+            "PROBE-CONC iter={iter} event=summary leader_before={leader} follower={follower} \
+             leaders_after={last_leaders:?} transitions={transitions} storm_ms={storm_ms} \
+             succeeded={} refused={refused} unexpected={unexpected} closed={closed_count} \
+             first_origin=({first_follower}) last_origin=({}) \
+             last_n0=({}) last_n1=({}) last_n2=({}) read_ok={read_ok} read_node={read_node} \
+             rows_read={} rows_missing={missing:?} rows_extra={extra:?} \
+             applied={applied:?} baseline={baseline_count} wal_equal={wal_equal}",
+            succeeded.len(),
+            last_all_origins[follower],
+            last_all_origins[0],
+            last_all_origins[1],
+            last_all_origins[2],
+            row_ids.len(),
+        );
+        drop(cluster);
+    }
+    println!("PROBE-CONC event=done iterations={ITERATIONS}");
+}
+
 /// H5 retention row, positive half (note §4 "Retention and bounded
 /// decoding"): with the production snapshot arm on and a small log
 /// threshold, the shipping binary builds snapshots and purges. The purge
